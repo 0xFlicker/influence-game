@@ -7,6 +7,11 @@
  */
 
 import { GoogleGenAI } from "@google/genai";
+import {
+  GEMINI_WIF_SENTINEL_API_KEY,
+  createGeminiOidcFetch,
+  resolveGeminiOidcConfig,
+} from "./aws-oidc-auth";
 import type { ModelRateCard } from "./model-route-metadata";
 import type { Phase, UUID } from "./types";
 import type { TranscriptEntry } from "./game-runner.types";
@@ -658,9 +663,31 @@ export class GeminiMemoryEmbedder implements MemoryEmbedder {
   private callOrdinal = 0;
 
   constructor(options: GeminiMemoryEmbedderOptions = {}) {
-    const resolvedKey =
-      options.apiKey ?? process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "";
-    this.client = options.client ?? (resolvedKey.trim() ? new GoogleGenAI({ vertexai: false, apiKey: resolvedKey.trim() }) : null);
+    if (options.client) {
+      this.client = options.client;
+    } else if (options.apiKey !== undefined) {
+      const trimmed = options.apiKey.trim();
+      this.client = trimmed ? new GoogleGenAI({ vertexai: false, apiKey: trimmed }) : null;
+    } else {
+      const geminiOidc = resolveGeminiOidcConfig(process.env);
+      if (geminiOidc) {
+        this.client = new GoogleGenAI({
+          vertexai: false,
+          apiKey: GEMINI_WIF_SENTINEL_API_KEY,
+          apiVersion: "v1beta",
+          httpOptions: {
+            baseUrl: "https://generativelanguage.googleapis.com",
+            apiVersion: "v1beta",
+            fetch: createGeminiOidcFetch(geminiOidc, fetch),
+          },
+        });
+      } else {
+        const resolvedKey = process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? "";
+        this.client = resolvedKey.trim()
+          ? new GoogleGenAI({ vertexai: false, apiKey: resolvedKey.trim() })
+          : null;
+      }
+    }
     this.model = options.model ?? MEMORY_EMBEDDING_MODEL;
     this.dimensions = options.dimensions ?? MEMORY_EMBEDDING_DIMENSIONS;
     this.beforeDispatch = options.beforeDispatch;

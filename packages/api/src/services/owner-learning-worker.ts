@@ -2246,6 +2246,45 @@ export async function runClaimedOwnerLearningReview(
         });
         return false;
       }
+      if (activeCall.current) {
+        let requeuedUnsent = false;
+        try {
+          requeuedUnsent = await db.transaction(async (tx) => {
+            await lockReview(tx, review.id);
+            const nowIso = now().toISOString();
+            const lockedReview = await requireActiveLease(tx, review.id, claim.leaseToken, nowIso);
+            const latestCall = (await loadPayloads(tx.select().from(schema.agentLearningReviewCalls)
+              .where(eq(schema.agentLearningReviewCalls.id, activeCall.current!.id)).limit(1)))[0];
+            const lastReceipt = latestCall?.transportReceipts.at(-1);
+            const isConfirmedUnsent =
+              (latestCall?.state === "reserved" && latestCall.transportReceipts.length === 0)
+              || (
+                latestCall?.state === "dispatched"
+                && lastReceipt?.terminalOutcomeAt != null
+                && lastReceipt.terminalHttpStatus === 0
+              );
+            if (isConfirmedUnsent) {
+              await tx.update(schema.agentLearningReviews).set({
+                analysisStatus: lockedReview.ownerRetryCount > 0 ? "retry_queued" : "queued",
+                leaseTokenHash: null,
+                leaseExpiresAt: null,
+                updatedAt: nowIso,
+              }).where(activeLeaseWhere(review.id, claim.leaseToken, nowIso));
+              return true;
+            }
+            return false;
+          });
+        } catch (requeueError) {
+          if (
+            requeueError instanceof OwnerLearningWorkerError
+            && requeueError.code === "stale_or_invalid_lease"
+          ) {
+            return false;
+          }
+          throw requeueError;
+        }
+        if (requeuedUnsent) return false;
+      }
       const diagnostic = createOwnerLearningFailureDiagnostic({
         phase: executionPhase.current,
         failureCode: "worker_interrupted",
@@ -3023,8 +3062,7 @@ async function reconcileExpiredCall(
   const lastReceipt = latest?.transportReceipts.at(-1);
   if (
     latest?.state === "dispatched"
-    && lastReceipt?.attemptedTier === "flex"
-    && lastReceipt.terminalHttpStatus === 429
+    && isResumableDispatchedReceipt(lastReceipt)
   ) {
     return "resumable";
   }
@@ -3131,6 +3169,14 @@ function resumableReservation(
   return isResumableCall(latest) ? reservationFromExisting(latest, now) : null;
 }
 
+function isResumableDispatchedReceipt(
+  receipt: CallRow["transportReceipts"][number] | undefined,
+): boolean {
+  if (!receipt || receipt.terminalOutcomeAt == null) return false;
+  return (receipt.attemptedTier === "flex" && receipt.terminalHttpStatus === 429)
+    || receipt.terminalHttpStatus === 0;
+}
+
 function isResumableCall(call: CallRow): boolean {
   if (
     (call.state === "reserved" || call.state === "dispatched")
@@ -3139,9 +3185,7 @@ function isResumableCall(call: CallRow): boolean {
   ) return true;
   if (call.state === "reserved" && call.transportReceipts.length === 0) return true;
   const lastReceipt = call.transportReceipts.at(-1);
-  return call.state === "dispatched"
-    && lastReceipt?.attemptedTier === "flex"
-    && lastReceipt.terminalHttpStatus === 429;
+  return call.state === "dispatched" && isResumableDispatchedReceipt(lastReceipt);
 }
 
 function reservationFromExisting(call: CallRow, now: Date): OwnerLearningCallReservation {

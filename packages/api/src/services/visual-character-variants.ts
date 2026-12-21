@@ -47,7 +47,7 @@ export async function resolveCharacterVariants(db: DrizzleDB, gameId: string, pl
         ...(effectiveImageModel ? { imageModel: effectiveImageModel } : {}),
         prompt: `Create a full-body werewolf form of this exact character, ${member.name}. Preserve recognizable clothing, colors, accessories, physique and silhouette while giving them a clearly lupine head, ears, fur and paws. Preserve the source rendering style: realistic sources remain realistic; anime, illustration and stylized 3D remain in that style. An existing nonhuman character retains its distinctive visual identity in a lupine interpretation. Exactly one character, neutral front or three-quarter standing pose, entire head, body and feet visible, transparent background with real alpha, no scenery or floor. No blood, injuries, text, labels or extra figures.` } });
       const localization = await providers.localize(db, { ...common, operationKey: `${key}:verify`, scene: image,
-        apiKey: process.env.OPENAI_API_KEY ?? "", transformation: "werewolf",
+        transformation: "werewolf",
         references: [{ image: original, players: [{ id: member.id, name: member.name }] }], onStep: options.onStep });
       if (localization.count !== 1 || localization.verifiedParticipantIds?.length !== 1 || localization.verifiedParticipantIds[0] !== member.id)
         throw new Error(`Wolf form for ${member.name} was not verified as the requested character`);

@@ -1,3 +1,4 @@
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { operationalError } from "@influence/engine/operational-errors";
 import { loadPayloads, storeFields } from "./payload-storage.js";
 import { randomUUID } from "node:crypto";
@@ -131,7 +132,7 @@ export function startHouseCutWorker(db: DrizzleDB, canClaim: () => boolean) {
   let pending: Promise<unknown> | null = null;
   const controller = new AbortController();
   const tick = () => {
-    if (controller.signal.aborted || pending || !canClaim() || !process.env.OPENAI_API_KEY) return;
+    if (controller.signal.aborted || pending || !canClaim() || !isOpenAIAuthConfigured()) return;
     pending = runHouseCutJob(db, runAutomaticCutTrial, controller.signal)
       .catch(error => console.error("[worker-error]", operationalError("house-cut-worker", "cut_iteration_failed", "The House Cut worker iteration failed.", error)))
       .finally(() => { pending = null; });

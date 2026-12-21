@@ -14,6 +14,7 @@ import { mapPayloadBatch, readJson, storeJson, storeBinary, readPayload } from "
 import { sha256StableJson } from "./stable-hash.js";
 import {
   audioCharacters,
+  audioProviderReportsDispatch,
   estimateAudioClipRetryBudgetUsd,
   estimateAudioClipUsd,
   estimateAudioLinesUsd,
@@ -1490,28 +1491,35 @@ export async function runAudioTrack(
             serviceTier: geminiTier,
           });
           signal?.throwIfAborted();
-          providerDispatched = true;
-          result = await provider(recipe, signal, geminiTier ? { geminiServiceTier: geminiTier } : undefined);
+          providerDispatched = !audioProviderReportsDispatch(provider);
+          result = await provider(recipe, signal, {
+            ...(geminiTier ? { geminiServiceTier: geminiTier } : {}),
+            onDispatchStart: () => {
+              providerDispatched = true;
+            },
+          });
         } catch (error) {
           stopHeartbeat();
           if (signal?.aborted) {
-            const exhausted = providerDispatched && attempt + 1 >= 3;
+            const effectiveProviderDispatched = providerDispatched
+              && !(error instanceof AudioProviderFailure && error.dispatched === false);
+            const exhausted = effectiveProviderDispatched && attempt + 1 >= 3;
             const evidence = await storeJson({
               failure: error instanceof Error ? error.message : "Audio synthesis aborted",
               aborted: true,
-              dispatched: providerDispatched,
+              dispatched: effectiveProviderDispatched,
             });
             await db.transaction(async tx => {
               await fence(tx, true);
               await tx.update(schema.gameAudioAttempts).set({
                 status: "failed",
-                billableCharacters: providerDispatched ? characters : 0,
-                costMicrousd: providerDispatched
+                billableCharacters: effectiveProviderDispatched ? characters : 0,
+                costMicrousd: effectiveProviderDispatched
                   ? estimateAudioAttemptCostMicrousd(characters, recipe.voice.provider, attemptTier)
                   : 0,
                 evidence,
               }).where(eq(schema.gameAudioAttempts.id, attemptId));
-              if (!providerDispatched) {
+              if (!effectiveProviderDispatched) {
                 await tx.update(tracks).set({
                   reservedCharacters: sql`${tracks.reservedCharacters} - ${characters}`,
                   updatedAt: new Date(),
@@ -1533,7 +1541,17 @@ export async function runAudioTrack(
             error instanceof AudioProviderFailure
             && error.retryable
             && error.status === 429;
+          const isUnbilledPreDispatchAuth =
+            error instanceof AudioProviderFailure
+            && error.dispatched === false;
+          const isUnbilledFailure = isRateLimit429 || isUnbilledPreDispatchAuth;
           const canRetryRateLimit = isRateLimit429 && rateLimitRetries < maxRateLimitRetries;
+          const canRetryPreDispatchAuth =
+            isUnbilledPreDispatchAuth
+            && error instanceof AudioProviderFailure
+            && error.retryable
+            && rateLimitRetries < maxRateLimitRetries;
+          const canRetryUnbilled = canRetryRateLimit || canRetryPreDispatchAuth;
           const canFallbackFlex429ToStandard =
             isRateLimit429
             && !canRetryRateLimit
@@ -1542,23 +1560,23 @@ export async function runAudioTrack(
             && geminiTier === "flex"
             && attempt < 2;
           const canRetryOther =
-            !isRateLimit429
+            !isUnbilledFailure
             && error instanceof AudioProviderFailure
             && error.retryable
             && attempt < 2;
-          const canRetry = canRetryRateLimit || canFallbackFlex429ToStandard || canRetryOther;
+          const canRetry = canRetryUnbilled || canFallbackFlex429ToStandard || canRetryOther;
           const errMessage = error instanceof Error ? error.message : "Audio generation failed";
           await db.transaction(async tx => {
             await fence(tx, true);
             await tx.update(schema.gameAudioAttempts).set({
               status: "failed",
-              ...(isRateLimit429 ? { billableCharacters: 0 } : {}),
-              costMicrousd: isRateLimit429
+              ...(isUnbilledFailure ? { billableCharacters: 0 } : {}),
+              costMicrousd: isUnbilledFailure
                 ? 0
                 : estimateAudioAttemptCostMicrousd(characters, clipProvider, attemptTier),
               evidence,
             }).where(eq(schema.gameAudioAttempts.id, attemptId));
-            if (isRateLimit429) {
+            if (isUnbilledFailure) {
               await tx.update(tracks).set({
                 reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${characters})`,
                 updatedAt: new Date(),
@@ -1566,11 +1584,11 @@ export async function runAudioTrack(
             }
             await tx.update(clips).set({
               status: canRetry ? "pending" : "failed",
-              ...(canRetryRateLimit
+              ...(canRetryUnbilled
                 ? { attempts: attempt, rateLimitRetries: rateLimitRetries + 1 }
                 : canFallbackFlex429ToStandard
                   ? { attempts: 2, rateLimitRetries: 0 }
-                  : isRateLimit429
+                  : isUnbilledFailure
                     ? { attempts: attempt }
                     : {}),
               error: errMessage,
@@ -1598,8 +1616,8 @@ export async function runAudioTrack(
             continue;
           }
           const retryAfterMs = error instanceof AudioProviderFailure ? error.retryAfterMs : undefined;
-          const delayMs = backoffFor(canRetryRateLimit ? rateLimitRetries : attempt, clipProvider, retryAfterMs);
-          if (canRetryRateLimit) {
+          const delayMs = backoffFor(canRetryUnbilled ? rateLimitRetries : attempt, clipProvider, retryAfterMs);
+          if (canRetryUnbilled) {
             rateLimitRetries++;
           } else {
             attempt++;
@@ -1811,20 +1829,28 @@ export async function runAudioTrack(
             const displayName = `house-audio-${track.gameId}-${track.id.slice(0, 8)}`;
             uploaded = await batchClient.uploadJsonl(displayName, jsonl, signal);
             signal?.throwIfAborted();
-            batchDispatched = true;
+            if (batchClient.reportsCreateBatchDispatch !== true) {
+              batchDispatched = true;
+            }
             created = await batchClient.createBatch({
               model: GOOGLE_TTS_MODEL,
               inputFileName: uploaded.name,
               displayName,
-            }, signal);
+            }, signal, {
+              onDispatchStart: () => {
+                batchDispatched = true;
+              },
+            });
           } catch (error) {
+            const effectiveBatchDispatched = batchDispatched
+              && !(error instanceof AudioProviderFailure && error.dispatched === false);
             if (signal?.aborted) {
-              const exhausted = batchDispatched && submittableBatchQueue.some(({ clip }) => clip.attempts + 1 >= 3);
+              const exhausted = effectiveBatchDispatched && submittableBatchQueue.some(({ clip }) => clip.attempts + 1 >= 3);
               const abortedEvidence = await storeJson({
                 provider: "google",
                 mode: "batch",
                 aborted: true,
-                dispatched: batchDispatched,
+                dispatched: effectiveBatchDispatched,
                 failure: error instanceof Error ? error.message : "Gemini batch submission aborted",
               });
               const attemptIds = Object.values(attemptIdsByClipId);
@@ -1833,19 +1859,19 @@ export async function runAudioTrack(
                 if (attemptIds.length > 0) {
                   await tx.update(schema.gameAudioAttempts).set({
                     status: "failed",
-                    ...(batchDispatched ? {} : { billableCharacters: 0, costMicrousd: 0 }),
+                    ...(effectiveBatchDispatched ? {} : { billableCharacters: 0, costMicrousd: 0 }),
                     evidence: abortedEvidence,
                   }).where(inArray(schema.gameAudioAttempts.id, attemptIds));
                 }
-                if (!batchDispatched) {
+                if (!effectiveBatchDispatched) {
                   await tx.update(tracks).set({
-                    reservedCharacters: sql`${tracks.reservedCharacters} - ${totalChars}`,
+                    reservedCharacters: sql`GREATEST(0, ${tracks.reservedCharacters} - ${totalChars})`,
                     updatedAt: new Date(),
                   }).where(guard);
                 }
                 for (const { clip } of submittableBatchQueue) {
                   await tx.update(clips).set(
-                    !batchDispatched
+                    !effectiveBatchDispatched
                       ? { status: "pending", attempts: clip.attempts, error: null }
                       : !exhausted
                         ? { status: "pending", error: null }
@@ -1858,9 +1884,9 @@ export async function runAudioTrack(
               }
               throw new RequeueAbortedAudioTrack(error);
             }
-            const isUncreatedRejection = !batchDispatched
+            const isUncreatedRejection = !effectiveBatchDispatched
               || (error instanceof AudioProviderFailure && error.retryable && error.status === 429);
-            const isRetryableCreate5xx = batchDispatched
+            const isRetryableCreate5xx = effectiveBatchDispatched
               && error instanceof AudioProviderFailure
               && error.retryable
               && error.status !== undefined
@@ -1874,7 +1900,7 @@ export async function runAudioTrack(
               const submissionEvidence = await storeJson(
                 error instanceof AudioProviderFailure
                   ? error.evidence
-                  : { provider: "google", mode: "batch", dispatched: batchDispatched, failure: error instanceof Error ? error.message : "Gemini batch submission failed" },
+                  : { provider: "google", mode: "batch", dispatched: effectiveBatchDispatched, failure: error instanceof Error ? error.message : "Gemini batch submission failed" },
               );
               const attemptIds = Object.values(attemptIdsByClipId);
               await db.transaction(async tx => {

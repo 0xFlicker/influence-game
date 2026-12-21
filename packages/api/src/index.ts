@@ -43,6 +43,7 @@ import { renderExecutionConfig } from "@influence/engine/render-execution-config
 import { startRenderWakeDispatcher } from "./services/postgame-media-execution.js";
 import { startHouseCutWorker } from "./services/house-cut-worker.js";
 import { startAgentScreeningWorker } from "./services/agent-screening-worker.js";
+import { checkLocalAwsOidcProfileOnStartup, isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { createAgentScreeningProvider } from "./services/agent-screening-provider.js";
 import { isViewerGame, viewerGameAvailable } from "./services/game-visibility.js";
 import { createWerewolfAdminRoutes } from "./routes/werewolf-admin.js";
@@ -553,18 +554,18 @@ async function finishBackgroundRuntimeStartup(
   const localRenderPrepareDispatcher = !configuredAsyncJobsQueueUrl() && !localEvaluation && process.env.HOUSE_RUNTIME_PLATFORM !== "aws-lambda"
     ? startLocalRenderPrepareDispatcher(db)
     : null;
-  const ownerLearningApiKey = process.env.OPENAI_API_KEY?.trim();
+  const openAIAuthConfigured = isOpenAIAuthConfigured();
   // The existing mock-runner lane must never dispatch real screening requests.
-  const agentScreeningWorker = gameExecutionWorker && !localEvaluation && ownerLearningApiKey && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
-    ? startAgentScreeningWorker(db, createAgentScreeningProvider(ownerLearningApiKey), () => runtimeActivation.canClaimWork()) : null;
-  if (gameExecutionWorker && !ownerLearningApiKey) console.warn("[agent-screening] OPENAI_API_KEY missing; shadow work remains pending");
+  const agentScreeningWorker = gameExecutionWorker && !localEvaluation && openAIAuthConfigured && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
+    ? startAgentScreeningWorker(db, createAgentScreeningProvider(), () => runtimeActivation.canClaimWork()) : null;
+  if (gameExecutionWorker && !openAIAuthConfigured) console.warn("[agent-screening] OpenAI credentials missing; shadow work remains pending");
   assertNotAborted();
   const ownerLearningFailureReconciliation = startOwnerLearningFailureReconciliationLoop(db, {
     canClaimWork: () => runtimeActivation.canClaimWork(),
   });
-  const ownerLearningWorker = !localEvaluation && ownerLearningApiKey && ownerLearningGenerationEnabled()
+  const ownerLearningWorker = !localEvaluation && openAIAuthConfigured && ownerLearningGenerationEnabled()
     ? startOwnerLearningWorkerLoop(db, {
-        provider: createOwnerLearningOpenAIProvider({ apiKey: ownerLearningApiKey }),
+        provider: createOwnerLearningOpenAIProvider(),
         cursorSecret: process.env.JWT_SECRET,
         canClaimWork: () => runtimeActivation.canClaimWork(),
       })
@@ -574,7 +575,7 @@ async function finishBackgroundRuntimeStartup(
   } else if (activationFence) {
     console.info("[owner-learning] Worker claims paused until deployment activation completes");
   } else if (!ownerLearningWorker) {
-    console.warn("[owner-learning] Review generation unavailable because OPENAI_API_KEY is not configured");
+    console.warn("[owner-learning] Review generation unavailable because OpenAI credentials are not configured");
   }
   const reconcilePendingRecovery = async () => {
     try {
@@ -1121,5 +1122,6 @@ const shutdown = createServerShutdownController({
 installServerShutdownSignalHandlers(process, shutdown);
 
 console.log(`Influence API listening on http://${server.hostname}:${server.port}`);
+void checkLocalAwsOidcProfileOnStartup(process.env);
 
 export default server;

@@ -3,6 +3,7 @@ import {
   gameSafetyIdentifier, MODEL_CATALOG, ProviderExecutionCoordinator, resolveProviderManifest, withLocalTaskBudget,
   type ModelInvocationMessage, type ProviderAttemptRecord, type ProviderExecutionHooks,
 } from "@influence/engine";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 
 export type AuthorInvocationImage = NonNullable<ModelInvocationMessage["images"]>[number];
 import {
@@ -74,7 +75,7 @@ export async function eligibleBuilderModels(
   db: Pick<DrizzleDB, "select">,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<EligibleBuilderModel[]> {
-  if (!env.OPENAI_API_KEY?.trim()) return [];
+  if (!isOpenAIAuthConfigured(env)) return [];
   const lifecycle = await readModelLifecycle(db);
   const eligible: EligibleBuilderModel[] = [];
   for (const entry of MODEL_CATALOG) {

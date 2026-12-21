@@ -3,9 +3,14 @@ import { mkdtemp } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  DEFAULT_OPENAI_API_BASE_URL,
+  OPENAI_WIF_SENTINEL_API_KEY,
+} from "@influence/engine/aws-oidc-auth";
+import {
   PROMPT_THREAD_PANEL_MODEL,
   PromptThreadBrokerError,
   PromptThreadProviderBroker,
+  createPromptThreadOpenAIClient,
 } from "./prompt-thread-provider-broker.js";
 import { createPrivateWorkspace, withRunMutationLock } from "./prompt-thread-workspace.js";
 
@@ -260,5 +265,29 @@ describe("PromptThreadProviderBroker", () => {
         echoedCacheKey: undefined,
       });
     });
+  });
+
+  it("prefers AWS OIDC WIF with pinned canonical OpenAI baseURL over ambient OPENAI_API_KEY", () => {
+    const prevKey = process.env.OPENAI_API_KEY;
+    const prevBase = process.env.OPENAI_BASE_URL;
+    const prevIdp = process.env.OPENAI_IDENTITY_PROVIDER_ID;
+    const prevSa = process.env.OPENAI_SERVICE_ACCOUNT_ID;
+    process.env.OPENAI_API_KEY = "sk-static-ambient";
+    process.env.OPENAI_BASE_URL = "http://localhost:1234/v1";
+    process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_pt";
+    process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_pt";
+    try {
+      const wifClient = createPromptThreadOpenAIClient();
+      expect(wifClient.apiKey).toBe(OPENAI_WIF_SENTINEL_API_KEY);
+      expect(wifClient.baseURL).toBe(DEFAULT_OPENAI_API_BASE_URL);
+
+      const explicitClient = createPromptThreadOpenAIClient("sk-explicit-override");
+      expect(explicitClient.apiKey).toBe("sk-explicit-override");
+    } finally {
+      if (prevKey === undefined) delete process.env.OPENAI_API_KEY; else process.env.OPENAI_API_KEY = prevKey;
+      if (prevBase === undefined) delete process.env.OPENAI_BASE_URL; else process.env.OPENAI_BASE_URL = prevBase;
+      if (prevIdp === undefined) delete process.env.OPENAI_IDENTITY_PROVIDER_ID; else process.env.OPENAI_IDENTITY_PROVIDER_ID = prevIdp;
+      if (prevSa === undefined) delete process.env.OPENAI_SERVICE_ACCOUNT_ID; else process.env.OPENAI_SERVICE_ACCOUNT_ID = prevSa;
+    }
   });
 });

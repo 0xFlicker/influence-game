@@ -1711,8 +1711,8 @@ export function createApiProviderExecutionHooks(
   options: CreateApiProviderExecutionHooksOptions,
 ): ProviderExecutionHooks {
   return withLocalTaskBudget({
+    onReleaseUndispatched: intent => releaseUndispatched(db, options, intent),
     ...(options.captureBeforeValidation && {
-      onReleaseUndispatched: intent => releaseUndispatched(db, options, intent),
       onCaptureResponse: capture => captureResponse(db, options, capture),
       onReadPending: coordinate => readPendingValidation(db, options, coordinate),
       onCaptureCandidate: (pending, candidate) => captureCandidate(db, options, pending, candidate),

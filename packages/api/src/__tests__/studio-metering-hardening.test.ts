@@ -4083,4 +4083,173 @@ describe("Pass A metering, render retry, sparse audio, and retake hardening", ()
     expect(mysteryPub?.clips.find(c => c.momentId === canonicalMomentId)?.versionId).toBe(mysteryV2.versionId);
     expect(omniPub?.clips.find(c => c.momentId === canonicalMomentId)?.versionId).toBe(omniBaseline.versionId);
   });
+
+  test("PR #593 F-002: retake undispatched auth failures do not consume synthesis attempts across retries or worker restart", async () => {
+    const { gameId } = await seedCompletedInfluenceGame(db, "retake-wif-undispatched-auth");
+    const source = await readAudioSource(db, gameId);
+    const momentId = source.lines[0]!.momentId;
+
+    const retake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-wif-undispatched-1",
+        momentIds: [momentId],
+        autoActivate: true,
+        direction: { style: "calm" },
+      },
+      { isProducer: true },
+    );
+
+    // Run 1: 2 undispatched auth failures followed by an abort before transmission -> worker restarts cleanly.
+    const abortCtrl = new AbortController();
+    let run1Calls = 0;
+    const firstOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      signal: abortCtrl.signal,
+      backoffMs: () => 0,
+      provider: async () => {
+        run1Calls += 1;
+        if (run1Calls <= 2) {
+          throw new AudioProviderFailure("Gemini auth failed before dispatch", true, { stage: "auth" }, { dispatched: false });
+        }
+        abortCtrl.abort(new Error("SIGTERM during auth refresh"));
+        throw new AudioProviderFailure("Gemini auth aborted before dispatch", true, { stage: "auth" }, { dispatched: false });
+      },
+    });
+    expect(firstOutcome).toBe("interrupted");
+    expect(run1Calls).toBe(3);
+
+    // Run 2 (post-restart): all 3 synthesis attempts must STILL be available (2 dispatched 503s + 1 final success).
+    let run2Calls = 0;
+    const secondOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: retake.jobId,
+      backoffMs: () => 0,
+      provider: async () => {
+        run2Calls += 1;
+        if (run2Calls <= 2) {
+          throw new AudioProviderFailure("Transient provider 503", true, { status: 503 }, { status: 503 });
+        }
+        return {
+          bytes: Buffer.concat([FAKE_MP3, Buffer.from("retake-after-wif-recovery")]),
+          durationMs: 1_500,
+          evidence: { provider: "google" },
+        };
+      },
+    });
+    expect(secondOutcome).toBe("processed");
+    expect(run2Calls).toBe(3);
+
+    const [finalJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, retake.jobId));
+    expect(finalJob?.status).toBe("ready");
+    expect(finalJob?.completedCount).toBe(1);
+    const attemptRows = await db
+      .select()
+      .from(schema.gameAudioAttempts)
+      .where(eq(schema.gameAudioAttempts.leaseId, retake.jobId));
+    const unbilledFailed = attemptRows.filter((r) => r.status === "failed" && r.billableCharacters === 0 && r.costMicrousd === 0);
+    const billedFailed = attemptRows.filter((r) => r.status === "failed" && r.billableCharacters > 0);
+    const succeeded = attemptRows.filter((r) => r.status === "succeeded");
+    expect(unbilledFailed).toHaveLength(2);
+    expect(billedFailed).toHaveLength(2);
+    expect(succeeded).toHaveLength(1);
+
+    // Part B (F-006): interrupting during undispatched auth backoff checkpoints undispatchedAuthRetries
+    // so worker restarts only receive the remaining auth retry allowance (never resetting to 3).
+    const boundedRetake = await enqueueAudioClipRetake(
+      db,
+      gameId,
+      "producer-user",
+      {
+        requestId: "retake-wif-auth-bound-restart-1",
+        momentIds: [momentId],
+        autoActivate: false,
+        direction: { style: "urgent" },
+      },
+      { isProducer: true },
+    );
+
+    const backoffAbort = new AbortController();
+    let boundedRun1Calls = 0;
+    const boundedFirst = await runAudioClipRetakeJob(db, {
+      onlyJobId: boundedRetake.jobId,
+      signal: backoffAbort.signal,
+      backoffMs: (attemptIndex) => {
+        if (attemptIndex === 1) {
+          // Interrupt during backoff right after the 2nd undispatched auth failure.
+          backoffAbort.abort(new Error("SIGTERM during auth retry backoff"));
+          return 5_000;
+        }
+        return 0;
+      },
+      provider: async () => {
+        boundedRun1Calls += 1;
+        throw new AudioProviderFailure("Gemini auth failed before dispatch", true, { stage: "auth" }, { dispatched: false });
+      },
+    });
+    expect(boundedFirst).toBe("interrupted");
+    expect(boundedRun1Calls).toBe(2);
+
+    // Worker 2 resumes with only 1 remaining retry allowance (2 already consumed out of 3):
+    // 1 retryable attempt + 1 final failure = 2 calls total before failing cleanly.
+    let boundedRun2Calls = 0;
+    const boundedSecond = await runAudioClipRetakeJob(db, {
+      onlyJobId: boundedRetake.jobId,
+      backoffMs: () => 0,
+      provider: async () => {
+        boundedRun2Calls += 1;
+        throw new AudioProviderFailure("Gemini auth still unavailable", true, { stage: "auth" }, { dispatched: false });
+      },
+    });
+    expect(boundedSecond).toBe("processed");
+    expect(boundedRun2Calls).toBe(2);
+
+    const [exhaustedJob] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, boundedRetake.jobId));
+    expect(exhaustedJob?.status).toBe("failed");
+    expect(exhaustedJob?.failedCount).toBe(1);
+    const exhaustedPayload = await readJson(exhaustedJob!.requestPayload!) as {
+      items: Array<{ status: string; undispatchedAuthRetries?: number; attemptsConsumed?: number }>;
+    };
+    expect(exhaustedPayload.items[0]?.status).toBe("failed");
+    expect(exhaustedPayload.items[0]?.undispatchedAuthRetries).toBe(3);
+    expect(exhaustedPayload.items[0]?.attemptsConsumed ?? 0).toBe(0);
+
+    // Part C (F-006 crash between exhausted attempt commit and job finalization):
+    // Simulate a worker crash immediately after the 4th undispatched auth failure commits
+    // (job still running with expired lease, terminal item failure atomically persisted in requestPayload).
+    // Reclaiming the job must finalize it as failed with ZERO additional provider calls.
+    await db
+      .update(schema.audioClipRetakeJobs)
+      .set({
+        status: "running",
+        leaseUntil: new Date(Date.now() - 60_000),
+        failure: null,
+        finishedAt: null,
+      })
+      .where(eq(schema.audioClipRetakeJobs.id, boundedRetake.jobId));
+    let postCrashCalls = 0;
+    const postCrashOutcome = await runAudioClipRetakeJob(db, {
+      onlyJobId: boundedRetake.jobId,
+      backoffMs: () => 0,
+      provider: async () => {
+        postCrashCalls += 1;
+        throw new Error("Provider must not be invoked after exhausted auth item committed");
+      },
+    });
+    expect(postCrashOutcome).toBe("processed");
+    expect(postCrashCalls).toBe(0);
+    const [reclaimedExhausted] = await db
+      .select()
+      .from(schema.audioClipRetakeJobs)
+      .where(eq(schema.audioClipRetakeJobs.id, boundedRetake.jobId));
+    expect(reclaimedExhausted?.status).toBe("failed");
+    expect(reclaimedExhausted?.failedCount).toBe(1);
+  });
 });

@@ -7,6 +7,7 @@ import { AGENT_PROFILE_LIMITS } from "@influence/engine/agent-profile-contract";
 import { portraitCropFromHead, portraitCropPixels, portraitHeadRectangle, validHeadRectangle, type CharacterHeadPosition, type PortraitCrop } from "@influence/engine/character-portrait";
 import type { DrizzleDB } from "../db/index.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { localizeOwnedVisualReference, renderOwnedVisualReference } from "./visual-render-journal.js";
 
 /** Crop original pixels without a second image generation or another allowance charge. */
@@ -71,8 +72,8 @@ export async function generateVisualProfileReference(
   await activity?.onFullBodyReady?.(base);
   let headSuggestion: CharacterHeadPosition | null = null;
   try {
-    if (!process.env.OPENAI_API_KEY) throw new Error("Portrait localization is not configured");
-    const localization = await localizeOwnedVisualReference(db, { userId, requestId, scene: bytes, apiKey: process.env.OPENAI_API_KEY });
+    if (!isOpenAIAuthConfigured()) throw new Error("Portrait localization is not configured");
+    const localization = await localizeOwnedVisualReference(db, { userId, requestId, scene: bytes });
     const anchor = localization.anchors[0];
     const head = localization.anchors.length === 1 && anchor?.confidence === "clear" ? anchor.head : null;
     if (!validHeadRectangle(head)) throw new Error("No clear head was located");

@@ -445,7 +445,7 @@ export async function localizeDurableVisualScene(db: DrizzleDB, input: Parameter
 async function runDurableLocalization(db: DrizzleDB, input: {
   gameId: string | null; userId?: string; operationKey: string; scene: Uint8Array; sceneId?: string;
   references: readonly import("./visual-scene-localization.js").VisualReferenceImage[];
-  apiKey: string; signal?: AbortSignal;
+  apiKey?: string; signal?: AbortSignal;
   beforeDispatch?: VisualBoundaryGuard; repairJobId?: string; reuseOperationKey?: string;
   onStep?: (step: string) => Promise<void>;
   transformation?: "werewolf";
@@ -550,7 +550,7 @@ export async function renderVisualAssetBestEffort(db: DrizzleDB, input: Paramete
 }
 
 /** A single-character head observation; existing accepted/uncertain attempts retain their retry authority across model changes. */
-export async function localizeOwnedVisualReference(db: DrizzleDB, input: { userId: string; requestId: string; scene: Uint8Array; apiKey: string }) {
+export async function localizeOwnedVisualReference(db: DrizzleDB, input: { userId: string; requestId: string; scene: Uint8Array; apiKey?: string }) {
   return runDurableLocalization(db, { ...input, gameId: null, operationKey: `portrait-head:${VISUAL_LOCALIZATION_VERSION}:${input.requestId}`,
     references: [{ image: input.scene, players: [{ id: "character", name: "Character" }] }],
   });

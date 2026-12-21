@@ -2,8 +2,9 @@ import { visualFailureEvidence } from "./visual-diagnostics.js";
 import { VisualIdentityFailure } from "@influence/engine/visual-localization";
 import sharp from "sharp";
 import { createHash } from "node:crypto";
-import type { VisualImageJournal, VisualImageReceipt } from "./visual-image-provider.js";
+import { awaitAbortableDuringAuth, type VisualImageJournal, type VisualImageReceipt } from "./visual-image-provider.js";
 import { decodePartialVisualLocalization, partialVisualLocalizationSchema, decodeVisualLocalization, visualLocalizationSchema, decodeVisualIdentities, visualIdentitySchema } from "@influence/engine/visual-localization";
+import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import type { VisualPlayerAnchor } from "@influence/engine/visual-mode";
 
@@ -19,7 +20,7 @@ export interface VisualReferenceImage {
 export async function localizeVisualScene(input: {
   scene: Uint8Array;
   references: readonly VisualReferenceImage[];
-  apiKey: string;
+  apiKey?: string;
   signal?: AbortSignal;
   journal?: VisualImageJournal;
   candidateAnchors?: readonly VisualPlayerAnchor[];
@@ -50,18 +51,95 @@ export async function localizeVisualScene(input: {
     ...(safetyIdentifier && { safety_identifier: safetyIdentifier }),
     input: [{ role: "user", content }], text: { format: { type: "json_schema", name: "scene_localization", strict: true, schema: (input.allowMissing ? partialVisualLocalizationSchema : input.candidateAnchors ? visualIdentitySchema : visualLocalizationSchema)(players.map((player) => player.id)) } } });
   const reservation = { provider: "openai" as const, model, requestHash: createHash("sha256").update(body).digest("hex") };
-  await input.journal?.begin(reservation);
-  const startedAt = Date.now();
+  input.signal?.throwIfAborted();
+  let journalBeginStarted = false;
+  let abortedDuringAuth = false;
+  let abortedBeforeDispatch = false;
+  let journalOpened = false;
+  let reservationError: unknown = null;
+  let lastDispatchedStatus: number | null = null;
+  let startedAt = Date.now();
+  const abortedSignal = (
+    reqInput: Parameters<typeof fetch>[0],
+    reqInit?: Parameters<typeof fetch>[1],
+  ): AbortSignal | null => {
+    if (input.signal?.aborted) return input.signal;
+    if (reqInit?.signal?.aborted) return reqInit.signal;
+    if (reqInput instanceof Request && reqInput.signal?.aborted) return reqInput.signal;
+    return null;
+  };
+  const dispatchFetch = (async (reqInput: Parameters<typeof fetch>[0], reqInit?: Parameters<typeof fetch>[1]) => {
+    if (!journalOpened) {
+      if (abortedDuringAuth) {
+        throw input.signal?.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      abortedSignal(reqInput, reqInit)?.throwIfAborted();
+      journalBeginStarted = true;
+      try {
+        await input.journal?.begin(reservation);
+      } catch (error) {
+        reservationError = error;
+        throw error;
+      }
+      journalOpened = true;
+      startedAt = Date.now();
+    }
+    if (abortedDuringAuth) {
+      throw input.signal?.reason ?? new DOMException("Aborted", "AbortError");
+    }
+    const postBeginAbort = abortedSignal(reqInput, reqInit);
+    if (postBeginAbort) {
+      if (lastDispatchedStatus === null) {
+        abortedBeforeDispatch = true;
+      }
+      postBeginAbort.throwIfAborted();
+    }
+    lastDispatchedStatus = null;
+    const res = await fetch(reqInput, reqInit);
+    lastDispatchedStatus = res.status;
+    return res;
+  }) as typeof fetch;
+
   const receipt: VisualImageReceipt = { ...reservation, requestId: null, status: null, elapsedMs: 0, usage: null, chargeUncertain: true };
   let response: Response;
   try {
-    response = await fetch("https://api.openai.com/v1/responses", {
-      method: "POST", headers: { Authorization: `Bearer ${input.apiKey}`, "Content-Type": "application/json" }, body,
-      signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
-    });
+    const authFetchPromise = fetchWithOpenAIAuth(
+      "https://api.openai.com/v1/responses",
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body,
+        signal: input.signal ? AbortSignal.any([input.signal, AbortSignal.timeout(120_000)]) : AbortSignal.timeout(120_000),
+      },
+      {
+        baseFetch: dispatchFetch,
+        ...(input.apiKey?.trim() ? { apiKey: input.apiKey.trim() } : {}),
+      },
+    );
+    response = await awaitAbortableDuringAuth(
+      authFetchPromise,
+      input.signal,
+      () => !journalBeginStarted || lastDispatchedStatus === 401,
+      () => { abortedDuringAuth = true; },
+    );
   } catch (error) {
+    if (reservationError !== null) throw reservationError;
+    if (!journalOpened) throw error;
     receipt.elapsedMs = Date.now() - startedAt;
-    receipt.failure = visualFailureEvidence(error, "transport");
+    if (abortedBeforeDispatch) {
+      receipt.status = 0;
+      receipt.chargeUncertain = false;
+      if (input.signal?.aborted) receipt.aborted = true;
+      receipt.failure = visualFailureEvidence(error, "transport");
+    } else if (lastDispatchedStatus === 401) {
+      receipt.status = 401;
+      receipt.chargeUncertain = false;
+      if (input.signal?.aborted) receipt.aborted = true;
+      receipt.failure = visualFailureEvidence(error, "http");
+    } else {
+      if (input.signal?.aborted) receipt.aborted = true;
+      receipt.failure = visualFailureEvidence(error, "transport");
+    }
     await input.journal?.finish(receipt);
     throw error;
   }

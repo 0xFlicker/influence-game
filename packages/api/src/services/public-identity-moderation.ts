@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { sql } from "drizzle-orm";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
+import { isOpenAIAuthConfigured } from "@influence/engine/aws-oidc-auth";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type {
   PublicIdentityModerationOutcome,
@@ -110,8 +111,9 @@ export async function moderatePublicIdentity(
   if (!options.provider && testPublicIdentityModerator) {
     return testPublicIdentityModerator(input);
   }
-  const apiKey = options.apiKey ?? process.env.OPENAI_API_KEY?.trim();
-  const provider = options.provider ?? (apiKey ? createAgentScreeningProvider(apiKey) : null);
+  const explicitApiKey = options.apiKey?.trim();
+  const configured = Boolean(explicitApiKey) || isOpenAIAuthConfigured();
+  const provider = options.provider ?? (configured ? createAgentScreeningProvider(explicitApiKey) : null);
   if (!provider) {
     return { status: "unavailable", failureReason: "missing_api_key", httpStatus: null };
   }

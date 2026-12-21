@@ -34,6 +34,7 @@ import {
 import { schema, type DrizzleDB } from "../db/index.js";
 import {
   audioCharacters,
+  audioProviderReportsDispatch,
   AudioProviderFailure,
   generateClipAudio,
   InvalidAudioArtifactError,
@@ -74,6 +75,7 @@ export interface AudioClipRetakeItemState {
   lineMomentId: string;
   status: "pending" | "ready" | "failed";
   attemptsConsumed?: number;
+  undispatchedAuthRetries?: number;
   versionId?: string;
   clipId?: string;
   costMicrousd?: number;
@@ -1049,7 +1051,13 @@ export async function runAudioClipRetakeJob(
           .select({ count: sql<number>`COUNT(*)::int` })
           .from(attempts)
           .innerJoin(clips, eq(clips.id, attempts.clipId))
-          .where(and(eq(attempts.leaseId, job.id), eq(clips.momentId, line.momentId)));
+          .where(
+            and(
+              eq(attempts.leaseId, job.id),
+              eq(clips.momentId, line.momentId),
+              sql`NOT (${attempts.status} = 'failed' AND ${attempts.billableCharacters} = 0 AND ${attempts.costMicrousd} = 0)`,
+            ),
+          );
         const [succeededAttempt] = await tx
           .select({
             attemptId: attempts.id,
@@ -1175,10 +1183,13 @@ export async function runAudioClipRetakeJob(
       }
 
       let clipDone = false;
+      let terminalFailureCommitted = false;
       let clipError: string | null =
         priorConsumedAttempts >= MAX_RETAKE_ATTEMPTS_PER_CLIP
           ? `Audio retake attempt allowance (${MAX_RETAKE_ATTEMPTS_PER_CLIP}) exhausted across worker interruptions`
           : null;
+      let undispatchedAuthRetries = item.undispatchedAuthRetries ?? 0;
+      const MAX_UNDISPATCHED_AUTH_RETRIES = 3;
 
       for (let attempt = priorConsumedAttempts; attempt < MAX_RETAKE_ATTEMPTS_PER_CLIP; attempt++) {
         if (signal?.aborted) {
@@ -1212,15 +1223,22 @@ export async function runAudioClipRetakeJob(
         let result;
         try {
           signal?.throwIfAborted();
-          providerDispatched = true;
+          providerDispatched = !audioProviderReportsDispatch(provider);
           result = await provider(
             directedRecipe,
             signal,
-            attemptProvider === "gemini" ? { geminiServiceTier: attemptTier } : undefined,
+            {
+              ...(attemptProvider === "gemini" ? { geminiServiceTier: attemptTier } : {}),
+              onDispatchStart: () => {
+                providerDispatched = true;
+              },
+            },
           );
         } catch (error) {
           if (signal?.aborted) {
-            if (!providerDispatched) {
+            const effectiveProviderDispatched = providerDispatched
+              && !(error instanceof AudioProviderFailure && error.dispatched === false);
+            if (!effectiveProviderDispatched) {
               // Confirmed pre-dispatch abort: remove the unused row so no attempt allowance is consumed.
               await db.transaction(async tx => {
                 await fence(tx);
@@ -1259,13 +1277,35 @@ export async function runAudioClipRetakeJob(
           }
 
           const isUnbilled429 = error instanceof AudioProviderFailure && error.retryable && error.status === 429;
-          const canRetry = error instanceof AudioProviderFailure && error.retryable && attempt + 1 < MAX_RETAKE_ATTEMPTS_PER_CLIP;
+          const isUndispatchedAuth = error instanceof AudioProviderFailure && error.dispatched === false;
+          const isUnbilledFailure = isUnbilled429 || isUndispatchedAuth;
+          const canRetryUndispatchedAuth =
+            isUndispatchedAuth
+            && error instanceof AudioProviderFailure
+            && error.retryable
+            && undispatchedAuthRetries < MAX_UNDISPATCHED_AUTH_RETRIES;
+          const canRetry =
+            canRetryUndispatchedAuth
+            || (!isUndispatchedAuth && error instanceof AudioProviderFailure && error.retryable && attempt + 1 < MAX_RETAKE_ATTEMPTS_PER_CLIP);
           const failEvidence = await storeJson(
             error instanceof AudioProviderFailure
               ? error.evidence
               : { retakeJobId: job.id, failure: error instanceof Error ? error.message : "Audio retake failed" },
           );
-          item.attemptsConsumed = attempt + 1;
+          const clipFailureMessage = error instanceof Error ? error.message : "Audio retake failed";
+          const authBackoffAttempt = undispatchedAuthRetries;
+          if (canRetryUndispatchedAuth) {
+            undispatchedAuthRetries++;
+            item.undispatchedAuthRetries = undispatchedAuthRetries;
+          } else if (!isUndispatchedAuth) {
+            item.attemptsConsumed = attempt + 1;
+          }
+          const commitTerminalAuthFailure = isUndispatchedAuth && !canRetry;
+          if (commitTerminalAuthFailure) {
+            item.status = "failed";
+            item.error = clipFailureMessage;
+            failedCount++;
+          }
           const failCheckpointPayload = await storeJson(payload as unknown as Record<string, unknown>);
           await db.transaction(async tx => {
             await fence(tx);
@@ -1273,28 +1313,46 @@ export async function runAudioClipRetakeJob(
               .update(attempts)
               .set({
                 status: "failed",
-                billableCharacters: isUnbilled429 ? 0 : characters,
-                costMicrousd: isUnbilled429
+                billableCharacters: isUnbilledFailure ? 0 : characters,
+                costMicrousd: isUnbilledFailure
                   ? 0
                   : estimateAudioAttemptCostMicrousd(characters, effectiveVoice.provider, attemptTier),
                 evidence: failEvidence,
               })
               .where(eq(attempts.id, attemptId));
+            const costPatch = commitTerminalAuthFailure
+              ? await tx
+                  .select({ totalCost: sql<string | null>`SUM(${attempts.costMicrousd})::bigint` })
+                  .from(attempts)
+                  .where(eq(attempts.leaseId, job.id))
+                  .then(([agg]) => ({
+                    completedCount,
+                    failedCount,
+                    costMicrousd: agg?.totalCost !== null && agg?.totalCost !== undefined ? Number(agg.totalCost) : null,
+                  }))
+              : {};
             await tx
               .update(retakeJobs)
               .set({
+                ...costPatch,
                 requestPayload: failCheckpointPayload,
                 updatedAt: new Date(),
               })
               .where(guard);
           });
-          clipError = error instanceof Error ? error.message : "Audio retake failed";
+          clipError = clipFailureMessage;
+          if (commitTerminalAuthFailure) {
+            terminalFailureCommitted = true;
+          }
           if (!canRetry) break;
           const delayMs = backoffFor(
-            attempt,
+            canRetryUndispatchedAuth ? authBackoffAttempt : attempt,
             effectiveVoice.provider,
             error instanceof AudioProviderFailure ? error.retryAfterMs : undefined,
           );
+          if (canRetryUndispatchedAuth) {
+            attempt--;
+          }
           await new Promise<void>((resolve, reject) => {
             const onAbort = () => {
               clearTimeout(timer);
@@ -1469,7 +1527,7 @@ export async function runAudioClipRetakeJob(
         break;
       }
 
-      if (!clipDone) {
+      if (!clipDone && !terminalFailureCommitted) {
         item.status = "failed";
         item.error = clipError ?? "Audio retake failed";
         failedCount++;
