@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import Anthropic from "@anthropic-ai/sdk";
 import {
+  AwsOidcAuthError,
   DEFAULT_ANTHROPIC_OIDC_AUDIENCE,
   DEFAULT_GEMINI_OIDC_AUDIENCE,
   DEFAULT_OPENAI_API_BASE_URL,
@@ -35,6 +36,7 @@ import { MODEL_CATALOG, resolveProviderManifest } from "../model-catalog";
 import { executeModelInvocation } from "../provider-adapters";
 import { GeminiMemoryEmbedder } from "../seat-memory-index";
 import {
+  classifyPreDispatchAuthError,
   ProviderDeferredError,
   ProviderExecutionCoordinator,
   type ProviderAttemptRecord,
@@ -1521,10 +1523,12 @@ describe("aws-oidc-auth", () => {
         expect(providerCalls).toBe(0);
 
         // 2) Pre-reservation WIF 403 -> 0 onReserve, throws ProviderDeferredError(authentication);
-        //    Pre-reservation WIF 503 -> 0 onReserve, throws ProviderDeferredError(service_error) (recoverable deferral!)
+        //    Pre-reservation WIF 503 -> 0 onReserve, throws ProviderDeferredError(service_error);
+        //    Pre-reservation WIF 400 ThrottlingException -> 0 onReserve, throws ProviderDeferredError(rate_limit) (F-003!)
         for (const [status, code, expectedKind] of [
           [403, "AccessDenied", "authentication"],
           [503, "ServiceUnavailable", "service_error"],
+          [400, "ThrottlingException", "rate_limit"],
         ] as const) {
           resetAwsOidcTokenCacheForTests();
           globalThis.fetch = Object.assign(
@@ -1548,16 +1552,16 @@ describe("aws-oidc-auth", () => {
               onTerminal: () => { terminalCount += 1; },
             },
           }).startCall({
-            gameId: `coord-wif-fail-${entry.name}-${status}`,
+            gameId: `coord-wif-fail-${entry.name}-${status}-${code}`,
             actor: { name: "Builder", role: "system" },
             action: "puzzler.build.design",
-            semantic: { version: 1, kind: "puzzler_build", buildId: `b-fail-${entry.name}-${status}`, attempt: 1 },
+            semantic: { version: 1, kind: "puzzler_build", buildId: `b-fail-${entry.name}-${status}-${code}`, attempt: 1 },
           });
           let authFailErr: unknown;
           try {
             await executeModelInvocation({
               call: failCall,
-              runtimes: makeRuntimes(`fail-${status}`),
+              runtimes: makeRuntimes(`fail-${status}-${code}`),
               maxAttempts: 1,
               invocation: {
                 messages: [{ role: "user", content: "Ping" }],
@@ -1577,69 +1581,77 @@ describe("aws-oidc-auth", () => {
           expect(providerCalls).toBe(0);
         }
 
-        // 3) Token expires AFTER onReserve -> STS 503 fails before transmission:
-        //    onReleaseUndispatched=1, onTerminal=0, ProviderDeferredError(service_error), 0 provider HTTP calls
-        resetAwsOidcTokenCacheForTests();
-        let postReserveStsCount = 0;
-        globalThis.fetch = Object.assign(
-          async (input: string | URL | Request) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-            if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
-              postReserveStsCount += 1;
-              if (postReserveStsCount === 1) {
-                return new Response(stsSuccessXml(), { status: 200 });
+        // 3) Token expires AFTER onReserve -> STS 503 or HTTP 400 ThrottlingException fails before transmission:
+        //    onReleaseUndispatched=1, onTerminal=0, ProviderDeferredError(service_error | rate_limit), 0 provider HTTP calls
+        for (const [status, code, expectedKind] of [
+          [503, "ServiceUnavailable", "service_error"],
+          [400, "ThrottlingException", "rate_limit"],
+        ] as const) {
+          resetAwsOidcTokenCacheForTests();
+          reserveCount = 0;
+          releaseCount = 0;
+          terminalCount = 0;
+          let postReserveStsCount = 0;
+          globalThis.fetch = Object.assign(
+            async (input: string | URL | Request) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+              if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+                postReserveStsCount += 1;
+                if (postReserveStsCount === 1) {
+                  return new Response(stsSuccessXml(), { status: 200 });
+                }
+                return new Response(`<ErrorResponse><Error><Code>${code}</Code></Error></ErrorResponse>`, { status });
               }
-              return new Response("<ErrorResponse><Error><Code>ServiceUnavailable</Code></Error></ErrorResponse>", { status: 503 });
-            }
-            if (isExchangeRequest(url, entry)) {
-              return entry.exchangeResponse();
-            }
-            if (isProviderRequest(url, entry)) {
-              providerCalls += 1;
-              return new Response("{}", { status: 200 });
-            }
-            throw new Error(`Unexpected URL for ${entry.name} post-reserve: ${url}`);
-          },
-          { preconnect: prevFetch.preconnect },
-        );
+              if (isExchangeRequest(url, entry)) {
+                return entry.exchangeResponse();
+              }
+              if (isProviderRequest(url, entry)) {
+                providerCalls += 1;
+                return new Response("{}", { status: 200 });
+              }
+              throw new Error(`Unexpected URL for ${entry.name} post-reserve: ${url}`);
+            },
+            { preconnect: prevFetch.preconnect },
+          );
 
-        const postReserveCall = new ProviderExecutionCoordinator({
-          hooks: {
-            onReserve: () => {
-              reserveCount += 1;
-              resetAwsOidcTokenCacheForTests();
+          const postReserveCall = new ProviderExecutionCoordinator({
+            hooks: {
+              onReserve: () => {
+                reserveCount += 1;
+                resetAwsOidcTokenCacheForTests();
+              },
+              onReleaseUndispatched: () => { releaseCount += 1; },
+              onTerminal: () => { terminalCount += 1; },
             },
-            onReleaseUndispatched: () => { releaseCount += 1; },
-            onTerminal: () => { terminalCount += 1; },
-          },
-        }).startCall({
-          gameId: `coord-wif-post-reserve-${entry.name}`,
-          actor: { name: "Builder", role: "system" },
-          action: "puzzler.build.design",
-          semantic: { version: 1, kind: "puzzler_build", buildId: `b-post-${entry.name}`, attempt: 1 },
-        });
-        let postReserveErr: unknown;
-        try {
-          await executeModelInvocation({
-            call: postReserveCall,
-            runtimes: makeRuntimes("post-reserve-503"),
-            maxAttempts: 1,
-            invocation: {
-              messages: [{ role: "user", content: "Ping" }],
-              result: { kind: "text" },
-              outputTokenLimit: 64,
-            },
-            validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
+          }).startCall({
+            gameId: `coord-wif-post-reserve-${entry.name}-${status}-${code}`,
+            actor: { name: "Builder", role: "system" },
+            action: "puzzler.build.design",
+            semantic: { version: 1, kind: "puzzler_build", buildId: `b-post-${entry.name}-${status}-${code}`, attempt: 1 },
           });
-        } catch (err) {
-          postReserveErr = err;
+          let postReserveErr: unknown;
+          try {
+            await executeModelInvocation({
+              call: postReserveCall,
+              runtimes: makeRuntimes(`post-reserve-${status}-${code}`),
+              maxAttempts: 1,
+              invocation: {
+                messages: [{ role: "user", content: "Ping" }],
+                result: { kind: "text" },
+                outputTokenLimit: 64,
+              },
+              validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
+            });
+          } catch (err) {
+            postReserveErr = err;
+          }
+          expect(postReserveErr).toBeInstanceOf(ProviderDeferredError);
+          expect((postReserveErr as ProviderDeferredError).failure.outcome.kind).toBe(expectedKind);
+          expect(reserveCount).toBe(1);
+          expect(releaseCount).toBe(1);
+          expect(terminalCount).toBe(0);
+          expect(providerCalls).toBe(0);
         }
-        expect(postReserveErr).toBeInstanceOf(ProviderDeferredError);
-        expect((postReserveErr as ProviderDeferredError).failure.outcome.kind).toBe("service_error");
-        expect(reserveCount).toBe(1);
-        expect(releaseCount).toBe(1);
-        expect(terminalCount).toBe(0);
-        expect(providerCalls).toBe(0);
 
         // 4) F-001: Token expires AFTER onReserve -> cancellation during second token mint (even when OpenAI/Anthropic SDK translates to APIUserAbortError!)
         //    -> onReleaseUndispatched=1, onTerminal=0, preserves original abort reason, 0 provider HTTP calls!
@@ -1780,6 +1792,7 @@ describe("aws-oidc-auth", () => {
             validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
           }),
         ).rejects.toThrow();
+        expect(refreshStsCalls).toBe(2);
         expect(providerCalls).toBe(1);
         expect(reserveCount).toBe(1);
         expect(releaseCount).toBe(0);
@@ -1789,5 +1802,126 @@ describe("aws-oidc-auth", () => {
       globalThis.fetch = prevFetch;
       resetAwsOidcTokenCacheForTests();
     }
+  });
+
+  test("classifyPreDispatchAuthError distinguishes permanent config errors from throttling and transport failures", async () => {
+    // 1) Invalid AWS_PROFILE -> permanent configuration (not transient service_error)
+    let invalidProfileErr: unknown;
+    try {
+      await fetchAwsWebIdentityToken({
+        audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+        region: "us-west-1",
+        signingAlgorithm: "RS256",
+        durationSeconds: 300,
+        env: { AWS_PROFILE: "bad profile!" },
+      });
+    } catch (err) {
+      invalidProfileErr = err;
+    }
+    expect(invalidProfileErr).toBeInstanceOf(AwsOidcAuthError);
+    expect(classifyPreDispatchAuthError(invalidProfileErr).outcome.kind).toBe("configuration");
+
+    // 2) Invalid AWS_CONTAINER_CREDENTIALS_RELATIVE_URI -> permanent configuration
+    let invalidContainerErr: unknown;
+    try {
+      await fetchAwsWebIdentityToken({
+        audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+        region: "us-west-1",
+        signingAlgorithm: "RS256",
+        durationSeconds: 300,
+        env: { AWS_CONTAINER_CREDENTIALS_RELATIVE_URI: "no-leading-slash" },
+      });
+    } catch (err) {
+      invalidContainerErr = err;
+    }
+    expect(invalidContainerErr).toBeInstanceOf(AwsOidcAuthError);
+    expect(classifyPreDispatchAuthError(invalidContainerErr).outcome.kind).toBe("configuration");
+
+    // 3) Missing aws CLI (ENOENT) -> configuration; expired SSO session -> authentication
+    let enoentErr: unknown;
+    try {
+      await resolveDefaultAwsRuntimeCredentials(
+        "us-west-1",
+        { AWS_PROFILE: "dev-sso" },
+        fetch,
+        Date.now,
+        {
+          exportProfileCredentials: async () => {
+            throw Object.assign(new Error("spawn aws ENOENT"), { code: "ENOENT" });
+          },
+          quiet: true,
+        },
+      );
+    } catch (err) {
+      enoentErr = err;
+    }
+    expect(classifyPreDispatchAuthError(enoentErr).outcome.kind).toBe("configuration");
+
+    let expiredSsoErr: unknown;
+    try {
+      await resolveDefaultAwsRuntimeCredentials(
+        "us-west-1",
+        { AWS_PROFILE: "dev-sso" },
+        fetch,
+        Date.now,
+        {
+          exportProfileCredentials: async () => {
+            throw Object.assign(new Error("Error loading SSO Token"), {
+              stderr: "The SSO session associated with this profile has expired",
+            });
+          },
+          quiet: true,
+        },
+      );
+    } catch (err) {
+      expiredSsoErr = err;
+    }
+    expect(classifyPreDispatchAuthError(expiredSsoErr).outcome.kind).toBe("authentication");
+
+    // 4) AWS STS HTTP 400 ThrottlingException -> rate_limit (preserves structured code)
+    let stsThrottleErr: unknown;
+    try {
+      await fetchAwsWebIdentityToken({
+        audience: DEFAULT_OPENAI_OIDC_AUDIENCE,
+        region: "us-west-1",
+        signingAlgorithm: "RS256",
+        durationSeconds: 300,
+        env: { AWS_ACCESS_KEY_ID: "AKIA_TEST", AWS_SECRET_ACCESS_KEY: "secret" },
+        fetchFn: (async () =>
+          new Response("<ErrorResponse><Error><Code>ThrottlingException</Code></Error></ErrorResponse>", {
+            status: 400,
+          })) as unknown as typeof fetch,
+      });
+    } catch (err) {
+      stsThrottleErr = err;
+    }
+    expect(stsThrottleErr).toBeInstanceOf(AwsOidcAuthError);
+    expect((stsThrottleErr as AwsOidcAuthError).status).toBe(400);
+    expect((stsThrottleErr as AwsOidcAuthError).code).toBe("ThrottlingException");
+    expect(classifyPreDispatchAuthError(stsThrottleErr).outcome.kind).toBe("rate_limit");
+
+    // 5) Wrapped and raw network / timeout errors -> transport_error / transport_timeout
+    const wrappedNetErr = new AwsOidcAuthError("fetch failed", {
+      cause: new TypeError("fetch failed"),
+      beforeProviderDispatch: true,
+    });
+    expect(classifyPreDispatchAuthError(wrappedNetErr).outcome.kind).toBe("transport_error");
+    expect(classifyPreDispatchAuthError(new TypeError("fetch failed")).outcome.kind).toBe("transport_error");
+
+    const wrappedSocketErr = new AwsOidcAuthError("socket reset", {
+      cause: Object.assign(new Error("socket hang up"), { code: "ECONNRESET" }),
+      beforeProviderDispatch: true,
+    });
+    expect(classifyPreDispatchAuthError(wrappedSocketErr).outcome.kind).toBe("transport_error");
+
+    const wrappedTimeoutErr = new AwsOidcAuthError("request timed out", {
+      cause: new DOMException("The operation was aborted due to timeout", "TimeoutError"),
+      beforeProviderDispatch: true,
+    });
+    expect(classifyPreDispatchAuthError(wrappedTimeoutErr).outcome.kind).toBe("transport_timeout");
+
+    // 6) Generic statusless AwsOidcAuthError without transport cause -> authentication (never transient service_error)
+    const statuslessAuthErr = new AwsOidcAuthError("Unexpected credential payload");
+    expect(classifyPreDispatchAuthError(statuslessAuthErr).outcome.kind).toBe("authentication");
   });
 });

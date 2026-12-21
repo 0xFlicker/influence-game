@@ -710,32 +710,176 @@ function findConfirmedPreDispatchAuthError(error: unknown): AwsOidcAuthError | n
   return null;
 }
 
-/** Classifies a pre-dispatch WIF failure without promoting transient STS/network outages to permanent auth errors. */
+function findAwsOidcAuthError(error: unknown): AwsOidcAuthError | null {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor != null; depth++) {
+    if (cursor instanceof AwsOidcAuthError) {
+      return cursor;
+    }
+    cursor = cursor instanceof Error ? cursor.cause : undefined;
+  }
+  return null;
+}
+
+const PRE_DISPATCH_THROTTLING_CODES = new Set([
+  "throttling",
+  "throttlingexception",
+  "throttledexception",
+  "requestlimitexceeded",
+  "toomanyrequestsexception",
+  "slowdown",
+  "resource_exhausted",
+  "rate_limit_exceeded",
+  "rate_limit_error",
+  "too_many_requests",
+]);
+
+const PRE_DISPATCH_SERVICE_ERROR_CODES = new Set([
+  "serviceunavailable",
+  "service_unavailable",
+  "internalfailure",
+  "internalerror",
+  "internal_error",
+  "internal",
+  "server_error",
+  "temporarily_unavailable",
+  "overloaded_error",
+  "unavailable",
+]);
+
+const PRE_DISPATCH_TIMEOUT_CODES = new Set([
+  "requesttimeout",
+  "requesttimeoutexception",
+  "deadline_exceeded",
+  "etimedout",
+  "und_err_connect_timeout",
+  "und_err_headers_timeout",
+  "und_err_body_timeout",
+]);
+
+function classifyPreDispatchTransportCause(
+  error: unknown,
+  cancellationSignal?: AbortSignal,
+): "transport_timeout" | "transport_error" | null {
+  let cursor: unknown = error;
+  for (let depth = 0; depth < 4 && cursor != null; depth++) {
+    if (cursor instanceof ProviderDeadlineError) {
+      return "transport_timeout";
+    }
+    const record = asRecord(cursor);
+    const name = readString(record.name);
+    const constructorName = cursor instanceof Error ? cursor.constructor.name : "";
+    const code = readString(record.code).toLowerCase();
+    const message = readString(record.message).toLowerCase();
+    if (
+      PRE_DISPATCH_TIMEOUT_CODES.has(code)
+      || name === "TimeoutError"
+      || constructorName === "TimeoutError"
+      || name === "APIConnectionTimeoutError"
+      || constructorName === "APIConnectionTimeoutError"
+      || name === "APITimeoutError"
+      || constructorName === "APITimeoutError"
+      || (!cancellationSignal?.aborted && (name === "AbortError" || name === "APIUserAbortError"))
+      || message.includes("timed out")
+      || message.includes("timeout")
+    ) {
+      return "transport_timeout";
+    }
+    if (
+      name === "TypeError"
+      || name === "APIConnectionError"
+      || constructorName === "APIConnectionError"
+      || /^(?:econnreset|econnrefused|enotfound|eai_again|epipe|ehostunreach|enetunreach|econnaborted|err_socket_closed|und_err_socket|und_err_connect)$/.test(code)
+      || message.includes("fetch failed")
+      || message.includes("network error")
+      || message.includes("unable to connect")
+    ) {
+      return "transport_error";
+    }
+    cursor = cursor instanceof Error ? cursor.cause : undefined;
+  }
+  return null;
+}
+
+/** Classifies a pre-dispatch WIF failure without promoting transient STS/network outages to permanent auth errors or permanent config errors to transient retries. */
 export function classifyPreDispatchAuthError(
   error: unknown,
   cancellationSignal?: AbortSignal,
 ): ProviderUnavailableError {
-  const authError = findConfirmedPreDispatchAuthError(error) ?? error;
-  const classified = classifyProviderError(authError, cancellationSignal);
-  const preserveKind = (kind: ProviderAttemptFailureKind): ProviderUnavailableKind | null => {
-    switch (kind) {
+  const authError = findConfirmedPreDispatchAuthError(error) ?? findAwsOidcAuthError(error);
+  const message =
+    (authError?.message || (error instanceof Error ? error.message : String(error)))
+    || "Provider authentication failed before dispatch";
+
+  if (cancellationSignal?.aborted) {
+    return new ProviderUnavailableError(message, "cancellation");
+  }
+
+  if (authError) {
+    if (authError.errorKind) {
+      return new ProviderUnavailableError(message, authError.errorKind);
+    }
+
+    const normalizedCode = authError.code?.trim().toLowerCase() ?? "";
+    if (normalizedCode) {
+      if (PRE_DISPATCH_THROTTLING_CODES.has(normalizedCode)) {
+        return new ProviderUnavailableError(message, "rate_limit");
+      }
+      if (PRE_DISPATCH_TIMEOUT_CODES.has(normalizedCode)) {
+        return new ProviderUnavailableError(message, "transport_timeout");
+      }
+      if (PRE_DISPATCH_SERVICE_ERROR_CODES.has(normalizedCode)) {
+        return new ProviderUnavailableError(message, "service_error");
+      }
+    }
+
+    if (authError.status !== undefined) {
+      if (authError.status === 429) {
+        return new ProviderUnavailableError(message, "rate_limit");
+      }
+      if (authError.status === 408 || authError.status === 504) {
+        return new ProviderUnavailableError(message, "transport_timeout");
+      }
+      if (authError.status >= 500) {
+        return new ProviderUnavailableError(message, "service_error");
+      }
+      if (authError.status >= 400 && authError.status < 500) {
+        return new ProviderUnavailableError(message, "authentication");
+      }
+      return new ProviderUnavailableError(message, "configuration");
+    }
+
+    if (authError.cause !== undefined) {
+      const transportKind = classifyPreDispatchTransportCause(authError.cause, cancellationSignal);
+      if (transportKind) {
+        return new ProviderUnavailableError(message, transportKind);
+      }
+    }
+
+    return new ProviderUnavailableError(message, "authentication");
+  }
+
+  const transportKind = classifyPreDispatchTransportCause(error, cancellationSignal);
+  if (transportKind) {
+    return new ProviderUnavailableError(message, transportKind);
+  }
+
+  const classified = classifyProviderError(error, cancellationSignal);
+  if (classified.httpStatus !== undefined) {
+    switch (classified.kind) {
       case "rate_limit":
       case "service_error":
       case "transport_timeout":
       case "transport_error":
       case "authentication":
       case "configuration":
-        return kind;
+        return new ProviderUnavailableError(message, classified.kind);
       default:
-        return null;
+        return new ProviderUnavailableError(message, "authentication");
     }
-  };
-  let kind = preserveKind(classified.kind);
-  if (!kind && authError instanceof AwsOidcAuthError && authError.cause !== undefined) {
-    const causeClassified = classifyProviderError(authError.cause, cancellationSignal);
-    kind = preserveKind(causeClassified.kind);
   }
-  return new ProviderUnavailableError(classified.message, kind ?? "authentication");
+
+  return new ProviderUnavailableError(message, "authentication");
 }
 
 const activeTransportCaptures = new Map<string, MutableTransportCapture>();

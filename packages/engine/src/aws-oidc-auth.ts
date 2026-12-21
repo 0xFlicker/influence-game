@@ -116,17 +116,36 @@ export interface ProviderAuthResolution {
   token?: string;
 }
 
+export type AwsOidcAuthErrorKind =
+  | "authentication"
+  | "configuration"
+  | "rate_limit"
+  | "service_error"
+  | "transport_timeout"
+  | "transport_error";
+
 export class AwsOidcAuthError extends Error {
   readonly status?: number;
+  readonly code?: string;
+  readonly errorKind?: AwsOidcAuthErrorKind;
   readonly beforeProviderDispatch?: boolean;
   readonly aborted?: boolean;
   constructor(
     message: string,
-    options?: { status?: number; cause?: unknown; beforeProviderDispatch?: boolean; aborted?: boolean },
+    options?: {
+      status?: number;
+      code?: string;
+      errorKind?: AwsOidcAuthErrorKind;
+      cause?: unknown;
+      beforeProviderDispatch?: boolean;
+      aborted?: boolean;
+    },
   ) {
     super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = "AwsOidcAuthError";
     if (options?.status !== undefined) this.status = options.status;
+    if (options?.code !== undefined) this.code = options.code;
+    if (options?.errorKind !== undefined) this.errorKind = options.errorKind;
     if (options?.beforeProviderDispatch !== undefined) {
       this.beforeProviderDispatch = options.beforeProviderDispatch;
     }
@@ -191,6 +210,8 @@ function wrapPreDispatchAuthError(error: unknown, isFirstAttempt: boolean): neve
       isFirstAttempt && error.beforeProviderDispatch === undefined
         ? new AwsOidcAuthError(error.message, {
             ...(error.status !== undefined ? { status: error.status } : {}),
+            ...(error.code !== undefined ? { code: error.code } : {}),
+            ...(error.errorKind !== undefined ? { errorKind: error.errorKind } : {}),
             ...(error.cause !== undefined ? { cause: error.cause } : {}),
             ...(error.aborted !== undefined ? { aborted: error.aborted } : {}),
             beforeProviderDispatch: true,
@@ -280,14 +301,14 @@ function assertSecureEndpointUrl(rawUrl: string, label: string): URL {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new AwsOidcAuthError(`Invalid ${label} URL`);
+    throw new AwsOidcAuthError(`Invalid ${label} URL`, { errorKind: "configuration" });
   }
   if (parsed.protocol === "https:") return parsed;
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
   if (parsed.protocol === "http:" && (host === "localhost" || host === "127.0.0.1" || host === "::1")) {
     return parsed;
   }
-  throw new AwsOidcAuthError(`Refusing insecure non-HTTPS ${label} endpoint`);
+  throw new AwsOidcAuthError(`Refusing insecure non-HTTPS ${label} endpoint`, { errorKind: "configuration" });
 }
 
 function assertAllowedContainerCredentialsUrl(rawUrl: string): URL {
@@ -295,7 +316,7 @@ function assertAllowedContainerCredentialsUrl(rawUrl: string): URL {
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new AwsOidcAuthError("Invalid AWS_CONTAINER_CREDENTIALS_FULL_URI");
+    throw new AwsOidcAuthError("Invalid AWS_CONTAINER_CREDENTIALS_FULL_URI", { errorKind: "configuration" });
   }
   if (parsed.protocol === "https:") return parsed;
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
@@ -311,7 +332,7 @@ function assertAllowedContainerCredentialsUrl(rawUrl: string): URL {
   ) {
     return parsed;
   }
-  throw new AwsOidcAuthError("Disallowed host for AWS_CONTAINER_CREDENTIALS_FULL_URI");
+  throw new AwsOidcAuthError("Disallowed host for AWS_CONTAINER_CREDENTIALS_FULL_URI", { errorKind: "configuration" });
 }
 
 function sha256Hex(value: string | Uint8Array): string {
@@ -491,6 +512,7 @@ function defaultExportAwsProfileCredentials(
 function classifyAwsProfileExportError(profile: string, error: unknown): {
   message: string;
   needsSsoLogin: boolean;
+  errorKind: AwsOidcAuthErrorKind;
 } {
   const errObj = (error && typeof error === "object" ? error : {}) as {
     code?: unknown;
@@ -507,23 +529,27 @@ function classifyAwsProfileExportError(profile: string, error: unknown): {
     return {
       message: `AWS_PROFILE "${profile}" is configured for AWS OIDC auth, but the "aws" CLI was not found in PATH. Install AWS CLI v2 or export AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY/AWS_SESSION_TOKEN.`,
       needsSsoLogin: false,
+      errorKind: "configuration",
     };
   }
   if (/could not be found|profile\s+.*\s+not found/i.test(combined)) {
     return {
       message: `AWS_PROFILE "${profile}" was not found in ~/.aws/config. Check your AWS CLI profile configuration.`,
       needsSsoLogin: false,
+      errorKind: "configuration",
     };
   }
   if (code === "ETIMEDOUT" || errObj.killed === true) {
     return {
       message: `Timed out loading AWS credentials for AWS_PROFILE "${profile}". Run: aws sso login --profile ${profile}`,
       needsSsoLogin: true,
+      errorKind: "authentication",
     };
   }
   return {
     message: `AWS SSO session for profile "${profile}" is expired or not signed in. Run: aws sso login --profile ${profile}`,
     needsSsoLogin: true,
+    errorKind: "authentication",
   };
 }
 
@@ -603,7 +629,9 @@ function resolveDefaultAwsCredentialCacheKey(
     const endpoint = relativeUri
       ? (() => {
           if (!relativeUri.startsWith("/")) {
-            throw new AwsOidcAuthError("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with /");
+            throw new AwsOidcAuthError("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with /", {
+              errorKind: "configuration",
+            });
           }
           return `http://169.254.170.2${relativeUri}`;
         })()
@@ -620,7 +648,7 @@ function resolveDefaultAwsCredentialCacheKey(
   const profile = env.AWS_PROFILE?.trim();
   if (profile && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV) {
     if (!VALID_AWS_PROFILE_RE.test(profile)) {
-      throw new AwsOidcAuthError(`Invalid AWS_PROFILE name "${profile}"`);
+      throw new AwsOidcAuthError(`Invalid AWS_PROFILE name "${profile}"`, { errorKind: "configuration" });
     }
     const exporterSuffix = options.exportProfileCredentials
       ? `:exporter-${getCustomFunctionId(options.exportProfileCredentials)}`
@@ -689,7 +717,9 @@ export async function resolveDefaultAwsRuntimeCredentials(
     let url: string;
     if (relativeUri) {
       if (!relativeUri.startsWith("/")) {
-        throw new AwsOidcAuthError("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with /");
+        throw new AwsOidcAuthError("AWS_CONTAINER_CREDENTIALS_RELATIVE_URI must start with /", {
+          errorKind: "configuration",
+        });
       }
       url = `http://169.254.170.2${relativeUri}`;
     } else {
@@ -731,7 +761,7 @@ export async function resolveDefaultAwsRuntimeCredentials(
   const profile = env.AWS_PROFILE?.trim();
   if (profile && !env.AWS_LAMBDA_FUNCTION_NAME && !env.AWS_EXECUTION_ENV) {
     if (!VALID_AWS_PROFILE_RE.test(profile)) {
-      throw new AwsOidcAuthError(`Invalid AWS_PROFILE name "${profile}"`);
+      throw new AwsOidcAuthError(`Invalid AWS_PROFILE name "${profile}"`, { errorKind: "configuration" });
     }
     const cacheKey = resolveDefaultAwsCredentialCacheKey(env, options)!;
     const exporter = options.exportProfileCredentials ?? defaultExportAwsProfileCredentials;
@@ -748,6 +778,7 @@ export async function resolveDefaultAwsRuntimeCredentials(
           } catch {
             throw new AwsOidcAuthError(
               `AWS_PROFILE "${profile}" returned invalid JSON from aws configure export-credentials`,
+              { errorKind: "configuration" },
             );
           }
           return parseAwsCredentialsPayload(parsedJson, nowMs);
@@ -773,7 +804,7 @@ export async function resolveDefaultAwsRuntimeCredentials(
           console.warn(`[aws-oidc] ${classified.message}`);
         }
       }
-      throw new AwsOidcAuthError(classified.message);
+      throw new AwsOidcAuthError(classified.message, { errorKind: classified.errorKind });
     }
   }
 
@@ -806,7 +837,7 @@ export async function resolveDefaultAwsRuntimeCredentials(
         }
         const roleName = (await roleRes.text()).trim().split(/\r?\n/)[0]?.trim();
         if (!roleName) {
-          throw new AwsOidcAuthError("IMDSv2 returned no IAM role name");
+          throw new AwsOidcAuthError("IMDSv2 returned no IAM role name", { errorKind: "configuration" });
         }
         const credsRes = await fetchFn(
           `http://169.254.169.254/latest/meta-data/iam/security-credentials/${encodeURIComponent(roleName)}`,
@@ -849,23 +880,23 @@ function extractXmlTag(xml: string, tagName: string): string | null {
   return match?.[1] ? unescapeXml(match[1].trim()) : null;
 }
 
-function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
+function extractSafeOAuthErrorCode(bodyText: string): string | undefined {
   try {
     const parsed = JSON.parse(bodyText) as Record<string, unknown>;
     const topCode = typeof parsed.error === "string" ? parsed.error.trim() : "";
     if (topCode && SAFE_ERROR_CODE_RE.test(topCode)) {
-      return `HTTP ${status}: ${topCode}`;
+      return topCode;
     }
     const nestedErr = parsed.error && typeof parsed.error === "object" && !Array.isArray(parsed.error)
       ? parsed.error as Record<string, unknown>
       : null;
     const nestedStatus = typeof nestedErr?.status === "string" ? nestedErr.status.trim() : "";
     if (nestedStatus && SAFE_ERROR_CODE_RE.test(nestedStatus)) {
-      return `HTTP ${status}: ${nestedStatus}`;
+      return nestedStatus;
     }
     const nestedType = typeof nestedErr?.type === "string" ? nestedErr.type.trim() : "";
     if (nestedType && SAFE_ERROR_CODE_RE.test(nestedType)) {
-      return `HTTP ${status}: ${nestedType}`;
+      return nestedType;
     }
     const nestedCode = typeof nestedErr?.code === "string"
       ? nestedErr.code.trim()
@@ -873,12 +904,17 @@ function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
         ? String(nestedErr.code)
         : "";
     if (nestedCode && SAFE_ERROR_CODE_RE.test(nestedCode)) {
-      return `HTTP ${status}: ${nestedCode}`;
+      return nestedCode;
     }
   } catch {
     // Non-JSON response; never echo raw bodies or messages that might reflect assertions.
   }
-  return `HTTP ${status}`;
+  return undefined;
+}
+
+function sanitizeOAuthErrorSummary(status: number, bodyText: string): string {
+  const code = extractSafeOAuthErrorCode(bodyText);
+  return code ? `HTTP ${status}: ${code}` : `HTTP ${status}`;
 }
 
 function isStsExpiredCredentialError(status: number, code: string | null): boolean {
@@ -953,7 +989,7 @@ export async function fetchAwsWebIdentityToken(input: {
     const safeCode = rawCode && SAFE_ERROR_CODE_RE.test(rawCode) ? rawCode : "";
     throw new AwsOidcAuthError(
       `AWS STS GetWebIdentityToken failed (HTTP ${response.status}${safeCode ? ` — ${safeCode}` : ""})`,
-      { status: response.status },
+      { status: response.status, ...(safeCode ? { code: safeCode } : {}) },
     );
   }
 
@@ -1181,9 +1217,10 @@ export async function mintOpenAIOidcToken(
 
       const bodyText = await response.text();
       if (!response.ok) {
+        const errorCode = extractSafeOAuthErrorCode(bodyText);
         throw new AwsOidcAuthError(
           `OpenAI OIDC token exchange failed (${sanitizeOAuthErrorSummary(response.status, bodyText)})`,
-          { status: response.status },
+          { status: response.status, ...(errorCode ? { code: errorCode } : {}) },
         );
       }
 
@@ -1258,9 +1295,10 @@ export async function mintAnthropicOidcToken(
 
       const bodyText = await response.text();
       if (!response.ok) {
+        const errorCode = extractSafeOAuthErrorCode(bodyText);
         throw new AwsOidcAuthError(
           `Anthropic OIDC token exchange failed (${sanitizeOAuthErrorSummary(response.status, bodyText)})`,
-          { status: response.status },
+          { status: response.status, ...(errorCode ? { code: errorCode } : {}) },
         );
       }
 
@@ -1338,9 +1376,10 @@ export async function mintGeminiOidcToken(
 
       const stsBodyText = await stsResponse.text();
       if (!stsResponse.ok) {
+        const errorCode = extractSafeOAuthErrorCode(stsBodyText);
         throw new AwsOidcAuthError(
           `Google Cloud STS token exchange failed (${sanitizeOAuthErrorSummary(stsResponse.status, stsBodyText)})`,
-          { status: stsResponse.status },
+          { status: stsResponse.status, ...(errorCode ? { code: errorCode } : {}) },
         );
       }
 
@@ -1383,9 +1422,10 @@ export async function mintGeminiOidcToken(
 
       const saBodyText = await saResponse.text();
       if (!saResponse.ok) {
+        const errorCode = extractSafeOAuthErrorCode(saBodyText);
         throw new AwsOidcAuthError(
           `Google IAM Credentials generateAccessToken failed (${sanitizeOAuthErrorSummary(saResponse.status, saBodyText)})`,
-          { status: saResponse.status },
+          { status: saResponse.status, ...(errorCode ? { code: errorCode } : {}) },
         );
       }
 
@@ -1691,12 +1731,20 @@ function assertCanonicalOpenAIDestination(input: Parameters<typeof fetch>[0]): v
   try {
     parsed = new URL(rawUrl);
   } catch {
-    throw new AwsOidcAuthError("Refusing OpenAI WIF request to unparseable destination URL");
+    const err = new AwsOidcAuthError("Refusing OpenAI WIF request to unparseable destination URL", {
+      errorKind: "configuration",
+      beforeProviderDispatch: true,
+    });
+    activePreDispatchAuthScope.getStore()?.recordPreDispatchFailure(err);
+    throw err;
   }
   if (parsed.protocol !== "https:" || parsed.hostname.toLowerCase() !== "api.openai.com") {
-    throw new AwsOidcAuthError(
+    const err = new AwsOidcAuthError(
       "Refusing to send OpenAI WIF Bearer token to non-canonical OpenAI endpoint",
+      { errorKind: "configuration", beforeProviderDispatch: true },
     );
+    activePreDispatchAuthScope.getStore()?.recordPreDispatchFailure(err);
+    throw err;
   }
 }
 
@@ -1900,7 +1948,7 @@ export async function fetchWithOpenAIAuth(
   }
   const auth = await resolveOpenAIAuthHeaders(options);
   if (!auth) {
-    throw new AwsOidcAuthError("OpenAI credentials are not configured");
+    throw new AwsOidcAuthError("OpenAI credentials are not configured", { errorKind: "configuration" });
   }
   const headers = mergePlainHeaders(init.headers, auth.headers);
   return baseFetch(input, { ...init, headers });
@@ -1928,7 +1976,7 @@ export async function fetchWithGeminiAuth(
   }
   const auth = await resolveGeminiAuthHeaders(options);
   if (!auth) {
-    throw new AwsOidcAuthError("Gemini credentials are not configured");
+    throw new AwsOidcAuthError("Gemini credentials are not configured", { errorKind: "configuration" });
   }
   const headers = mergePlainHeaders(init.headers, auth.headers);
   return baseFetch(input, { ...init, headers });
