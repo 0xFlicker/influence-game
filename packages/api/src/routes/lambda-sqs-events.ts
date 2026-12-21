@@ -1,12 +1,21 @@
 import { timingSafeEqual } from "node:crypto";
 import { Hono, type MiddlewareHandler } from "hono";
-import type { DrizzleDB } from "../db/index.js";
+import {
+  isServerlessDatabaseWakeEnabled,
+  waitForDatabaseReady,
+  type DrizzleDB,
+} from "../db/index.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import {
   drainCloudWakeupOutbox,
   enqueueAsyncJobIfConfigured,
   flushPendingCloudDispatches,
 } from "../services/cloud-job-dispatcher.js";
+import {
+  executeFreeGameDraw,
+  executeFreeGameStart,
+  resolveScheduledFreeGameDrawKey,
+} from "../services/free-queue-scheduler.js";
 import { flushDirtyWatchStateToPostgres } from "../services/watch-tracking.js";
 import {
   readApiRuntimeRole,
@@ -23,6 +32,10 @@ interface SqsEventRecord {
 
 interface SqsOrScheduleEventPayload {
   source?: string;
+  scheduledTime?: string;
+  time?: string;
+  idempotencyKey?: string;
+  gameId?: string;
   Records?: SqsEventRecord[];
 }
 
@@ -277,6 +290,128 @@ export function createLambdaSqsEventRoutes(
         dbTouched,
         continuationQueued,
       });
+    }
+
+    if (payload.source === "house.free-game-draw") {
+      const idempotencyKey = resolveScheduledFreeGameDrawKey(payload);
+      try {
+        if (isServerlessDatabaseWakeEnabled()) {
+          await waitForDatabaseReady(db);
+        }
+        const result = await executeFreeGameDraw(db, {
+          idempotencyKey,
+          createdById: null,
+        });
+        if (!result.drawn) {
+          console.info("[lambda-sqs-events] Free game draw skipped (no-op)", {
+            idempotencyKey,
+            code: result.code ?? null,
+            reason: result.reason,
+            gameId: result.gameId ?? null,
+            gameSlug: result.gameSlug ?? null,
+          });
+          return c.json({ ok: true, idempotencyKey, ...result });
+        }
+        console.info("[lambda-sqs-events] Free game draw created game", {
+          idempotencyKey,
+          gameId: result.gameId,
+          gameSlug: result.gameSlug,
+          playersDrawn: result.playersDrawn,
+          supersededGameCount: result.supersededGameCount,
+          rated: result.rated,
+          seasonId: result.seasonId,
+        });
+        return c.json({ ok: true, idempotencyKey, ...result }, 201);
+      } catch (error) {
+        console.error("[lambda-sqs-events] Free game draw failed", {
+          idempotencyKey,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return c.json(
+          {
+            ok: false,
+            idempotencyKey,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          500,
+        );
+      }
+    }
+
+    if (payload.source === "house.free-game-start") {
+      let requestedGameId: string | undefined;
+      if (payload.gameId !== undefined) {
+        if (typeof payload.gameId !== "string" || payload.gameId.trim().length === 0) {
+          return c.json(
+            {
+              ok: false,
+              started: false,
+              error: "Invalid gameId: when provided, gameId must be a non-empty string",
+            },
+            400,
+          );
+        }
+        requestedGameId = payload.gameId.trim();
+      }
+      try {
+        if (isServerlessDatabaseWakeEnabled()) {
+          await waitForDatabaseReady(db);
+        }
+        const result = await executeFreeGameStart(db, {
+          ...(requestedGameId ? { gameId: requestedGameId } : {}),
+        });
+        if (!result.started) {
+          if (result.retryable) {
+            console.error("[lambda-sqs-events] Free game start deferred for retry", {
+              requestedGameId: requestedGameId ?? null,
+              failureCode: result.failureCode,
+              statusCode: result.statusCode,
+              body: result.body,
+            });
+            return c.json(
+              {
+                ok: false,
+                started: false,
+                failureCode: result.failureCode,
+                retryable: true,
+                ...result.body,
+              },
+              result.statusCode >= 500 ? result.statusCode : 503,
+            );
+          }
+          console.info("[lambda-sqs-events] Free game start skipped (no-op)", {
+            requestedGameId: requestedGameId ?? null,
+            failureCode: result.failureCode,
+            statusCode: result.statusCode,
+            body: result.body,
+          });
+          return c.json({
+            ok: true,
+            started: false,
+            failureCode: result.failureCode,
+            ...result.body,
+          });
+        }
+        console.info("[lambda-sqs-events] Free game start requested", {
+          gameId: result.gameId,
+          gameSlug: result.gameSlug,
+          players: result.players,
+        });
+        return c.json({ ok: true, ...result });
+      } catch (error) {
+        console.error("[lambda-sqs-events] Free game start failed", {
+          requestedGameId: requestedGameId ?? null,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        return c.json(
+          {
+            ok: false,
+            started: false,
+            error: error instanceof Error ? error.message : String(error),
+          },
+          500,
+        );
+      }
     }
 
     const records = Array.isArray(payload.Records) ? payload.Records : [];

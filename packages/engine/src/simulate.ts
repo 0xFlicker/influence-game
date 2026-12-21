@@ -232,12 +232,10 @@ import { HOUSE_CAST } from "./house-personas";
  *   bun run simulate
  *   bun run simulate -- --games 5 --players 6
  *   bun run simulate -- --games 3 --players 6 --personas Atlas,Vera,Finn,Mira,Rex,Lyra
- *   bun run simulate -- --variant mingle
- *   bun run simulate -- --variant power-lobby-mingle
- *   bun run simulate -- --variant mingle --diary
- *   bun run simulate -- --variant mingle --house-summaries
- *   bun run simulate -- --variant mingle --rich-producer
- *   bun run simulate -- --variant mingle --chatty --reasoning-summary auto
+ *   bun run simulate -- --diary
+ *   bun run simulate -- --house-summaries
+ *   bun run simulate -- --rich-producer
+ *   bun run simulate -- --chatty --reasoning-summary auto
  *   bun run simulate:api -- --provider xai --model grok-4.3 --reasoning-policy high
  *   bun run simulate -- --provider-entry openai:gpt-6-luna,reasoning=action-policy \
  *     --provider-entry katana:glm-5-2,reasoning=action-policy,max-calls=24 \
@@ -251,7 +249,7 @@ import { HOUSE_CAST } from "./house-personas";
  * Player and House requests include the shared fictional, text-only game-context contract.
  *   doppler run --project social-strategy-agent --config dev -- \
  *     bun run simulate -- \
- *     --games 1 --players 8 --max-rounds 2 --variant mingle --chatty \
+ *     --games 1 --players 8 --max-rounds 2 --chatty \
  *     --model-catalog openai:gpt-5-mini --flex --llm-timeout-sec 900
  *
  * Local LM Studio (load the model and serve 127.0.0.1:1234 first):
@@ -262,7 +260,7 @@ import { HOUSE_CAST } from "./house-personas";
  * Keep exact output validation, no `as any`, and direct House calls.
  *   INFLUENCE_LLM_BASE_URL=http://127.0.0.1:1234/v1 \
  *     bun run simulate:local -- \
- *     --games 1 --players 8 --max-rounds 2 --variant mingle --chatty \
+ *     --games 1 --players 8 --max-rounds 2 --chatty \
  *     --model <lm-studio-model-id>
  *
  * Inspect the new batch summary.md, game-1.txt, and game-1-turns.jsonl. Flex
@@ -551,7 +549,6 @@ export interface SimArgs {
   /** Ordered provider route sealed into simulation evidence and used for bounded fallback traversal. */
   providerManifest?: GameProviderManifest;
   reasoningPolicy?: ModelReasoningPolicy;
-  variant: string;
   /**
    * Whole-game wall-clock timeout in ms. Null means no game-level timeout —
    * only set when the user passes --game-timeout-* or INFLUENCE_SIM_GAME_TIMEOUT_MS.
@@ -607,6 +604,16 @@ function parseReasoningSummaryArg(value: string | undefined): OpenAIReasoningSum
 }
 
 export function parseArgs(argv = process.argv.slice(2)): SimArgs {
+  if (process.env.INFLUENCE_SIM_VARIANT) {
+    throw new Error(
+      "INFLUENCE_SIM_VARIANT has been removed; normal format-kernel gameplay (Lobby + Mingle) is the default.",
+    );
+  }
+  if (process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE) {
+    throw new Error(
+      "INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE is unavailable: the classic Power phase has been retired and new simulations run the format kernel (vote -> format_menu).",
+    );
+  }
   const envGameTimeout = process.env.INFLUENCE_SIM_GAME_TIMEOUT_MS;
   let sawCliProviderEntry = false;
   let sawCliLegacyModelSelection = false;
@@ -623,7 +630,6 @@ export function parseArgs(argv = process.argv.slice(2)): SimArgs {
     ...(normalizeReasoningPolicy(process.env.INFLUENCE_SIM_REASONING_POLICY) && {
       reasoningPolicy: normalizeReasoningPolicy(process.env.INFLUENCE_SIM_REASONING_POLICY)!,
     }),
-    variant: process.env.INFLUENCE_SIM_VARIANT ?? "baseline",
     // No whole-game timeout unless env or CLI sets one (local/LLM sims regularly exceed 10m).
     gameTimeoutMs: envGameTimeout ? readPositiveInt(envGameTimeout, 0) || null : null,
     llmTimeoutMs: readPositiveInt(process.env.INFLUENCE_SIM_LLM_TIMEOUT_MS, DEFAULT_LLM_TIMEOUT_MS),
@@ -689,9 +695,23 @@ export function parseArgs(argv = process.argv.slice(2)): SimArgs {
         console.warn(`Ignoring invalid reasoning policy "${next}". Use action-policy, low, medium, or high.`);
       }
       i++;
-    } else if (arg === "--variant" && next) {
-      args.variant = next;
-      i++;
+    } else if (arg === "--variant" || arg?.startsWith("--variant=")) {
+      throw new Error(
+        "--variant has been removed; normal format-kernel gameplay (Lobby + Mingle) is the default.",
+      );
+    } else if (
+      arg === "--power-lobby-after-vote" ||
+      arg?.startsWith("--power-lobby-after-vote=") ||
+      arg === "--power-lobby" ||
+      arg?.startsWith("--power-lobby=") ||
+      arg === "--no-power-lobby-after-vote" ||
+      arg?.startsWith("--no-power-lobby-after-vote=") ||
+      arg === "--no-power-lobby" ||
+      arg?.startsWith("--no-power-lobby=")
+    ) {
+      throw new Error(
+        `${arg} is unavailable: the classic Power phase has been retired and new simulations run the format kernel (vote -> format_menu).`,
+      );
     } else if ((arg === "--formats" || arg === "--format-manifest") && next !== undefined) {
       args.formatManifest = resolveFormatManifest(
         next.split(",").map((value) => value.trim()).filter(Boolean),
@@ -804,7 +824,6 @@ function buildRunMetadata(
   modelRuntime?: SimulationModelRuntime,
 ): SimulationRunMetadata {
   return {
-    variant: args.variant,
     timestamp,
     command: process.argv.join(" "),
     cwd: process.cwd(),
@@ -823,7 +842,6 @@ function buildRunMetadata(
       ...(args.providerManifest && {
         providerManifest: args.providerManifest.map((entry) => ({ ...entry })),
       }),
-      variant: args.variant,
       gameTimeoutMs: args.gameTimeoutMs,
       llmTimeoutMs: args.llmTimeoutMs,
       operatorFeed: args.operatorFeed,
@@ -846,42 +864,16 @@ function parseSimulationProviderManifestEnv(value: string): GameProviderManifest
   }
 }
 
-const POWER_LOBBY_VARIANTS = new Set([
-  "power-lobby",
-  "power-lobby-after-vote",
-  "power-lobby-v2",
-  "power-lobby-mingle",
-  "mingle-power-lobby",
-  "power-lobby-v2-mingle",
-  "mingle-power-lobby-v2",
-]);
-
-const MINGLE_VARIANTS = new Set([
-  "baseline",
-  "mingle",
-  "power-lobby-mingle",
-  "mingle-power-lobby",
-  "power-lobby-v2-mingle",
-  "mingle-power-lobby-v2",
-]);
-
-export function isPowerLobbyVariant(variant: string): boolean {
-  return POWER_LOBBY_VARIANTS.has(variant.toLowerCase());
-}
-
-export function isMingleVariant(variant: string): boolean {
-  return MINGLE_VARIANTS.has(variant.toLowerCase());
+export interface SimulationConfigOptions {
+  agentActionTimeoutMs?: number;
+  richProducer?: boolean;
+  enableDiary?: boolean;
+  maxRounds?: number;
+  formatManifest?: readonly LaunchFormatId[];
 }
 
 export function buildSimulationConfig(
-  variant: string,
-  options: {
-    agentActionTimeoutMs?: number;
-    richProducer?: boolean;
-    enableDiary?: boolean;
-    maxRounds?: number;
-    formatManifest?: readonly LaunchFormatId[];
-  } = {},
+  options: SimulationConfigOptions = {},
 ): GameConfig {
   const richProducer = options.richProducer === true;
   const enableDiary = options.enableDiary === true || richProducer;
@@ -893,7 +885,7 @@ export function buildSimulationConfig(
     maxRounds,
     formatManifest: resolveFormatManifest(options.formatManifest),
     diaryRoomAfterPhases: enableDiary ? [Phase.FORMAT_RESOLVE, Phase.COUNCIL] : [],
-    powerLobbyAfterVote: isPowerLobbyVariant(variant),
+    powerLobbyAfterVote: false,
     agentActionTimeoutMs: options.agentActionTimeoutMs ?? 90_000,
     enableHouseRoundSummaries: true,
     enableHouseLongFormSummaries: richProducer,
@@ -1543,7 +1535,7 @@ export function renderMarkdownSummary(stats: AggregateStats, results: GameResult
 
   lines.push("# Simulation Results");
   lines.push("");
-  lines.push(`**Variant:** ${stats.metadata.variant}`);
+  if (stats.metadata.variant) lines.push(`**Variant:** ${stats.metadata.variant}`);
   lines.push(`**Git:** ${stats.metadata.git.commitShortSha ?? "unknown"} (${stats.metadata.git.branch ?? "unknown branch"}${stats.metadata.git.isDirty ? ", dirty" : ""})`);
   lines.push(`**Command:** \`${stats.metadata.command}\``);
   lines.push(`**Timestamp:** ${stats.metadata.timestamp}`);
@@ -2216,7 +2208,7 @@ async function main() {
   const metadata = buildRunMetadata(args, runTimestamp, openAIReasoningSummary, modelRuntime);
 
   console.log(`\n=== Influence Batch Simulation ===`);
-  console.log(`Games: ${args.games} | Players per game: ${args.players} | Max rounds: ${args.maxRounds} | Model: ${modelRuntime.modelId} | Variant: ${args.variant}`);
+  console.log(`Games: ${args.games} | Players per game: ${args.players} | Max rounds: ${args.maxRounds} | Model: ${modelRuntime.modelId}`);
   if (modelRuntime.catalogId) console.log(`Model catalog: ${modelRuntime.catalogId}`);
   console.log(`Reasoning policy: ${modelRuntime.reasoningPolicy}`);
   console.log(`Provider: ${describeLlmProvider(llmConfig)} | API key: ${llmConfig.apiKeySource} | Output: JSON Schema`);
@@ -2255,7 +2247,7 @@ async function main() {
   console.log("");
 
   // Agents respond as fast as they can; playback pacing belongs to the viewer.
-  const simConfig = buildSimulationConfig(args.variant, {
+  const simConfig = buildSimulationConfig({
     agentActionTimeoutMs: Math.max(args.llmTimeoutMs * 2, args.llmTimeoutMs + 5_000),
     richProducer: args.richProducer ?? false,
     enableDiary: args.enableDiary ?? false,
@@ -2353,7 +2345,6 @@ async function main() {
     writeProgress(progressPath, g, startTime, {
       event: "game_start",
       players: agents.map((agent) => agent.name),
-      variant: args.variant,
       model: args.model,
       ...(modelRuntime.catalogId && { modelCatalogId: modelRuntime.catalogId }),
       providerProfileId: modelRuntime.providerProfileId,
