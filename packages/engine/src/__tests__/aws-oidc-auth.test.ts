@@ -1421,12 +1421,26 @@ describe("aws-oidc-auth", () => {
 
     try {
       for (const entry of providerCases) {
+        const scenarioEnv = (suffix: string): NodeJS.ProcessEnv => ({
+          ...entry.env,
+          ...(entry.name === "openai" ? { OPENAI_IDENTITY_PROVIDER_ID: `idp_coord_${suffix}` } : {}),
+          ...(entry.name === "google" ? { GEMINI_WIF_PROJECT_ID: `proj-coord-${suffix}` } : {}),
+          ...(entry.name === "anthropic" ? { ANTHROPIC_ORGANIZATION_ID: `org_coord_${suffix}` } : {}),
+        });
+        const makeRuntimes = (suffix: string) =>
+          createLlmProviderRuntimesFromEnv(
+            resolveProviderManifest([{ catalogId: entry.catalogId, reasoningPolicy: "low" }]),
+            scenarioEnv(suffix),
+          )!;
+
         // 1) Cancellation during pre-reservation WIF token exchange -> 0 onReserve, 0 onReleaseUndispatched, 0 onTerminal, 0 provider HTTP calls
         resetAwsOidcTokenCacheForTests();
         let stsEntered!: () => void;
         const stsEnteredPromise = new Promise<void>((resolve) => { stsEntered = resolve; });
         let releaseSts!: () => void;
         const stsGate = new Promise<void>((resolve) => { releaseSts = resolve; });
+        let markExchangeDone!: () => void;
+        const exchangeDone = new Promise<void>((resolve) => { markExchangeDone = resolve; });
         let providerCalls = 0;
 
         globalThis.fetch = Object.assign(
@@ -1438,6 +1452,7 @@ describe("aws-oidc-auth", () => {
               return new Response(stsSuccessXml(), { status: 200 });
             }
             if (isExchangeRequest(url, entry)) {
+              markExchangeDone();
               return entry.exchangeResponse();
             }
             if (isProviderRequest(url, entry)) {
@@ -1449,11 +1464,8 @@ describe("aws-oidc-auth", () => {
           { preconnect: prevFetch.preconnect },
         );
 
-        const runtimes = createLlmProviderRuntimesFromEnv(
-          resolveProviderManifest([{ catalogId: entry.catalogId, reasoningPolicy: "low" }]),
-          entry.env,
-        )!;
-        expect(runtimes).toHaveLength(1);
+        const runtimes1 = makeRuntimes("cancel");
+        expect(runtimes1).toHaveLength(1);
 
         let reserveCount = 0;
         let releaseCount = 0;
@@ -1475,7 +1487,7 @@ describe("aws-oidc-auth", () => {
 
         const execPromise = executeModelInvocation({
           call,
-          runtimes,
+          runtimes: runtimes1,
           maxAttempts: 1,
           cancellationSignal: abortCtrl.signal,
           invocation: {
@@ -1501,65 +1513,72 @@ describe("aws-oidc-auth", () => {
           cancelErr = err;
         }
         releaseSts();
+        await exchangeDone;
         expect(cancelErr).toBe(abortReason);
         expect(reserveCount).toBe(0);
         expect(releaseCount).toBe(0);
         expect(terminalCount).toBe(0);
         expect(providerCalls).toBe(0);
 
-        // 2) Pre-reservation WIF failure -> 0 onReserve, throws ProviderDeferredError(authentication), 0 provider HTTP calls
-        resetAwsOidcTokenCacheForTests();
-        globalThis.fetch = Object.assign(
-          async (input: string | URL | Request) => {
-            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-            if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
-              return new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 });
-            }
-            if (isProviderRequest(url, entry)) {
-              providerCalls += 1;
-              return new Response("{}", { status: 200 });
-            }
-            throw new Error(`Unexpected URL for ${entry.name} failure: ${url}`);
-          },
-          { preconnect: prevFetch.preconnect },
-        );
-        const failCall = new ProviderExecutionCoordinator({
-          hooks: {
-            onReserve: () => { reserveCount += 1; },
-            onReleaseUndispatched: () => { releaseCount += 1; },
-            onTerminal: () => { terminalCount += 1; },
-          },
-        }).startCall({
-          gameId: `coord-wif-fail-${entry.name}`,
-          actor: { name: "Builder", role: "system" },
-          action: "puzzler.build.design",
-          semantic: { version: 1, kind: "puzzler_build", buildId: `b-fail-${entry.name}`, attempt: 1 },
-        });
-        let authFailErr: unknown;
-        try {
-          await executeModelInvocation({
-            call: failCall,
-            runtimes,
-            maxAttempts: 1,
-            invocation: {
-              messages: [{ role: "user", content: "Ping" }],
-              result: { kind: "text" },
-              outputTokenLimit: 64,
+        // 2) Pre-reservation WIF 403 -> 0 onReserve, throws ProviderDeferredError(authentication);
+        //    Pre-reservation WIF 503 -> 0 onReserve, throws ProviderDeferredError(service_error) (recoverable deferral!)
+        for (const [status, code, expectedKind] of [
+          [403, "AccessDenied", "authentication"],
+          [503, "ServiceUnavailable", "service_error"],
+        ] as const) {
+          resetAwsOidcTokenCacheForTests();
+          globalThis.fetch = Object.assign(
+            async (input: string | URL | Request) => {
+              const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+              if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+                return new Response(`<ErrorResponse><Error><Code>${code}</Code></Error></ErrorResponse>`, { status });
+              }
+              if (isProviderRequest(url, entry)) {
+                providerCalls += 1;
+                return new Response("{}", { status: 200 });
+              }
+              throw new Error(`Unexpected URL for ${entry.name} failure: ${url}`);
             },
-            validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
+            { preconnect: prevFetch.preconnect },
+          );
+          const failCall = new ProviderExecutionCoordinator({
+            hooks: {
+              onReserve: () => { reserveCount += 1; },
+              onReleaseUndispatched: () => { releaseCount += 1; },
+              onTerminal: () => { terminalCount += 1; },
+            },
+          }).startCall({
+            gameId: `coord-wif-fail-${entry.name}-${status}`,
+            actor: { name: "Builder", role: "system" },
+            action: "puzzler.build.design",
+            semantic: { version: 1, kind: "puzzler_build", buildId: `b-fail-${entry.name}-${status}`, attempt: 1 },
           });
-        } catch (err) {
-          authFailErr = err;
+          let authFailErr: unknown;
+          try {
+            await executeModelInvocation({
+              call: failCall,
+              runtimes: makeRuntimes(`fail-${status}`),
+              maxAttempts: 1,
+              invocation: {
+                messages: [{ role: "user", content: "Ping" }],
+                result: { kind: "text" },
+                outputTokenLimit: 64,
+              },
+              validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
+            });
+          } catch (err) {
+            authFailErr = err;
+          }
+          expect(authFailErr).toBeInstanceOf(ProviderDeferredError);
+          expect((authFailErr as ProviderDeferredError).failure.outcome.kind).toBe(expectedKind);
+          expect(reserveCount).toBe(0);
+          expect(releaseCount).toBe(0);
+          expect(terminalCount).toBe(0);
+          expect(providerCalls).toBe(0);
         }
-        expect(authFailErr).toBeInstanceOf(ProviderDeferredError);
-        expect((authFailErr as ProviderDeferredError).failure.outcome.kind).toBe("authentication");
-        expect(reserveCount).toBe(0);
-        expect(releaseCount).toBe(0);
-        expect(terminalCount).toBe(0);
-        expect(providerCalls).toBe(0);
 
-        // 3) Token expires/clears AFTER onReserve and fails before HTTP transmission ->
-        // onReleaseUndispatched IS called, 0 onTerminal, 0 provider HTTP calls!
+        // 3) Token expires AFTER onReserve -> STS 503 fails before transmission:
+        //    onReleaseUndispatched=1, onTerminal=0, ProviderDeferredError(service_error), 0 provider HTTP calls
         resetAwsOidcTokenCacheForTests();
         let postReserveStsCount = 0;
         globalThis.fetch = Object.assign(
@@ -1588,7 +1607,6 @@ describe("aws-oidc-auth", () => {
           hooks: {
             onReserve: () => {
               reserveCount += 1;
-              // Simulate token cache expiring right after durable reservation commits.
               resetAwsOidcTokenCacheForTests();
             },
             onReleaseUndispatched: () => { releaseCount += 1; },
@@ -1604,7 +1622,7 @@ describe("aws-oidc-auth", () => {
         try {
           await executeModelInvocation({
             call: postReserveCall,
-            runtimes,
+            runtimes: makeRuntimes("post-reserve-503"),
             maxAttempts: 1,
             invocation: {
               messages: [{ role: "user", content: "Ping" }],
@@ -1617,11 +1635,155 @@ describe("aws-oidc-auth", () => {
           postReserveErr = err;
         }
         expect(postReserveErr).toBeInstanceOf(ProviderDeferredError);
-        expect((postReserveErr as ProviderDeferredError).failure.outcome.kind).toBe("authentication");
+        expect((postReserveErr as ProviderDeferredError).failure.outcome.kind).toBe("service_error");
         expect(reserveCount).toBe(1);
         expect(releaseCount).toBe(1);
         expect(terminalCount).toBe(0);
         expect(providerCalls).toBe(0);
+
+        // 4) F-001: Token expires AFTER onReserve -> cancellation during second token mint (even when OpenAI/Anthropic SDK translates to APIUserAbortError!)
+        //    -> onReleaseUndispatched=1, onTerminal=0, preserves original abort reason, 0 provider HTTP calls!
+        resetAwsOidcTokenCacheForTests();
+        reserveCount = 0;
+        releaseCount = 0;
+        terminalCount = 0;
+        let secondMintStsCount = 0;
+        let markSecondMintEntered!: () => void;
+        const secondMintEntered = new Promise<void>((resolve) => { markSecondMintEntered = resolve; });
+        let releaseSecondMint!: () => void;
+        const secondMintGate = new Promise<void>((resolve) => { releaseSecondMint = resolve; });
+        let markSecondExchangeDone!: () => void;
+        const secondExchangeDone = new Promise<void>((resolve) => { markSecondExchangeDone = resolve; });
+        globalThis.fetch = Object.assign(
+          async (input: string | URL | Request) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+              secondMintStsCount += 1;
+              if (secondMintStsCount === 2) {
+                markSecondMintEntered();
+                await secondMintGate;
+              }
+              return new Response(stsSuccessXml(), { status: 200 });
+            }
+            if (isExchangeRequest(url, entry)) {
+              if (secondMintStsCount >= 2) markSecondExchangeDone();
+              return entry.exchangeResponse();
+            }
+            if (isProviderRequest(url, entry)) {
+              providerCalls += 1;
+              return new Response("{}", { status: 200 });
+            }
+            throw new Error(`Unexpected URL for ${entry.name} second-mint-cancel: ${url}`);
+          },
+          { preconnect: prevFetch.preconnect },
+        );
+
+        const secondAbortCtrl = new AbortController();
+        const secondAbortReason = new Error(`SIGTERM during ${entry.name} post-reserve second mint`);
+        const secondMintCall = new ProviderExecutionCoordinator({
+          hooks: {
+            onReserve: () => {
+              reserveCount += 1;
+              resetAwsOidcTokenCacheForTests();
+            },
+            onReleaseUndispatched: () => { releaseCount += 1; },
+            onTerminal: () => { terminalCount += 1; },
+          },
+        }).startCall({
+          gameId: `coord-wif-second-cancel-${entry.name}`,
+          actor: { name: "Builder", role: "system" },
+          action: "puzzler.build.design",
+          semantic: { version: 1, kind: "puzzler_build", buildId: `b-second-${entry.name}`, attempt: 1 },
+        });
+        const secondExecPromise = executeModelInvocation({
+          call: secondMintCall,
+          runtimes: makeRuntimes("second-mint-cancel"),
+          maxAttempts: 1,
+          cancellationSignal: secondAbortCtrl.signal,
+          invocation: {
+            messages: [{ role: "user", content: "Ping" }],
+            result: { kind: "text" },
+            outputTokenLimit: 64,
+          },
+          validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
+        });
+        await Promise.race([
+          secondMintEntered,
+          secondExecPromise.then(
+            () => { throw new Error(`${entry.name}: resolved before second mint`); },
+            (err) => { throw new Error(`${entry.name}: rejected before second mint: ${String(err)}`); },
+          ),
+        ]);
+        secondAbortCtrl.abort(secondAbortReason);
+        let secondCancelErr: unknown;
+        try {
+          await secondExecPromise;
+        } catch (err) {
+          secondCancelErr = err;
+        }
+        releaseSecondMint();
+        await secondExchangeDone;
+        expect(secondCancelErr).toBe(secondAbortReason);
+        expect(reserveCount).toBe(1);
+        expect(releaseCount).toBe(1);
+        expect(terminalCount).toBe(0);
+        expect(providerCalls).toBe(0);
+
+        // 5) F-005: Transmitted HTTP 401 followed by failed refresh MUST retain dispatched attempt (onReleaseUndispatched=0, onTerminal=1, providerCalls=1)
+        resetAwsOidcTokenCacheForTests();
+        reserveCount = 0;
+        releaseCount = 0;
+        terminalCount = 0;
+        providerCalls = 0;
+        let refreshStsCalls = 0;
+        globalThis.fetch = Object.assign(
+          async (input: string | URL | Request) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.startsWith("https://sts.us-west-1.amazonaws.com/")) {
+              refreshStsCalls += 1;
+              if (refreshStsCalls === 1) return new Response(stsSuccessXml(), { status: 200 });
+              return new Response("<ErrorResponse><Error><Code>AccessDenied</Code></Error></ErrorResponse>", { status: 403 });
+            }
+            if (isExchangeRequest(url, entry)) {
+              return entry.exchangeResponse();
+            }
+            if (isProviderRequest(url, entry)) {
+              providerCalls += 1;
+              return new Response(JSON.stringify({ error: { message: "unauthorized" } }), { status: 401 });
+            }
+            throw new Error(`Unexpected URL for ${entry.name} 401-refresh: ${url}`);
+          },
+          { preconnect: prevFetch.preconnect },
+        );
+        const refresh401Call = new ProviderExecutionCoordinator({
+          hooks: {
+            onReserve: () => { reserveCount += 1; },
+            onReleaseUndispatched: () => { releaseCount += 1; },
+            onTerminal: () => { terminalCount += 1; },
+          },
+        }).startCall({
+          gameId: `coord-wif-401-refresh-${entry.name}`,
+          actor: { name: "Builder", role: "system" },
+          action: "puzzler.build.design",
+          semantic: { version: 1, kind: "puzzler_build", buildId: `b-401-${entry.name}`, attempt: 1 },
+        });
+        await expect(
+          executeModelInvocation({
+            call: refresh401Call,
+            runtimes: makeRuntimes("401-refresh-fail"),
+            maxAttempts: 1,
+            invocation: {
+              messages: [{ role: "user", content: "Ping" }],
+              result: { kind: "text" },
+              outputTokenLimit: 64,
+            },
+            validate: (outcome) => ({ status: "usable", value: outcome.text ?? "" }),
+          }),
+        ).rejects.toThrow();
+        expect(providerCalls).toBe(1);
+        expect(reserveCount).toBe(1);
+        expect(releaseCount).toBe(0);
+        expect(terminalCount).toBe(1);
       }
     } finally {
       globalThis.fetch = prevFetch;

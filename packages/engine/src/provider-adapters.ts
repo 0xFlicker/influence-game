@@ -44,6 +44,7 @@ import {
 import {
   ProviderUnavailableError,
   classifyChatCompletionTerminalOutcome,
+  classifyPreDispatchAuthError,
   classifyProviderError,
   classifyResponsesTerminalOutcome,
   mergeProviderAccounting,
@@ -272,10 +273,7 @@ export async function executeModelInvocation<TValue, TStructuredValue = unknown>
               if (options.cancellationSignal?.aborted) {
                 options.cancellationSignal.throwIfAborted();
               }
-              throw new ProviderUnavailableError(
-                error instanceof Error ? error.message : "Provider authentication failed before dispatch",
-                "authentication",
-              );
+              throw classifyPreDispatchAuthError(error, options.cancellationSignal);
             }
           }
         },

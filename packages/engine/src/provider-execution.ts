@@ -7,7 +7,7 @@ import { Phase, type UUID } from "./types";
 import { ProviderImageAttachments, ProviderImageStorageError, type ProviderImageStorage } from "./provider-images";
 import { MemoryReceiptPersistenceError } from "./seat-memory-index";
 import { ProviderDeadlineError } from "./provider-deadline";
-import { AwsOidcAuthError } from "./aws-oidc-auth";
+import { AwsOidcAuthError, withPreDispatchAuthTracking } from "./aws-oidc-auth";
 
 const providerAdmissionGuard = new AsyncLocalStorage<() => void>();
 
@@ -699,15 +699,43 @@ interface MutableTransportCapture {
   preDispatchAborted?: boolean;
 }
 
-function isConfirmedPreDispatchAuthError(error: unknown): boolean {
+function findConfirmedPreDispatchAuthError(error: unknown): AwsOidcAuthError | null {
   let cursor: unknown = error;
   for (let depth = 0; depth < 4 && cursor != null; depth++) {
     if (cursor instanceof AwsOidcAuthError && cursor.beforeProviderDispatch === true) {
-      return true;
+      return cursor;
     }
     cursor = cursor instanceof Error ? cursor.cause : undefined;
   }
-  return false;
+  return null;
+}
+
+/** Classifies a pre-dispatch WIF failure without promoting transient STS/network outages to permanent auth errors. */
+export function classifyPreDispatchAuthError(
+  error: unknown,
+  cancellationSignal?: AbortSignal,
+): ProviderUnavailableError {
+  const authError = findConfirmedPreDispatchAuthError(error) ?? error;
+  const classified = classifyProviderError(authError, cancellationSignal);
+  const preserveKind = (kind: ProviderAttemptFailureKind): ProviderUnavailableKind | null => {
+    switch (kind) {
+      case "rate_limit":
+      case "service_error":
+      case "transport_timeout":
+      case "transport_error":
+      case "authentication":
+      case "configuration":
+        return kind;
+      default:
+        return null;
+    }
+  };
+  let kind = preserveKind(classified.kind);
+  if (!kind && authError instanceof AwsOidcAuthError && authError.cause !== undefined) {
+    const causeClassified = classifyProviderError(authError.cause, cancellationSignal);
+    kind = preserveKind(causeClassified.kind);
+  }
+  return new ProviderUnavailableError(classified.message, kind ?? "authentication");
 }
 
 const activeTransportCaptures = new Map<string, MutableTransportCapture>();
@@ -1177,6 +1205,7 @@ export class ProviderLogicalCallExecution {
       let capturedRecord: Omit<ProviderAttemptRecord, "disposition">;
       let usableResult: { value: TValue } | undefined;
       let continuationAdmissionError: unknown;
+      let preDispatchAuthError: unknown = null;
       let dispatchResult!:
         | { status: "success"; response: TResponse }
         | {
@@ -1184,66 +1213,76 @@ export class ProviderLogicalCallExecution {
             record: Omit<ProviderAttemptRecord, "disposition">;
           };
       try {
-        const response = await options.dispatch({
-          attemptOrdinal,
-          attemptId,
-          ...(forceStandard && { serviceTier: standardServiceTier }),
-          requestOptions: {
-            maxRetries: 0,
-            ...(options.cancellationSignal && {
-              signal: options.cancellationSignal,
-            }),
-            headers: {
-              [PROVIDER_ATTEMPT_HEADER]: attemptId,
-              "x-influence-no-flex-transport-retry": "1",
+        const response = await withPreDispatchAuthTracking(
+          {
+            ...(options.cancellationSignal ? { signal: options.cancellationSignal } : {}),
+            recordPreDispatchFailure: (err) => {
+              if (!transportCapture.transmitted && transportCapture.exchanges.length === 0 && preDispatchAuthError === null) {
+                preDispatchAuthError = err;
+              }
             },
           },
-          checkpoint: async ({ round, accounting, requestId }) => {
-            if (!this.hooks?.onCheckpoint) return;
-            let rawExchanges: readonly SanitizedProviderTransportExchange[] =
-              transportCapture.exchanges.map((entry) => ({ ...entry }));
-            if (transportCapture.images && rawExchanges.length > 0) {
-              rawExchanges = await transportCapture.images.evidence(rawExchanges);
-            }
-            const sanitizedRequestId = sanitizeProviderRequestId(
-              requestId ?? requestIdFromResponse(undefined, transportCapture.response),
-              transportCapture.credentialValues,
-            );
-            await this.hooks.onCheckpoint({
-              ...intent,
-              round,
-              updatedAt: new Date(this.now()).toISOString(),
-              ...(accounting && { accounting }),
-              ...(sanitizedRequestId && { requestId: sanitizedRequestId }),
-              rawExchanges,
-            });
-          },
-          reserveContinuation: async ({ round, preparedRequest: nextRawRequest }) => {
-            providerAdmissionGuard.getStore()?.();
-            if (!this.hooks?.onReserveContinuation) return;
-            const nextBody = asRecord(nextRawRequest.body);
-            const effectiveContinuationRequest = forceStandard
-              && ((nextRawRequest.providerProfileId === "openai" && nextBody.service_tier === "flex")
-                || (nextRawRequest.providerProfileId === "google" && nextBody.service_tier === "flex"))
-              ? { ...nextRawRequest, body: { ...nextBody, service_tier: standardServiceTier } }
-              : nextRawRequest;
-            const sanitizedNextRequest = transportCapture.images
-              ? await transportCapture.images.evidence(
-                  sanitizePreparedRequest(effectiveContinuationRequest),
-                )
-              : sanitizePreparedRequest(effectiveContinuationRequest);
-            try {
-              await this.hooks.onReserveContinuation({
+          () => options.dispatch({
+            attemptOrdinal,
+            attemptId,
+            ...(forceStandard && { serviceTier: standardServiceTier }),
+            requestOptions: {
+              maxRetries: 0,
+              ...(options.cancellationSignal && {
+                signal: options.cancellationSignal,
+              }),
+              headers: {
+                [PROVIDER_ATTEMPT_HEADER]: attemptId,
+                "x-influence-no-flex-transport-retry": "1",
+              },
+            },
+            checkpoint: async ({ round, accounting, requestId }) => {
+              if (!this.hooks?.onCheckpoint) return;
+              let rawExchanges: readonly SanitizedProviderTransportExchange[] =
+                transportCapture.exchanges.map((entry) => ({ ...entry }));
+              if (transportCapture.images && rawExchanges.length > 0) {
+                rawExchanges = await transportCapture.images.evidence(rawExchanges);
+              }
+              const sanitizedRequestId = sanitizeProviderRequestId(
+                requestId ?? requestIdFromResponse(undefined, transportCapture.response),
+                transportCapture.credentialValues,
+              );
+              await this.hooks.onCheckpoint({
                 ...intent,
                 round,
-                preparedRequest: sanitizedNextRequest,
+                updatedAt: new Date(this.now()).toISOString(),
+                ...(accounting && { accounting }),
+                ...(sanitizedRequestId && { requestId: sanitizedRequestId }),
+                rawExchanges,
               });
-            } catch (admissionErr) {
-              continuationAdmissionError = admissionErr;
-              throw admissionErr;
-            }
-          },
-        });
+            },
+            reserveContinuation: async ({ round, preparedRequest: nextRawRequest }) => {
+              providerAdmissionGuard.getStore()?.();
+              if (!this.hooks?.onReserveContinuation) return;
+              const nextBody = asRecord(nextRawRequest.body);
+              const effectiveContinuationRequest = forceStandard
+                && ((nextRawRequest.providerProfileId === "openai" && nextBody.service_tier === "flex")
+                  || (nextRawRequest.providerProfileId === "google" && nextBody.service_tier === "flex"))
+                ? { ...nextRawRequest, body: { ...nextBody, service_tier: standardServiceTier } }
+                : nextRawRequest;
+              const sanitizedNextRequest = transportCapture.images
+                ? await transportCapture.images.evidence(
+                    sanitizePreparedRequest(effectiveContinuationRequest),
+                  )
+                : sanitizePreparedRequest(effectiveContinuationRequest);
+              try {
+                await this.hooks.onReserveContinuation({
+                  ...intent,
+                  round,
+                  preparedRequest: sanitizedNextRequest,
+                });
+              } catch (admissionErr) {
+                continuationAdmissionError = admissionErr;
+                throw admissionErr;
+              }
+            },
+          }),
+        );
         dispatchResult = { status: "success", response };
       } catch (error) {
         if (transportCapture.fatalEvidenceError) throw transportCapture.fatalEvidenceError;
@@ -1255,19 +1294,17 @@ export class ProviderLogicalCallExecution {
           && transportCapture.exchanges.length === 0
           && (
             transportCapture.preDispatchAborted === true
-            || isConfirmedPreDispatchAuthError(error)
+            || preDispatchAuthError !== null
+            || findConfirmedPreDispatchAuthError(error) !== null
           );
-        if (confirmedUndispatchedAuth) {
+        if (confirmedUndispatchedAuth && (this.hooks?.onReleaseUndispatched || !this.hooks?.onReserve)) {
           if (this.hooks?.onReleaseUndispatched) {
             await this.hooks.onReleaseUndispatched(intent);
           }
           if (options.cancellationSignal?.aborted) {
             options.cancellationSignal.throwIfAborted();
           }
-          throw new ProviderUnavailableError(
-            error instanceof Error ? error.message : "Provider authentication failed before dispatch",
-            "authentication",
-          );
+          throw classifyPreDispatchAuthError(preDispatchAuthError ?? error, options.cancellationSignal);
         }
         const completedAtMs = this.now();
         const classified = options.classifyError?.(
