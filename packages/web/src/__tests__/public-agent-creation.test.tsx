@@ -817,3 +817,104 @@ test("streamlined Guided creation surfaces 401 expired-session error inline abov
   await act(async () => fireEvent.click(confirmBtn));
   await waitFor(() => expect(draftDeletes).toBe(1));
 });
+
+test("discarding while a signed-in bring_to_life turn is in flight prevents stale visual generation (F-001)", async () => {
+  const baseFetch = globalThis.fetch;
+  let resolveBringToLife!: (res: Response) => void;
+  const bringToLifePromise = new Promise<Response>((resolve) => {
+    resolveBringToLife = resolve;
+  });
+  let visualReferenceCalls = 0;
+  let turnCount = 0;
+
+  globalThis.fetch = Object.assign(
+    async (input: string | URL | Request, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/agent-profiles/drafts/") && init?.method === "DELETE") {
+        return new Response(null, { status: 204 });
+      }
+      if (path.endsWith("/visual-reference") && init?.method === "POST") {
+        visualReferenceCalls += 1;
+        return Response.json({ requestId: "should-never-run" });
+      }
+      if (path.endsWith("/creation-turn") && init?.method === "POST") {
+        turnCount += 1;
+        if (turnCount === 1) {
+          return Response.json({
+            action: "update_character",
+            reply: "Meet Mira Vale.",
+            updatedFields: ["name", "personality"],
+            profile: {
+              name: "Mira Vale",
+              personaKey: "diplomat",
+              gender: "female",
+              personality: "Calm and measured.",
+              backstory: "Former envoy.",
+              strategyStyle: "Build consensus.",
+              werewolfStrategyStyle: "Read hesitations.",
+              performanceInstructions: "Steady poise.",
+              visualDesign: "Tailored obsidian blazer.",
+              introQuips: ["Hello."],
+            },
+          });
+        }
+        return bringToLifePromise;
+      }
+      return baseFetch(input, init);
+    },
+    { preconnect: originalFetch.preconnect },
+  );
+
+  const view = mount(undefined, { initialAuthenticated: true });
+  await waitFor(() =>
+    expect(view.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false),
+  );
+  // Turn 1: create a character so Discard appears in streamlined header
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Calm diplomat" },
+  });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await waitFor(() =>
+    expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"),
+  );
+
+  // Turn 2: start a deferred bring_to_life turn, then Discard before it resolves
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "Bring her to life now" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnCount).toBe(2));
+
+  fireEvent.click(view.getByRole("button", { name: "Discard" }));
+  const dialog = view.getByRole("dialog", { name: "Discard draft?" });
+  const confirmBtn = Array.from(dialog.querySelectorAll("button")).find(
+    (btn) => btn.textContent?.trim() === "Discard",
+  )!;
+  await act(async () => fireEvent.click(confirmBtn));
+
+  // Late bring_to_life response resolves after Discard — must NOT start image generation
+  await act(async () => {
+    resolveBringToLife(
+      Response.json({
+        action: "bring_to_life",
+        reply: "Stepping onto the stage.",
+        updatedFields: ["visualDesign"],
+        profile: {
+          name: "Mira Vale",
+          personaKey: "diplomat",
+          gender: "female",
+          personality: "Calm and measured.",
+          backstory: "Former envoy.",
+          strategyStyle: "Build consensus.",
+          werewolfStrategyStyle: "Read hesitations.",
+          performanceInstructions: "Steady poise.",
+          visualDesign: "Tailored obsidian blazer with gold lapels.",
+          introQuips: ["Hello."],
+        },
+      }),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  });
+
+  expect(visualReferenceCalls).toBe(0);
+});

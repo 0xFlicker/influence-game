@@ -21,7 +21,7 @@ import {
 } from "@/components/campaigns/character-sparks";
 import {
   existingCreationDraftHref,
-  extractCreationDraftSummary,
+  findLatestRemoteCreationDraft,
   readExistingCreationDraftSummary,
   writeCampaignIdea,
   type ExistingCreationDraftSummary,
@@ -122,22 +122,13 @@ export function HomepageAiBar({
     )
       .then(async (drafts) => {
         if (!active || !Array.isArray(drafts)) return;
-        const creationDrafts = drafts
-          .filter((item) => typeof item?.scope === "string" && item.scope.startsWith("create"))
-          .sort((a, b) => Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"));
-        const latest = creationDrafts[0];
-        if (!latest) {
-          setRemoteDraft((current) => (current?.ownerId === requestedOwnerId ? null : current));
-          return;
-        }
-        const detail = await apiFetch<{ version: string; document: unknown } | null>(
-          `/api/agent-profiles/drafts/${encodeURIComponent(latest.scope)}`,
-          { signal },
+        const summary = await findLatestRemoteCreationDraft(drafts, (scope) =>
+          apiFetch<{ version: string; document: unknown } | null>(
+            `/api/agent-profiles/drafts/${encodeURIComponent(scope)}`,
+            { signal },
+          ),
         );
         if (!active) return;
-        const summary = detail
-          ? extractCreationDraftSummary(detail.document, latest.scope)
-          : null;
         setRemoteDraft(summary ? { ownerId: requestedOwnerId, summary } : null);
       })
       .catch(() => {
@@ -222,7 +213,7 @@ export function HomepageAiBar({
       if (textareaRef.current) {
         textareaRef.current.style.height = "";
       }
-      const handoffStarted = startHandoff(shellRef.current, {
+      const handoffId = startHandoff(shellRef.current, {
         placeholder: "Opening…",
         targetPlaceholder: "Generating…",
       });
@@ -232,17 +223,17 @@ export function HomepageAiBar({
       setError("");
       onTransitionStart?.();
       try {
-        if ((handoffStarted || onTransitionStart) && !prefersReducedMotion()) {
+        if ((handoffId !== null || onTransitionStart) && !prefersReducedMotion()) {
           await new Promise<void>((resolve) => {
             transitionTimerRef.current = setTimeout(() => {
               transitionTimerRef.current = null;
               resolve();
-            }, handoffStarted ? 140 : 180);
+            }, handoffId !== null ? 140 : 180);
           });
         }
         if (!mountedRef.current) {
           inFlight.current = false;
-          cancelHandoff();
+          cancelHandoff(handoffId);
           return;
         }
         const id = crypto.randomUUID();
@@ -257,12 +248,12 @@ export function HomepageAiBar({
         }
         if (!mountedRef.current) {
           inFlight.current = false;
-          cancelHandoff();
+          cancelHandoff(handoffId);
           return;
         }
         router.push(`/agents/create?idea=${encodeURIComponent(id)}`);
       } catch (cause) {
-        cancelHandoff();
+        cancelHandoff(handoffId);
         if (!mountedRef.current) return;
         onTransitionCancel?.();
         setError(cause instanceof Error ? cause.message : "Could not open creator.");

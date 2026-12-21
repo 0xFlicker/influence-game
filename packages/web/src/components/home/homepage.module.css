@@ -1396,7 +1396,18 @@
   .stageActor,
   .stageWatchBtn,
   .aiDockSubmit,
-  .updateCard {
+  .updateCard,
+  .broadcastStage,
+  .aiDraftSlot,
+  .inner {
     transition: none !important;
+  }
+
+  .broadcastStage[data-transitioning="true"],
+  :global([data-creator-transition="exiting"]) .broadcastStage,
+  :global([data-creator-transition="exiting"]) .inner,
+  :global([data-creator-transition="exiting"]) .aiDraftSlot {
+    transform: none !important;
+    filter: none !important;
   }
 }

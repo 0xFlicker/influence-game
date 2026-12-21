@@ -68,6 +68,7 @@ export interface CreationTurnOutcome {
   hasCharacter: boolean;
   visualDesign?: string;
   continuationToken?: string;
+  stale?: boolean;
 }
 
 function formatMessageForHistory(message: CharacterConversationMessage): string {
@@ -582,6 +583,11 @@ export function AgentCreationChat({
           visualDesign: raw.profile?.visualDesign,
           continuationToken: raw.continuationToken,
         };
+      }
+
+      if (turn.stale) {
+        succeeded = true;
+        return;
       }
 
       if (turn.continuationToken) {

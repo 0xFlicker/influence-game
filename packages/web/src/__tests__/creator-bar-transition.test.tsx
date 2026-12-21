@@ -128,14 +128,14 @@ describe("CreatorBarTransitionProvider", () => {
       </CreatorBarTransitionProvider>,
     );
 
-    let started = false;
+    let startedId: number | null = null;
     act(() => {
-      started = apiBox.current!.startHandoff(sourceEl, {
+      startedId = apiBox.current!.startHandoff(sourceEl, {
         placeholder: "Opening…",
         targetPlaceholder: "Generating…",
       });
     });
-    expect(started).toBe(true);
+    expect(startedId).not.toBeNull();
     expect(document.documentElement.dataset.creatorTransition).toBe("exiting");
     expect(view.container.querySelector('[data-source-hidden="true"]')).toBeTruthy();
     const overlay = view.container.querySelector("[data-creator-bar-overlay]") as HTMLElement;
@@ -170,7 +170,7 @@ describe("CreatorBarTransitionProvider", () => {
     );
   });
 
-  test("skips floating handoff under prefers-reduced-motion and cancels if route leaves flow", () => {
+  test("skips floating handoff under prefers-reduced-motion, cancels on Back from /agents/create, and ignores stale cancel tokens (F-004, F-005)", async () => {
     const apiBox: { current: ReturnType<typeof useCreatorBarTransition> | null } = { current: null };
     const sourceEl = document.createElement("div");
     mockRect(sourceEl, { left: 200, top: 480, width: 800, height: 58 });
@@ -180,7 +180,20 @@ describe("CreatorBarTransitionProvider", () => {
       useEffect(() => {
         apiBox.current = ctx;
       }, [ctx]);
-      return null;
+      return <div data-source-hidden={String(ctx.isSourceHidden)} />;
+    }
+
+    function TargetHarness() {
+      const { registerTarget } = useCreatorBarTransition();
+      const ref = useRef<HTMLDivElement>(null);
+      useLayoutEffect(() => {
+        if (ref.current) {
+          mockRect(ref.current, { left: 200, top: 760, width: 800, height: 58 });
+        }
+        registerTarget(ref.current);
+        return () => registerTarget(null);
+      }, [registerTarget]);
+      return <div ref={ref} />;
     }
 
     const view = render(
@@ -190,16 +203,68 @@ describe("CreatorBarTransitionProvider", () => {
     );
 
     setReducedMotion(true);
-    expect(apiBox.current!.startHandoff(sourceEl)).toBe(false);
+    expect(apiBox.current!.startHandoff(sourceEl)).toBeNull();
     expect(view.container.querySelector("[data-creator-bar-overlay]")).toBeNull();
 
+    // 1. Stale cancelHandoff(oldId) does not clear a newer handoff (F-005)
     setReducedMotion(false);
+    let firstId: number | null = null;
+    let secondId: number | null = null;
     act(() => {
-      expect(apiBox.current!.startHandoff(sourceEl)).toBe(true);
+      firstId = apiBox.current!.startHandoff(sourceEl);
+      secondId = apiBox.current!.startHandoff(sourceEl);
+    });
+    expect(firstId).not.toBeNull();
+    expect(secondId).not.toBeNull();
+    expect(secondId).not.toBe(firstId);
+    act(() => {
+      apiBox.current!.cancelHandoff(firstId);
     });
     expect(view.container.querySelector("[data-creator-bar-overlay]")).toBeTruthy();
 
-    // Navigating to an unrelated route immediately cancels the handoff
+    // 2. Pressing Back to source page after reaching /agents/create before target mounts cancels immediately (F-004)
+    mockPathname = "/agents/create";
+    view.rerender(
+      <CreatorBarTransitionProvider>
+        <Harness />
+      </CreatorBarTransitionProvider>,
+    );
+    mockPathname = "/";
+    view.rerender(
+      <CreatorBarTransitionProvider>
+        <Harness />
+      </CreatorBarTransitionProvider>,
+    );
+    expect(view.container.querySelector("[data-creator-bar-overlay]")).toBeNull();
+    expect(document.documentElement.dataset.creatorTransition).toBeUndefined();
+    expect(view.container.querySelector('[data-source-hidden="false"]')).toBeTruthy();
+
+    // 3. Pressing Back to source page mid-glide also cancels immediately (F-004)
+    act(() => {
+      expect(apiBox.current!.startHandoff(sourceEl)).not.toBeNull();
+    });
+    mockPathname = "/agents/create";
+    view.rerender(
+      <CreatorBarTransitionProvider>
+        <TargetHarness />
+      </CreatorBarTransitionProvider>,
+    );
+    await waitFor(() => {
+      expect(document.documentElement.dataset.creatorTransition).toBe("entering");
+    });
+    mockPathname = "/";
+    view.rerender(
+      <CreatorBarTransitionProvider>
+        <Harness />
+      </CreatorBarTransitionProvider>,
+    );
+    expect(view.container.querySelector("[data-creator-bar-overlay]")).toBeNull();
+    expect(document.documentElement.dataset.creatorTransition).toBeUndefined();
+
+    // 4. Navigating to an unrelated route cancels immediately
+    act(() => {
+      expect(apiBox.current!.startHandoff(sourceEl)).not.toBeNull();
+    });
     mockPathname = "/games";
     view.rerender(
       <CreatorBarTransitionProvider>

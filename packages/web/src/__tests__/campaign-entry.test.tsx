@@ -823,4 +823,40 @@ test("extractCreationDraftSummary ignores unsent input-only drafts with zero gen
     preview: "Quiet observer.",
     scope: "create:manage:none",
   });
+
+  // F-003: findLatestRemoteCreationDraft skips a newer legacy input-only scope and returns the older generated draft
+  const { findLatestRemoteCreationDraft } = await import("../components/campaigns/season-one-entry");
+  const found = await findLatestRemoteCreationDraft(
+    [
+      { scope: "create:manage:none", updatedAt: "2026-12-21T10:00:00Z" },
+      { scope: "create:daily_free:s1", updatedAt: "2026-12-20T10:00:00Z" },
+    ],
+    async (scope) => {
+      if (scope === "create:manage:none") {
+        return {
+          version: "v2",
+          document: {
+            version: AGENT_EDITOR_DRAFT_VERSION,
+            savedAt: "2026-12-21T10:00:00Z",
+            current: { name: "", personality: "", backstory: "" },
+            conversation: { input: "Unsent legacy prompt", messages: [] },
+          },
+        };
+      }
+      return {
+        version: "v1",
+        document: {
+          version: AGENT_EDITOR_DRAFT_VERSION,
+          savedAt: "2026-12-20T10:00:00Z",
+          current: { name: "Vesper", personality: "Sharp strategist.", backstory: "" },
+          conversation: { input: "", messages: [] },
+        },
+      };
+    },
+  );
+  expect(found).toMatchObject({
+    name: "Vesper",
+    preview: "Sharp strategist.",
+    scope: "create:daily_free:s1",
+  });
 });

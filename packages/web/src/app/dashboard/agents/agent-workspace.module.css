@@ -1320,8 +1320,9 @@
   display: flex;
   flex-direction: column;
   height: calc(100dvh - var(--workspace-chrome) - var(--consent-banner-height, 0px));
-  min-height: min(540px, calc(100dvh - var(--workspace-chrome) - var(--consent-banner-height, 0px)));
-  overflow: hidden;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
   padding-bottom: 10px;
 }
 .workspace[data-streamlined-create="true"] .heading {
@@ -1336,12 +1337,19 @@
   flex: 1;
   min-height: 0;
   padding-top: 8px;
-  overflow: hidden;
+  overflow: visible;
 }
 .workspace[data-streamlined-create="true"] .content {
   flex: 1;
   min-height: 0;
-  overflow: hidden;
+  overflow: visible;
+}
+.workspace[data-streamlined-create="true"] .content :global(.agent-creation-visual-filled) {
+  max-height: clamp(120px, 34%, 280px);
+  overflow-y: auto;
+}
+.workspace[data-streamlined-create="true"] .content :global(.agent-creation-chat-log) {
+  min-height: 96px;
 }
 .workspace[data-streamlined-create="true"] .content :global(.agent-creation-fixture) {
   min-height: 58px;

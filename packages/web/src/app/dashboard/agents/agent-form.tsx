@@ -342,6 +342,7 @@ export function AgentForm({
     "character" | "strategy" | "appearance"
   >("character");
   const referenceEpoch = useRef(0);
+  const formMountedRef = useRef(true);
   const reviewRef = useRef<HTMLElement>(null);
   const [guidedScope, setGuidedScope] = useState<
     { section: CharacterSection } | undefined
@@ -621,6 +622,15 @@ export function AgentForm({
   const [discarding, setDiscarding] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const discardDialog = useRef<HTMLElement>(null);
+  useEffect(() => {
+    formMountedRef.current = true;
+    return () => {
+      formMountedRef.current = false;
+      generationEpoch.current += 1;
+      referenceEpoch.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (!confirmDiscard) return;
     const previous = document.activeElement;
@@ -1539,6 +1549,7 @@ export function AgentForm({
       continuationToken?: string;
     },
   ) {
+    const epoch = ++generationEpoch.current;
     setGeneratingFields(
       context?.sections?.length ? [...context.sections] : [...CHARACTER_FIELDS],
     );
@@ -1559,6 +1570,18 @@ export function AgentForm({
           ? { continuationToken: context.continuationToken }
           : {}),
       });
+      if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
       setHumanSessionValid(true);
       if (turn.usage) {
         setAnonymousUsed(turn.usage.used);
@@ -1580,6 +1603,18 @@ export function AgentForm({
       };
     } catch (error) {
       if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
+      if (
         error instanceof ApiError &&
         error.code === "anonymous_signup_required"
       ) {
@@ -1600,7 +1635,9 @@ export function AgentForm({
       }
       throw error;
     } finally {
-      setProfileGenerating(false);
+      if (formMountedRef.current && epoch === generationEpoch.current) {
+        setProfileGenerating(false);
+      }
     }
   }
 
@@ -1625,6 +1662,7 @@ export function AgentForm({
     editing: boolean;
     continuationToken?: string;
   }) {
+    const epoch = ++generationEpoch.current;
     setGeneratingFields(
       input.sections.length ? [...input.sections] : [...CHARACTER_FIELDS],
     );
@@ -1647,6 +1685,18 @@ export function AgentForm({
           ? { continuationToken: input.continuationToken }
           : {}),
       });
+      if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
       const isVisualAction =
         turn.action === "bring_to_life" || turn.action === "revise_image";
       if (
@@ -1662,8 +1712,24 @@ export function AgentForm({
         visualDesign: turn.profile?.visualDesign,
         continuationToken: turn.continuationToken,
       };
+    } catch (error) {
+      if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
+      throw error;
     } finally {
-      setProfileGenerating(false);
+      if (formMountedRef.current && epoch === generationEpoch.current) {
+        setProfileGenerating(false);
+      }
     }
   }
 
@@ -1709,6 +1775,7 @@ export function AgentForm({
     visualNote: string;
     precomputedVisualDesign?: string;
   }) {
+    if (!formMountedRef.current || discardInFlight.current) return;
     const savedInput = {
       creationTraitIds: [...input.creationTraitIds],
       visualNote: input.visualNote,

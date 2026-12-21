@@ -19,7 +19,7 @@ import { useRuntimeConfig } from "@/lib/runtime-config";
 import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import {
   existingCreationDraftHref,
-  extractCreationDraftSummary,
+  findLatestRemoteCreationDraft,
   readExistingCreationDraftSummary,
   seasonOneCreationHref,
   seasonOneHref,
@@ -114,28 +114,14 @@ export function CreationCta({
     )
       .then(async (drafts) => {
         if (!active || !Array.isArray(drafts)) return;
-        const creationDrafts = drafts
-          .filter(
-            (item) =>
-              typeof item?.scope === "string" && item.scope.startsWith("create"),
-          )
-          .sort(
-            (a, b) =>
-              Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"),
-          );
-        const latest = creationDrafts[0];
-        if (!latest) {
-          setRemoteDraft(null);
-          return;
-        }
-        const detail = await apiFetch<{ version: string; document: unknown } | null>(
-          `/api/agent-profiles/drafts/${encodeURIComponent(latest.scope)}`,
-          { signal },
+        const summary = await findLatestRemoteCreationDraft(drafts, (scope) =>
+          apiFetch<{ version: string; document: unknown } | null>(
+            `/api/agent-profiles/drafts/${encodeURIComponent(scope)}`,
+            { signal },
+          ),
         );
         if (!active) return;
-        setRemoteDraft(
-          detail ? extractCreationDraftSummary(detail.document, latest.scope) : null,
-        );
+        setRemoteDraft(summary);
       })
       .catch(() => {
         // Non-blocking: visitors can still start a new character immediately.
@@ -203,22 +189,22 @@ export function CreationCta({
       if (dock && textareaRef.current) {
         textareaRef.current.style.height = "";
       }
-      const handoffStarted =
+      const handoffId =
         composer && dock
           ? startHandoff(shellRef.current, {
               placeholder: "Opening…",
               targetPlaceholder: "Generating…",
             })
-          : false;
+          : null;
       setBusy(true);
       setPendingSubmit(false);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
       const transitionDelay =
-        dock && (handoffStarted || onTransitionStart) && !prefersReducedMotion()
+        dock && (handoffId !== null || onTransitionStart) && !prefersReducedMotion()
           ? new Promise<void>((resolve) => {
-            setTimeout(resolve, handoffStarted ? 160 : 220);
+            setTimeout(resolve, handoffId !== null ? 160 : 220);
           })
           : Promise.resolve();
       try {
@@ -245,7 +231,7 @@ export function CreationCta({
         }
         router.push(href);
       } catch (cause) {
-        cancelHandoff();
+        cancelHandoff(handoffId);
         onTransitionCancel?.();
         setError(
           cause instanceof Error

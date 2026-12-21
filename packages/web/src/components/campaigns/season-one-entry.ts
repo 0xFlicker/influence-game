@@ -87,6 +87,33 @@ export function extractCreationDraftSummary(
   };
 }
 
+const MAX_REMOTE_DRAFT_PROBES = 5;
+
+export async function findLatestRemoteCreationDraft(
+  drafts: ReadonlyArray<{ scope?: unknown; updatedAt?: unknown }>,
+  fetchDetail: (scope: string) => Promise<{ version: string; document: unknown } | null>,
+): Promise<ExistingCreationDraftSummary | null> {
+  const creationDrafts = drafts
+    .filter(
+      (item): item is { scope: string; updatedAt?: unknown } =>
+        typeof item?.scope === "string" && item.scope.startsWith("create"),
+    )
+    .sort(
+      (a, b) =>
+        Date.parse(typeof b.updatedAt === "string" ? b.updatedAt : "0") -
+        Date.parse(typeof a.updatedAt === "string" ? a.updatedAt : "0"),
+    )
+    .slice(0, MAX_REMOTE_DRAFT_PROBES);
+
+  for (const item of creationDrafts) {
+    const detail = await fetchDetail(item.scope);
+    if (!detail) continue;
+    const summary = extractCreationDraftSummary(detail.document, item.scope);
+    if (summary) return summary;
+  }
+  return null;
+}
+
 export function readExistingCreationDraftSummary(
   accountId?: string | null,
 ): ExistingCreationDraftSummary | null {

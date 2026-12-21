@@ -23,6 +23,7 @@ export interface BarRect {
 export type CreatorBarTransitionPhase = "idle" | "exiting" | "gliding";
 
 interface ActiveHandoff {
+  id: number;
   phase: "exiting" | "gliding";
   sourcePath: string;
   from: BarRect;
@@ -40,8 +41,8 @@ export interface CreatorBarTransitionContextValue {
   startHandoff: (
     sourceEl: HTMLElement | null,
     options?: { placeholder?: string; targetPlaceholder?: string },
-  ) => boolean;
-  cancelHandoff: () => void;
+  ) => number | null;
+  cancelHandoff: (id?: number | null) => void;
   registerTarget: (targetEl: HTMLElement | null) => void;
 }
 
@@ -84,7 +85,7 @@ const NOOP_CONTEXT: CreatorBarTransitionContextValue = {
   isSourceHidden: false,
   isTargetHidden: false,
   isTargetEntering: false,
-  startHandoff: () => false,
+  startHandoff: () => null,
   cancelHandoff: () => {},
   registerTarget: () => {},
 };
@@ -106,6 +107,8 @@ export function CreatorBarTransitionProvider({
 
   const [handoff, setHandoff] = useState<ActiveHandoff | null>(null);
   const handoffRef = useRef<ActiveHandoff | null>(null);
+  const reachedTargetRef = useRef(false);
+  const nextHandoffIdRef = useRef(0);
 
   const targetElRef = useRef<HTMLElement | null>(null);
   const rafIdRef = useRef<number | null>(null);
@@ -131,8 +134,19 @@ export function CreatorBarTransitionProvider({
     clearTimers();
     targetElRef.current = null;
     handoffRef.current = null;
+    reachedTargetRef.current = false;
     setHandoff(null);
   }, [clearTimers]);
+
+  const cancelHandoff = useCallback(
+    (id?: number | null) => {
+      if (id !== undefined) {
+        if (id === null || handoffRef.current?.id !== id) return;
+      }
+      clearTransition();
+    },
+    [clearTransition],
+  );
 
   const beginGlideToTarget = useCallback(
     (el: HTMLElement | null) => {
@@ -144,6 +158,7 @@ export function CreatorBarTransitionProvider({
         return;
       }
       clearTimers();
+      reachedTargetRef.current = true;
       const gliding: ActiveHandoff = {
         ...current,
         phase: "gliding",
@@ -181,13 +196,16 @@ export function CreatorBarTransitionProvider({
     (
       sourceEl: HTMLElement | null,
       options?: { placeholder?: string; targetPlaceholder?: string },
-    ): boolean => {
-      if (prefersReducedMotion()) return false;
+    ): number | null => {
+      if (prefersReducedMotion()) return null;
       const from = measureBarRect(sourceEl);
-      if (!from) return false;
+      if (!from) return null;
       clearTimers();
       targetElRef.current = null;
+      reachedTargetRef.current = false;
+      const id = ++nextHandoffIdRef.current;
       const next: ActiveHandoff = {
+        id,
         phase: "exiting",
         sourcePath: pathnameRef.current,
         from,
@@ -202,7 +220,7 @@ export function CreatorBarTransitionProvider({
         timeoutRef.current = null;
         clearTransition();
       }, ROUTE_TIMEOUT_MS);
-      return true;
+      return id;
     },
     [clearTimers, clearTransition],
   );
@@ -225,6 +243,9 @@ export function CreatorBarTransitionProvider({
   useLayoutEffect(() => {
     pathnameRef.current = pathname;
     handoffRef.current = handoff;
+    if (handoff && pathname === TARGET_PATH) {
+      reachedTargetRef.current = true;
+    }
     if (
       pathname === TARGET_PATH &&
       handoff?.phase === "exiting" &&
@@ -245,11 +266,13 @@ export function CreatorBarTransitionProvider({
     };
   }, [beginGlideToTarget, handoff, pathname]);
 
-  // Cancel if navigation lands anywhere other than the source page or /agents/create,
-  // or if /agents/create mounts without registering a composer (e.g. legal acceptance screen).
+  // Cancel if navigation leaves the creator after reaching it (including pressing Back
+  // to the source page), lands on an unrelated route, or mounts /agents/create without
+  // registering a composer (e.g. legal acceptance screen).
   useEffect(() => {
     if (!handoff) return;
     if (pathname === TARGET_PATH) {
+      reachedTargetRef.current = true;
       if (handoff.phase === "exiting") {
         if (targetElRef.current) {
           beginGlideToTarget(targetElRef.current);
@@ -264,7 +287,7 @@ export function CreatorBarTransitionProvider({
       }
       return;
     }
-    if (pathname !== handoff.sourcePath) {
+    if (reachedTargetRef.current || pathname !== handoff.sourcePath) {
       clearTransition();
     }
   }, [beginGlideToTarget, clearTransition, handoff, pathname]);
@@ -281,10 +304,10 @@ export function CreatorBarTransitionProvider({
       isTargetHidden: handoff !== null && onTarget,
       isTargetEntering: handoff?.phase === "gliding" && onTarget,
       startHandoff,
-      cancelHandoff: clearTransition,
+      cancelHandoff,
       registerTarget,
     }),
-    [clearTransition, handoff, onTarget, pathname, phase, registerTarget, startHandoff],
+    [cancelHandoff, handoff, onTarget, pathname, phase, registerTarget, startHandoff],
   );
 
   const dx =

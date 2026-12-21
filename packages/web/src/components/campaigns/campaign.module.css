@@ -1684,7 +1684,11 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .stageTopBar,
   .stageCenter,
+  .dockHeaderRow,
+  .draftCard,
+  .editorialBody,
   .showreelSlide,
   .showreelImage,
   .showreelBeats,
@@ -1695,6 +1699,15 @@
   .faqPlus::after {
     transition: none;
     animation: none;
+  }
+  .stageHero[data-transitioning="true"] .stageCenter,
+  :global([data-creator-transition="exiting"]) .stageCenter,
+  :global([data-creator-transition="exiting"]) .stageTopBar,
+  :global([data-creator-transition="exiting"]) .dockHeaderRow,
+  :global([data-creator-transition="exiting"]) .draftCard,
+  :global([data-creator-transition="exiting"]) .editorialBody {
+    transform: none;
+    filter: none;
   }
   .showreelSlide[data-active="true"] .showreelImage {
     transform: none;

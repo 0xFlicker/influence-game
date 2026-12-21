@@ -905,7 +905,24 @@ describe("HomepageAiBar", () => {
         const url = String(input);
         if (url.endsWith("/api/agent-profiles/drafts")) {
           return new Response(
-            JSON.stringify([{ scope: "create", name: "Alice Draft", updatedAt: "2026-12-06T12:00:00.000Z" }]),
+            JSON.stringify([
+              { scope: "create:manage:none", name: "", updatedAt: "2026-12-07T12:00:00.000Z" },
+              { scope: "create", name: "Alice Draft", updatedAt: "2026-12-06T12:00:00.000Z" },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/agent-profiles/drafts/create%3Amanage%3Anone")) {
+          return new Response(
+            JSON.stringify({
+              version: "v5",
+              document: {
+                version: AGENT_EDITOR_DRAFT_VERSION,
+                savedAt: "2026-12-07T12:00:00.000Z",
+                current: { name: "", personality: "" },
+                conversation: { input: "Legacy unsent prompt only", messages: [] },
+              },
+            }),
             { status: 200, headers: { "Content-Type": "application/json" } },
           );
         }
