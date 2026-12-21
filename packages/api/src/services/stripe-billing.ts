@@ -532,7 +532,24 @@ async function ensureStripeCustomer(
         eq(schema.billingCustomers.stripeMode, input.mode),
       ),
     );
-  return stored?.stripeCustomerId ?? customer.id;
+  const resolvedCustomerId = stored?.stripeCustomerId ?? customer.id;
+
+  // Keep the unified `credit_accounts.stripe_customer_id` linked without touching balances or billingMode.
+  await db
+    .insert(schema.creditAccounts)
+    .values({
+      userId: input.userId,
+      stripeCustomerId: resolvedCustomerId,
+    })
+    .onConflictDoUpdate({
+      target: schema.creditAccounts.userId,
+      set: {
+        stripeCustomerId: resolvedCustomerId,
+        updatedAt: new Date(),
+      },
+    });
+
+  return resolvedCustomerId;
 }
 
 export interface CreateCheckoutOperationInput {

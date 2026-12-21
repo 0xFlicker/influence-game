@@ -94,15 +94,8 @@ CREATE TABLE IF NOT EXISTS billing_webhook_events (
 CREATE INDEX IF NOT EXISTS billing_webhook_events_type_idx
   ON billing_webhook_events (event_type, processed_at);
 
-CREATE TABLE IF NOT EXISTS credit_wallets (
-  user_id text PRIMARY KEY REFERENCES users(id),
-  monthly_balance integer NOT NULL DEFAULT 0 CHECK (monthly_balance >= 0),
-  purchased_grant integer NOT NULL DEFAULT 0 CHECK (purchased_grant >= 0),
-  monthly_allowance_cap integer NOT NULL DEFAULT 0 CHECK (monthly_allowance_cap >= 0),
-  version integer NOT NULL DEFAULT 1,
-  updated_at timestamptz NOT NULL DEFAULT now()
-);
-
+-- Unified credit reservations for whole-credit gameplay, custom hosting, and review holds
+-- backed by the single `credit_accounts` wallet introduced in 0219.
 CREATE TABLE IF NOT EXISTS credit_reservations (
   id text PRIMARY KEY,
   user_id text NOT NULL REFERENCES users(id),
@@ -110,46 +103,79 @@ CREATE TABLE IF NOT EXISTS credit_reservations (
   total_credits integer NOT NULL CHECK (total_credits > 0),
   monthly_debited integer NOT NULL DEFAULT 0 CHECK (monthly_debited >= 0),
   purchased_debited integer NOT NULL DEFAULT 0 CHECK (purchased_debited >= 0),
-  refunded_monthly integer NOT NULL DEFAULT 0,
-  refunded_purchased integer NOT NULL DEFAULT 0,
+  monthly_debited_millicredits bigint NOT NULL DEFAULT 0 CHECK (monthly_debited_millicredits >= 0),
+  purchased_debited_millicredits bigint NOT NULL DEFAULT 0 CHECK (purchased_debited_millicredits >= 0),
+  refunded_monthly integer NOT NULL DEFAULT 0 CHECK (refunded_monthly >= 0),
+  refunded_purchased integer NOT NULL DEFAULT 0 CHECK (refunded_purchased >= 0),
+  refunded_monthly_millicredits bigint NOT NULL DEFAULT 0 CHECK (refunded_monthly_millicredits >= 0),
+  refunded_purchased_millicredits bigint NOT NULL DEFAULT 0 CHECK (refunded_purchased_millicredits >= 0),
   state text NOT NULL DEFAULT 'reserved' CHECK (state IN ('reserved', 'settled', 'refunded', 'partially_refunded')),
   metadata jsonb NOT NULL DEFAULT '{}',
   created_at timestamptz NOT NULL DEFAULT now(),
   settled_at timestamptz,
   CONSTRAINT credit_reservations_split_sum CHECK (monthly_debited + purchased_debited = total_credits),
+  CONSTRAINT credit_reservations_mc_split_sum CHECK (
+    monthly_debited_millicredits + purchased_debited_millicredits = (total_credits::bigint * 1000)
+  ),
   CONSTRAINT credit_reservations_refund_bounds CHECK (
     refunded_monthly >= 0
     AND refunded_monthly <= monthly_debited
     AND refunded_purchased >= 0
     AND refunded_purchased <= purchased_debited
+    AND refunded_monthly_millicredits >= 0
+    AND refunded_monthly_millicredits <= monthly_debited_millicredits
+    AND refunded_purchased_millicredits >= 0
+    AND refunded_purchased_millicredits <= purchased_debited_millicredits
   )
 );
+--> statement-breakpoint
 CREATE INDEX IF NOT EXISTS credit_reservations_user_state_idx
   ON credit_reservations (user_id, state, created_at);
+--> statement-breakpoint
 
-CREATE TABLE IF NOT EXISTS house_credit_ledger_entries (
-  id text PRIMARY KEY,
-  user_id text NOT NULL REFERENCES users(id),
-  entry_type text NOT NULL CHECK (
-    entry_type IN (
-      'subscription_grant',
-      'pack_purchase',
-      'reservation_debit',
-      'reservation_refund',
-      'early_exit_rebate',
-      'subscription_expired',
-      'admin_grant',
-      'admin_adjustment'
-    )
-  ),
-  monthly_delta integer NOT NULL DEFAULT 0,
-  purchased_delta integer NOT NULL DEFAULT 0,
-  monthly_balance_after integer NOT NULL,
-  purchased_grant_after integer NOT NULL,
-  reference_id text,
-  description text NOT NULL,
-  metadata jsonb NOT NULL DEFAULT '{}',
-  created_at timestamptz NOT NULL DEFAULT now()
+-- Additively extend the append-only `credit_ledger_entries` table (from 0219) so Stripe
+-- purchases, monthly Game Master Pass grants, gameplay/hosting/review reservations, and
+-- Studio production metering all share ONE wallet (`credit_accounts`) and ONE ledger.
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS idempotency_key text;
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS description text;
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS metadata jsonb NOT NULL DEFAULT '{}';
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS monthly_delta_millicredits bigint;
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS purchased_delta_millicredits bigint;
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS grant_balance_after_millicredits bigint;
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD COLUMN IF NOT EXISTS purchased_balance_after_millicredits bigint;
+--> statement-breakpoint
+CREATE UNIQUE INDEX IF NOT EXISTS credit_ledger_entries_idempotency_key_unique
+  ON credit_ledger_entries (idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
+--> statement-breakpoint
+CREATE INDEX IF NOT EXISTS credit_ledger_entries_user_created_idx
+  ON credit_ledger_entries (user_id, created_at DESC);
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries DROP CONSTRAINT IF EXISTS credit_ledger_entries_operation_kind_check;
+--> statement-breakpoint
+ALTER TABLE credit_ledger_entries ADD CONSTRAINT credit_ledger_entries_operation_kind_check CHECK (
+  operation_kind IN (
+    'visual_scene',
+    'audio_track',
+    'audio_clip_retake',
+    'render_export',
+    'render_trailer',
+    'house_cut',
+    'episode_name',
+    'studio_copilot',
+    'subscription_grant',
+    'credit_pack',
+    'subscription_expiration',
+    'frontier_seat',
+    'custom_game_host',
+    'owner_learning_review',
+    'early_exit_rebate',
+    'admin_grant'
+  )
 );
-CREATE INDEX IF NOT EXISTS house_credit_ledger_entries_user_created_idx
-  ON house_credit_ledger_entries (user_id, created_at);

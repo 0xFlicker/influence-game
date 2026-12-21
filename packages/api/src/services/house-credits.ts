@@ -1,6 +1,15 @@
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
+import {
+  formatCredits,
+  MILLICREDITS_PER_CREDIT,
+  type CreditBillingMode,
+  type CreditLedgerOperationKind,
+  type CreditTier,
+  type HouseBillingOperationKind,
+} from "@influence/engine/credit-metering";
 import { schema, type DrizzleDB } from "../db/index.js";
-import type { CreditLedgerEntryType } from "../db/billing-schema.js";
+import type { CreditLedgerEntryType as HouseCreditEntryHint } from "../db/billing-schema.js";
+import { ensureCreditAccount, type CreditAccountRow } from "./credit-metering.js";
 
 export type CreditTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -18,6 +27,52 @@ export class HouseCreditsError extends Error {
     this.code = code;
     this.status = status;
   }
+}
+
+export interface UnifiedHouseCreditWalletSnapshot {
+  userId: string;
+  monthlyBalance: number;
+  purchasedGrant: number;
+  monthlyAllowanceCap: number;
+  heldCredits: number;
+  totalCredits: number;
+  grantMillicredits: number;
+  purchasedMillicredits: number;
+  heldMillicredits: number;
+  monthlyAllowanceMillicredits: number;
+  availableMillicredits: number;
+  tier: CreditTier;
+  billingMode: CreditBillingMode;
+  paused: boolean;
+  version: number;
+  updatedAt: string;
+}
+
+function toWalletSnapshot(account: CreditAccountRow): UnifiedHouseCreditWalletSnapshot {
+  const availableMillicredits = Math.max(
+    0,
+    account.grantMillicredits + account.purchasedMillicredits - account.heldMillicredits,
+  );
+  return {
+    userId: account.userId,
+    monthlyBalance: Math.floor(account.grantMillicredits / MILLICREDITS_PER_CREDIT),
+    purchasedGrant: Math.floor(account.purchasedMillicredits / MILLICREDITS_PER_CREDIT),
+    monthlyAllowanceCap: Math.floor(
+      account.monthlyAllowanceMillicredits / MILLICREDITS_PER_CREDIT,
+    ),
+    heldCredits: Math.ceil(account.heldMillicredits / MILLICREDITS_PER_CREDIT),
+    totalCredits: Math.floor(availableMillicredits / MILLICREDITS_PER_CREDIT),
+    grantMillicredits: account.grantMillicredits,
+    purchasedMillicredits: account.purchasedMillicredits,
+    heldMillicredits: account.heldMillicredits,
+    monthlyAllowanceMillicredits: account.monthlyAllowanceMillicredits,
+    availableMillicredits,
+    tier: account.tier,
+    billingMode: account.billingMode,
+    paused: account.paused,
+    version: account.version,
+    updatedAt: account.updatedAt.toISOString(),
+  };
 }
 
 function assertPositiveInt(value: number, label: string): void {
@@ -40,10 +95,115 @@ function assertNonNegativeInt(value: number, label: string): void {
   }
 }
 
-export async function lockCreditWallet(tx: CreditTx, userId: string) {
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtext('house_credits:' || ${userId}))`,
-  );
+function reasonToOperationKind(reason: string): HouseBillingOperationKind {
+  if (reason === "frontier_seat" || reason.startsWith("frontier")) return "frontier_seat";
+  if (reason === "custom_game_host" || reason.startsWith("custom_game")) {
+    return "custom_game_host";
+  }
+  if (reason === "owner_learning_review" || reason.includes("learning_review")) {
+    return "owner_learning_review";
+  }
+  return "frontier_seat";
+}
+
+function extractOptionalGameId(metadata?: Record<string, unknown>): string | null {
+  if (!metadata) return null;
+  const candidate =
+    typeof metadata.activeGameId === "string"
+      ? metadata.activeGameId
+      : typeof metadata.gameId === "string"
+        ? metadata.gameId
+        : null;
+  return candidate && candidate.trim().length > 0 ? candidate.trim() : null;
+}
+
+const STUDIO_OPERATION_LABELS: Record<string, string> = {
+  visual_scene: "Studio · Visual Scene",
+  audio_track: "Studio · Audio Track",
+  audio_clip_retake: "Studio · Audio Retake",
+  render_export: "Studio · Video Export",
+  render_trailer: "Studio · Trailer Render",
+  house_cut: "Studio · House Cut",
+  episode_name: "Studio · Episode Copy",
+  studio_copilot: "Studio · Copilot",
+};
+
+function describeUnifiedLedgerEntry(
+  row: typeof schema.creditLedgerEntries.$inferSelect,
+): string {
+  if (row.description && row.description.trim().length > 0) {
+    return row.description;
+  }
+  const studioLabel = STUDIO_OPERATION_LABELS[row.operationKind];
+  if (studioLabel) {
+    return row.entryType === "admin_telemetry"
+      ? `${studioLabel} (Admin metered · ${formatCredits(row.billedMillicredits)} equiv.)`
+      : `${studioLabel} (${formatCredits(row.billedMillicredits)})`;
+  }
+  return `${row.operationKind} (${formatCredits(row.billedMillicredits)})`;
+}
+
+function mapLedgerRowForWallet(
+  row: typeof schema.creditLedgerEntries.$inferSelect,
+) {
+  const isTelemetry = row.entryType === "admin_telemetry";
+  const sign =
+    row.entryType === "debit"
+      ? -1
+      : row.entryType === "purchase" || row.entryType === "grant" || row.entryType === "refund"
+        ? 1
+        : 1;
+  const fallbackPurchasedDeltaMc = isTelemetry ? 0 : sign * row.billedMillicredits;
+  const monthlyDeltaMc = row.monthlyDeltaMillicredits ?? 0;
+  const purchasedDeltaMc =
+    row.purchasedDeltaMillicredits !== null && row.purchasedDeltaMillicredits !== undefined
+      ? row.purchasedDeltaMillicredits
+      : row.monthlyDeltaMillicredits !== null && row.monthlyDeltaMillicredits !== undefined
+        ? 0
+        : fallbackPurchasedDeltaMc;
+
+  return {
+    id: row.idempotencyKey ?? row.id,
+    entryType: row.operationKind === "early_exit_rebate"
+      ? "early_exit_rebate"
+      : row.operationKind === "subscription_grant"
+        ? "subscription_grant"
+        : row.operationKind === "subscription_expiration"
+          ? "subscription_expired"
+          : row.operationKind === "credit_pack"
+            ? "pack_purchase"
+            : row.operationKind === "admin_grant"
+              ? "admin_grant"
+              : row.entryType === "debit" && !STUDIO_OPERATION_LABELS[row.operationKind]
+                ? "reservation_debit"
+                : row.entryType === "refund"
+                  ? "reservation_refund"
+                  : row.entryType,
+    operationKind: row.operationKind as CreditLedgerOperationKind,
+    monthlyDelta: Math.trunc(monthlyDeltaMc / MILLICREDITS_PER_CREDIT),
+    purchasedDelta: Math.trunc(purchasedDeltaMc / MILLICREDITS_PER_CREDIT),
+    billedMillicredits: row.billedMillicredits,
+    monthlyBalanceAfter: Math.floor(
+      (row.grantBalanceAfterMillicredits ?? 0) / MILLICREDITS_PER_CREDIT,
+    ),
+    purchasedGrantAfter: Math.floor(
+      (row.purchasedBalanceAfterMillicredits ?? 0) / MILLICREDITS_PER_CREDIT,
+    ),
+    referenceId: row.targetId,
+    description: describeUnifiedLedgerEntry(row),
+    createdAt: row.createdAt.toISOString(),
+  };
+}
+
+/**
+ * Locks the user's unified `credit_accounts` row (`FOR UPDATE`) using the exact
+ * same lock order as `credit-metering.ts` (`credit_accounts` first) so Studio holds
+ * and gameplay/Stripe operations can never deadlock or double-spend.
+ */
+export async function lockCreditWallet(
+  tx: CreditTx,
+  userId: string,
+): Promise<UnifiedHouseCreditWalletSnapshot> {
   const [user] = await tx
     .select({ id: schema.users.id })
     .from(schema.users)
@@ -51,19 +211,11 @@ export async function lockCreditWallet(tx: CreditTx, userId: string) {
   if (!user) {
     throw new HouseCreditsError("account_not_found", "Account not found.", 404);
   }
-  await tx
-    .insert(schema.creditWallets)
-    .values({ userId })
-    .onConflictDoNothing();
-  const [wallet] = await tx
-    .select()
-    .from(schema.creditWallets)
-    .where(eq(schema.creditWallets.userId, userId))
-    .for("update");
-  if (!wallet) {
-    throw new HouseCreditsError("wallet_unavailable", "Credit wallet unavailable.", 500);
-  }
-  return wallet;
+  const account = await ensureCreditAccount(tx, userId, {
+    lockForUpdate: true,
+    preserveExistingBillingMode: true,
+  });
+  return toWalletSnapshot(account);
 }
 
 export interface GrantSubscriptionMonthlyCreditsInput {
@@ -77,8 +229,8 @@ export interface GrantSubscriptionMonthlyCreditsInput {
 }
 
 /**
- * Credits a subscriber's monthly allowance with capped rollover (e.g. 2x monthly grant).
- * Idempotent on `ledgerId`.
+ * Credits a subscriber's monthly allowance with capped rollover (e.g. 2x monthly grant)
+ * in the unified `credit_accounts.grant_millicredits` bucket. Idempotent on `ledgerId`.
  */
 export async function grantSubscriptionMonthlyCredits(
   tx: CreditTx,
@@ -90,65 +242,77 @@ export async function grantSubscriptionMonthlyCredits(
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
-    .from(schema.houseCreditLedgerEntries)
-    .where(eq(schema.houseCreditLedgerEntries.id, input.ledgerId));
+    .from(schema.creditLedgerEntries)
+    .where(eq(schema.creditLedgerEntries.idempotencyKey, input.ledgerId));
   if (existing) {
-    return { wallet, entry: existing, applied: false };
+    return { wallet, entry: mapLedgerRowForWallet(existing), applied: false };
   }
 
-  const cap = input.monthlyGrant * input.rolloverCapMultiplier;
-  const nextMonthly = Math.min(wallet.monthlyBalance + input.monthlyGrant, cap);
-  const monthlyDelta = nextMonthly - wallet.monthlyBalance;
-  const now = new Date().toISOString();
+  const grantMc = input.monthlyGrant * MILLICREDITS_PER_CREDIT;
+  const capMc = grantMc * input.rolloverCapMultiplier;
+  const nextGrantMc = Math.min(wallet.grantMillicredits + grantMc, capMc);
+  const deltaMc = nextGrantMc - wallet.grantMillicredits;
+  const now = new Date();
+  const nextTier: CreditTier = wallet.tier === "free" ? "pro_viewer" : wallet.tier;
 
   const [updated] = await tx
-    .update(schema.creditWallets)
+    .update(schema.creditAccounts)
     .set({
-      monthlyBalance: nextMonthly,
-      monthlyAllowanceCap: cap,
+      tier: nextTier,
+      grantMillicredits: nextGrantMc,
+      monthlyAllowanceMillicredits: capMc,
+      periodStart: now,
       version: wallet.version + 1,
       updatedAt: now,
     })
-    .where(eq(schema.creditWallets.userId, input.userId))
+    .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
   const [entry] = await tx
-    .insert(schema.houseCreditLedgerEntries)
+    .insert(schema.creditLedgerEntries)
     .values({
-      id: input.ledgerId,
       userId: input.userId,
-      entryType: "subscription_grant",
-      monthlyDelta,
-      purchasedDelta: 0,
-      monthlyBalanceAfter: updated!.monthlyBalance,
-      purchasedGrantAfter: updated!.purchasedGrant,
-      referenceId: input.referenceId ?? null,
+      operationKind: "subscription_grant",
+      targetId: input.referenceId ?? input.ledgerId,
+      entryType: "grant",
+      billedMillicredits: deltaMc,
+      unpriced: false,
+      pricingSource: "stripe_subscription",
+      idempotencyKey: input.ledgerId,
       description: input.description,
       metadata: {
         monthlyGrant: input.monthlyGrant,
-        rolloverCap: cap,
-        cappedOut: input.monthlyGrant - monthlyDelta,
+        rolloverCap: input.monthlyGrant * input.rolloverCapMultiplier,
+        cappedOut: Math.round((grantMc - deltaMc) / MILLICREDITS_PER_CREDIT),
         ...(input.metadata ?? {}),
       },
+      monthlyDeltaMillicredits: deltaMc,
+      purchasedDeltaMillicredits: 0,
+      grantBalanceAfterMillicredits: updated!.grantMillicredits,
+      purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
       createdAt: now,
     })
     .returning();
 
-  return { wallet: updated!, entry: entry!, applied: true };
+  return {
+    wallet: toWalletSnapshot(updated!),
+    entry: mapLedgerRowForWallet(entry!),
+    applied: true,
+  };
 }
 
 export interface GrantPurchasedCreditsInput {
   ledgerId: string;
   userId: string;
   credits: number;
-  entryType?: Extract<CreditLedgerEntryType, "pack_purchase" | "admin_grant">;
+  entryType?: Extract<HouseCreditEntryHint, "pack_purchase" | "admin_grant">;
   referenceId?: string | null;
   description: string;
   metadata?: Record<string, unknown>;
 }
 
 /**
- * Adds non-expiring purchased/support credits to `purchasedGrant`.
+ * Adds non-expiring purchased/support credits to `credit_accounts.purchased_millicredits`.
  * Never gated behind a subscription. Idempotent on `ledgerId`.
  */
 export async function grantPurchasedCredits(
@@ -159,43 +323,53 @@ export async function grantPurchasedCredits(
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
-    .from(schema.houseCreditLedgerEntries)
-    .where(eq(schema.houseCreditLedgerEntries.id, input.ledgerId));
+    .from(schema.creditLedgerEntries)
+    .where(eq(schema.creditLedgerEntries.idempotencyKey, input.ledgerId));
   if (existing) {
-    return { wallet, entry: existing, applied: false };
+    return { wallet, entry: mapLedgerRowForWallet(existing), applied: false };
   }
 
-  const nextPurchased = wallet.purchasedGrant + input.credits;
-  const now = new Date().toISOString();
+  const creditsMc = input.credits * MILLICREDITS_PER_CREDIT;
+  const nextPurchasedMc = wallet.purchasedMillicredits + creditsMc;
+  const now = new Date();
+  const isAdminGrant = input.entryType === "admin_grant";
 
   const [updated] = await tx
-    .update(schema.creditWallets)
+    .update(schema.creditAccounts)
     .set({
-      purchasedGrant: nextPurchased,
+      purchasedMillicredits: nextPurchasedMc,
       version: wallet.version + 1,
       updatedAt: now,
     })
-    .where(eq(schema.creditWallets.userId, input.userId))
+    .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
   const [entry] = await tx
-    .insert(schema.houseCreditLedgerEntries)
+    .insert(schema.creditLedgerEntries)
     .values({
-      id: input.ledgerId,
       userId: input.userId,
-      entryType: input.entryType ?? "pack_purchase",
-      monthlyDelta: 0,
-      purchasedDelta: input.credits,
-      monthlyBalanceAfter: updated!.monthlyBalance,
-      purchasedGrantAfter: updated!.purchasedGrant,
-      referenceId: input.referenceId ?? null,
+      operationKind: isAdminGrant ? "admin_grant" : "credit_pack",
+      targetId: input.referenceId ?? input.ledgerId,
+      entryType: isAdminGrant ? "grant" : "purchase",
+      billedMillicredits: creditsMc,
+      unpriced: false,
+      pricingSource: isAdminGrant ? "admin_grant" : "stripe_pack",
+      idempotencyKey: input.ledgerId,
       description: input.description,
       metadata: input.metadata ?? {},
+      monthlyDeltaMillicredits: 0,
+      purchasedDeltaMillicredits: creditsMc,
+      grantBalanceAfterMillicredits: updated!.grantMillicredits,
+      purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
       createdAt: now,
     })
     .returning();
 
-  return { wallet: updated!, entry: entry!, applied: true };
+  return {
+    wallet: toWalletSnapshot(updated!),
+    entry: mapLedgerRowForWallet(entry!),
+    applied: true,
+  };
 }
 
 export interface ExpireMonthlyAllowanceInput {
@@ -208,7 +382,7 @@ export interface ExpireMonthlyAllowanceInput {
 
 /**
  * Expires unused monthly subscription allowance on subscription termination.
- * Leaves `purchasedGrant` completely untouched. Idempotent on `ledgerId`.
+ * Leaves `purchased_millicredits` completely untouched. Idempotent on `ledgerId`.
  */
 export async function expireMonthlyAllowanceOnCancellation(
   tx: CreditTx,
@@ -217,44 +391,54 @@ export async function expireMonthlyAllowanceOnCancellation(
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
-    .from(schema.houseCreditLedgerEntries)
-    .where(eq(schema.houseCreditLedgerEntries.id, input.ledgerId));
+    .from(schema.creditLedgerEntries)
+    .where(eq(schema.creditLedgerEntries.idempotencyKey, input.ledgerId));
   if (existing) {
-    return { wallet, entry: existing, applied: false };
+    return { wallet, entry: mapLedgerRowForWallet(existing), applied: false };
   }
 
-  const expiredAmount = wallet.monthlyBalance;
-  const now = new Date().toISOString();
+  const expiredMc = wallet.grantMillicredits;
+  const now = new Date();
+  const nextTier: CreditTier = wallet.tier === "pro_viewer" ? "free" : wallet.tier;
 
   const [updated] = await tx
-    .update(schema.creditWallets)
+    .update(schema.creditAccounts)
     .set({
-      monthlyBalance: 0,
-      monthlyAllowanceCap: 0,
+      tier: nextTier,
+      grantMillicredits: 0,
+      monthlyAllowanceMillicredits: 0,
       version: wallet.version + 1,
       updatedAt: now,
     })
-    .where(eq(schema.creditWallets.userId, input.userId))
+    .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
   const [entry] = await tx
-    .insert(schema.houseCreditLedgerEntries)
+    .insert(schema.creditLedgerEntries)
     .values({
-      id: input.ledgerId,
       userId: input.userId,
-      entryType: "subscription_expired",
-      monthlyDelta: -expiredAmount,
-      purchasedDelta: 0,
-      monthlyBalanceAfter: 0,
-      purchasedGrantAfter: updated!.purchasedGrant,
-      referenceId: input.referenceId ?? null,
+      operationKind: "subscription_expiration",
+      targetId: input.referenceId ?? input.ledgerId,
+      entryType: "adjustment",
+      billedMillicredits: -expiredMc,
+      unpriced: false,
+      pricingSource: "stripe_subscription",
+      idempotencyKey: input.ledgerId,
       description: input.description,
       metadata: input.metadata ?? {},
+      monthlyDeltaMillicredits: -expiredMc,
+      purchasedDeltaMillicredits: 0,
+      grantBalanceAfterMillicredits: 0,
+      purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
       createdAt: now,
     })
     .returning();
 
-  return { wallet: updated!, entry: entry!, applied: true };
+  return {
+    wallet: toWalletSnapshot(updated!),
+    entry: mapLedgerRowForWallet(entry!),
+    applied: true,
+  };
 }
 
 export interface ReserveHouseCreditsInput {
@@ -267,8 +451,10 @@ export interface ReserveHouseCreditsInput {
 }
 
 /**
- * Atomically reserves House Credits, ALWAYS burning expiring `monthlyBalance` first
- * before touching non-expiring `purchasedGrant`. Idempotent on `reservationId`.
+ * Atomically reserves House Credits from the unified `credit_accounts` wallet,
+ * respecting active Studio `held_millicredits` and ALWAYS burning expiring
+ * `grant_millicredits` first before touching non-expiring `purchased_millicredits`.
+ * Idempotent on `reservationId`.
  */
 export async function reserveHouseCredits(
   tx: CreditTx,
@@ -296,28 +482,39 @@ export async function reserveHouseCredits(
     return { wallet, reservation: prior, created: false };
   }
 
-  const totalAvailable = wallet.monthlyBalance + wallet.purchasedGrant;
-  if (totalAvailable < input.amount) {
+  if (wallet.paused) {
+    throw new HouseCreditsError(
+      "credit_account_paused",
+      "Your credit account is currently paused.",
+      403,
+    );
+  }
+
+  const amountMc = input.amount * MILLICREDITS_PER_CREDIT;
+  if (wallet.availableMillicredits < amountMc) {
     throw new HouseCreditsError(
       "insufficient_credits",
-      `Insufficient House Credits (need ${input.amount}, have ${totalAvailable}).`,
+      `Insufficient House Credits (need ${input.amount}, have ${wallet.totalCredits}).`,
       402,
     );
   }
 
-  const fromMonthly = Math.min(wallet.monthlyBalance, input.amount);
-  const fromPurchased = input.amount - fromMonthly;
-  const now = new Date().toISOString();
+  const fromGrantMc = Math.min(wallet.grantMillicredits, amountMc);
+  const fromPurchasedMc = amountMc - fromGrantMc;
+  const fromMonthlyWhole = Math.floor(fromGrantMc / MILLICREDITS_PER_CREDIT);
+  const fromPurchasedWhole = input.amount - fromMonthlyWhole;
+  const now = new Date();
+  const nowIso = now.toISOString();
 
   const [updated] = await tx
-    .update(schema.creditWallets)
+    .update(schema.creditAccounts)
     .set({
-      monthlyBalance: wallet.monthlyBalance - fromMonthly,
-      purchasedGrant: wallet.purchasedGrant - fromPurchased,
+      grantMillicredits: wallet.grantMillicredits - fromGrantMc,
+      purchasedMillicredits: wallet.purchasedMillicredits - fromPurchasedMc,
       version: wallet.version + 1,
       updatedAt: now,
     })
-    .where(eq(schema.creditWallets.userId, input.userId))
+    .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
   const [reservation] = await tx
@@ -327,29 +524,40 @@ export async function reserveHouseCredits(
       userId: input.userId,
       reason: input.reason,
       totalCredits: input.amount,
-      monthlyDebited: fromMonthly,
-      purchasedDebited: fromPurchased,
+      monthlyDebited: fromMonthlyWhole,
+      purchasedDebited: fromPurchasedWhole,
+      monthlyDebitedMillicredits: fromGrantMc,
+      purchasedDebitedMillicredits: fromPurchasedMc,
       state: "reserved",
       metadata: input.metadata ?? {},
-      createdAt: now,
+      createdAt: nowIso,
     })
     .returning();
 
-  await tx.insert(schema.houseCreditLedgerEntries).values({
-    id: `reserve:${input.reservationId}`,
+  await tx.insert(schema.creditLedgerEntries).values({
     userId: input.userId,
-    entryType: "reservation_debit",
-    monthlyDelta: -fromMonthly,
-    purchasedDelta: -fromPurchased,
-    monthlyBalanceAfter: updated!.monthlyBalance,
-    purchasedGrantAfter: updated!.purchasedGrant,
-    referenceId: input.reservationId,
+    gameId: extractOptionalGameId(input.metadata),
+    operationKind: reasonToOperationKind(input.reason),
+    targetId: input.reservationId,
+    entryType: "debit",
+    billedMillicredits: amountMc,
+    unpriced: false,
+    pricingSource: `house_${input.reason}`,
+    idempotencyKey: `reserve:${input.reservationId}`,
     description: input.description ?? `Reserved credits for ${input.reason}`,
     metadata: input.metadata ?? {},
+    monthlyDeltaMillicredits: -fromGrantMc,
+    purchasedDeltaMillicredits: -fromPurchasedMc,
+    grantBalanceAfterMillicredits: updated!.grantMillicredits,
+    purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
     createdAt: now,
   });
 
-  return { wallet: updated!, reservation: reservation!, created: true };
+  return {
+    wallet: toWalletSnapshot(updated!),
+    reservation: reservation!,
+    created: true,
+  };
 }
 
 export interface SettleHouseCreditsInput {
@@ -363,8 +571,8 @@ export interface SettleHouseCreditsInput {
 /**
  * Settles a reserved House Credits debit, optionally applying a partial rebate
  * (e.g. 50% Round-1 / Night-1 Early-Exit Rebate on Frontier seats).
- * Partial rebates restore `purchasedGrant` first (up to `purchasedDebited`), then
- * `monthlyBalance` (up to `monthlyDebited` while an allowance cap is active).
+ * Partial rebates restore `purchased_millicredits` first, then `grant_millicredits`
+ * while an allowance cap is active (overflowing to purchased if sub ended mid-game).
  */
 export async function settleHouseCredits(
   tx: CreditTx,
@@ -402,63 +610,79 @@ export async function settleHouseCredits(
     );
   }
 
-  const now = new Date().toISOString();
+  const now = new Date();
+  const nowIso = now.toISOString();
   if (rebate === 0) {
     const [settled] = await tx
       .update(schema.creditReservations)
-      .set({ state: "settled", settledAt: now })
+      .set({ state: "settled", settledAt: nowIso })
       .where(eq(schema.creditReservations.id, reservation.id))
       .returning();
     return { wallet, reservation: settled!, changed: true };
   }
 
-  const restorePurchased = Math.min(reservation.purchasedDebited, rebate);
-  const remainingRebate = rebate - restorePurchased;
-  const canRestoreMonthly = wallet.monthlyAllowanceCap > 0;
-  const restoreMonthly = canRestoreMonthly
-    ? Math.min(reservation.monthlyDebited, remainingRebate)
+  const rebateMc = rebate * MILLICREDITS_PER_CREDIT;
+  const restorePurchasedMc = Math.min(reservation.purchasedDebitedMillicredits, rebateMc);
+  const remainingRebateMc = rebateMc - restorePurchasedMc;
+  const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
+  const restoreGrantMc = canRestoreGrant
+    ? Math.min(reservation.monthlyDebitedMillicredits, remainingRebateMc)
     : 0;
   // Never lose a player's Early-Exit Rebate if their subscription ended mid-game.
-  const overflowToPurchased = remainingRebate - restoreMonthly;
-  const totalPurchasedCredit = restorePurchased + overflowToPurchased;
-  const nextMonthly =
-    canRestoreMonthly
-      ? Math.min(wallet.monthlyBalance + restoreMonthly, wallet.monthlyAllowanceCap)
-      : wallet.monthlyBalance;
-  const actualMonthlyDelta = nextMonthly - wallet.monthlyBalance;
+  const overflowToPurchasedMc = remainingRebateMc - restoreGrantMc;
+  const totalPurchasedCreditMc = restorePurchasedMc + overflowToPurchasedMc;
+  const nextGrantMc = canRestoreGrant
+    ? Math.min(
+        wallet.grantMillicredits + restoreGrantMc,
+        wallet.monthlyAllowanceMillicredits,
+      )
+    : wallet.grantMillicredits;
+  const actualGrantDeltaMc = nextGrantMc - wallet.grantMillicredits;
 
-  const [updatedWallet] = await tx
-    .update(schema.creditWallets)
+  const [updatedAccount] = await tx
+    .update(schema.creditAccounts)
     .set({
-      monthlyBalance: nextMonthly,
-      purchasedGrant: wallet.purchasedGrant + totalPurchasedCredit,
+      grantMillicredits: nextGrantMc,
+      purchasedMillicredits: wallet.purchasedMillicredits + totalPurchasedCreditMc,
       version: wallet.version + 1,
       updatedAt: now,
     })
-    .where(eq(schema.creditWallets.userId, input.userId))
+    .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
   const isFull = rebate === reservation.totalCredits;
+  const restorePurchasedWhole = Math.min(
+    reservation.purchasedDebited,
+    Math.floor(restorePurchasedMc / MILLICREDITS_PER_CREDIT),
+  );
+  const restoreMonthlyWhole = Math.min(
+    reservation.monthlyDebited,
+    Math.floor(restoreGrantMc / MILLICREDITS_PER_CREDIT),
+  );
+
   const [settled] = await tx
     .update(schema.creditReservations)
     .set({
       state: isFull ? "refunded" : "partially_refunded",
-      refundedMonthly: Math.min(reservation.monthlyDebited, restoreMonthly),
-      refundedPurchased: Math.min(reservation.purchasedDebited, restorePurchased),
-      settledAt: now,
+      refundedMonthly: restoreMonthlyWhole,
+      refundedPurchased: restorePurchasedWhole,
+      refundedMonthlyMillicredits: restoreGrantMc,
+      refundedPurchasedMillicredits: restorePurchasedMc,
+      settledAt: nowIso,
     })
     .where(eq(schema.creditReservations.id, reservation.id))
     .returning();
 
-  await tx.insert(schema.houseCreditLedgerEntries).values({
-    id: `rebate:${reservation.id}`,
+  await tx.insert(schema.creditLedgerEntries).values({
     userId: input.userId,
-    entryType: "early_exit_rebate",
-    monthlyDelta: actualMonthlyDelta,
-    purchasedDelta: totalPurchasedCredit,
-    monthlyBalanceAfter: updatedWallet!.monthlyBalance,
-    purchasedGrantAfter: updatedWallet!.purchasedGrant,
-    referenceId: reservation.id,
+    gameId: extractOptionalGameId(input.metadata ?? reservation.metadata),
+    operationKind: "early_exit_rebate",
+    targetId: reservation.id,
+    entryType: "refund",
+    billedMillicredits: actualGrantDeltaMc + totalPurchasedCreditMc,
+    unpriced: false,
+    pricingSource: "house_early_exit_rebate",
+    idempotencyKey: `rebate:${reservation.id}`,
     description:
       input.rebateDescription ??
       `Early-exit rebate (${rebate} credits refunded)`,
@@ -466,10 +690,18 @@ export async function settleHouseCredits(
       requestedRebate: rebate,
       ...(input.metadata ?? {}),
     },
+    monthlyDeltaMillicredits: actualGrantDeltaMc,
+    purchasedDeltaMillicredits: totalPurchasedCreditMc,
+    grantBalanceAfterMillicredits: updatedAccount!.grantMillicredits,
+    purchasedBalanceAfterMillicredits: updatedAccount!.purchasedMillicredits,
     createdAt: now,
   });
 
-  return { wallet: updatedWallet!, reservation: settled!, changed: true };
+  return {
+    wallet: toWalletSnapshot(updatedAccount!),
+    reservation: settled!,
+    changed: true,
+  };
 }
 
 export interface RefundHouseCreditsInput {
@@ -481,8 +713,8 @@ export interface RefundHouseCreditsInput {
 
 /**
  * Performs a 100% refund of an unrefunded reservation (e.g. cancelled lobby or failed game).
- * Restores exact `purchasedDebited` to `purchasedGrant`, and restores `monthlyDebited` to
- * `monthlyBalance` while the user's monthly allowance cap is active.
+ * Restores exact `purchasedDebitedMillicredits` to `purchased_millicredits`, and restores
+ * `monthlyDebitedMillicredits` to `grant_millicredits` while an allowance cap is active.
  */
 export async function refundHouseCredits(
   tx: CreditTx,
@@ -510,29 +742,30 @@ export async function refundHouseCredits(
     return { wallet, reservation, refunded: false };
   }
 
-  const remainingPurchased =
-    reservation.purchasedDebited - reservation.refundedPurchased;
-  const remainingMonthly =
-    reservation.monthlyDebited - reservation.refundedMonthly;
-  const canRestoreMonthly = wallet.monthlyAllowanceCap > 0;
-  const nextMonthly = canRestoreMonthly
+  const remainingPurchasedMc =
+    reservation.purchasedDebitedMillicredits - reservation.refundedPurchasedMillicredits;
+  const remainingGrantMc =
+    reservation.monthlyDebitedMillicredits - reservation.refundedMonthlyMillicredits;
+  const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
+  const nextGrantMc = canRestoreGrant
     ? Math.min(
-        wallet.monthlyBalance + remainingMonthly,
-        wallet.monthlyAllowanceCap,
+        wallet.grantMillicredits + remainingGrantMc,
+        wallet.monthlyAllowanceMillicredits,
       )
-    : wallet.monthlyBalance;
-  const monthlyDelta = nextMonthly - wallet.monthlyBalance;
-  const now = new Date().toISOString();
+    : wallet.grantMillicredits;
+  const grantDeltaMc = nextGrantMc - wallet.grantMillicredits;
+  const now = new Date();
+  const nowIso = now.toISOString();
 
-  const [updatedWallet] = await tx
-    .update(schema.creditWallets)
+  const [updatedAccount] = await tx
+    .update(schema.creditAccounts)
     .set({
-      monthlyBalance: nextMonthly,
-      purchasedGrant: wallet.purchasedGrant + remainingPurchased,
+      grantMillicredits: nextGrantMc,
+      purchasedMillicredits: wallet.purchasedMillicredits + remainingPurchasedMc,
       version: wallet.version + 1,
       updatedAt: now,
     })
-    .where(eq(schema.creditWallets.userId, input.userId))
+    .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
   const [refundedReservation] = await tx
@@ -541,28 +774,35 @@ export async function refundHouseCredits(
       state: "refunded",
       refundedMonthly: reservation.monthlyDebited,
       refundedPurchased: reservation.purchasedDebited,
-      settledAt: now,
+      refundedMonthlyMillicredits: reservation.monthlyDebitedMillicredits,
+      refundedPurchasedMillicredits: reservation.purchasedDebitedMillicredits,
+      settledAt: nowIso,
     })
     .where(eq(schema.creditReservations.id, reservation.id))
     .returning();
 
-  await tx.insert(schema.houseCreditLedgerEntries).values({
-    id: `refund:${reservation.id}`,
+  await tx.insert(schema.creditLedgerEntries).values({
     userId: input.userId,
-    entryType: "reservation_refund",
-    monthlyDelta,
-    purchasedDelta: remainingPurchased,
-    monthlyBalanceAfter: updatedWallet!.monthlyBalance,
-    purchasedGrantAfter: updatedWallet!.purchasedGrant,
-    referenceId: reservation.id,
+    gameId: extractOptionalGameId(input.metadata ?? reservation.metadata),
+    operationKind: reasonToOperationKind(reservation.reason),
+    targetId: reservation.id,
+    entryType: "refund",
+    billedMillicredits: grantDeltaMc + remainingPurchasedMc,
+    unpriced: false,
+    pricingSource: `house_${reservation.reason}_refund`,
+    idempotencyKey: `refund:${reservation.id}`,
     description:
       input.description ?? `Refunded credits for ${reservation.reason}`,
     metadata: input.metadata ?? {},
+    monthlyDeltaMillicredits: grantDeltaMc,
+    purchasedDeltaMillicredits: remainingPurchasedMc,
+    grantBalanceAfterMillicredits: updatedAccount!.grantMillicredits,
+    purchasedBalanceAfterMillicredits: updatedAccount!.purchasedMillicredits,
     createdAt: now,
   });
 
   return {
-    wallet: updatedWallet!,
+    wallet: toWalletSnapshot(updatedAccount!),
     reservation: refundedReservation!,
     refunded: true,
   };
@@ -574,29 +814,43 @@ export async function readHouseCreditWallet(
   options?: { ledgerLimit?: number },
 ) {
   const requestedLimit = options?.ledgerLimit ?? 30;
-  const [wallet] = await db
+  const [account] = await db
     .select()
-    .from(schema.creditWallets)
-    .where(eq(schema.creditWallets.userId, userId));
-  const entries = requestedLimit <= 0
-    ? []
-    : await db
-        .select()
-        .from(schema.houseCreditLedgerEntries)
-        .where(eq(schema.houseCreditLedgerEntries.userId, userId))
-        .orderBy(desc(schema.houseCreditLedgerEntries.createdAt))
-        .limit(Math.min(100, requestedLimit));
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, userId));
+  const rawEntries =
+    requestedLimit <= 0
+      ? []
+      : await db
+          .select()
+          .from(schema.creditLedgerEntries)
+          .where(eq(schema.creditLedgerEntries.userId, userId))
+          .orderBy(desc(schema.creditLedgerEntries.createdAt))
+          .limit(Math.min(100, requestedLimit));
 
-  const monthlyBalance = wallet?.monthlyBalance ?? 0;
-  const purchasedGrant = wallet?.purchasedGrant ?? 0;
-  const monthlyAllowanceCap = wallet?.monthlyAllowanceCap ?? 0;
+  const grantMillicredits = account?.grantMillicredits ?? 0;
+  const purchasedMillicredits = account?.purchasedMillicredits ?? 0;
+  const heldMillicredits = account?.heldMillicredits ?? 0;
+  const monthlyAllowanceMillicredits = account?.monthlyAllowanceMillicredits ?? 0;
+  const availableMillicredits = Math.max(
+    0,
+    grantMillicredits + purchasedMillicredits - heldMillicredits,
+  );
 
   return {
-    monthlyBalance,
-    purchasedGrant,
-    totalCredits: monthlyBalance + purchasedGrant,
-    monthlyAllowanceCap,
-    updatedAt: wallet?.updatedAt ?? null,
-    recentEntries: entries,
+    monthlyBalance: Math.floor(grantMillicredits / MILLICREDITS_PER_CREDIT),
+    purchasedGrant: Math.floor(purchasedMillicredits / MILLICREDITS_PER_CREDIT),
+    totalCredits: Math.floor(availableMillicredits / MILLICREDITS_PER_CREDIT),
+    heldCredits: Math.ceil(heldMillicredits / MILLICREDITS_PER_CREDIT),
+    monthlyAllowanceCap: Math.floor(
+      monthlyAllowanceMillicredits / MILLICREDITS_PER_CREDIT,
+    ),
+    grantMillicredits,
+    purchasedMillicredits,
+    heldMillicredits,
+    availableMillicredits,
+    billingMode: account?.billingMode ?? ("credit_enforced" as CreditBillingMode),
+    updatedAt: account?.updatedAt.toISOString() ?? null,
+    recentEntries: rawEntries.map(mapLedgerRowForWallet),
   };
 }

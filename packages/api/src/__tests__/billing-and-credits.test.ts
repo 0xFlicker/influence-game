@@ -38,6 +38,11 @@ import {
   settleHouseCredits,
 } from "../services/house-credits.js";
 import {
+  ensureCreditAccount,
+  reserveCreditHold,
+  settleCreditHold,
+} from "../services/credit-metering.js";
+import {
   STRIPE_INTEGRATION_IDENTIFIER,
   syncBillingCatalogFromStripe,
   type StripeBillingClient,
@@ -2542,5 +2547,143 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const recentHold = telemetry.suspendedHolds.find((h) => h.gameId === suspendedRecentId);
     expect(expiredHold).toMatchObject({ lockedCredits: 100, eligibleForAutoRefund: true });
     expect(recentHold).toMatchObject({ lockedCredits: 150, eligibleForAutoRefund: false });
+  });
+
+  test("unifies Stripe/House Credits and Studio metering on a single credit_accounts wallet and append-only credit_ledger_entries ledger", async () => {
+    const player = await seedUser("unified-player");
+    const admin = await seedUser("unified-admin");
+    const sessionId = randomUUID();
+
+    // 1. Grant 1,900 monthly Pass cr + 500 purchased pack cr into the single credit_accounts row
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "unified-sub-1",
+        userId: player.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Game Master Pass monthly credits",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "unified-pack-1",
+        userId: player.id,
+        credits: 500,
+        description: "Starter Credit Pack",
+      });
+    });
+
+    const [acctAfterGrant] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, player.id));
+    expect(acctAfterGrant).toMatchObject({
+      tier: "pro_viewer",
+      billingMode: "credit_enforced",
+      grantMillicredits: 1_900_000,
+      purchasedMillicredits: 500_000,
+      heldMillicredits: 0,
+      monthlyAllowanceMillicredits: 3_800_000,
+    });
+
+    // 2. Studio places a 2,200 cr (2,200,000 mCr) hold on the EXACT same credit_accounts row
+    const studioHold = await reserveCreditHold(db, {
+      idempotencyKey: `studio-hold-${sessionId}`,
+      userId: player.id,
+      studioSessionId: sessionId,
+      operationKind: "visual_scene",
+      targetId: "scene-unified-1",
+      holdMillicredits: 2_200_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    expect(studioHold.created).toBe(true);
+
+    // Wallet immediately reflects heldCredits = 2,200 and available totalCredits = 200
+    const walletDuringHold = await readHouseCreditWallet(db, player.id);
+    expect(walletDuringHold.heldCredits).toBe(2200);
+    expect(walletDuringHold.totalCredits).toBe(200);
+
+    // Attempting to spend 250 cr on a custom game MUST fail closed (preventing double-spend across Studio & gameplay)
+    await expect(
+      db.transaction((tx) =>
+        reserveHouseCredits(tx, {
+          reservationId: "double-spend-attempt",
+          userId: player.id,
+          amount: 250,
+          reason: "custom_game_host",
+        }),
+      ),
+    ).rejects.toThrow(HouseCreditsError);
+
+    // 3. Settling the Studio hold for $0.10 provider COGS (= 20 cr = 20,000 mCr) burns grant_millicredits first & releases hold
+    const settled = await settleCreditHold(db, {
+      holdId: studioHold.hold.id,
+      providerCostMicrousd: 100_000,
+      pricingSource: "visual_scene_test",
+    });
+    expect(settled.ledgerEntry.entryType).toBe("debit");
+    expect(settled.ledgerEntry.billedMillicredits).toBe(20_000);
+    expect(settled.account.grantMillicredits).toBe(1_880_000);
+    expect(settled.account.purchasedMillicredits).toBe(500_000);
+    expect(settled.account.heldMillicredits).toBe(0);
+
+    // Unified wallet & ledger shows BOTH Stripe/House entries AND the Studio visual_scene debit
+    const walletAfterStudio = await readHouseCreditWallet(db, player.id);
+    expect(walletAfterStudio.monthlyBalance).toBe(1880);
+    expect(walletAfterStudio.purchasedGrant).toBe(500);
+    expect(walletAfterStudio.totalCredits).toBe(2380);
+    expect(walletAfterStudio.heldCredits).toBe(0);
+    expect(walletAfterStudio.recentEntries.some((e) => e.operationKind === "visual_scene")).toBe(true);
+    expect(walletAfterStudio.recentEntries.some((e) => e.operationKind === "credit_pack")).toBe(true);
+    expect(walletAfterStudio.recentEntries.some((e) => e.operationKind === "subscription_grant")).toBe(true);
+
+    // 4. Append-only trigger protects House Credits rows in credit_ledger_entries too
+    const [packRow] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(eq(schema.creditLedgerEntries.idempotencyKey, "unified-pack-1"));
+    expect(packRow).toBeDefined();
+    let mutationError: unknown;
+    try {
+      await db
+        .update(schema.creditLedgerEntries)
+        .set({ billedMillicredits: 999_999 })
+        .where(eq(schema.creditLedgerEntries.id, packRow!.id));
+    } catch (err) {
+      mutationError = err;
+    }
+    expect(mutationError).toBeDefined();
+    expect(
+      `${String(mutationError)} ${String((mutationError as { cause?: unknown }).cause ?? "")}`,
+    ).toContain("credit_ledger_entries is append-only");
+
+    // 5. Producer/Admin stays admin_metered (sees full credit equivalents, spends freely) even after House Credits operations
+    await ensureCreditAccount(db, admin.id, { isProducer: true });
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: "admin-test-pack",
+        userId: admin.id,
+        credits: 500,
+        description: "Admin test pack",
+      });
+    });
+    const adminHold = await reserveCreditHold(db, {
+      idempotencyKey: `admin-hold-${sessionId}`,
+      userId: admin.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-admin-1",
+      holdMillicredits: 1_500_000,
+      isProducer: true,
+    });
+    const adminSettled = await settleCreditHold(db, {
+      holdId: adminHold.hold.id,
+      providerCostMicrousd: 250_000, // $0.25 COGS = 50 cr equiv
+      pricingSource: "audio_track_test",
+    });
+    expect(adminSettled.account.billingMode).toBe("admin_metered");
+    expect(adminSettled.account.tier).toBe("producer");
+    expect(adminSettled.account.purchasedMillicredits).toBe(500_000); // untouched!
+    expect(adminSettled.ledgerEntry.entryType).toBe("admin_telemetry");
+    expect(adminSettled.ledgerEntry.billedMillicredits).toBe(50_000); // full 50 cr cost still visible!
   });
 });

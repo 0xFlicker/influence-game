@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigint,
   boolean,
   check,
   index,
@@ -251,27 +252,6 @@ export const billingWebhookEvents = pgTable(
   ],
 );
 
-export const creditWallets = pgTable(
-  "credit_wallets",
-  {
-    userId: text("user_id")
-      .primaryKey()
-      .references(() => users.id),
-    monthlyBalance: integer("monthly_balance").notNull().default(0),
-    purchasedGrant: integer("purchased_grant").notNull().default(0),
-    monthlyAllowanceCap: integer("monthly_allowance_cap").notNull().default(0),
-    version: integer("version").notNull().default(1),
-    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" })
-      .notNull()
-      .defaultNow(),
-  },
-  (t) => [
-    check("credit_wallets_monthly_non_negative", sql`${t.monthlyBalance} >= 0`),
-    check("credit_wallets_purchased_non_negative", sql`${t.purchasedGrant} >= 0`),
-    check("credit_wallets_cap_non_negative", sql`${t.monthlyAllowanceCap} >= 0`),
-  ],
-);
-
 export const creditReservations = pgTable(
   "credit_reservations",
   {
@@ -283,8 +263,20 @@ export const creditReservations = pgTable(
     totalCredits: integer("total_credits").notNull(),
     monthlyDebited: integer("monthly_debited").notNull().default(0),
     purchasedDebited: integer("purchased_debited").notNull().default(0),
+    monthlyDebitedMillicredits: bigint("monthly_debited_millicredits", { mode: "number" })
+      .notNull()
+      .default(0),
+    purchasedDebitedMillicredits: bigint("purchased_debited_millicredits", { mode: "number" })
+      .notNull()
+      .default(0),
     refundedMonthly: integer("refunded_monthly").notNull().default(0),
     refundedPurchased: integer("refunded_purchased").notNull().default(0),
+    refundedMonthlyMillicredits: bigint("refunded_monthly_millicredits", { mode: "number" })
+      .notNull()
+      .default(0),
+    refundedPurchasedMillicredits: bigint("refunded_purchased_millicredits", { mode: "number" })
+      .notNull()
+      .default(0),
     state: text("state")
       .$type<CreditReservationState>()
       .notNull()
@@ -312,43 +304,16 @@ export const creditReservations = pgTable(
       sql`${t.monthlyDebited} + ${t.purchasedDebited} = ${t.totalCredits}`,
     ),
     check(
+      "credit_reservations_mc_split_sum",
+      sql`${t.monthlyDebitedMillicredits} + ${t.purchasedDebitedMillicredits} = (${t.totalCredits}::bigint * 1000)`,
+    ),
+    check(
       "credit_reservations_refund_bounds",
-      sql`${t.refundedMonthly} >= 0 AND ${t.refundedMonthly} <= ${t.monthlyDebited} AND ${t.refundedPurchased} >= 0 AND ${t.refundedPurchased} <= ${t.purchasedDebited}`,
+      sql`${t.refundedMonthly} >= 0 AND ${t.refundedMonthly} <= ${t.monthlyDebited} AND ${t.refundedPurchased} >= 0 AND ${t.refundedPurchased} <= ${t.purchasedDebited} AND ${t.refundedMonthlyMillicredits} >= 0 AND ${t.refundedMonthlyMillicredits} <= ${t.monthlyDebitedMillicredits} AND ${t.refundedPurchasedMillicredits} >= 0 AND ${t.refundedPurchasedMillicredits} <= ${t.purchasedDebitedMillicredits}`,
     ),
     check(
       "credit_reservations_state_check",
       sql`${t.state} IN ('reserved', 'settled', 'refunded', 'partially_refunded')`,
-    ),
-  ],
-);
-
-export const houseCreditLedgerEntries = pgTable(
-  "house_credit_ledger_entries",
-  {
-    id: text("id").primaryKey(),
-    userId: text("user_id")
-      .notNull()
-      .references(() => users.id),
-    entryType: text("entry_type").$type<CreditLedgerEntryType>().notNull(),
-    monthlyDelta: integer("monthly_delta").notNull().default(0),
-    purchasedDelta: integer("purchased_delta").notNull().default(0),
-    monthlyBalanceAfter: integer("monthly_balance_after").notNull(),
-    purchasedGrantAfter: integer("purchased_grant_after").notNull(),
-    referenceId: text("reference_id"),
-    description: text("description").notNull(),
-    metadata: jsonb("metadata")
-      .$type<Record<string, unknown>>()
-      .notNull()
-      .default({}),
-    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
-      .notNull()
-      .defaultNow(),
-  },
-  (t) => [
-    index("house_credit_ledger_entries_user_created_idx").on(t.userId, t.createdAt),
-    check(
-      "house_credit_ledger_entries_type_check",
-      sql`${t.entryType} IN ('subscription_grant', 'pack_purchase', 'reservation_debit', 'reservation_refund', 'early_exit_rebate', 'subscription_expired', 'admin_grant', 'admin_adjustment')`,
     ),
   ],
 );

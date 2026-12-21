@@ -331,6 +331,16 @@ export function BillingContent() {
                 credits
               </span>
             </p>
+            {(wallet.heldCredits ?? 0) > 0 && (
+              <p className="text-xs font-mono text-amber-200/80 mt-0.5 tabular-nums">
+                {(wallet.heldCredits ?? 0).toLocaleString()} cr held in active production tasks
+              </p>
+            )}
+            {wallet.billingMode === "admin_metered" && (
+              <p className="text-xs text-emerald-300/80 mt-0.5">
+                Admin Metered · Studio costs logged without draining balance
+              </p>
+            )}
           </div>
         </div>
 
@@ -538,7 +548,9 @@ export function BillingContent() {
                           : "—"}
                       </td>
                       <td className="py-2.5 text-right font-mono tabular-nums text-text-primary font-medium">
-                        {totalAfter.toLocaleString()} cr
+                        {entry.entryType === "admin_telemetry"
+                          ? "Admin metered"
+                          : `${totalAfter.toLocaleString()} cr`}
                       </td>
                     </tr>
                   );

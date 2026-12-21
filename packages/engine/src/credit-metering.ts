@@ -47,6 +47,24 @@ export const CREDIT_OPERATION_KINDS = [
 ] as const;
 export type CreditOperationKind = typeof CREDIT_OPERATION_KINDS[number];
 
+export const HOUSE_BILLING_OPERATION_KINDS = [
+  "subscription_grant",
+  "credit_pack",
+  "subscription_expiration",
+  "frontier_seat",
+  "custom_game_host",
+  "owner_learning_review",
+  "early_exit_rebate",
+  "admin_grant",
+] as const;
+export type HouseBillingOperationKind = typeof HOUSE_BILLING_OPERATION_KINDS[number];
+
+export const CREDIT_LEDGER_OPERATION_KINDS = [
+  ...CREDIT_OPERATION_KINDS,
+  ...HOUSE_BILLING_OPERATION_KINDS,
+] as const;
+export type CreditLedgerOperationKind = typeof CREDIT_LEDGER_OPERATION_KINDS[number];
+
 export const CREDIT_HOLD_STATES = ["held", "captured", "released", "uncertain"] as const;
 export type CreditHoldState = typeof CREDIT_HOLD_STATES[number];
 
@@ -99,6 +117,10 @@ export function isCreditBillingMode(value: unknown): value is CreditBillingMode 
 
 export function isCreditOperationKind(value: unknown): value is CreditOperationKind {
   return typeof value === "string" && (CREDIT_OPERATION_KINDS as readonly string[]).includes(value);
+}
+
+export function isCreditLedgerOperationKind(value: unknown): value is CreditLedgerOperationKind {
+  return typeof value === "string" && (CREDIT_LEDGER_OPERATION_KINDS as readonly string[]).includes(value);
 }
 
 export function isCreditHoldState(value: unknown): value is CreditHoldState {

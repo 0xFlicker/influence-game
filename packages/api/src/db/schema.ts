@@ -5182,23 +5182,34 @@ export const creditLedgerEntries = pgTable("credit_ledger_entries", {
   studioSessionId: uuid("studio_session_id"),
   holdId: uuid("hold_id").references(() => creditHolds.id, { onDelete: "restrict" }),
   gameId: text("game_id"),
-  operationKind: text("operation_kind").notNull().$type<import("@influence/engine/credit-metering").CreditOperationKind>(),
+  operationKind: text("operation_kind").notNull().$type<import("@influence/engine/credit-metering").CreditLedgerOperationKind>(),
   targetId: text("target_id").notNull(),
   entryType: text("entry_type").notNull().$type<import("@influence/engine/credit-metering").CreditLedgerEntryType>(),
   providerCostMicrousd: bigint("provider_cost_microusd", { mode: "number" }),
   billedMillicredits: bigint("billed_millicredits", { mode: "number" }).notNull(),
   unpriced: boolean("unpriced").notNull().default(false),
   pricingSource: text("pricing_source").notNull(),
+  idempotencyKey: text("idempotency_key"),
+  description: text("description"),
+  metadata: jsonb("metadata").$type<Record<string, unknown>>().notNull().default({}),
+  monthlyDeltaMillicredits: bigint("monthly_delta_millicredits", { mode: "number" }),
+  purchasedDeltaMillicredits: bigint("purchased_delta_millicredits", { mode: "number" }),
+  grantBalanceAfterMillicredits: bigint("grant_balance_after_millicredits", { mode: "number" }),
+  purchasedBalanceAfterMillicredits: bigint("purchased_balance_after_millicredits", { mode: "number" }),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
 }, (table) => [
   index("credit_ledger_entries_user_session_created_idx").on(table.userId, table.studioSessionId, table.createdAt),
+  index("credit_ledger_entries_user_created_idx").on(table.userId, table.createdAt),
   index("credit_ledger_entries_operation_target_idx").on(table.operationKind, table.targetId),
   uniqueIndex("credit_ledger_entries_hold_settlement_unique")
     .on(table.holdId)
     .where(sql`${table.holdId} IS NOT NULL AND ${table.entryType} IN ('debit', 'admin_telemetry')`),
+  uniqueIndex("credit_ledger_entries_idempotency_key_unique")
+    .on(table.idempotencyKey)
+    .where(sql`${table.idempotencyKey} IS NOT NULL`),
   check(
     "credit_ledger_entries_operation_kind_check",
-    sql`${table.operationKind} IN ('visual_scene', 'audio_track', 'audio_clip_retake', 'render_export', 'render_trailer', 'house_cut', 'episode_name', 'studio_copilot')`,
+    sql`${table.operationKind} IN ('visual_scene', 'audio_track', 'audio_clip_retake', 'render_export', 'render_trailer', 'house_cut', 'episode_name', 'studio_copilot', 'subscription_grant', 'credit_pack', 'subscription_expiration', 'frontier_seat', 'custom_game_host', 'owner_learning_review', 'early_exit_rebate', 'admin_grant')`,
   ),
   check(
     "credit_ledger_entries_entry_type_check",

@@ -43,8 +43,10 @@ export interface BillingSubscriptionSummary {
 export interface CreditLedgerEntry {
   id: string;
   entryType: string;
+  operationKind?: string;
   monthlyDelta: number;
   purchasedDelta: number;
+  billedMillicredits?: number;
   monthlyBalanceAfter: number;
   purchasedGrantAfter: number;
   referenceId: string | null;
@@ -88,7 +90,9 @@ export interface UserBillingSummary {
     monthlyBalance: number;
     purchasedGrant: number;
     totalCredits: number;
+    heldCredits?: number;
     monthlyAllowanceCap: number;
+    billingMode?: "credit_enforced" | "admin_metered" | "exempt";
     updatedAt: string | null;
     recentEntries: CreditLedgerEntry[];
   };

@@ -484,6 +484,8 @@ export async function settleCreditHold(
     let entryType: "debit" | "admin_telemetry";
     let nextGrant = account.grantMillicredits;
     let nextPurchased = account.purchasedMillicredits;
+    let fromGrant = 0;
+    let fromPurchased = 0;
 
     if (account.billingMode === "credit_enforced") {
       entryType = "debit";
@@ -494,10 +496,10 @@ export async function settleCreditHold(
         ? Math.min(minApplied, maxBilledMillicredits)
         : minApplied;
 
-      const fromGrant = Math.min(nextGrant, billedMillicredits);
+      fromGrant = Math.min(nextGrant, billedMillicredits);
       nextGrant -= fromGrant;
       const remaining = billedMillicredits - fromGrant;
-      const fromPurchased = Math.min(nextPurchased, remaining);
+      fromPurchased = Math.min(nextPurchased, remaining);
       nextPurchased -= fromPurchased;
     } else if (account.billingMode === "exempt") {
       entryType = "admin_telemetry";
@@ -546,6 +548,10 @@ export async function settleCreditHold(
         billedMillicredits,
         unpriced,
         pricingSource,
+        monthlyDeltaMillicredits: -fromGrant,
+        purchasedDeltaMillicredits: -fromPurchased,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: nextPurchased,
         createdAt: now,
       })
       .returning();
@@ -888,6 +894,10 @@ export async function recordDirectLedgerEntry(
         billedMillicredits,
         unpriced: input.unpriced ?? (providerCostMicrousd === null && (input.entryType === "debit" || input.entryType === "admin_telemetry")),
         pricingSource,
+        monthlyDeltaMillicredits: nextGrant - account.grantMillicredits,
+        purchasedDeltaMillicredits: nextPurchased - account.purchasedMillicredits,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: nextPurchased,
         createdAt: now,
       })
       .returning();
