@@ -158,6 +158,11 @@
     filter 500ms ease;
 }
 
+/* Reserve upper vertical clearance for full-width top bubbles on cramped desktop and mobile viewports (F-028) */
+.broadcastStage[data-bubble-top="true"] .stageActor {
+  height: 66%;
+}
+
 /* Active speaker holds one steady, zoomed-in foreground plane across both thinking and speaking */
 .stageActor[data-active="true"] {
   transform: translate3d(-50%, -4px, 0) scale(1.13);

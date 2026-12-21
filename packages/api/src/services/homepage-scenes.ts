@@ -1,4 +1,5 @@
 import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { validHeadRectangle } from "@influence/engine/character-portrait";
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import type { PublishedHouseCut } from "@influence/engine/house-cuts/publication";
 import { walkWerewolfHistory } from "@influence/engine/werewolf/watch";
@@ -87,28 +88,6 @@ function isHomepageSceneBeat(value: unknown): value is HomepageSceneBeat {
   );
 }
 
-function isHomepageHeadRectangle(value: unknown): value is HomepageHeadRectangle {
-  if (!isObjectRecord(value)) return false;
-  return (
-    typeof value.x === "number"
-    && Number.isFinite(value.x)
-    && value.x >= 0
-    && value.x < 1
-    && typeof value.y === "number"
-    && Number.isFinite(value.y)
-    && value.y >= 0
-    && value.y < 1
-    && typeof value.width === "number"
-    && Number.isFinite(value.width)
-    && value.width > 0
-    && value.width <= 1
-    && typeof value.height === "number"
-    && Number.isFinite(value.height)
-    && value.height > 0
-    && value.height <= 1
-  );
-}
-
 function isHomepageSceneActor(value: unknown): value is HomepageSceneActor {
   if (!isObjectRecord(value)) return false;
   return (
@@ -117,7 +96,7 @@ function isHomepageSceneActor(value: unknown): value is HomepageSceneActor {
     && (value.avatarUrl === null || typeof value.avatarUrl === "string")
     && (value.cutoutUrl === null || typeof value.cutoutUrl === "string")
     && (value.personaKey === null || typeof value.personaKey === "string")
-    && (value.headRectangle === undefined || value.headRectangle === null || isHomepageHeadRectangle(value.headRectangle))
+    && (value.headRectangle === undefined || value.headRectangle === null || validHeadRectangle(value.headRectangle))
   );
 }
 

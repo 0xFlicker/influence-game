@@ -17,6 +17,7 @@ import {
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
 import { backfillMissingHouseCuts } from "../services/house-cut-queue.js";
+import { isHomepageScenesSnapshot } from "../services/homepage-scenes.js";
 import { storeFields } from "../services/payload-storage.js";
 import {
   PROJECTION_KEYS,
@@ -590,5 +591,57 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
     }
+  });
+
+  test("isHomepageScenesSnapshot enforces headRectangle bounds while accepting legacy omitted/null actors (F-030)", () => {
+    const baseScene = {
+      id: "inf-1:c1",
+      gameId: "inf-1",
+      gameSlug: "test-slug",
+      gameKind: "influence" as const,
+      gameTitle: "Test Game",
+      cutTitle: "The Moment",
+      phaseLabel: "Round 1 · Mingle",
+      replayHref: "/games/test-slug/replay?seq=1",
+      completedAt: "2026-12-06T12:00:00.000Z",
+      backdropUrl: "/home/influence-home-background.png",
+      beats: [
+        {
+          id: "i:dialogue:1",
+          speakerId: "p1",
+          speakerName: "Claudia",
+          thinking: null,
+          speech: "Hello.",
+          audioUrl: null,
+        },
+      ],
+    };
+    const makeSnap = (headRectangle: unknown) => ({
+      schemaVersion: 1,
+      generatedAt: "2026-12-06T12:00:00.000Z",
+      influence: [
+        {
+          ...baseScene,
+          actors: [
+            {
+              playerId: "p1",
+              name: "Claudia",
+              avatarUrl: null,
+              cutoutUrl: null,
+              personaKey: null,
+              ...(headRectangle === "__omit__" ? {} : { headRectangle }),
+            },
+          ],
+        },
+      ],
+      werewolf: [],
+    });
+
+    expect(isHomepageScenesSnapshot(makeSnap("__omit__"))).toBe(true);
+    expect(isHomepageScenesSnapshot(makeSnap(null))).toBe(true);
+    expect(isHomepageScenesSnapshot(makeSnap({ x: 0.4, y: 0.04, width: 0.2, height: 0.16 }))).toBe(true);
+    // Out-of-bounds rectangle extending past right or bottom edge must be rejected
+    expect(isHomepageScenesSnapshot(makeSnap({ x: 0.9, y: 0.1, width: 0.4, height: 0.2 }))).toBe(false);
+    expect(isHomepageScenesSnapshot(makeSnap({ x: 0.2, y: 0.85, width: 0.2, height: 0.25 }))).toBe(false);
   });
 });

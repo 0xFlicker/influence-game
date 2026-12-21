@@ -369,25 +369,38 @@ describe("HomepageBroadcastStage", () => {
     };
     audioEl.pause = () => {};
 
-    // Pause, unmute, let scene 1 audio finish
+    // Pause, unmute, let scene 1 play partway and finish
     fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
     fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
     expect(playCalls).toBe(1);
+    audioEl.currentTime = 2.4;
     fireEvent.ended(audioEl);
     expect(view.getByText(/Scene one opening line/)).toBeTruthy();
 
-    // Reselecting already-active scene 1 restarts playback cleanly instead of stalling
+    // Reselecting already-active scene 1 rewinds currentTime to 0 and restarts playback cleanly (F-022, F-031)
     fireEvent.click(view.getByRole("button", { name: /Show scene 1/ }));
     expect(playCalls).toBe(2);
+    expect(audioEl.currentTime).toBe(0);
 
-    // Press Play, then audio finishes -> advances cleanly to scene 2
+    // Press Play -> stays on scene 1 until the fresh ended event arrives
     fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText(/Scene one opening line/)).toBeTruthy();
+
+    // Subsequent tab hide/show must preserve nonzero playback position (F-027)
+    audioEl.currentTime = 1.75;
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    fireEvent(document, new Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(audioEl.currentTime).toBe(1.75);
+
+    // Fresh ended event advances cleanly to scene 2
     fireEvent.ended(audioEl);
     expect(view.getByText(/Scene two response line/)).toBeTruthy();
   });
 
-  test("anchors speech caret and thought-tail dots to measured headRectangle height", () => {
-    const withHeadRect: PublicHomepageScenesSnapshot = {
+  test("anchors speech caret and thought-tail dots to measured headRectangle and handles wide cutouts vs avatar fallbacks (F-029, F-032)", () => {
+    const makeSceneWithRect = (headRectangle: { x: number; y: number; width: number; height: number }): PublicHomepageScenesSnapshot => ({
       ...SAMPLE_SCENES,
       influence: [
         {
@@ -395,42 +408,101 @@ describe("HomepageBroadcastStage", () => {
           actors: [
             {
               ...SAMPLE_SCENES.influence[0]!.actors[0]!,
-              headRectangle: { x: 0.4, y: 0.1, width: 0.2, height: 0.16 },
+              headRectangle,
             },
             SAMPLE_SCENES.influence[0]!.actors[1]!,
           ],
         },
       ],
+    });
+
+    const attachGeometry = (container: HTMLElement) => {
+      const castLayer = container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const bubbleAnchor = container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const activeActor = container.querySelector('[data-active="true"]') as HTMLDivElement;
+      castLayer.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width: 1280, height: 646, right: 1280, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      bubbleAnchor.getBoundingClientRect = () =>
+        ({ left: 40, top: 86, width: 1200, height: 474, right: 1240, bottom: 560, x: 40, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(activeActor, "offsetWidth", { configurable: true, value: 420 });
+      Object.defineProperty(activeActor, "offsetHeight", { configurable: true, value: 568 });
+      return { bubbleAnchor };
     };
 
-    const view = render(<HomepageBroadcastStage initialScenes={withHeadRect} />);
-    const castLayer = view.container.querySelector("[data-cast-layer]") as HTMLDivElement;
-    const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
-    const activeActor = view.container.querySelector('[data-active="true"]') as HTMLDivElement;
+    // 1. Wide cutout (aspect > 1.0) still honors its approved headRectangle (F-029)
+    const viewHigh = render(<HomepageBroadcastStage initialScenes={makeSceneWithRect({ x: 0.4, y: 0.05, width: 0.2, height: 0.14 })} />);
+    const { bubbleAnchor: anchorHigh } = attachGeometry(viewHigh.container);
+    const imgHigh = viewHigh.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(imgHigh, "naturalWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(imgHigh, "naturalHeight", { configurable: true, value: 1000 });
+    fireEvent.load(imgHigh);
+    const highDots = Array.from(anchorHigh.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
+    expect(highDots.length).toBeGreaterThanOrEqual(2);
+    const highDotCenterY = Number.parseFloat(highDots[0]!.style.top) + Number.parseFloat(highDots[0]!.style.height) / 2;
+    viewHigh.unmount();
 
-    castLayer.getBoundingClientRect = () =>
-      ({ left: 0, top: 64, width: 1280, height: 646, right: 1280, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
-    bubbleAnchor.getBoundingClientRect = () =>
-      ({ left: 40, top: 86, width: 1200, height: 474, right: 1240, bottom: 560, x: 40, y: 86, toJSON: () => ({}) }) as DOMRect;
-    Object.defineProperty(activeActor, "offsetWidth", { configurable: true, value: 420 });
-    Object.defineProperty(activeActor, "offsetHeight", { configurable: true, value: 568 });
+    // 2. Lower headRectangle shifts both thought-tail dots and actual [data-speech-tail] center downward (F-032)
+    const viewLow = render(<HomepageBroadcastStage initialScenes={makeSceneWithRect({ x: 0.4, y: 0.22, width: 0.2, height: 0.14 })} />);
+    const { bubbleAnchor: anchorLow } = attachGeometry(viewLow.container);
+    const imgLow = viewLow.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(imgLow, "naturalWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(imgLow, "naturalHeight", { configurable: true, value: 1000 });
+    fireEvent.load(imgLow);
+    const lowDots = Array.from(anchorLow.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
+    expect(lowDots.length).toBeGreaterThanOrEqual(2);
+    const lowDotCenterY = Number.parseFloat(lowDots[0]!.style.top) + Number.parseFloat(lowDots[0]!.style.height) / 2;
+    expect(lowDotCenterY - highDotCenterY).toBeGreaterThan(55);
 
-    const claudiaImg = view.getByAltText("Claudia") as HTMLImageElement;
-    Object.defineProperty(claudiaImg, "naturalWidth", { configurable: true, value: 800 });
-    Object.defineProperty(claudiaImg, "naturalHeight", { configurable: true, value: 1400 });
-    fireEvent.load(claudiaImg);
+    // Speech caret [data-speech-tail] center matches measured head center within 2px
+    fireEvent.click(viewLow.getByRole("button", { name: "Next moment" }));
+    const slot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
+    const tailEl = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
+    expect(tailEl).toBeTruthy();
+    const caretCenterY = Number.parseFloat(slot.style.top) + Number.parseFloat(tailEl.style.top) + 8;
+    expect(Math.abs(caretCenterY - lowDotCenterY)).toBeLessThan(2);
 
-    // Thought bubble uses measured thoughtTail circles anchored at Claudia's head height (~201px inside bubbleAnchor)
-    const thoughtDots = Array.from(bubbleAnchor.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
-    expect(thoughtDots.length).toBeGreaterThanOrEqual(1);
-    const firstDotTop = Number.parseFloat(thoughtDots[0]!.style.top);
-    expect(firstDotTop).toBeGreaterThan(150);
+    // 3. Fallback to narrow avatar after cutout error ignores failed cutout's headRectangle (F-029)
+    fireEvent.error(imgLow);
+    const fallbackAvatar = viewLow.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(fallbackAvatar, "naturalWidth", { configurable: true, value: 600 });
+    Object.defineProperty(fallbackAvatar, "naturalHeight", { configurable: true, value: 900 });
+    fireEvent.load(fallbackAvatar);
+    const avatarSlot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
+    const avatarTail = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
+    const avatarCaretCenterY = Number.parseFloat(avatarSlot.style.top) + Number.parseFloat(avatarTail.style.top) + 8;
+    expect(avatarCaretCenterY).toBeGreaterThan(caretCenterY + 60);
+    viewLow.unmount();
 
-    // Speech caret aligns vertically to Claudia's head center (not stuck at top: 34px)
-    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
-    const slot = bubbleAnchor.querySelector('[data-side="right"]') as HTMLElement;
-    const slotTop = Number.parseFloat(slot.style.top);
-    expect(slotTop).toBeGreaterThan(100);
+    // 4. Cramped desktop (~730px) with centered speaker sets data-bubble-top="true" to reserve vertical headroom (F-028)
+    const threeCastCentered: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          actors: [
+            SAMPLE_SCENES.influence[0]!.actors[1]!,
+            SAMPLE_SCENES.influence[0]!.actors[0]!,
+            { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+          ],
+        },
+      ],
+    };
+    const viewCramped = render(<HomepageBroadcastStage initialScenes={threeCastCentered} />);
+    const crampedCast = viewCramped.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+    const crampedAnchor = viewCramped.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+    const crampedActor = viewCramped.container.querySelector('[data-active="true"]') as HTMLDivElement;
+    crampedCast.getBoundingClientRect = () =>
+      ({ left: 0, top: 64, width: 730, height: 646, right: 730, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+    crampedAnchor.getBoundingClientRect = () =>
+      ({ left: 20, top: 86, width: 690, height: 474, right: 710, bottom: 560, x: 20, y: 86, toJSON: () => ({}) }) as DOMRect;
+    Object.defineProperty(crampedActor, "offsetWidth", { configurable: true, value: 280 });
+    Object.defineProperty(crampedActor, "offsetHeight", { configurable: true, value: 568 });
+    const crampedImg = viewCramped.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(crampedImg, "naturalWidth", { configurable: true, value: 800 });
+    Object.defineProperty(crampedImg, "naturalHeight", { configurable: true, value: 1400 });
+    fireEvent.load(crampedImg);
+    expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+    expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
   });
 
   test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {

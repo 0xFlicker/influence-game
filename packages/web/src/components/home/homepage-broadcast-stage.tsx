@@ -185,6 +185,7 @@ export function HomepageBroadcastStage({
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
+  const handledReplayNonceRef = useRef(0);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
   const bubbleAnchorRef = useRef<HTMLDivElement | null>(null);
   const activeActorElRef = useRef<HTMLDivElement | null>(null);
@@ -408,9 +409,11 @@ export function HomepageBroadcastStage({
     }
 
     const resolvedHref = new URL(activeBeat.audioUrl, window.location.origin).href;
+    const isRequestedReplay = audioReplayNonce !== handledReplayNonceRef.current;
+    handledReplayNonceRef.current = audioReplayNonce;
     if (audio.src !== resolvedHref) {
       audio.src = activeBeat.audioUrl;
-    } else if (audioReplayNonce > 0) {
+    } else if (isRequestedReplay) {
       try {
         audio.currentTime = 0;
       } catch {
@@ -500,10 +503,21 @@ export function HomepageBroadcastStage({
         activeActorDims && activeActorDims.width > 0 && activeActorDims.height > 0
           ? activeActorDims.width / activeActorDims.height
           : 0.56;
-      const isFullBody =
-        activeActorDims && activeActorDims.width > 0 && activeActorDims.height > 0
-          ? aspect < 0.85
-          : Boolean(activeActor.cutoutUrl && activeActor.cutoutUrl !== activeActor.avatarUrl);
+      const displayedSrc = activeActorDims?.src ?? activeActor.cutoutUrl ?? activeActor.avatarUrl;
+      const hasDistinctCutout = Boolean(
+        activeActor.cutoutUrl && activeActor.cutoutUrl !== activeActor.avatarUrl,
+      );
+      const isFallbackAvatar = Boolean(
+        hasDistinctCutout && displayedSrc && displayedSrc === activeActor.avatarUrl,
+      );
+      const isDisplayingCutout = Boolean(
+        !isFallbackAvatar
+        && displayedSrc
+        && activeActor.cutoutUrl
+        && displayedSrc === activeActor.cutoutUrl
+        && (hasDistinctCutout || Boolean(activeActor.headRectangle)),
+      );
+      const isFullBody = isDisplayingCutout ? true : isFallbackAvatar ? false : aspect < 0.85;
 
       const boxW = actorW;
       const boxH = actorH * ACTOR_IMG_HEIGHT_RATIO;
@@ -511,9 +525,11 @@ export function HomepageBroadcastStage({
       const renderedH = renderedW / aspect;
       const imgLeft = (boxW - renderedW) / 2;
 
-      const head = isFullBody
+      const head = isDisplayingCutout
         ? (activeActor.headRectangle ?? DEFAULT_CUTOUT_HEAD)
-        : DEFAULT_AVATAR_HEAD;
+        : isFullBody
+          ? DEFAULT_CUTOUT_HEAD
+          : DEFAULT_AVATAR_HEAD;
 
       const actorCenterX = castRect.left + (spotX / 100) * castRect.width;
       const localHeadOffsetX = imgLeft + (head.x + head.width / 2) * renderedW - boxW / 2;
@@ -699,6 +715,7 @@ export function HomepageBroadcastStage({
       className={styles.broadcastStage}
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
+      data-bubble-top={bubbleSide === "top" ? "true" : undefined}
       data-transitioning={transitioning || undefined}
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
