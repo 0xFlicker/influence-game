@@ -1,5 +1,5 @@
 import { loadPayloads } from "../services/payload-storage.js";
-import { werewolfVisualPause } from "../services/werewolf-visual-policy.js";
+import { readWerewolfVisualPause, werewolfVisualPause } from "../services/werewolf-visual-policy.js";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { and, count, desc, eq, ilike, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -171,8 +171,15 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       let visualRecoveryEligible = game.status === "completed";
       if (!visualRecoveryEligible && game.status === "suspended") {
         try {
-          visualRecoveryEligible = Boolean(werewolfVisualPause(JSON.parse(game.config)));
-        } catch {
+          visualRecoveryEligible = Boolean(await readWerewolfVisualPause(db, game.id));
+        } catch (cause) {
+          if (!(cause instanceof Error) || ![
+            "Paused visual boundary changed",
+            "Paused scene is not at the canonical frontier",
+            "Paused wolf form is not at the canonical frontier",
+          ].includes(cause.message)) {
+            throw cause;
+          }
           visualRecoveryEligible = false;
         }
       }

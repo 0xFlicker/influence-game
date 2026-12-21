@@ -52,6 +52,8 @@ export function adminCostMetricSummary(
   totalSub: string;
   actualValue: string;
   actualSub: string;
+  estimatedValue: string;
+  estimatedSub: string;
 } {
   if (detail.callCount === 0 && detail.costSource === "legacy_token_usage" && (detail.totalCostMicrousd ?? 0) > 0) {
     return {
@@ -59,18 +61,23 @@ export function adminCostMetricSummary(
       totalSub: "legacy estimate",
       actualValue: "Not reported",
       actualSub: "none reported",
+      estimatedValue: formatMicrousd(detail.totalCostMicrousd),
+      estimatedSub: "legacy token usage",
     };
   }
   const actualRecorded = hasRecordedActual(detail);
   const estimateRecorded = hasRecordedEstimate(detail);
   const priced = hasAnyPricedCalls(detail);
   const unpricedSuffix = detail.unpricedCallCount > 0 ? ` · ${detail.unpricedCallCount} unpriced` : "";
+  const estimatedSub = detail.pricing.rateCardVersions.join(", ") || "no rate card";
   if (detail.callCount === 0) {
     return {
       totalValue: "$0.00",
       totalSub: "no calls",
       actualValue: "$0.00",
       actualSub: "none reported",
+      estimatedValue: "$0.00",
+      estimatedSub,
     };
   }
   if (!priced) {
@@ -79,6 +86,8 @@ export function adminCostMetricSummary(
       totalSub: `${detail.unpricedCallCount} unpriced call${detail.unpricedCallCount === 1 ? "" : "s"}`,
       actualValue: "Not reported",
       actualSub: "none reported",
+      estimatedValue: "$0.00",
+      estimatedSub,
     };
   }
   const baseSub = actualRecorded && estimateRecorded
@@ -92,6 +101,8 @@ export function adminCostMetricSummary(
     totalSub: `${baseSub}${unpricedSuffix}`,
     actualValue: actualRecorded ? formatMicrousd(detail.actualCostMicrousd) : "Not reported",
     actualSub: actualRecorded ? "actual/reconciled" : "none reported",
+    estimatedValue: formatMicrousd(detail.estimatedCostMicrousd),
+    estimatedSub,
   };
 }
 
@@ -440,7 +451,7 @@ export function AdminCostPanel({
                 <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-5">
                   <Metric label="Total" value={metrics.totalValue} sub={metrics.totalSub} />
                   <Metric label="Actual" value={metrics.actualValue} sub={metrics.actualSub} />
-                  <Metric label="Estimated" value={formatMicrousd(detail.estimatedCostMicrousd)} sub={detail.pricing.rateCardVersions.join(", ") || "no rate card"} />
+                  <Metric label="Estimated" value={metrics.estimatedValue} sub={metrics.estimatedSub} />
                   <Metric label="Calls" value={detail.callCount.toLocaleString()} sub={`${detail.totalTokens.toLocaleString()} tokens`} />
                   <Metric label="Unavailable" value={detail.unpricedCallCount.toLocaleString()} sub="unpriced calls" />
                 </div>

@@ -514,4 +514,41 @@ test("Werewolf admin listing includes house cuts, trailer status, and production
     houseCuts: null,
     trailer: { status: "rendering", hasReady: true, renderVersion: 2, currentReadyRenderVersion: 1, failureCategory: null },
   });
+
+  // Suspended games without a valid canonical visual pause (provider-only or stale boundary) are not recovery-eligible.
+  const stalePauseConfig = JSON.stringify({
+    rulesVersion: 8,
+    visualPause: {
+      kind: "werewolf",
+      id: "pause-stale",
+      boundarySequence: 999,
+      work: { kind: "scene", roomId: "lobby" },
+      pausedAt: "2026-12-12T00:00:00.000Z",
+      reason: "test stale boundary",
+    },
+  });
+  await db.update(schema.games).set({ status: "suspended", config: stalePauseConfig }).where(eq(schema.games.id, running.id));
+  const staleRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
+  expect(staleRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
+
+  await db.update(schema.games).set({ config: JSON.stringify({ rulesVersion: 8 }) }).where(eq(schema.games.id, running.id));
+  const providerSuspendedRows = await (await app.request("/api/admin/werewolf?visibility=all", { headers })).json() as Array<Record<string, unknown>>;
+  expect(providerSuspendedRows.find(row => row.id === running.id)).toMatchObject({ id: running.id, visualRecoveryEligible: false });
+
+  // Historical games without ledger calls still surface legacy_token_usage estimates in getGameCostSummaryMap.
+  const { getGameCostSummaryMap } = await import("../services/provider-cost-accounting.js");
+  await db.insert(schema.games).values({ id: "legacy-cost-game", slug: "legacy-cost-game", status: "completed", config: "{}" });
+  await db.insert(schema.gameResults).values({
+    id: "res-legacy-cost",
+    gameId: "legacy-cost-game",
+    roundsPlayed: 3,
+    tokenUsage: JSON.stringify({ promptTokens: 1000, completionTokens: 200, totalTokens: 1200, estimatedCost: 0.0125 }),
+    finishedAt: "2026-12-01T00:00:00.000Z",
+  });
+  const legacySummary = (await getGameCostSummaryMap(db, ["legacy-cost-game"])).get("legacy-cost-game");
+  expect(legacySummary).toMatchObject({
+    callCount: 0,
+    totalCostMicrousd: 12_500,
+    costSource: "legacy_token_usage",
+  });
 });

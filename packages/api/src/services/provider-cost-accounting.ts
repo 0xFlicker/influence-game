@@ -1392,6 +1392,34 @@ export async function getGameCostSummaryMap(
       state: costStateFor(row),
     });
   }
+  const missingIds = gameIds.filter((id) => {
+    const existing = map.get(id);
+    return !existing || existing.state === "no_calls";
+  });
+  if (missingIds.length > 0) {
+    const legacyResults = await db
+      .select({
+        gameId: schema.gameResults.gameId,
+        tokenUsage: schema.gameResults.tokenUsage,
+        finishedAt: schema.gameResults.finishedAt,
+      })
+      .from(schema.gameResults)
+      .where(inArray(schema.gameResults.gameId, missingIds));
+    for (const legacyResult of legacyResults) {
+      const parsedLegacy = parseLegacyTokenUsageSummary(
+        legacyResult.tokenUsage,
+        legacyResult.finishedAt,
+      );
+      if (!parsedLegacy) continue;
+      const base = map.get(legacyResult.gameId) ?? emptySummary();
+      map.set(legacyResult.gameId, {
+        ...base,
+        totalCostMicrousd: parsedLegacy.estimatedCostMicrousd,
+        totalCostUsd: parsedLegacy.estimatedCostUsd,
+        costSource: "legacy_token_usage",
+      });
+    }
+  }
   return map;
 }
 
