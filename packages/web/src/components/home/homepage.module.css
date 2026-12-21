@@ -32,7 +32,7 @@
   --stage-mood-rgb: 139 92 246;
   position: relative;
   isolation: isolate;
-  min-height: clamp(560px, 76svh, 710px);
+  height: clamp(580px, 76svh, 710px);
   overflow: hidden;
   background: #09070d;
   transition: opacity 240ms ease-out, filter 240ms ease-out;
@@ -231,10 +231,10 @@
 .stageHud {
   position: relative;
   z-index: 6;
-  min-height: clamp(560px, 76svh, 710px);
+  height: 100%;
   max-width: 1280px;
   margin: 0 auto;
-  padding: 26px clamp(20px, 3vw, 40px) 62px;
+  padding: 26px clamp(20px, 3vw, 40px) 76px;
   display: flex;
   flex-direction: column;
 }
@@ -296,7 +296,7 @@
 
 .stageSpacer {
   flex: 1;
-  min-height: 140px;
+  min-height: 48px;
 }
 
 .stageBottomGrid {
@@ -307,9 +307,12 @@
 }
 
 .stageBeats {
-  display: grid;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
   gap: 10px;
   max-width: 680px;
+  min-height: 186px;
   animation: beatFadeIn 320ms ease-out both;
 }
 
@@ -377,8 +380,12 @@
 .stageThoughtCard p {
   margin: 0;
   font-size: 13.5px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: #eae3f8;
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .stageSpeechCard {
@@ -402,8 +409,12 @@
 .stageSpeechCard p {
   margin: 0;
   font-size: 15px;
-  line-height: 1.5;
+  line-height: 1.45;
   color: var(--text);
+  display: -webkit-box;
+  -webkit-line-clamp: 3;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
 }
 
 .stageActionsCol {
@@ -567,7 +578,7 @@
 .aiDockBand {
   position: relative;
   z-index: 20;
-  margin-top: -34px;
+  margin-top: -72px;
   padding: 0 clamp(16px, 3vw, 40px) 16px;
 }
 
@@ -578,10 +589,17 @@
   margin: 0 auto;
 }
 
+.aiDraftSlot {
+  height: 36px;
+  margin-bottom: 6px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+}
+
 .aiDraftRow {
   display: flex;
   justify-content: flex-end;
-  margin-bottom: 8px;
 }
 
 .aiDraftPill {
@@ -1082,25 +1100,24 @@
 }
 
 @media (max-width: 640px) {
-  .broadcastStage,
-  .stageHud {
-    min-height: 540px;
+  .broadcastStage {
+    height: 600px;
   }
 
   .stageHud {
-    padding: 18px 16px 54px;
+    padding: 18px 16px 76px;
   }
 
   .stageCastLayer {
-    inset: 64px 0 130px;
+    inset: 60px 0 210px;
   }
 
   .stageActor {
-    width: clamp(128px, 34vw, 180px);
+    width: clamp(120px, 32vw, 170px);
   }
 
   .stageActorFrame {
-    height: clamp(185px, 30svh, 250px);
+    height: clamp(170px, 28svh, 230px);
   }
 
   .stageActorName {
@@ -1109,7 +1126,16 @@
   }
 
   .stageSpacer {
-    min-height: 110px;
+    min-height: 24px;
+  }
+
+  .stageBeats {
+    min-height: 192px;
+  }
+
+  .stageThoughtCard p,
+  .stageSpeechCard p {
+    -webkit-line-clamp: 2;
   }
 
   .ideasGrid {

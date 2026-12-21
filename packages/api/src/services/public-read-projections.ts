@@ -1724,16 +1724,35 @@ export async function readPublicHomepageScenesSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const buildAndPersist = async (readDb: DrizzleDB) => {
+  const buildAndPersist = async (readDb: DrizzleDB): Promise<{
+    snapshot: PublicHomepageScenesSnapshot;
+    body: string;
+    etag: string;
+    source: "hit" | "miss";
+  }> => {
+    const rechecked = await tryStoreGetJson(
+      store,
+      PROJECTION_KEYS.homepageScenes,
+      isHomepageScenesSnapshot,
+    );
+    if (rechecked) {
+      const body = JSON.stringify(rechecked);
+      return {
+        snapshot: rechecked,
+        body,
+        etag: computeProjectionEtag(body),
+        source: "hit",
+      };
+    }
     const snapshot = await buildPublicHomepageScenesSnapshot(readDb, options.now?.() ?? new Date());
     const { body, etag } = await tryStorePutJson(
       store,
       PROJECTION_KEYS.homepageScenes,
       snapshot,
     );
-    return { snapshot, body, etag };
+    return { snapshot, body, etag, source: "miss" };
   };
-  const { snapshot, body, etag } = store.backend !== "disabled"
+  const { snapshot, body, etag, source } = store.backend !== "disabled"
     ? await withSnapshotProjectionLock(db, "homepage-scenes", (tx) =>
         buildAndPersist(tx as unknown as DrizzleDB),
       )
@@ -1742,7 +1761,7 @@ export async function readPublicHomepageScenesSnapshot(
     data: snapshot,
     body,
     etag,
-    source: "miss",
+    source,
     dbState,
     cacheablePublic: true,
   };
@@ -3370,6 +3389,17 @@ async function invalidateStaleKeysAfterFailure(
     }
   }
 
+  if (keys.size === 0) return;
+  const purgeHomepageLocked = keys.delete(PROJECTION_KEYS.homepageScenes);
+  if (purgeHomepageLocked) {
+    try {
+      await withSnapshotProjectionLock(db, "homepage-scenes", async () => {
+        await store.delete(PROJECTION_KEYS.homepageScenes);
+      });
+    } catch {
+      await Promise.allSettled([store.delete(PROJECTION_KEYS.homepageScenes)]);
+    }
+  }
   if (keys.size === 0) return;
   await Promise.allSettled([...keys].map((key) => store.delete(key)));
 }

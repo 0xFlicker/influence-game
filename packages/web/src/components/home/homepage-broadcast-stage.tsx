@@ -50,15 +50,20 @@ function StageActorFigure({
   totalActors: number;
   sceneKey: string;
 }) {
-  const [failedSrc, setFailedSrc] = useState<string | null>(null);
-  const preferredSrc = actor.cutoutUrl || actor.avatarUrl;
-  const fallbackSrc = actor.avatarUrl && actor.avatarUrl !== preferredSrc ? actor.avatarUrl : null;
-  const src =
-    preferredSrc && failedSrc !== preferredSrc
-      ? preferredSrc
-      : fallbackSrc && failedSrc !== fallbackSrc
-        ? fallbackSrc
-        : null;
+  const candidates = useMemo(() => {
+    const urls: string[] = [];
+    if (actor.cutoutUrl) urls.push(actor.cutoutUrl);
+    if (actor.avatarUrl && !urls.includes(actor.avatarUrl)) urls.push(actor.avatarUrl);
+    return urls;
+  }, [actor.avatarUrl, actor.cutoutUrl]);
+
+  const candidateKey = candidates.join("\0");
+  const [attemptState, setAttemptState] = useState<{ key: string; index: number }>({
+    key: candidateKey,
+    index: 0,
+  });
+  const candidateIndex = attemptState.key === candidateKey ? attemptState.index : 0;
+  const src = candidateIndex < candidates.length ? candidates[candidateIndex]! : null;
 
   const enterSide =
     totalActors <= 1
@@ -86,7 +91,12 @@ function StageActorFigure({
             alt={actor.name}
             decoding="async"
             className={styles.stageActorImg}
-            onError={() => setFailedSrc(src)}
+            onError={() =>
+              setAttemptState((current) => ({
+                key: candidateKey,
+                index: (current.key === candidateKey ? current.index : 0) + 1,
+              }))
+            }
           />
         ) : (
           <div className={styles.stageActorMonogram} aria-hidden="true">
@@ -112,13 +122,14 @@ export function HomepageBroadcastStage({
   const [beatIndex, setBeatIndex] = useState(0);
   const [paused, setPaused] = useState(false);
   const [hovered, setHovered] = useState(false);
-  const [focused, setFocused] = useState(false);
+  const [docHidden, setDocHidden] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
 
   const lastFetchedRef = useRef<number>(initialScenes ? Date.now() : 0);
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
+  const audioPlayTokenRef = useRef(0);
 
   const refreshScenesIfStale = useCallback(async (force = false) => {
     if (fetchInFlightRef.current) return;
@@ -171,6 +182,15 @@ export function HomepageBroadcastStage({
     return () => query.removeEventListener("change", sync);
   }, []);
 
+  // Track document visibility so returning from a hidden tab re-arms progression cleanly.
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const syncVisibility = () => setDocHidden(Boolean(document.hidden));
+    syncVisibility();
+    document.addEventListener("visibilitychange", syncVisibility);
+    return () => document.removeEventListener("visibilitychange", syncVisibility);
+  }, []);
+
   const scenes: readonly HomepageCuratedScene[] = useMemo(() => {
     if (!snapshot) return [];
     return kind === "werewolf" ? snapshot.werewolf : snapshot.influence;
@@ -181,6 +201,8 @@ export function HomepageBroadcastStage({
   const beats = activeScene?.beats ?? [];
   const safeBeatIndex = beats.length > 0 ? beatIndex % beats.length : 0;
   const activeBeat = beats[safeBeatIndex] ?? null;
+
+  const hasMultipleSteps = scenes.length > 1 || beats.length > 1;
 
   const advanceBeatOrScene = useCallback(() => {
     if (!activeScene || scenes.length === 0) return;
@@ -196,14 +218,32 @@ export function HomepageBroadcastStage({
     }
   }, [activeScene, refreshScenesIfStale, safeBeatIndex, safeSceneIndex, scenes.length]);
 
-  // Step through beats automatically while active.
+  const stepPrevious = useCallback(() => {
+    if (!activeScene || scenes.length === 0) return;
+    setPaused(true);
+    if (safeBeatIndex > 0) {
+      setBeatIndex(safeBeatIndex - 1);
+      return;
+    }
+    const prevSceneIdx = (safeSceneIndex + scenes.length - 1) % scenes.length;
+    setSceneIndex(prevSceneIdx);
+    setBeatIndex(0);
+  }, [activeScene, safeBeatIndex, safeSceneIndex, scenes.length]);
+
+  const stepNext = useCallback(() => {
+    if (!activeScene || scenes.length === 0) return;
+    setPaused(true);
+    advanceBeatOrScene();
+  }, [activeScene, advanceBeatOrScene, scenes.length]);
+
+  // Step through beats automatically while active and visible.
   useEffect(() => {
-    if (!activeScene || paused || hovered || focused || reducedMotion || transitioning) return;
+    if (!activeScene || !hasMultipleSteps || paused || hovered || docHidden || reducedMotion || transitioning) {
+      return;
+    }
     if (audioEnabled && activeBeat?.audioUrl) return;
     const timer = window.setTimeout(() => {
-      if (!document.hidden) {
-        advanceBeatOrScene();
-      }
+      advanceBeatOrScene();
     }, BEAT_DURATION_MS);
     return () => window.clearTimeout(timer);
   }, [
@@ -211,7 +251,8 @@ export function HomepageBroadcastStage({
     activeScene,
     advanceBeatOrScene,
     audioEnabled,
-    focused,
+    docHidden,
+    hasMultipleSteps,
     hovered,
     paused,
     reducedMotion,
@@ -222,24 +263,41 @@ export function HomepageBroadcastStage({
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
-    if (!audioEnabled || !activeBeat?.audioUrl || paused) {
+    const token = ++audioPlayTokenRef.current;
+    let cancelled = false;
+
+    if (!audioEnabled || !activeBeat?.audioUrl || paused || docHidden) {
       audio.pause();
       return;
     }
-    if (audio.src !== new URL(activeBeat.audioUrl, window.location.origin).href) {
+
+    const resolvedHref = new URL(activeBeat.audioUrl, window.location.origin).href;
+    if (audio.src !== resolvedHref) {
       audio.src = activeBeat.audioUrl;
     }
-    void audio.play().catch(() => {
-      // Fall back to visual cadence if browser blocks playback.
-      setAudioEnabled(false);
-    });
-  }, [activeBeat?.audioUrl, audioEnabled, paused]);
+
+    const playPromise = audio.play();
+    if (playPromise && typeof playPromise.catch === "function") {
+      void playPromise.catch((err: unknown) => {
+        if (cancelled || audioPlayTokenRef.current !== token) return;
+        const name = err && typeof err === "object" && "name" in err ? String((err as { name: unknown }).name) : "";
+        if (name === "AbortError") return;
+        setAudioEnabled(false);
+      });
+    }
+
+    return () => {
+      cancelled = true;
+      audio.pause();
+    };
+  }, [activeBeat?.audioUrl, audioEnabled, docHidden, paused]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
     if (nextKind === kind) return;
     setKind(nextKind);
     setSceneIndex(0);
     setBeatIndex(0);
+    setPaused(false);
     void refreshScenesIfStale();
   };
 
@@ -275,12 +333,6 @@ export function HomepageBroadcastStage({
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
       onMouseEnter={() => setHovered(true)}
       onMouseLeave={() => setHovered(false)}
-      onFocusCapture={() => setFocused(true)}
-      onBlurCapture={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
-          setFocused(false);
-        }
-      }}
     >
       {/* Layer 0: Cross-fading backdrop */}
       <div className={styles.stageBackdropLayer} aria-hidden="true">
@@ -325,11 +377,10 @@ export function HomepageBroadcastStage({
             AI social games. <em>Play free.</em>
           </h1>
 
-          <div className={styles.kindSwitcher} role="tablist" aria-label="Game type">
+          <div className={styles.kindSwitcher} role="group" aria-label="Game type">
             <button
               type="button"
-              role="tab"
-              aria-selected={kind === "influence"}
+              aria-pressed={kind === "influence"}
               className={styles.kindTab}
               data-active={kind === "influence"}
               onClick={() => handleSwitchKind("influence")}
@@ -338,8 +389,7 @@ export function HomepageBroadcastStage({
             </button>
             <button
               type="button"
-              role="tab"
-              aria-selected={kind === "werewolf"}
+              aria-pressed={kind === "werewolf"}
               className={styles.kindTab}
               data-active={kind === "werewolf"}
               onClick={() => handleSwitchKind("werewolf")}
@@ -429,7 +479,7 @@ export function HomepageBroadcastStage({
                   </div>
                 )}
 
-                {scenes.length > 1 && (
+                {hasMultipleSteps && (
                   <div className={styles.stageNavButtons}>
                     {!reducedMotion && (
                       <button
@@ -444,16 +494,16 @@ export function HomepageBroadcastStage({
                     <button
                       type="button"
                       className={styles.stageCtrlBtn}
-                      aria-label="Previous scene"
-                      onClick={() => selectScene((safeSceneIndex + scenes.length - 1) % scenes.length)}
+                      aria-label="Previous moment"
+                      onClick={stepPrevious}
                     >
                       ←
                     </button>
                     <button
                       type="button"
                       className={styles.stageCtrlBtn}
-                      aria-label="Next scene"
-                      onClick={() => selectScene((safeSceneIndex + 1) % scenes.length)}
+                      aria-label="Next moment"
+                      onClick={stepNext}
                     >
                       →
                     </button>

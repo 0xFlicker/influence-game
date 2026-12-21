@@ -9,6 +9,7 @@ import { readCharacterArtwork } from "./character-art.js";
 import { readEpisodePresentations, type EpisodeCast } from "./episode-presentation.js";
 import { publicGameFilter } from "./game-visibility.js";
 import { loadPayloads } from "./payload-storage.js";
+import { readViewerMedia } from "./visual-media-viewer.js";
 
 const MAX_GAMES_PER_KIND = 12;
 const MAX_SCENES_PER_KIND = 12;
@@ -284,7 +285,7 @@ async function hydrateInfluenceGameScenes(
   if (selectedCuts.length === 0) return [];
 
   const allSequences = [...new Set(selectedCuts.flatMap(parseInfluenceDialogueSequences))];
-  const [transcriptRows, artworkRows, readyVisualScenes, audioTrack] = await Promise.all([
+  const [transcriptRows, artworkRows, viewerMedia, audioTrack] = await Promise.all([
     allSequences.length > 0
       ? db
           .select({
@@ -306,15 +307,11 @@ async function hydrateInfluenceGameScenes(
           .orderBy(asc(schema.transcripts.entrySequence))
       : Promise.resolve([]),
     readCharacterArtwork(db, row.gameId).catch(() => []),
-    db
-      .select({
-        afterDialogueSequence: schema.visualScenes.afterDialogueSequence,
-        boundarySequence: schema.visualScenes.boundarySequence,
-        imageArtifactId: schema.visualScenes.imageArtifactId,
-      })
-      .from(schema.visualScenes)
-      .where(and(eq(schema.visualScenes.gameId, row.gameId), eq(schema.visualScenes.status, "ready")))
-      .orderBy(asc(schema.visualScenes.afterDialogueSequence), asc(schema.visualScenes.boundarySequence)),
+    readViewerMedia(db, row.gameId).catch(() => ({
+      publicationSnapshot: {} as Record<string, number>,
+      bindings: {} as Record<string, string>,
+      scenes: [] as Array<{ id: string; imageUrl: string }>,
+    })),
     readAudioPublication(db, row.gameId, "public", false).catch(() => null),
   ]);
 
@@ -344,26 +341,27 @@ async function hydrateInfluenceGameScenes(
     }
   }
 
-  const pickBackdrop = (firstSeq: number | null): string => {
-    if (!readyVisualScenes.length) return INFLUENCE_DEFAULT_BACKDROP;
-    let chosen = readyVisualScenes[0]!;
-    if (firstSeq !== null) {
-      for (const scene of readyVisualScenes) {
-        if (scene.afterDialogueSequence <= firstSeq) chosen = scene;
-      }
+  const viewerSceneById = new Map(
+    viewerMedia.scenes.map((scene) => [scene.id, scene.imageUrl] as const),
+  );
+
+  const pickBackdrop = (beatSequences: readonly number[]): string => {
+    for (const seq of beatSequences) {
+      const sceneId = viewerMedia.bindings[String(seq)];
+      if (!sceneId) continue;
+      const imageUrl = viewerSceneById.get(sceneId);
+      if (imageUrl) return imageUrl;
     }
-    return chosen.imageArtifactId
-      ? `/api/games/${encodeURIComponent(row.gameId)}/visual/artifacts/${encodeURIComponent(chosen.imageArtifactId)}`
-      : INFLUENCE_DEFAULT_BACKDROP;
+    return INFLUENCE_DEFAULT_BACKDROP;
   };
 
   const scenes: HomepageCuratedScene[] = [];
   for (const cut of selectedCuts) {
     const sequences = parseInfluenceDialogueSequences(cut);
     const beats: HomepageSceneBeat[] = [];
+    const beatSequences: number[] = [];
     let firstRound = 0;
     let firstPhase = "";
-    let firstSeq: number | null = null;
 
     for (const seq of sequences) {
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
@@ -371,11 +369,11 @@ async function hydrateInfluenceGameScenes(
       if (!tr || !tr.speakerPlayerId) continue;
       const speech = clampCopy(tr.text, MAX_SPEECH_CHARS);
       if (!speech) continue;
-      if (firstSeq === null) {
-        firstSeq = seq;
+      if (beatSequences.length === 0) {
         firstRound = tr.round;
         firstPhase = tr.phase;
       }
+      beatSequences.push(seq);
       const speakerName =
         actorById.get(tr.speakerPlayerId)?.name
         ?? cut.participants.find((p) => p.id === tr.speakerPlayerId)?.name
@@ -419,7 +417,7 @@ async function hydrateInfluenceGameScenes(
       phaseLabel: firstPhase ? formatInfluencePhaseLabel(firstRound, firstPhase) : "Influence",
       replayHref: cut.replayHref ?? `/games/${encodeURIComponent(row.slug)}/replay`,
       completedAt: row.endedAt,
-      backdropUrl: pickBackdrop(firstSeq),
+      backdropUrl: pickBackdrop(beatSequences),
       actors: buildActorsForScene(beats, cut.participants, actorById),
       beats,
     });

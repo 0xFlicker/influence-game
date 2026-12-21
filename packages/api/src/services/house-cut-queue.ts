@@ -4,13 +4,24 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { isViewerGame, publicGameFilter } from "./game-visibility.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
-/** Called inside completion's transaction; no historical paid backfill on startup. */
-export async function queueHouseCuts(db: Pick<DrizzleDB, "select" | "insert">, gameId: string) {
+/** Called inside completion's transaction; no historical paid backfill on startup. Returns true only if this caller inserted new job rows. */
+export async function queueHouseCuts(db: Pick<DrizzleDB, "select" | "insert">, gameId: string): Promise<boolean> {
   const [game] = await db.select().from(schema.games).where(and(eq(schema.games.id, gameId), eq(schema.games.status, "completed")));
-  if (!game || (game.gameKind !== "influence" && game.gameKind !== "werewolf") || !isViewerGame(game)) return;
+  if (!game || (game.gameKind !== "influence" && game.gameKind !== "werewolf") || !isViewerGame(game)) return false;
   const audiences = game.gameKind === "werewolf" ? ["mystery", "omniscient"] as const : ["public"] as const;
-  await db.insert(schema.houseCutJobs).values(await storeFields(audiences.map(audience => ({ gameId, audience })), {"source":"json-gzip","journal":"json-gzip","publication":"json-gzip"})).onConflictDoNothing();
+  const inserted = await db
+    .insert(schema.houseCutJobs)
+    .values(
+      await storeFields(
+        audiences.map((audience) => ({ gameId, audience })),
+        { source: "json-gzip", journal: "json-gzip", publication: "json-gzip" },
+      ),
+    )
+    .onConflictDoNothing()
+    .returning({ id: schema.houseCutJobs.id });
+  if (inserted.length === 0) return false;
   fireAndForgetAsyncJob("house_cut", gameId, { delaySeconds: 2 });
+  return true;
 }
 
 export interface HouseCutBackfillOptions {
@@ -27,7 +38,9 @@ export interface HouseCutBackfillResult {
 
 /**
  * Enqueues completed public Influence and/or Werewolf games lacking a House Cuts
- * job onto the existing AWS `house_cut` async task queue.
+ * job onto the existing AWS `house_cut` async task queue. Excludes any game that
+ * already has a primary-audience job (including failed, which must go through
+ * house-cut-recovery inspection) directly in SQL before ordering and limiting.
  */
 export async function backfillMissingHouseCuts(
   db: Pick<DrizzleDB, "select" | "insert">,
@@ -38,64 +51,69 @@ export async function backfillMissingHouseCuts(
     ? [options.gameKind]
     : ["influence", "werewolf"];
 
-  const candidates = await db
-    .select({
-      id: schema.games.id,
-      gameKind: schema.games.gameKind,
-    })
-    .from(schema.games)
-    .where(
-      and(
-        inArray(schema.games.gameKind, kinds),
-        eq(schema.games.status, "completed"),
-        isNotNull(schema.games.endedAt),
-        publicGameFilter(),
+  const primaryAudienceMissing = sql`NOT EXISTS (
+    SELECT 1
+    FROM ${schema.houseCutJobs} hcj
+    WHERE hcj.game_id = ${schema.games.id}
+      AND hcj.audience = CASE
+        WHEN ${schema.games.gameKind} = 'werewolf' THEN 'mystery'
+        ELSE 'public'
+      END
+  )`;
+
+  const [missingRows, coveredRows] = await Promise.all([
+    db
+      .select({ id: schema.games.id })
+      .from(schema.games)
+      .where(
+        and(
+          inArray(schema.games.gameKind, kinds),
+          eq(schema.games.status, "completed"),
+          isNotNull(schema.games.endedAt),
+          publicGameFilter(),
+          primaryAudienceMissing,
+        ),
+      )
+      .orderBy(desc(sql`${schema.games.endedAt}::timestamptz`), asc(schema.games.id))
+      .limit(limit),
+    db
+      .select({ count: sql<number>`count(*)::int` })
+      .from(schema.games)
+      .where(
+        and(
+          inArray(schema.games.gameKind, kinds),
+          eq(schema.games.status, "completed"),
+          isNotNull(schema.games.endedAt),
+          publicGameFilter(),
+          sql`NOT (${primaryAudienceMissing})`,
+        ),
       ),
-    )
-    .orderBy(desc(sql`${schema.games.endedAt}::timestamptz`), asc(schema.games.id))
-    .limit(limit * 3);
+  ]);
 
-  if (candidates.length === 0) {
-    return { gameIds: [], queued: !options.preview, skipped: 0 };
+  const candidateIds = missingRows.map((row) => row.id);
+  let skipped = Number(coveredRows[0]?.count ?? 0);
+
+  if (options.preview) {
+    return {
+      gameIds: candidateIds,
+      queued: false,
+      skipped,
+    };
   }
 
-  const existingJobs = await db
-    .select({
-      gameId: schema.houseCutJobs.gameId,
-      audience: schema.houseCutJobs.audience,
-      status: schema.houseCutJobs.status,
-    })
-    .from(schema.houseCutJobs)
-    .where(inArray(schema.houseCutJobs.gameId, candidates.map((g) => g.id)));
-
-  const coveredByGame = new Set<string>();
-  for (const job of existingJobs) {
-    // Skip any game that already has a job (including failed, which must go through
-    // house-cut-recovery inspection rather than silent re-dispatch).
-    coveredByGame.add(`${job.gameId}:${job.audience}`);
-  }
-
-  const missing: string[] = [];
-  let skipped = 0;
-  for (const game of candidates) {
-    const primaryAudience = game.gameKind === "werewolf" ? "mystery" : "public";
-    if (coveredByGame.has(`${game.id}:${primaryAudience}`)) {
+  const queuedIds: string[] = [];
+  for (const gameId of candidateIds) {
+    const inserted = await queueHouseCuts(db, gameId);
+    if (inserted) {
+      queuedIds.push(gameId);
+    } else {
       skipped += 1;
-      continue;
-    }
-    if (missing.length >= limit) break;
-    missing.push(game.id);
-  }
-
-  if (!options.preview) {
-    for (const gameId of missing) {
-      await queueHouseCuts(db, gameId);
     }
   }
 
   return {
-    gameIds: missing,
-    queued: !options.preview,
+    gameIds: queuedIds,
+    queued: true,
     skipped,
   };
 }

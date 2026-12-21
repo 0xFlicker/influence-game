@@ -1034,16 +1034,26 @@ export function createAdminRoutes(
 
   app.post("/api/admin/house-cuts/backfill", requirePostgameMediaManagement, async (c) => {
     const body = await parseJsonBody(c, "POST /api/admin/house-cuts/backfill");
-    const limit = typeof body?.limit === "number" && Number.isFinite(body.limit) ? body.limit : undefined;
-    const preview = body?.preview === true;
-    const rawKind = body?.gameKind;
+    if (!body || typeof body !== "object" || Array.isArray(body)) {
+      return c.json({ error: "Expected a JSON object body" }, 400);
+    }
+    if (body.preview !== undefined && typeof body.preview !== "boolean") {
+      return c.json({ error: "preview must be a boolean" }, 400);
+    }
+    if (
+      body.limit !== undefined
+      && (typeof body.limit !== "number" || !Number.isSafeInteger(body.limit) || body.limit < 1 || body.limit > 50)
+    ) {
+      return c.json({ error: "limit must be an integer between 1 and 50" }, 400);
+    }
+    const rawKind = body.gameKind;
     if (rawKind !== undefined && rawKind !== "influence" && rawKind !== "werewolf") {
       return c.json({ error: "gameKind must be 'influence' or 'werewolf'" }, 400);
     }
     const result = await backfillMissingHouseCuts(db, {
-      limit,
+      limit: body.limit,
       gameKind: rawKind,
-      preview,
+      preview: body.preview === true,
     });
     return c.json(result, result.queued && result.gameIds.length > 0 ? 202 : 200);
   });

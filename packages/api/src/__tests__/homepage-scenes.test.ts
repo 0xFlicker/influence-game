@@ -1,12 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
+import { Hono } from "hono";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import type { HouseCutsPublication } from "@influence/engine/house-cuts/publication";
 import { cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
 import { werewolfCutSource } from "@influence/engine/house-cuts/werewolf-source";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { seedRBAC } from "../db/rbac-seed.js";
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import { createSessionToken } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
+import { createAdminRoutes } from "../routes/admin.js";
 import { createGameRoutes } from "../routes/games.js";
 import {
   flushPendingCloudDispatches,
@@ -17,10 +21,12 @@ import { storeFields } from "../services/payload-storage.js";
 import {
   PROJECTION_KEYS,
   createMemoryPublicProjectionStore,
+  readPublicHomepageScenesSnapshot,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
   type MemoryPublicProjectionStore,
   type PublicHomepageScenesSnapshot,
+  type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import { setupTestDB } from "./test-utils.js";
 
@@ -161,6 +167,7 @@ async function seedWerewolfGameWithCut(opts: {
   slug: string;
   endedAt: string;
   includeCut?: boolean;
+  includeCompetingOmniscient?: boolean;
 }) {
   await db.insert(schema.games).values({
     id: opts.id,
@@ -202,7 +209,7 @@ async function seedWerewolfGameWithCut(opts: {
       dialogueEntries.some((entry) => entry.participantIds.includes(member.id)),
     );
 
-    const publication: HouseCutsPublication = {
+    const mysteryPublication: HouseCutsPublication = {
       version: "wolf-v1",
       audience: "mystery",
       cuts: [
@@ -228,22 +235,63 @@ async function seedWerewolfGameWithCut(opts: {
       ],
     };
 
+    const rowsToInsert: Array<{
+      gameId: string;
+      audience: "mystery" | "omniscient";
+      status: "ready";
+      publication: HouseCutsPublication;
+    }> = [
+      {
+        gameId: opts.id,
+        audience: "mystery",
+        status: "ready",
+        publication: mysteryPublication,
+      },
+    ];
+
+    if (opts.includeCompetingOmniscient) {
+      const omniscientPublication: HouseCutsPublication = {
+        version: "wolf-omni-v1",
+        audience: "omniscient",
+        cuts: [
+          {
+            id: "wcut-omni-1",
+            title: "SECRET_PACK_TARGET_MARKER",
+            context: "Night 1 Pack",
+            angle: "SECRET_PACK_TARGET_MARKER",
+            payoff: null,
+            participants,
+            sourceRefs: [],
+            replayHref: `/games/${opts.slug}/replay?mode=omniscient&marker=SECRET_PACK_TARGET_MARKER`,
+            quotes: [
+              {
+                name: participants[0]?.name ?? "Wolf",
+                text: "SECRET_PACK_TARGET_MARKER pack attack",
+              },
+            ],
+          },
+        ],
+      };
+      rowsToInsert.push({
+        gameId: opts.id,
+        audience: "omniscient" as const,
+        status: "ready" as const,
+        publication: omniscientPublication,
+      });
+    }
+
     await db.insert(schema.houseCutJobs).values(
-      await storeFields(
-        {
-          gameId: opts.id,
-          audience: "mystery",
-          status: "ready",
-          publication,
-        },
-        { source: "json-gzip", journal: "json-gzip", publication: "json-gzip" },
-      ),
+      await storeFields(rowsToInsert, {
+        source: "json-gzip",
+        journal: "json-gzip",
+        publication: "json-gzip",
+      }),
     );
   }
 }
 
 describe("homepage broadcast scenes projection & House Cuts backfill", () => {
-  test("hydrates Influence & Werewolf ready cuts, serves 0-DB cache hits, and excludes hidden/unlisted games", async () => {
+  test("hydrates Influence & Werewolf mystery cuts (excluding competing omniscient spoilers), serves 0-DB cache hits, and excludes hidden/unlisted games", async () => {
     await seedInfluenceGameWithCut({
       id: "inf-public",
       slug: "abacus-spill",
@@ -265,6 +313,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       id: "wolf-public",
       slug: "hazy-ruby-sand",
       endedAt: "2026-12-06T15:00:00.000Z",
+      includeCompetingOmniscient: true,
     });
 
     let wakeChecks = 0;
@@ -283,7 +332,9 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(first.headers.get("etag")).toBeTruthy();
     expect(wakeChecks).toBe(1);
 
-    const payload = (await first.json()) as PublicHomepageScenesSnapshot;
+    const rawFirst = await first.text();
+    expect(rawFirst).not.toContain("SECRET_PACK_TARGET_MARKER");
+    const payload = JSON.parse(rawFirst) as PublicHomepageScenesSnapshot;
     expect(payload.schemaVersion).toBe(1);
     expect(payload.influence).toHaveLength(1);
     expect(payload.influence[0]?.gameSlug).toBe("abacus-spill");
@@ -295,18 +346,20 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
 
     expect(payload.werewolf).toHaveLength(1);
     expect(payload.werewolf[0]?.gameSlug).toBe("hazy-ruby-sand");
+    expect(payload.werewolf[0]?.cutTitle).toBe("Question about questions");
+    expect(payload.werewolf[0]?.replayHref).toContain("mystery");
     expect(payload.werewolf[0]?.beats.length).toBeGreaterThanOrEqual(2);
-    // Mystery mode must NEVER expose private wolf thinking
     for (const beat of payload.werewolf[0]!.beats) {
       expect(beat.thinking).toBeNull();
     }
 
-    // 2. Second request serves straight from S3 store with 0 DB wake checks
+    // 2. Second request serves straight from S3 store with 0 DB wake checks and no omniscient leaks
     const second = await app.request("http://localhost/api/homepage/scenes");
     expect(second.status).toBe(200);
     expect(second.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(second.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     expect(wakeChecks).toBe(1);
+    expect(await second.text()).not.toContain("SECRET_PACK_TARGET_MARKER");
     expect(store.keys()).toContain(PROJECTION_KEYS.homepageScenes);
 
     // 3. Hiding a game immediately refreshes homepage/scenes.json
@@ -328,7 +381,36 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(afterHide.werewolf).toHaveLength(1);
   });
 
-  test("backfillMissingHouseCuts enqueues missing completed public games onto the AWS house_cut task queue without touching existing or failed jobs", async () => {
+  test("concurrent cold misses perform only a single snapshot build and S3 write", async () => {
+    await seedInfluenceGameWithCut({
+      id: "inf-concurrent",
+      slug: "concurrent-miss",
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    let putCount = 0;
+    const countingStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      put: async (key, body) => {
+        putCount += 1;
+        return store.put(key, body);
+      },
+      delete: (key) => store.delete(key),
+    };
+
+    const [a, b] = await Promise.all([
+      readPublicHomepageScenesSnapshot(db, { store: countingStore }),
+      readPublicHomepageScenesSnapshot(db, { store: countingStore }),
+    ]);
+
+    expect(a.data.influence).toHaveLength(1);
+    expect(b.data.influence).toHaveLength(1);
+    expect(putCount).toBe(1);
+    expect([a.source, b.source].sort()).toEqual(["hit", "miss"]);
+  });
+
+  test("backfillMissingHouseCuts finds older missing games past newer covered games and is idempotent under concurrency", async () => {
     const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
       "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
@@ -342,64 +424,136 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     });
 
     try {
+      // Seed 3 newer covered games + 1 older missing game (tests F-004 starvation fix with limit: 1)
       await seedInfluenceGameWithCut({
-        id: "inf-ready",
-        slug: "already-ready",
+        id: "inf-older-missing",
+        slug: "older-needs-cut",
+        endedAt: "2026-12-01T08:00:00.000Z",
+        includeCut: false,
+      });
+      await seedInfluenceGameWithCut({
+        id: "inf-newer-1",
+        slug: "newer-ready-1",
         endedAt: "2026-12-06T10:00:00.000Z",
         includeCut: true,
       });
       await seedInfluenceGameWithCut({
-        id: "inf-missing",
-        slug: "needs-cut",
+        id: "inf-newer-2",
+        slug: "newer-ready-2",
         endedAt: "2026-12-06T11:00:00.000Z",
-        includeCut: false,
+        includeCut: true,
       });
       await seedInfluenceGameWithCut({
-        id: "inf-failed",
-        slug: "failed-cut",
+        id: "inf-newer-failed",
+        slug: "newer-failed-3",
         endedAt: "2026-12-06T12:00:00.000Z",
         includeCut: false,
       });
       await db.insert(schema.houseCutJobs).values(
         await storeFields(
-          { gameId: "inf-failed", audience: "public", status: "failed", failure: "timeout" },
+          { gameId: "inf-newer-failed", audience: "public", status: "failed", failure: "timeout" },
           { source: "json-gzip", journal: "json-gzip", publication: "json-gzip" },
         ),
       );
-      await seedWerewolfGameWithCut({
-        id: "wolf-missing",
-        slug: "wolf-needs-cut",
-        endedAt: "2026-12-06T13:00:00.000Z",
+
+      // Preview with limit 1 must still discover the older missing game past the 3 covered games
+      const preview = await backfillMissingHouseCuts(db, { preview: true, limit: 1 });
+      expect(preview.queued).toBe(false);
+      expect(preview.gameIds).toEqual(["inf-older-missing"]);
+      expect(preview.skipped).toBe(3);
+      expect(dispatched).toHaveLength(0);
+
+      // Overlapping live backfills must insert once and dispatch only a single AWS wakeup (F-005)
+      const [r1, r2] = await Promise.all([
+        backfillMissingHouseCuts(db, { preview: false, limit: 5 }),
+        backfillMissingHouseCuts(db, { preview: false, limit: 5 }),
+      ]);
+      await flushPendingCloudDispatches();
+      const combinedQueued = [...r1.gameIds, ...r2.gameIds];
+      expect(combinedQueued).toEqual(["inf-older-missing"]);
+      expect(dispatched).toEqual([{ kind: "house_cut", targetId: "inf-older-missing" }]);
+    } finally {
+      if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+    }
+  });
+
+  test("POST /api/admin/house-cuts/backfill rejects malformed JSON, string preview, and invalid limits with 400 and zero dispatches", async () => {
+    const prevJwt = process.env.JWT_SECRET;
+    process.env.JWT_SECRET = prevJwt ?? "test-jwt-secret-homepage-backfill";
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    let dispatchCount = 0;
+    setCloudJobTransportForTests({
+      async send() {
+        dispatchCount += 1;
+        return { messageId: `msg-${dispatchCount}` };
+      },
+    });
+
+    try {
+      await seedRBAC(db);
+      const adminId = "admin-backfill-tester";
+      await db.insert(schema.users).values({
+        id: adminId,
+        walletAddress: "0x000000000000000000000000000000000000b1ff",
+        displayName: "Backfill Admin",
+      });
+      const [adminRole] = await db
+        .select({ id: schema.roles.id })
+        .from(schema.roles)
+        .where(eq(schema.roles.name, "admin"));
+      await db.insert(schema.userRoles).values({
+        userId: adminId,
+        roleId: adminRole!.id,
+      });
+      const token = await createSessionToken(adminId, {
+        roles: ["admin"],
+        permissions: ["manage_postgame_media", "manage_roles"],
+      });
+
+      await seedInfluenceGameWithCut({
+        id: "inf-route-missing",
+        slug: "route-needs-cut",
+        endedAt: "2026-12-06T11:00:00.000Z",
         includeCut: false,
       });
 
-      // Preview mode makes zero writes or dispatches
-      const preview = await backfillMissingHouseCuts(db, { preview: true, limit: 10 });
-      expect(preview.queued).toBe(false);
-      expect(preview.gameIds).toEqual(["wolf-missing", "inf-missing"]);
-      expect(preview.skipped).toBe(2);
-      expect(dispatched).toHaveLength(0);
+      const app = new Hono().route("/", createAdminRoutes(db));
+      const badBodies = [
+        "{invalid-json",
+        "null",
+        "[]",
+        JSON.stringify({ preview: "true" }),
+        JSON.stringify({ limit: 0 }),
+        JSON.stringify({ limit: 51 }),
+        JSON.stringify({ limit: 2.5 }),
+        JSON.stringify({ gameKind: "puzzler" }),
+      ];
 
-      // Live backfill inserts queued house_cut_jobs and dispatches house_cut AWS jobs
-      const queued = await backfillMissingHouseCuts(db, { preview: false, limit: 10 });
+      for (const body of badBodies) {
+        const res = await app.request("http://localhost/api/admin/house-cuts/backfill", {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${token}`,
+            "Content-Type": "application/json",
+          },
+          body,
+        });
+        expect(res.status).toBe(400);
+      }
+
       await flushPendingCloudDispatches();
-      expect(queued.queued).toBe(true);
-      expect(queued.gameIds).toEqual(["wolf-missing", "inf-missing"]);
-      expect(dispatched).toEqual([
-        { kind: "house_cut", targetId: "wolf-missing" },
-        { kind: "house_cut", targetId: "inf-missing" },
-      ]);
-
-      const wolfJobs = await db
+      expect(dispatchCount).toBe(0);
+      const jobs = await db
         .select()
         .from(schema.houseCutJobs)
-        .where(eq(schema.houseCutJobs.gameId, "wolf-missing"));
-      expect(wolfJobs.map((j) => j.audience).sort()).toEqual(["mystery", "omniscient"]);
-
-      // Subsequent call finds nothing new to queue
-      const secondRun = await backfillMissingHouseCuts(db, { preview: false, limit: 10 });
-      expect(secondRun.gameIds).toEqual([]);
+        .where(eq(schema.houseCutJobs.gameId, "inf-route-missing"));
+      expect(jobs).toHaveLength(0);
     } finally {
+      if (prevJwt === undefined) delete process.env.JWT_SECRET;
+      else process.env.JWT_SECRET = prevJwt;
       if (prevQueueUrl === undefined) delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
       else process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
     }

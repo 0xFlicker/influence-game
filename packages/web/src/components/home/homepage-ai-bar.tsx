@@ -67,6 +67,7 @@ export function HomepageAiBar({
   const needsHumanCheck = authReady && !authenticated && Boolean(siteKey);
 
   const [idea, setIdea] = useState("");
+  const [pendingIdea, setPendingIdea] = useState<string | null>(null);
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
@@ -74,23 +75,44 @@ export function HomepageAiBar({
   const [humanProof, setHumanProof] = useState("");
   const [humanCheckState, setHumanCheckState] =
     useState<AnonymousHumanCheckState>("idle");
-  const [pendingSubmit, setPendingSubmit] = useState(false);
-  const [remoteDraft, setRemoteDraft] =
-    useState<ExistingCreationDraftSummary | null>(null);
+  const [remoteDraft, setRemoteDraft] = useState<{
+    ownerId: string;
+    summary: ExistingCreationDraftSummary;
+  } | null>(null);
 
   const inFlight = useRef(false);
+  const mountedRef = useRef(true);
+  const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const ideasTriggerRef = useRef<HTMLButtonElement>(null);
+  const firstIdeaOptionRef = useRef<HTMLButtonElement>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (transitionTimerRef.current !== null) {
+        clearTimeout(transitionTimerRef.current);
+        transitionTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const localDraft =
     hydrated && authReady ? readExistingCreationDraftSummary(accountId) : null;
 
   // Inspect remote drafts only when the account is already hydrated (never wakes DB on anonymous visits).
+  // Always bind fetched drafts to the requesting ownerId so switching accounts never leaks a prior user's draft.
   useEffect(() => {
-    if (!authReady || !authenticated || !hydratedAccount || localDraft) return;
+    if (!authReady || !authenticated || !hydratedAccount || !accountId || localDraft) {
+      return;
+    }
+    const requestedOwnerId = accountId;
     let active = true;
     const controller = new AbortController();
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(8_000)]);
+    const timeoutId = setTimeout(() => controller.abort(), 8_000);
+    const { signal } = controller;
     void apiFetch<Array<{ scope: string; name: string; updatedAt: string }>>(
       "/api/agent-profiles/drafts",
       { signal },
@@ -102,7 +124,7 @@ export function HomepageAiBar({
           .sort((a, b) => Date.parse(b.updatedAt || "0") - Date.parse(a.updatedAt || "0"));
         const latest = creationDrafts[0];
         if (!latest) {
-          setRemoteDraft(null);
+          setRemoteDraft((current) => (current?.ownerId === requestedOwnerId ? null : current));
           return;
         }
         const detail = await apiFetch<{ version: string; document: unknown } | null>(
@@ -110,18 +132,26 @@ export function HomepageAiBar({
           { signal },
         );
         if (!active) return;
-        setRemoteDraft(
-          detail ? extractCreationDraftSummary(detail.document, latest.scope) : null,
-        );
+        const summary = detail
+          ? extractCreationDraftSummary(detail.document, latest.scope)
+          : null;
+        setRemoteDraft(summary ? { ownerId: requestedOwnerId, summary } : null);
       })
       .catch(() => {
-        // Non-blocking: visitors can always start a new contestant.
+        // Non-blocking: clear any stale draft belonging to this owner and let visitor start fresh.
+        if (active) {
+          setRemoteDraft((current) => (current?.ownerId === requestedOwnerId ? null : current));
+        }
+      })
+      .finally(() => {
+        clearTimeout(timeoutId);
       });
     return () => {
       active = false;
+      clearTimeout(timeoutId);
       controller.abort();
     };
-  }, [authReady, authenticated, hydratedAccount, localDraft]);
+  }, [accountId, authReady, authenticated, hydratedAccount, localDraft]);
 
   useEffect(() => {
     setSparks(pickRandomSparks(SPARK_COUNT));
@@ -133,16 +163,29 @@ export function HomepageAiBar({
     );
   }, []);
 
+  const closeIdeas = useCallback((restoreFocus: boolean) => {
+    setIdeasOpen(false);
+    if (restoreFocus) {
+      ideasTriggerRef.current?.focus();
+    }
+  }, []);
+
+  // Focus first spark when Ideas popover opens; close on outside click or Escape.
   useEffect(() => {
     if (!ideasOpen) return;
+    firstIdeaOptionRef.current?.focus();
+
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
       if (target && popoverRef.current && !popoverRef.current.contains(target)) {
-        setIdeasOpen(false);
+        closeIdeas(false);
       }
     };
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setIdeasOpen(false);
+      if (event.key === "Escape") {
+        event.preventDefault();
+        closeIdeas(true);
+      }
     };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
@@ -150,7 +193,7 @@ export function HomepageAiBar({
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
     };
-  }, [ideasOpen]);
+  }, [closeIdeas, ideasOpen]);
 
   useEffect(() => {
     const el = textareaRef.current;
@@ -163,92 +206,111 @@ export function HomepageAiBar({
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
   }, [idea]);
 
-  const existingDraft = localDraft ?? (authenticated ? remoteDraft : null);
+  const ownerMatchedRemoteDraft =
+    authenticated && accountId && remoteDraft?.ownerId === accountId
+      ? remoteDraft.summary
+      : null;
+  const existingDraft = localDraft ?? ownerMatchedRemoteDraft;
 
   const proceedToCreator = useCallback(
-    async (proof?: string) => {
-      if (inFlight.current) return;
+    async (submittedText: string, proof?: string) => {
+      if (inFlight.current || !mountedRef.current) return;
       inFlight.current = true;
       setBusy(true);
-      setPendingSubmit(false);
+      setPendingIdea(null);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
       try {
         if (onTransitionStart && !prefersReducedMotion()) {
           await new Promise<void>((resolve) => {
-            setTimeout(resolve, 180);
+            transitionTimerRef.current = setTimeout(() => {
+              transitionTimerRef.current = null;
+              resolve();
+            }, 180);
           });
+        }
+        if (!mountedRef.current) {
+          inFlight.current = false;
+          return;
         }
         const id = crypto.randomUUID();
         try {
           writeCampaignIdea(id, {
-            text: idea.trim(),
+            text: submittedText,
             autoStart: true,
             ...(proof ? { turnstileToken: proof } : {}),
           });
         } catch {
           throw new Error("Could not save idea. Allow browser storage and try again.");
         }
+        if (!mountedRef.current) {
+          inFlight.current = false;
+          return;
+        }
         router.push(`/agents/create?idea=${encodeURIComponent(id)}`);
       } catch (cause) {
+        if (!mountedRef.current) return;
         onTransitionCancel?.();
         setError(cause instanceof Error ? cause.message : "Could not open creator.");
         inFlight.current = false;
         setBusy(false);
       }
     },
-    [idea, onTransitionCancel, onTransitionStart, router],
+    [onTransitionCancel, onTransitionStart, router],
   );
 
   useEffect(() => {
-    if (!pendingSubmit || inFlight.current) return;
+    if (pendingIdea === null || inFlight.current) return;
     if (!authReady) return;
     if (authenticated || !siteKey) {
-      void proceedToCreator();
+      void proceedToCreator(pendingIdea);
       return;
     }
     if (humanProof) {
-      void proceedToCreator(humanProof);
+      void proceedToCreator(pendingIdea, humanProof);
       return;
     }
     if (humanCheckState === "error" || humanCheckState === "unavailable") {
-      setPendingSubmit(false);
+      setPendingIdea(null);
     }
   }, [
     authReady,
     authenticated,
     humanCheckState,
     humanProof,
-    pendingSubmit,
+    pendingIdea,
     proceedToCreator,
     siteKey,
   ]);
 
   async function start() {
-    if (inFlight.current) return;
-    if (!idea.trim()) {
+    if (inFlight.current || pendingIdea !== null) return;
+    const trimmed = idea.trim();
+    if (!trimmed) {
       setError("Type an idea or tap Ideas.");
       textareaRef.current?.focus();
       return;
     }
     setError("");
+    setIdeasOpen(false);
     if (!authReady) {
-      setPendingSubmit(true);
+      setPendingIdea(trimmed);
       return;
     }
     if (!authenticated && siteKey) {
       if (!humanProof) {
-        setPendingSubmit(true);
+        setPendingIdea(trimmed);
         return;
       }
-      await proceedToCreator(humanProof);
+      await proceedToCreator(trimmed, humanProof);
       return;
     }
-    await proceedToCreator();
+    await proceedToCreator(trimmed);
   }
 
-  const waitingForCheck = pendingSubmit && !busy;
+  const waitingForCheck = pendingIdea !== null && !busy;
+  const locked = busy || waitingForCheck;
   const submitLabel = busy
     ? "Opening creator…"
     : waitingForCheck
@@ -268,16 +330,18 @@ export function HomepageAiBar({
           void start();
         }}
       >
-        {existingDraft && (
-          <div className={styles.aiDraftRow} data-home-draft-pill>
-            <Link
-              href={existingCreationDraftHref(existingDraft)}
-              className={styles.aiDraftPill}
-            >
-              Continue {existingDraft.name} <span aria-hidden="true">→</span>
-            </Link>
-          </div>
-        )}
+        <div className={styles.aiDraftSlot}>
+          {existingDraft && (
+            <div className={styles.aiDraftRow} data-home-draft-pill>
+              <Link
+                href={existingCreationDraftHref(existingDraft)}
+                className={styles.aiDraftPill}
+              >
+                Continue {existingDraft.name} <span aria-hidden="true">→</span>
+              </Link>
+            </div>
+          )}
+        </div>
 
         {needsHumanCheck && (
           <AnonymousHumanCheck
@@ -289,7 +353,7 @@ export function HomepageAiBar({
         )}
 
         <div className={styles.aiComposerWrap} ref={popoverRef}>
-          {ideasOpen && (
+          {ideasOpen && !locked && (
             <div
               role="dialog"
               aria-label="Character ideas"
@@ -309,20 +373,23 @@ export function HomepageAiBar({
                     type="button"
                     className={styles.ideasClose}
                     aria-label="Close ideas"
-                    onClick={() => setIdeasOpen(false)}
+                    onClick={() => closeIdeas(true)}
                   >
                     ×
                   </button>
                 </div>
               </div>
               <div className={styles.ideasGrid}>
-                {sparks.map((spark) => (
+                {sparks.map((spark, index) => (
                   <button
                     key={spark.label}
+                    ref={index === 0 ? firstIdeaOptionRef : undefined}
                     type="button"
                     className={styles.ideaOption}
                     aria-pressed={idea === spark.prompt}
+                    disabled={locked}
                     onClick={() => {
+                      if (locked) return;
                       setIdea(spark.prompt);
                       setError("");
                       setIdeasOpen(false);
@@ -337,15 +404,16 @@ export function HomepageAiBar({
             </div>
           )}
 
-          <div className={styles.aiDockShell} data-busy={busy || waitingForCheck || undefined}>
+          <div className={styles.aiDockShell} data-busy={locked || undefined}>
             <button
+              ref={ideasTriggerRef}
               type="button"
               className={styles.ideasTrigger}
               aria-expanded={ideasOpen}
               aria-haspopup="dialog"
               aria-label="Ideas"
               data-active={ideasOpen || undefined}
-              disabled={busy || waitingForCheck}
+              disabled={locked}
               onClick={() => setIdeasOpen((open) => !open)}
             >
               <span aria-hidden="true">✦</span>
@@ -358,7 +426,7 @@ export function HomepageAiBar({
               aria-label="Make your contestant"
               rows={1}
               maxLength={1200}
-              disabled={busy || waitingForCheck}
+              disabled={locked}
               value={busy ? "" : idea}
               onChange={(event) => setIdea(event.target.value)}
               onInput={(event) => setIdea(event.currentTarget.value)}
@@ -381,10 +449,10 @@ export function HomepageAiBar({
               className={styles.aiDockSubmit}
               aria-label={submitLabel}
               title={submitLabel}
-              aria-busy={busy || waitingForCheck}
-              disabled={busy || waitingForCheck}
+              aria-busy={locked}
+              disabled={locked}
             >
-              {busy || waitingForCheck ? (
+              {locked ? (
                 <span className={styles.aiDockSpinner} aria-hidden="true" />
               ) : (
                 <svg
