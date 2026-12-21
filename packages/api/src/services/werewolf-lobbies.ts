@@ -28,13 +28,16 @@ import { createWerewolfHousePlayers, freezeWerewolfRoster, WerewolfGameError } f
 import {
   FrontierSeatBillingError,
   parseCustomHostBilling,
+  prelockGameCreditWalletsInTransaction,
   reserveCustomGameHostCreditsInTransaction,
+  resolveSeatAuthorizedFrontierCredits,
   type CustomHostBillingMetadata,
+  type CustomModelRule,
 } from "./frontier-seat-billing.js";
 import { registerWatchableGameBestEffort } from "./watch-tracking.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
-export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; allowServerResolvedRouting?: boolean; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown; customHostBilling?: CustomHostBillingMetadata }) {
+export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: { visibility?: unknown; preset: WerewolfPreset; providerManifest?: unknown; modelRouting?: unknown; allowServerResolvedRouting?: boolean; maxDays?: number; setup?: WerewolfSetup; personaPool?: unknown; fillStrategy?: unknown; audioMode?: boolean; visualMode?: boolean; visualFailurePolicy?: unknown; visualImageModel?: unknown; visualFallbackImageModel?: unknown; visualFallbackTrigger?: unknown; customHostBilling?: CustomHostBillingMetadata; customModelRule?: CustomModelRule }) {
   let visibility;
   try { visibility = parseGameVisibility(input.visibility); } catch { throw new WerewolfGameError("Game visibility must be public or unlisted", 400); }
   if (!enabledGameKinds().includes("werewolf")) throw new WerewolfGameError("Werewolf creation is unavailable.", 403);
@@ -66,7 +69,7 @@ export async function createWerewolfLobby(db: DrizzleDB, userId: string, input: 
   const slug = await generateUniqueSlug(async candidate => (await db.select({ id: schema.games.id }).from(schema.games).where(eq(schema.games.slug, candidate))).length > 0);
   const count = rules.setup?.playerCount ?? WEREWOLF_PRESETS[input.preset].players;
   await db.insert(schema.games).values({ id, slug, gameKind: "werewolf", gameKernel: null, createdById: userId, status: "waiting", trackType: "custom", minPlayers: count, maxPlayers: count,
-    config: JSON.stringify({ houseNarrationVersion: 1, preset: input.preset, setup: rules.setup, ...casting, audioMode: input.audioMode ?? false, visualMode: input.visualMode ?? false, visualFailurePolicy: input.visualFailurePolicy ?? "best_effort", ...(visualImageModel ? { visualImageModel } : {}), ...(visualFallbackImageModel ? { visualFallbackImageModel } : {}), ...(visualFallbackTrigger ? { visualFallbackTrigger } : {}), ...(input.customHostBilling ? { customHostBilling: input.customHostBilling } : {}), maxDays: rules.maxDays, rulesVersion: rules.rulesVersion, discussionPolicy: rules.discussionPolicy, modelRouting, serviceTier: "flex", visibility }) });
+    config: JSON.stringify({ houseNarrationVersion: 1, preset: input.preset, setup: rules.setup, ...casting, audioMode: input.audioMode ?? false, visualMode: input.visualMode ?? false, visualFailurePolicy: input.visualFailurePolicy ?? "best_effort", ...(visualImageModel ? { visualImageModel } : {}), ...(visualFallbackImageModel ? { visualFallbackImageModel } : {}), ...(visualFallbackTrigger ? { visualFallbackTrigger } : {}), ...(input.customHostBilling ? { customHostBilling: input.customHostBilling } : {}), ...(input.customModelRule ? { customModelRule: input.customModelRule } : {}), maxDays: rules.maxDays, rulesVersion: rules.rulesVersion, discussionPolicy: rules.discussionPolicy, modelRouting, serviceTier: "flex", visibility }) });
   return { id, slug };
 }
 
@@ -77,7 +80,13 @@ async function lockLobby(tx: Tx, id: string) {
   return game;
 }
 
-export async function joinWerewolfLobby(db: DrizzleDB, id: string, userId: string, agentProfileId: string) {
+export async function joinWerewolfLobby(
+  db: DrizzleDB,
+  id: string,
+  userId: string,
+  agentProfileId: string,
+  options?: { acceptedMaxFrontierCredits?: number },
+) {
   return db.transaction(async tx => {
     const game = await lockLobby(tx, id);
     const [profile] = await tx.select().from(schema.agentProfiles).where(and(eq(schema.agentProfiles.id, agentProfileId), eq(schema.agentProfiles.userId, userId))).for("update");
@@ -94,7 +103,21 @@ export async function joinWerewolfLobby(db: DrizzleDB, id: string, userId: strin
     if (seats.some(seat => seat.ownerPublicId === owner!.publicId) && !await userHasAnyRole(tx, userId, ["admin", "sysop", "producer"])) throw new WerewolfGameError("You already have an agent in this game.", 403);
     if (seats.some(seat => seat.available && seat.name.trim().toLowerCase() === character!.name.trim().toLowerCase())) throw new WerewolfGameError("An agent with that name is already in this village.");
     const playerId = randomUUID();
-    await tx.insert(schema.werewolfLobbySeats).values({ id: playerId, gameId: game.id, agentProfileId, modelPreference: await authorizedModelPreference(tx, userId, profile.modelPreference) });
+    const modelPreference = await authorizedModelPreference(tx, userId, profile.modelPreference);
+    const authorizedFrontierCredits = await resolveSeatAuthorizedFrontierCredits(tx, {
+      modelPreference,
+      profileAuthorizedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+      gameKind: "werewolf",
+      maxPlayers: game.maxPlayers,
+      acceptedMaxFrontierCredits: options?.acceptedMaxFrontierCredits,
+    });
+    await tx.insert(schema.werewolfLobbySeats).values({
+      id: playerId,
+      gameId: game.id,
+      agentProfileId,
+      modelPreference,
+      authorizedFrontierCredits,
+    });
     return { playerId };
   });
 }
@@ -142,6 +165,12 @@ export async function startWerewolfLobby(db: DrizzleDB, id: string) {
     if (seats.length !== game.maxPlayers) throw new WerewolfGameError("Fill all seats before starting the game.");
     const players = await freezeWerewolfRoster(tx, seats, game.maxPlayers, normalizeWerewolfCasting(config));
     const customHostBilling = parseCustomHostBilling(config);
+    if (customHostBilling || seats.some((s) => s.agentProfileId)) {
+      await prelockGameCreditWalletsInTransaction(tx, {
+        userIds: customHostBilling ? [customHostBilling.hostUserId] : [],
+        agentProfileIds: seats.map((s) => s.agentProfileId),
+      });
+    }
     if (customHostBilling) {
       try {
         await reserveCustomGameHostCreditsInTransaction(tx, {

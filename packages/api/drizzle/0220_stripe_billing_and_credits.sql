@@ -133,6 +133,11 @@ CREATE INDEX IF NOT EXISTS credit_reservations_user_state_idx
   ON credit_reservations (user_id, state, created_at);
 --> statement-breakpoint
 
+-- Additively extend `credit_accounts` so subscription expiration can preserve
+-- grant funds backing active Studio holds and automatically expire leftovers when holds close.
+ALTER TABLE credit_accounts ADD COLUMN IF NOT EXISTS expire_grant_after_holds boolean NOT NULL DEFAULT false;
+--> statement-breakpoint
+
 -- Additively extend the append-only `credit_ledger_entries` table (from 0219) so Stripe
 -- purchases, monthly Game Master Pass grants, gameplay/hosting/review reservations, and
 -- Studio production metering all share ONE wallet (`credit_accounts`) and ONE ledger.
@@ -179,3 +184,12 @@ ALTER TABLE credit_ledger_entries ADD CONSTRAINT credit_ledger_entries_operation
     'admin_grant'
   )
 );
+--> statement-breakpoint
+
+-- Persist explicit Frontier seat price authorization on agent profiles and admitted
+-- lobby seats so post-selection tier/price changes can never silently bill owners.
+ALTER TABLE agent_profiles ADD COLUMN IF NOT EXISTS model_preference_max_frontier_anchor integer;
+--> statement-breakpoint
+ALTER TABLE game_players ADD COLUMN IF NOT EXISTS authorized_frontier_credits integer;
+--> statement-breakpoint
+ALTER TABLE werewolf_lobby_seats ADD COLUMN IF NOT EXISTS authorized_frontier_credits integer;

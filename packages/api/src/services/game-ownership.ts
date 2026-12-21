@@ -6,6 +6,7 @@ import { sealRosterModelRouting, GameModelRoutingError } from "./game-model-rout
 import {
   FrontierSeatBillingError,
   parseCustomHostBilling,
+  prelockGameCreditWalletsInTransaction,
   reserveCustomGameHostCreditsInTransaction,
 } from "./frontier-seat-billing.js";
 import { buildFrozenCrossGameMemoryBySeat } from "./agent-memory.js";
@@ -752,6 +753,12 @@ async function transitionWaitingGameToInProgress(
       const competitionRoster = await championshipGameRoster(tx, gameId);
       const parsedGameConfig = JSON.parse(game.config) as Record<string, unknown>;
       const customHostBilling = parseCustomHostBilling(parsedGameConfig);
+      if (customHostBilling || (!competitionRoster && seats.some((s) => s.agentProfileId))) {
+        await prelockGameCreditWalletsInTransaction(tx, {
+          userIds: customHostBilling ? [customHostBilling.hostUserId] : [],
+          agentProfileIds: competitionRoster ? [] : seats.map((s) => s.agentProfileId),
+        });
+      }
       if (customHostBilling) {
         await reserveCustomGameHostCreditsInTransaction(tx, {
           gameId,
@@ -774,10 +781,12 @@ async function transitionWaitingGameToInProgress(
               }
             },
           });
-      const frozenCrossGameMemoryBySeat = await buildFrozenCrossGameMemoryBySeat(tx, {
-        gameKind: "influence",
-        seats,
-      });
+      const frozenCrossGameMemoryBySeat = competitionRoster
+        ? new Map<string, string>()
+        : await buildFrozenCrossGameMemoryBySeat(tx, {
+            gameKind: "influence",
+            seats,
+          });
       for (const seat of seats) {
         const { model: _oldModel, crossGameMemory: _oldMemory, ...settings } = JSON.parse(seat.agentConfig);
         const crossGameMemory = frozenCrossGameMemoryBySeat.get(seat.id);

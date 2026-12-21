@@ -9,7 +9,7 @@ import { createCustomGameRoutes } from "../routes/custom-games.js";
 import { createModelPolicyRoutes } from "../routes/model-policy.js";
 import { createProviderModelRoutes } from "../routes/provider-models.js";
 import { createOwnedAgentProfile } from "../services/agent-profile-management.js";
-import { sealRosterModelRouting } from "../services/game-model-routing.js";
+import { saveModelPreference, sealRosterModelRouting } from "../services/game-model-routing.js";
 import { grantPurchasedCredits, readHouseCreditWallet } from "../services/house-credits.js";
 import { recordCurrentLegalAcceptance } from "../services/legal-acceptance.js";
 import { setupTestDB } from "./test-utils.js";
@@ -294,6 +294,10 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     expect(walletAfterStd.totalCredits).toBe(500);
 
     // 6. Creating an Influence custom game with modelRule: "all" bills the live overridden Frontier anchor (6p = 60% of 100 = 60 cr)
+    // Owner must explicitly save or authorize the Frontier model price first (F-008).
+    await saveModelPreference(db, challenger.id, challengerAgent.profile.id, {
+      catalogId: "katana:deepseek-v4-flash",
+    });
     const createInfAllRes = await customApp.request("/api/custom-games", {
       method: "POST",
       headers: {
@@ -360,5 +364,241 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     expect(resetView.effective.werewolfDefault[0]?.catalogId).toBe("openai:gpt-6-luna");
     expect(resetView.overrides.werewolfManifest).toBeNull();
     expect(Object.keys(resetView.tierOverrides)).toHaveLength(0);
+  });
+
+  test("F-007 & F-008: standard_only never bills Frontier fallback/House/reclassified models, and Free-to-Frontier reclassification never silently bills owners", async () => {
+    const admin = await createUser({ admin: true });
+    const host = await createUser({ credits: 1000 });
+    const player = await createUser({ credits: 500 });
+    const playerAgent = await createOwnedAgentProfile(
+      db,
+      { userId: player.id },
+      {
+        name: "Price Guard Agent",
+        personality: "Prudent strategist",
+        gender: "non-binary",
+        personaKey: "observer",
+        creationRequestId: randomUUID(),
+      },
+    );
+
+    const policyApp = createModelPolicyRoutes(db);
+    const customApp = createCustomGameRoutes(db);
+
+    // Put a Frontier model in default fallback AND another Frontier model in House manifest
+    const setPolicyRes = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        influenceManifest: [
+          { catalogId: "openai:gpt-6-luna", reasoningPolicy: "medium" },
+          { catalogId: "openai:gpt-6.3-astra", reasoningPolicy: "medium", maxCallsPerGame: 12 },
+        ],
+        influenceHouseManifest: [
+          { catalogId: "openai:gpt-6.2-sol", reasoningPolicy: "medium" },
+        ],
+      }),
+    });
+    expect(setPolicyRes.status).toBe(200);
+
+    // Owner explicitly authorizes Astra (Frontier) on profile
+    await saveModelPreference(db, player.id, playerAgent.profile.id, {
+      catalogId: "openai:gpt-6.3-astra",
+    });
+
+    // Create a standard_only lobby
+    const createStdRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${host.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        gameKind: "influence",
+        visibility: "unlisted",
+        modelRule: "standard_only",
+        playerCount: 6,
+      }),
+    });
+    expect(createStdRes.status).toBe(201);
+    const createdStd = (await createStdRes.json()) as { id: string };
+    const [stdRow] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, createdStd.id));
+    const stdConfig = JSON.parse(stdRow!.config) as Record<string, unknown>;
+
+    // Even though Astra is in defaultManifest fallback and Sol is in houseManifest,
+    // standard_only downgrades BOTH explicit paid preferences to room default at 0 cr!
+    const downgradedReasons: string[] = [];
+    const sealedStd = await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        stdConfig,
+        [
+          {
+            id: "seat-fallback-opus",
+            agentProfileId: playerAgent.profile.id,
+            modelPreference: { catalogId: "openai:gpt-6.3-astra" },
+            authorizedFrontierCredits: 100,
+          },
+          {
+            id: "seat-house-sonnet",
+            agentProfileId: playerAgent.profile.id,
+            modelPreference: { catalogId: "openai:gpt-6.2-sol" },
+            authorizedFrontierCredits: 100,
+          },
+        ],
+        false,
+        {
+          gameId: createdStd.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            downgradedReasons.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(downgradedReasons).toEqual(["excluded_by_lobby", "excluded_by_lobby"]);
+    expect(sealedStd.modelRouting.contestants?.["seat-fallback-opus"]?.[0]?.catalogId).toBe("openai:gpt-6-luna");
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(500);
+
+    // F-007 reclassification case: model was Free when standard_only lobby was created,
+    // then promoted to Frontier before game start -> still 0 cr & downgraded!
+    await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tierOverrides: {
+          "google:gemini-4-hydrogen": { tier: "frontier", frontierAnchorCredits: 100 },
+        },
+      }),
+    });
+    const reclassDowngraded: string[] = [];
+    await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        stdConfig,
+        [
+          {
+            id: "seat-reclass-std",
+            agentProfileId: playerAgent.profile.id,
+            modelPreference: { catalogId: "google:gemini-4-hydrogen" },
+            authorizedFrontierCredits: 100,
+          },
+        ],
+        false,
+        {
+          gameId: createdStd.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            reclassDowngraded.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(reclassDowngraded).toEqual(["excluded_by_lobby"]);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(500);
+
+    // F-008: User saves a Free model (anchor = 0), then admin reclassifies it to Frontier (100 cr) ->
+    // in an "all" lobby, owner is NEVER silently billed; seat downgrades with reason "price_not_authorized".
+    await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ scope: "all" }),
+    });
+    await saveModelPreference(db, player.id, playerAgent.profile.id, {
+      catalogId: "meta-muse:muse-ember-1.1",
+    });
+    await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tierOverrides: {
+          "meta-muse:muse-ember-1.1": { tier: "frontier", frontierAnchorCredits: 100 },
+        },
+      }),
+    });
+
+    const allLobbyId = randomUUID();
+    await db.insert(schema.games).values({
+      id: allLobbyId,
+      slug: `f008-all-${allLobbyId.slice(0, 6)}`,
+      gameKind: "influence",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: JSON.stringify({}),
+    });
+
+    const unauthReasons: string[] = [];
+    await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: "seat-unauth",
+            agentProfileId: playerAgent.profile.id,
+            modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+          },
+        ],
+        false,
+        {
+          gameId: allLobbyId,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            unauthReasons.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(unauthReasons).toEqual(["price_not_authorized"]);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(500);
+
+    // Once owner explicitly authorizes up to 60 cr for the 6p seat, sealing charges 60 cr cleanly!
+    const sealedAuthorized = await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: "seat-auth-ok",
+            agentProfileId: playerAgent.profile.id,
+            modelPreference: { catalogId: "meta-muse:muse-ember-1.1" },
+            authorizedFrontierCredits: 60,
+          },
+        ],
+        false,
+        {
+          gameId: allLobbyId,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+        },
+      ),
+    );
+    expect(sealedAuthorized.modelRouting.contestants?.["seat-auth-ok"]?.[0]?.catalogId).toBe(
+      "meta-muse:muse-ember-1.1",
+    );
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(440);
   });
 });

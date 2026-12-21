@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { formatCredits } from "@influence/engine/credit-metering";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { CreditPackGrid } from "@/components/billing/credit-pack-grid";
 import { ApiError } from "@/lib/api";
@@ -12,8 +13,44 @@ import {
   startCreditPackCheckout,
   startSubscriptionCheckout,
   type BillingCatalogItem,
+  type CreditLedgerEntry,
   type UserBillingSummary,
 } from "@/lib/billing-api";
+
+export function formatLedgerSignedDelta(
+  millicredits: number | null | undefined,
+  fallbackWholeCredits: number,
+): string {
+  if (millicredits === null) return "—";
+  if (typeof millicredits === "number") {
+    if (millicredits === 0) return "—";
+    const sign = millicredits > 0 ? "+" : "-";
+    return `${sign}${formatCredits(Math.abs(millicredits))}`;
+  }
+  if (fallbackWholeCredits === 0) return "—";
+  return `${fallbackWholeCredits > 0 ? "+" : ""}${fallbackWholeCredits.toLocaleString()} cr`;
+}
+
+export function formatLedgerBalanceAfter(entry: CreditLedgerEntry): string {
+  if (entry.entryType === "admin_telemetry") {
+    return "Admin metered";
+  }
+  if (
+    entry.grantBalanceAfterMillicredits === null ||
+    entry.purchasedBalanceAfterMillicredits === null
+  ) {
+    return "—";
+  }
+  if (
+    typeof entry.grantBalanceAfterMillicredits === "number" &&
+    typeof entry.purchasedBalanceAfterMillicredits === "number"
+  ) {
+    return formatCredits(
+      entry.grantBalanceAfterMillicredits + entry.purchasedBalanceAfterMillicredits,
+    );
+  }
+  return `${(entry.monthlyBalanceAfter + entry.purchasedGrantAfter).toLocaleString()} cr`;
+}
 
 function formatUsd(cents: number): string {
   const dollars = cents / 100;
@@ -526,35 +563,31 @@ export function BillingContent() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {wallet.recentEntries.map((entry) => {
-                  const totalAfter =
-                    entry.monthlyBalanceAfter + entry.purchasedGrantAfter;
-                  return (
-                    <tr key={entry.id}>
-                      <td className="py-2.5 pr-4 whitespace-nowrap text-text-secondary">
-                        {formatDate(entry.createdAt)}
-                      </td>
-                      <td className="py-2.5 pr-4 text-text-primary">
-                        {entry.description}
-                      </td>
-                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
-                        {entry.monthlyDelta !== 0
-                          ? `${entry.monthlyDelta > 0 ? "+" : ""}${entry.monthlyDelta.toLocaleString()}`
-                          : "—"}
-                      </td>
-                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
-                        {entry.purchasedDelta !== 0
-                          ? `${entry.purchasedDelta > 0 ? "+" : ""}${entry.purchasedDelta.toLocaleString()}`
-                          : "—"}
-                      </td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-text-primary font-medium">
-                        {entry.entryType === "admin_telemetry"
-                          ? "Admin metered"
-                          : `${totalAfter.toLocaleString()} cr`}
-                      </td>
-                    </tr>
-                  );
-                })}
+                {wallet.recentEntries.map((entry) => (
+                  <tr key={entry.id}>
+                    <td className="py-2.5 pr-4 whitespace-nowrap text-text-secondary">
+                      {formatDate(entry.createdAt)}
+                    </td>
+                    <td className="py-2.5 pr-4 text-text-primary">
+                      {entry.description}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                      {formatLedgerSignedDelta(
+                        entry.monthlyDeltaMillicredits,
+                        entry.monthlyDelta,
+                      )}
+                    </td>
+                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                      {formatLedgerSignedDelta(
+                        entry.purchasedDeltaMillicredits,
+                        entry.purchasedDelta,
+                      )}
+                    </td>
+                    <td className="py-2.5 text-right font-mono tabular-nums text-text-primary font-medium">
+                      {formatLedgerBalanceAfter(entry)}
+                    </td>
+                  </tr>
+                ))}
               </tbody>
             </table>
           </div>

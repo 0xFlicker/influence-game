@@ -48,6 +48,7 @@ import {
 } from "./model-policy-settings.js";
 import { requestGameStart } from "./game-ownership.js";
 import { getPersistedGameProjection } from "./game-projection-read-model.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
 import {
   parseCustomHostBilling,
@@ -304,6 +305,7 @@ export async function createSelfServeCustomGame(
         modelRouting: serverModelRouting,
         allowServerResolvedRouting: true,
         customHostBilling,
+        customModelRule: modelRule,
       });
       await refreshPublicProjectionsBestEffort(db, {
         kind: "game_changed",
@@ -426,6 +428,7 @@ export async function createSelfServeCustomGame(
     decisionContractVersion: CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION,
     gameSchemaVersion: CURRENT_INFLUENCE_GAME_SCHEMA_VERSION,
     customHostBilling,
+    customModelRule: modelRule,
   };
 
   const gameId = randomUUID();
@@ -478,7 +481,12 @@ async function lookupGame(db: DrizzleDB, idOrSlug: string) {
   const [game] = await db
     .select()
     .from(schema.games)
-    .where(or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)))
+    .where(
+      and(
+        ordinaryGameFilter(),
+        or(eq(schema.games.id, idOrSlug), eq(schema.games.slug, idOrSlug)),
+      ),
+    )
     .limit(1);
   return game ?? null;
 }
@@ -805,7 +813,7 @@ export async function cancelSelfServeCustomLobby(
     const [locked] = await tx
       .select()
       .from(schema.games)
-      .where(eq(schema.games.id, game.id))
+      .where(and(ordinaryGameFilter(), eq(schema.games.id, game.id)))
       .for("update");
     if (!locked) {
       throw new CustomGameHostingError("Game not found", 404);
@@ -857,7 +865,7 @@ export async function operatorReleaseSuspendedGameCredits(
     const [locked] = await tx
       .select()
       .from(schema.games)
-      .where(eq(schema.games.id, game.id))
+      .where(and(ordinaryGameFilter(), eq(schema.games.id, game.id)))
       .for("update");
     if (!locked) throw new CustomGameHostingError("Game not found", 404);
     if (!["waiting", "suspended"].includes(locked.status)) {

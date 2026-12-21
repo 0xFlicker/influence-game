@@ -3,7 +3,11 @@
 import { analyticsTelemetryActive, captureProductEvent, subscribeAnalyticsActivity } from "@/lib/product-analytics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
-import { getAuthToken, listAgents, type SavedAgent } from "@/lib/api";
+import {
+  modelPricingTier,
+  quoteFrontierSeatCredits,
+} from "@influence/engine/game-model-routing";
+import { getAuthToken, listAgents, type ProviderModelInventoryEntry, type SavedAgent } from "@/lib/api";
 import { agentNeedsPortraitCrop, agentPreparationHref, hasEntryReadyAgentArt, hasFullBodyAgentArt, type AgentEntryIntent } from "@/lib/agent-entry";
 import { AgentOperationActivity } from "@/app/dashboard/agents/agent-operation-activity";
 import { AgentPicker } from "./agent-picker";
@@ -12,15 +16,16 @@ interface AgentSelectorProps {
   description: string;
   createHref: string;
   onClose: () => void;
-  onSelect: (agent: SavedAgent) => Promise<void> | void;
+  onSelect: (agent: SavedAgent, options?: { acceptedMaxFrontierCredits?: number }) => Promise<void> | void;
   excludedIds?: string[];
   gameKind?: "influence" | "werewolf";
+  playerCount?: number;
   submitLabel: string;
   pendingLabel: string;
   intent: AgentEntryIntent;
 }
 
-export function AgentSelector({ description, createHref, onClose, onSelect, excludedIds = [], gameKind = "influence", submitLabel, pendingLabel, intent }: AgentSelectorProps) {
+export function AgentSelector({ description, createHref, onClose, onSelect, excludedIds = [], gameKind = "influence", playerCount, submitLabel, pendingLabel, intent }: AgentSelectorProps) {
   const router = useRouter();
   const analyticsEnabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsTelemetryActive, () => false);
   const capturedOpening = useRef<string | null>(null);
@@ -38,9 +43,60 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   const [selectedAgentId, setSelectedAgentId] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [modelInventory, setModelInventory] = useState<ProviderModelInventoryEntry[] | null>(null);
   const availableAgents = agents.filter(agent => !excludedIds.includes(agent.id));
   const selectedAgent = availableAgents.find(agent => agent.id === selectedAgentId)
     ?? (availableAgents.length === 1 ? availableAgents[0] : undefined);
+
+  const hasCustomModelAgent = availableAgents.some(
+    (agent) => agent.modelPreference && agent.modelPreference !== "default",
+  );
+  useEffect(() => {
+    if (!hasCustomModelAgent) return;
+    let active = true;
+    void import("@/lib/api")
+      .then((apiModule) =>
+        typeof apiModule.getProviderModels === "function"
+          ? apiModule.getProviderModels()
+          : null,
+      )
+      .then((res) => {
+        if (active && res && Array.isArray(res.models)) {
+          setModelInventory(res.models);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: static pricing fallback applies if inventory fails to load.
+      });
+    return () => {
+      active = false;
+    };
+  }, [hasCustomModelAgent]);
+
+  function frontierSeatQuoteForAgent(agent: SavedAgent | undefined): number | null {
+    if (!agent?.modelPreference || agent.modelPreference === "default") return null;
+    const catalogId = agent.modelPreference.catalogId;
+    const invEntry = modelInventory?.find((m) => m.catalogId === catalogId);
+    const tier = invEntry?.pricingTier ?? modelPricingTier(catalogId);
+    if (tier !== "frontier") return null;
+    const effectivePlayers = playerCount ?? (gameKind === "werewolf" ? 8 : 10);
+    if (invEntry?.frontierSeatCredits) {
+      const anchor = invEntry.frontierSeatCredits.influence10p;
+      return quoteFrontierSeatCredits({
+        catalogId,
+        gameKind,
+        playerCount: effectivePlayers,
+        overrides: { [catalogId]: { tier: "frontier", frontierAnchorCredits: anchor } },
+      });
+    }
+    return quoteFrontierSeatCredits({
+      catalogId,
+      gameKind,
+      playerCount: effectivePlayers,
+    });
+  }
+
+  const selectedFrontierCredits = frontierSeatQuoteForAgent(selectedAgent);
 
   useEffect(() => {
     let active = true;
@@ -86,7 +142,12 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     setSubmitting(true);
     setError(null);
     try {
-      await onSelect(selectedAgent);
+      await onSelect(
+        selectedAgent,
+        selectedFrontierCredits !== null
+          ? { acceptedMaxFrontierCredits: selectedFrontierCredits }
+          : undefined,
+      );
     } catch (joinError) {
       setError(joinError instanceof Error ? joinError.message : "Could not select this agent.");
     } finally {
@@ -128,7 +189,10 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
           {submitting ? <AgentOperationActivity stage="join_game" startedAt={joinStartedAt.current} />
             : selectedAgent && !hasFullBodyAgentArt(selectedAgent) ? "Full-body artwork is required to join."
               : selectedAgent && agentNeedsPortraitCrop(selectedAgent) ? "Confirm this agent’s headshot crop before joining."
-                : !selectedAgent ? "Choose an agent to take the next seat." : null}
+                : !selectedAgent ? "Choose an agent to take the next seat."
+                  : selectedFrontierCredits !== null && selectedFrontierCredits > 0
+                    ? `Frontier seat: up to ${selectedFrontierCredits} cr reserved at game start (50% early-exit rebate, 100% refund if incomplete).`
+                    : null}
         </p>
         <button type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent}>
           {submitting ? pendingLabel : selectedAgent

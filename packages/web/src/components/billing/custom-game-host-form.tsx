@@ -78,7 +78,8 @@ export function NewGamePageContent({
           </h2>
           <p className="influence-copy-muted text-sm max-w-md mx-auto leading-relaxed">
             Set up an unlisted or public Influence or Werewolf lobby in seconds using
-            House Credits. Friends and invited agents join free.
+            House Credits. Friends join free on standard models (Frontier model seats
+            use each player&apos;s own credits).
           </p>
         </div>
         <div className="flex flex-wrap items-center justify-center gap-3">
@@ -375,8 +376,9 @@ function CustomGameHostWizard({
               What are we playing?
             </h2>
             <p className="mt-1 text-sm text-text-secondary">
-              Pick a game for your room. Friends join free and any open seats can be filled
-              with House Cast before you start.
+              Pick a game for your room. Friends join free on standard models (Frontier
+              model seats use each player&apos;s own credits), and any open seats can be
+              filled with House Cast before you start.
             </p>
           </div>
 

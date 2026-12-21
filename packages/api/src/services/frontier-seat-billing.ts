@@ -2,6 +2,7 @@ import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import {
   CUSTOM_GAME_RECOVERY_GRACE_HOURS,
   computeEarlyExitRebateCredits,
+  frontierAnchorCredits,
   modelPricingTier,
   quoteFrontierSeatCredits,
   type GameModelRouting,
@@ -15,6 +16,7 @@ import { purgeGameMemoryIndex } from "./game-memory-index.js";
 import { getPersistedGameProjection } from "./game-projection-read-model.js";
 import {
   HouseCreditsError,
+  lockCreditWallet,
   refundHouseCredits,
   reserveHouseCredits,
   settleHouseCredits,
@@ -73,10 +75,90 @@ export function parseCustomHostBilling(
   };
 }
 
+export type CustomModelRule = "all" | "standard_only";
+
+export function parseCustomModelRule(
+  config: Record<string, unknown>,
+): CustomModelRule {
+  return config.customModelRule === "standard_only" ? "standard_only" : "all";
+}
+
+/**
+ * Computes the Frontier anchor credits authorized when a user explicitly saves
+ * an agent profile's `modelPreference`. Free / Pro / Operator / default models
+ * authorize `0` Frontier anchor credits so a later reclassification to Frontier
+ * can never silently bill the owner.
+ */
+export async function resolveProfileAuthorizedFrontierAnchor(
+  db: Pick<DrizzleDB, "select">,
+  modelPreference: ModelPreference,
+): Promise<number> {
+  if (modelPreference === "default") return 0;
+  const { tierOverrides } = await readModelPolicy(db);
+  const tier = modelPricingTier(modelPreference.catalogId, tierOverrides);
+  if (tier !== "frontier") return 0;
+  return frontierAnchorCredits(modelPreference.catalogId, tierOverrides) ?? 0;
+}
+
+/**
+ * Computes the maximum Frontier seat credits authorized when an agent joins a
+ * specific waiting lobby.
+ *
+ * - Non-Frontier models always authorize `0` so a later reclassification never
+ *   incurs surprise charges.
+ * - If the caller explicitly accepted a maximum charge (`acceptedMaxFrontierCredits`),
+ *   that non-negative integer cap is stored on the seat.
+ * - Otherwise, if the owner explicitly chose the model on their profile while its
+ *   anchor was at or above the current live anchor (`profileAuthorizedAnchor >= liveAnchor`),
+ *   the seat authorizes up to the lobby's `maxPlayers` quote at that live anchor.
+ * - Otherwise (e.g. saved while Free with anchor `0`, or price increased since
+ *   saving, or missing authorization), the seat authorizes `0` (fail-closed).
+ */
+export async function resolveSeatAuthorizedFrontierCredits(
+  db: Pick<DrizzleDB, "select">,
+  input: {
+    modelPreference: ModelPreference;
+    profileAuthorizedAnchor: number | null | undefined;
+    gameKind: "influence" | "werewolf";
+    maxPlayers: number;
+    acceptedMaxFrontierCredits?: number | null;
+  },
+): Promise<number> {
+  if (input.modelPreference === "default") return 0;
+  const { tierOverrides } = await readModelPolicy(db);
+  const tier = modelPricingTier(input.modelPreference.catalogId, tierOverrides);
+  if (tier !== "frontier") return 0;
+
+  if (
+    typeof input.acceptedMaxFrontierCredits === "number" &&
+    Number.isSafeInteger(input.acceptedMaxFrontierCredits) &&
+    input.acceptedMaxFrontierCredits >= 0
+  ) {
+    return input.acceptedMaxFrontierCredits;
+  }
+
+  const liveAnchor = frontierAnchorCredits(input.modelPreference.catalogId, tierOverrides);
+  if (
+    typeof input.profileAuthorizedAnchor === "number" &&
+    liveAnchor !== null &&
+    input.profileAuthorizedAnchor >= liveAnchor
+  ) {
+    return quoteFrontierSeatCredits({
+      catalogId: input.modelPreference.catalogId,
+      gameKind: input.gameKind,
+      playerCount: input.maxPlayers,
+      overrides: tierOverrides,
+    });
+  }
+
+  return 0;
+}
+
 export interface FrontierSeatInput {
   id: string;
   agentProfileId?: string | null;
   modelPreference?: ModelPreference;
+  authorizedFrontierCredits?: number | null;
 }
 
 export interface ReservedFrontierSeat {
@@ -91,7 +173,12 @@ export interface DowngradedFrontierSeat {
   seatId: string;
   userId: string;
   requestedCatalogId: string;
-  reason: "insufficient_credits" | "subscription_required" | "operator_only" | "excluded_by_lobby";
+  reason:
+    | "insufficient_credits"
+    | "subscription_required"
+    | "operator_only"
+    | "excluded_by_lobby"
+    | "price_not_authorized";
 }
 
 export interface FrontierSeatReservationResult {
@@ -171,6 +258,44 @@ export async function reserveCustomGameHostCreditsInTransaction(
  *   a seat whose owner lacks credits or an active Game Master Pass falls back to
  *   `"default"` instead of blocking the game for every other player.
  */
+/**
+ * Pre-locks all affected `credit_accounts` rows in globally sorted `userId` order
+ * before any multi-owner reservation, settlement, or refund so concurrent games
+ * sharing overlapping players/hosts can never deadlock.
+ */
+export async function prelockGameCreditWalletsInTransaction(
+  tx: BillingTx,
+  input: {
+    userIds?: ReadonlyArray<string | null | undefined>;
+    agentProfileIds?: ReadonlyArray<string | null | undefined>;
+  },
+): Promise<void> {
+  const userIds = new Set<string>();
+  for (const uid of input.userIds ?? []) {
+    if (typeof uid === "string" && uid.length > 0) userIds.add(uid);
+  }
+  const profileIds = [
+    ...new Set(
+      (input.agentProfileIds ?? []).filter(
+        (id): id is string => typeof id === "string" && id.length > 0,
+      ),
+    ),
+  ];
+  if (profileIds.length > 0) {
+    const rows = await tx
+      .select({ userId: schema.agentProfiles.userId })
+      .from(schema.agentProfiles)
+      .where(inArray(schema.agentProfiles.id, profileIds));
+    for (const row of rows) {
+      if (row.userId) userIds.add(row.userId);
+    }
+  }
+  const sortedUserIds = [...userIds].sort((a, b) => a.localeCompare(b));
+  for (const userId of sortedUserIds) {
+    await lockCreditWallet(tx, userId);
+  }
+}
+
 export async function reserveFrontierSeatsInTransaction(
   tx: BillingTx,
   input: {
@@ -178,6 +303,7 @@ export async function reserveFrontierSeatsInTransaction(
     gameKind: "influence" | "werewolf";
     playerCount: number;
     policy: GameModelRouting;
+    modelRule?: CustomModelRule;
     seats: readonly FrontierSeatInput[];
     fallbackUnfundedSeats?: boolean;
   },
@@ -188,7 +314,12 @@ export async function reserveFrontierSeatsInTransaction(
   const downgraded: DowngradedFrontierSeat[] = [];
   const { tierOverrides } = await readModelPolicy(tx);
 
-  // Process seats in deterministic ID order so credit wallet locks never deadlock.
+  // Acquire all affected credit_accounts locks in global sorted userId order first (deadlock-free).
+  await prelockGameCreditWalletsInTransaction(tx, {
+    agentProfileIds: input.seats.map((seat) => seat.agentProfileId),
+  });
+
+  // Process seats in deterministic ID order after all wallets are locked.
   const orderedSeats = [...input.seats].sort((a, b) => a.id.localeCompare(b.id));
   const resolvedById = new Map<string, ModelPreference>();
 
@@ -204,14 +335,24 @@ export async function reserveFrontierSeatsInTransaction(
     }
 
     const [profile] = await tx
-      .select({ userId: schema.agentProfiles.userId })
+      .select({
+        userId: schema.agentProfiles.userId,
+        modelPreferenceMaxFrontierAnchor:
+          schema.agentProfiles.modelPreferenceMaxFrontierAnchor,
+      })
       .from(schema.agentProfiles)
       .where(eq(schema.agentProfiles.id, seat.agentProfileId));
     if (!profile) {
       throw new FrontierSeatBillingError("A contestant profile is no longer available", 403);
     }
 
-    if (input.policy.excludedCatalogIds.includes(preference.catalogId)) {
+    const tier = modelPricingTier(preference.catalogId, tierOverrides);
+
+    // Enforce both explicit lobby exclusions and the live `standard_only` room rule
+    // BEFORE any paid reservation path, even if the preferred model appears in
+    // `defaultManifest`/`houseManifest` or was reclassified after lobby creation.
+    const blockedByStandardOnly = input.modelRule === "standard_only" && tier !== "free";
+    if (blockedByStandardOnly || input.policy.excludedCatalogIds.includes(preference.catalogId)) {
       if (fallback) {
         resolvedById.set(seat.id, "default");
         downgraded.push({
@@ -222,7 +363,12 @@ export async function reserveFrontierSeatsInTransaction(
         });
         continue;
       }
-      throw new FrontierSeatBillingError(`Model ${preference.catalogId} is excluded from this game`, 403);
+      throw new FrontierSeatBillingError(
+        blockedByStandardOnly
+          ? `Model ${preference.catalogId} is not allowed in a standard-models-only game`
+          : `Model ${preference.catalogId} is excluded from this game`,
+        403,
+      );
     }
 
     const privileged = await userHasAnyRole(tx, profile.userId, ["admin", "sysop"]);
@@ -231,7 +377,6 @@ export async function reserveFrontierSeatsInTransaction(
       continue;
     }
 
-    const tier = modelPricingTier(preference.catalogId, tierOverrides);
     if (tier === "free") {
       resolvedById.set(seat.id, preference);
       continue;
@@ -280,6 +425,35 @@ export async function reserveFrontierSeatsInTransaction(
     if (credits <= 0) {
       resolvedById.set(seat.id, preference);
       continue;
+    }
+
+    // Fail-closed price authorization: never silently charge an owner whose
+    // selection was saved while Free, never authorized, or priced lower than live policy.
+    const liveAnchor = frontierAnchorCredits(preference.catalogId, tierOverrides);
+    const maxAuthorizedCredits =
+      typeof seat.authorizedFrontierCredits === "number"
+        ? seat.authorizedFrontierCredits
+        : typeof profile.modelPreferenceMaxFrontierAnchor === "number" &&
+            liveAnchor !== null &&
+            profile.modelPreferenceMaxFrontierAnchor >= liveAnchor
+          ? credits
+          : 0;
+
+    if (credits > maxAuthorizedCredits) {
+      if (fallback) {
+        resolvedById.set(seat.id, "default");
+        downgraded.push({
+          seatId: seat.id,
+          userId: profile.userId,
+          requestedCatalogId: preference.catalogId,
+          reason: "price_not_authorized",
+        });
+        continue;
+      }
+      throw new FrontierSeatBillingError(
+        `Frontier seat price (${credits} cr) exceeds the owner's authorized limit (${maxAuthorizedCredits} cr).`,
+        402,
+      );
     }
 
     const reservationId = frontierSeatReservationId(input.gameId, seat.id);
@@ -452,6 +626,10 @@ export async function settleFrontierSeatsOnGameCompleted(
     return { settledCount: 0, rebatedCount: 0, totalRebatedCredits: 0 };
   }
 
+  await prelockGameCreditWalletsInTransaction(tx, {
+    userIds: reservations.map((r) => r.userId),
+  });
+
   const hasFrontierSeats = reservations.some(
     (r) => r.reason === FRONTIER_SEAT_RESERVATION_REASON,
   );
@@ -593,6 +771,10 @@ export async function refundFrontierSeatsOnGameCancelled(
   if (reservations.length === 0) {
     return { refundedCount: 0, totalRefundedCredits: 0 };
   }
+
+  await prelockGameCreditWalletsInTransaction(tx, {
+    userIds: reservations.map((r) => r.userId),
+  });
 
   let refundedCount = 0;
   let totalRefundedCredits = 0;

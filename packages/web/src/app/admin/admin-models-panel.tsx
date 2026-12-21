@@ -190,6 +190,52 @@ export function AdminModelsPanel() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  function hydrateChainsFromPolicy(view: AdminModelPolicyView) {
+    setPolicy((prev) =>
+      prev
+        ? {
+            ...prev,
+            effective: view.effective,
+            overrides: view.overrides,
+            updatedAt: view.updatedAt,
+            updatedBy: view.updatedBy,
+          }
+        : view,
+    );
+    setGlobalRoute(manifestToUiEntries(view.effective.globalDefault));
+    setSurfaceOverrides({
+      influenceManifest: view.overrides.influenceManifest
+        ? manifestToUiEntries(view.overrides.influenceManifest)
+        : null,
+      influenceHouseManifest: view.overrides.influenceHouseManifest
+        ? manifestToUiEntries(view.overrides.influenceHouseManifest)
+        : null,
+      werewolfManifest: view.overrides.werewolfManifest
+        ? manifestToUiEntries(view.overrides.werewolfManifest)
+        : null,
+      werewolfHouseManifest: view.overrides.werewolfHouseManifest
+        ? manifestToUiEntries(view.overrides.werewolfHouseManifest)
+        : null,
+    });
+    setChainsDirty(false);
+  }
+
+  function hydrateTiersFromPolicy(view: AdminModelPolicyView) {
+    setPolicy((prev) =>
+      prev
+        ? {
+            ...prev,
+            tierOverrides: view.tierOverrides,
+            models: view.models,
+            updatedAt: view.updatedAt,
+            updatedBy: view.updatedBy,
+          }
+        : view,
+    );
+    setTierDrafts({ ...view.tierOverrides });
+    setTiersDirty(false);
+  }
+
   function hydrateFromPolicy(view: AdminModelPolicyView) {
     setPolicy(view);
     setGlobalRoute(manifestToUiEntries(view.effective.globalDefault));
@@ -402,7 +448,7 @@ export function AdminModelsPanel() {
           ? uiEntriesToManifest(surfaceOverrides.werewolfHouseManifest)
           : null,
       });
-      hydrateFromPolicy(updated);
+      hydrateChainsFromPolicy(updated);
       setNotice("Default model chains saved. Newly created games will use these routes immediately.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save default chains.");
@@ -419,7 +465,7 @@ export function AdminModelsPanel() {
       const updated = await updateAdminModelPolicy({
         tierOverrides: tierDrafts,
       });
-      hydrateFromPolicy(updated);
+      hydrateTiersFromPolicy(updated);
       setNotice("Model categories and Frontier credit anchors saved. Pickers and upcoming games updated.");
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not save model categories.");
@@ -440,7 +486,13 @@ export function AdminModelsPanel() {
     setNotice(null);
     try {
       const updated = await resetAdminModelPolicy(scope);
-      hydrateFromPolicy(updated);
+      if (scope === "chains") {
+        hydrateChainsFromPolicy(updated);
+      } else if (scope === "tiers") {
+        hydrateTiersFromPolicy(updated);
+      } else {
+        hydrateFromPolicy(updated);
+      }
       setNotice(
         scope === "chains"
           ? "Default model chains reset to code defaults."

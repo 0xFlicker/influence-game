@@ -10,8 +10,12 @@ import {
   agentMemoryCompactionJobId,
   buildFrozenCrossGameMemoryBySeat,
   claimAgentMemoryCompactionJob,
+  clearAgentMemoryNotebook,
   enqueueAgentMemoryCompactionsInTransaction,
+  readAgentMemoryNotebook,
   runClaimedAgentMemoryCompactionJob,
+  setAgentMemoryEnabled,
+  updateAgentMemoryPlaybook,
   type AgentMemoryCompactionProvider,
 } from "../services/agent-memory.js";
 import { setupTestDB } from "./test-utils.js";
@@ -546,5 +550,263 @@ describe("Phase 2 Cross-Game Agent Memory Notebook", () => {
     expect(cleared.notebook.influencePlaybook).toHaveLength(0);
     expect(cleared.notebook.werewolfPlaybook).toHaveLength(0);
     expect(cleared.notebook.opponents).toHaveLength(0);
+  });
+
+  test("F-009, F-010, F-014: masks anonymous rumors, blocks stale compaction writes after owner edit/clear/lease loss, and rejects invalid gameKind on opponent delete", async () => {
+    const owner = await seedUserAndAgent("guard-owner", true);
+    const rival = await seedUserAndAgent("guard-rival", false);
+    const app = createAgentMemoryRoutes(db);
+
+    await setAgentMemoryEnabled(db, {
+      agentProfileId: owner.agentId,
+      actorUserId: owner.userId,
+      memoryEnabled: true,
+    });
+
+    const gameId = randomUUID();
+    const ownerSeatId = randomUUID();
+    const rivalSeatId = randomUUID();
+    const completedAt = new Date().toISOString();
+
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: `f009-inf-${gameId.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 2,
+      maxPlayers: 2,
+      endedAt: completedAt,
+      config: JSON.stringify({}),
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: ownerSeatId,
+        gameId,
+        userId: owner.userId,
+        agentProfileId: owner.agentId,
+        persona: JSON.stringify({ name: "GuardOwner" }),
+        agentConfig: "{}",
+      },
+      {
+        id: rivalSeatId,
+        gameId,
+        userId: rival.userId,
+        agentProfileId: rival.agentId,
+        persona: JSON.stringify({ name: "SecretRumorAuthor" }),
+        agentConfig: "{}",
+      },
+    ]);
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId,
+      winnerId: ownerSeatId,
+      roundsPlayed: 3,
+      tokenUsage: "{}",
+      finishedAt: completedAt,
+    });
+    await db.insert(schema.transcripts).values([
+      {
+        gameId,
+        round: 1,
+        phase: "RUMOR",
+        fromPlayerId: rivalSeatId,
+        speakerPlayerId: rivalSeatId,
+        scope: "public",
+        safeContext: { version: 1, anonymous: true },
+        text: "Someone in the alliance is plotting a Round 2 blindside.",
+        timestamp: Date.now(),
+      },
+    ]);
+
+    // F-009: Anonymous rumor text appears attributed to "Anonymous", never to "SecretRumorAuthor"
+    const [jobId] = await db.transaction((tx) =>
+      enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "influence" }),
+    );
+    const claim1 = await claimAgentMemoryCompactionJob(db, { targetJobId: jobId });
+    expect(claim1).not.toBeNull();
+
+    let capturedPrompt = "";
+    const validResponse = JSON.stringify({
+      outcomeSummary: "Won 1st place.",
+      gameTakeaway: "Watch anonymous rumors closely.",
+      updatedPlaybook: ["Stale model note that should NOT overwrite owner edit."],
+      opponentUpdates: [
+        {
+          opponentProfileId: rival.agentId,
+          trustStance: "cautious",
+          impression: "Cautious read.",
+        },
+      ],
+    });
+
+    // F-010 Case A: Pause inference, owner edits playbook, resume -> stale output discarded, edit preserved, compactedGameCount stays 0!
+    const outcomeAfterEdit = await runClaimedAgentMemoryCompactionJob(db, claim1!, {
+      provider: {
+        modelName: "gpt-6-luna",
+        async compact(input) {
+          capturedPrompt = input.userPrompt;
+          await updateAgentMemoryPlaybook(db, {
+            agentProfileId: owner.agentId,
+            actorUserId: owner.userId,
+            gameKind: "influence",
+            notes: ["Owner manual note must survive."],
+          });
+          return validResponse;
+        },
+      },
+    });
+    expect(outcomeAfterEdit.status).toBe("retry_queued");
+    // F-009 assertion on captured prompt
+    expect(capturedPrompt).toContain("[R1 RUMOR/public] Anonymous: Someone in the alliance is plotting a Round 2 blindside.");
+    expect(capturedPrompt).not.toContain("SecretRumorAuthor: Someone in the alliance");
+
+    const afterEditView = await readAgentMemoryNotebook(db, {
+      agentProfileId: owner.agentId,
+      viewerUserId: owner.userId,
+    });
+    expect(afterEditView.compactedGameCount).toBe(0);
+    expect(afterEditView.notebook.influencePlaybook.map((n) => n.note)).toEqual([
+      "Owner manual note must survive.",
+    ]);
+
+    // F-010 Case B: Re-claim, pause inference, owner clears notebook -> erased memory is NEVER resurrected
+    const claim2 = await claimAgentMemoryCompactionJob(db, { targetJobId: jobId });
+    expect(claim2).not.toBeNull();
+    const outcomeAfterClear = await runClaimedAgentMemoryCompactionJob(db, claim2!, {
+      provider: {
+        modelName: "gpt-6-luna",
+        async compact() {
+          await clearAgentMemoryNotebook(db, {
+            agentProfileId: owner.agentId,
+            actorUserId: owner.userId,
+          });
+          return validResponse;
+        },
+      },
+    });
+    expect(outcomeAfterClear.status).toBe("skipped");
+    const afterClearView = await readAgentMemoryNotebook(db, {
+      agentProfileId: owner.agentId,
+      viewerUserId: owner.userId,
+    });
+    expect(afterClearView.compactedGameCount).toBe(0);
+    expect(afterClearView.notebook.influencePlaybook).toHaveLength(0);
+    expect(afterClearView.notebook.opponents).toHaveLength(0);
+
+    // F-010 Case C: Lease reclaimed by another worker mid-inference -> stale worker cannot mutate notebook
+    const game2Id = randomUUID();
+    await db.insert(schema.games).values({
+      id: game2Id,
+      slug: `f010-lease-${game2Id.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 2,
+      maxPlayers: 2,
+      endedAt: completedAt,
+      config: JSON.stringify({}),
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: randomUUID(),
+        gameId: game2Id,
+        userId: owner.userId,
+        agentProfileId: owner.agentId,
+        persona: JSON.stringify({ name: "GuardOwner" }),
+        agentConfig: "{}",
+      },
+      {
+        id: randomUUID(),
+        gameId: game2Id,
+        userId: rival.userId,
+        agentProfileId: rival.agentId,
+        persona: JSON.stringify({ name: "SecretRumorAuthor" }),
+        agentConfig: "{}",
+      },
+    ]);
+    const [job2Id] = await db.transaction((tx) =>
+      enqueueAgentMemoryCompactionsInTransaction(tx, { gameId: game2Id, gameKind: "influence" }),
+    );
+    const staleClaim = await claimAgentMemoryCompactionJob(db, { targetJobId: job2Id });
+    expect(staleClaim).not.toBeNull();
+    const outcomeAfterLeaseLoss = await runClaimedAgentMemoryCompactionJob(db, staleClaim!, {
+      provider: {
+        modelName: "gpt-6-luna",
+        async compact() {
+          // Simulate another worker reclaiming the lease
+          await db
+            .update(schema.agentMemoryCompactionJobs)
+            .set({ leaseId: "reclaimed-by-worker-2" })
+            .where(eq(schema.agentMemoryCompactionJobs.id, job2Id!));
+          return validResponse;
+        },
+      },
+    });
+    expect(outcomeAfterLeaseLoss.status).toBe("skipped");
+    const afterLeaseLossView = await readAgentMemoryNotebook(db, {
+      agentProfileId: owner.agentId,
+      viewerUserId: owner.userId,
+    });
+    expect(afterLeaseLossView.compactedGameCount).toBe(0);
+    expect(afterLeaseLossView.notebook.influencePlaybook).toHaveLength(0);
+
+    // F-014: Misspelled gameKind query param returns 400 and preserves opponent notes in BOTH partitions
+    const game3Id = randomUUID();
+    await db.insert(schema.games).values({
+      id: game3Id,
+      slug: `f014-inf-${game3Id.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 2,
+      maxPlayers: 2,
+      endedAt: completedAt,
+      config: JSON.stringify({}),
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: randomUUID(),
+        gameId: game3Id,
+        userId: owner.userId,
+        agentProfileId: owner.agentId,
+        persona: JSON.stringify({ name: "GuardOwner" }),
+        agentConfig: "{}",
+      },
+      {
+        id: randomUUID(),
+        gameId: game3Id,
+        userId: rival.userId,
+        agentProfileId: rival.agentId,
+        persona: JSON.stringify({ name: "SecretRumorAuthor" }),
+        agentConfig: "{}",
+      },
+    ]);
+    const [job3Id] = await db.transaction((tx) =>
+      enqueueAgentMemoryCompactionsInTransaction(tx, { gameId: game3Id, gameKind: "influence" }),
+    );
+    const claim3 = await claimAgentMemoryCompactionJob(db, { targetJobId: job3Id });
+    await runClaimedAgentMemoryCompactionJob(db, claim3!, {
+      provider: {
+        modelName: "gpt-6-luna",
+        async compact() {
+          return validResponse;
+        },
+      },
+    });
+
+    const badKindRes = await app.request(
+      `/api/agent-profiles/${owner.agentId}/memory/opponents/${rival.agentId}?gameKind=influenze`,
+      {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${owner.token}` },
+      },
+    );
+    expect(badKindRes.status).toBe(400);
+    const afterBadDelete = await readAgentMemoryNotebook(db, {
+      agentProfileId: owner.agentId,
+      viewerUserId: owner.userId,
+    });
+    expect(afterBadDelete.notebook.opponents).toHaveLength(1);
   });
 });

@@ -146,21 +146,10 @@ function describeUnifiedLedgerEntry(
 function mapLedgerRowForWallet(
   row: typeof schema.creditLedgerEntries.$inferSelect,
 ) {
-  const isTelemetry = row.entryType === "admin_telemetry";
-  const sign =
-    row.entryType === "debit"
-      ? -1
-      : row.entryType === "purchase" || row.entryType === "grant" || row.entryType === "refund"
-        ? 1
-        : 1;
-  const fallbackPurchasedDeltaMc = isTelemetry ? 0 : sign * row.billedMillicredits;
-  const monthlyDeltaMc = row.monthlyDeltaMillicredits ?? 0;
-  const purchasedDeltaMc =
-    row.purchasedDeltaMillicredits !== null && row.purchasedDeltaMillicredits !== undefined
-      ? row.purchasedDeltaMillicredits
-      : row.monthlyDeltaMillicredits !== null && row.monthlyDeltaMillicredits !== undefined
-        ? 0
-        : fallbackPurchasedDeltaMc;
+  const monthlyDeltaMillicredits = row.monthlyDeltaMillicredits ?? null;
+  const purchasedDeltaMillicredits = row.purchasedDeltaMillicredits ?? null;
+  const grantBalanceAfterMillicredits = row.grantBalanceAfterMillicredits ?? null;
+  const purchasedBalanceAfterMillicredits = row.purchasedBalanceAfterMillicredits ?? null;
 
   return {
     id: row.idempotencyKey ?? row.id,
@@ -180,15 +169,27 @@ function mapLedgerRowForWallet(
                   ? "reservation_refund"
                   : row.entryType,
     operationKind: row.operationKind as CreditLedgerOperationKind,
-    monthlyDelta: Math.trunc(monthlyDeltaMc / MILLICREDITS_PER_CREDIT),
-    purchasedDelta: Math.trunc(purchasedDeltaMc / MILLICREDITS_PER_CREDIT),
+    monthlyDelta:
+      monthlyDeltaMillicredits !== null
+        ? Math.trunc(monthlyDeltaMillicredits / MILLICREDITS_PER_CREDIT)
+        : 0,
+    purchasedDelta:
+      purchasedDeltaMillicredits !== null
+        ? Math.trunc(purchasedDeltaMillicredits / MILLICREDITS_PER_CREDIT)
+        : 0,
+    monthlyDeltaMillicredits,
+    purchasedDeltaMillicredits,
     billedMillicredits: row.billedMillicredits,
-    monthlyBalanceAfter: Math.floor(
-      (row.grantBalanceAfterMillicredits ?? 0) / MILLICREDITS_PER_CREDIT,
-    ),
-    purchasedGrantAfter: Math.floor(
-      (row.purchasedBalanceAfterMillicredits ?? 0) / MILLICREDITS_PER_CREDIT,
-    ),
+    monthlyBalanceAfter:
+      grantBalanceAfterMillicredits !== null
+        ? Math.floor(grantBalanceAfterMillicredits / MILLICREDITS_PER_CREDIT)
+        : 0,
+    purchasedGrantAfter:
+      purchasedBalanceAfterMillicredits !== null
+        ? Math.floor(purchasedBalanceAfterMillicredits / MILLICREDITS_PER_CREDIT)
+        : 0,
+    grantBalanceAfterMillicredits,
+    purchasedBalanceAfterMillicredits,
     referenceId: row.targetId,
     description: describeUnifiedLedgerEntry(row),
     createdAt: row.createdAt.toISOString(),
@@ -261,6 +262,7 @@ export async function grantSubscriptionMonthlyCredits(
       tier: nextTier,
       grantMillicredits: nextGrantMc,
       monthlyAllowanceMillicredits: capMc,
+      expireGrantAfterHolds: false,
       periodStart: now,
       version: wallet.version + 1,
       updatedAt: now,
@@ -397,7 +399,15 @@ export async function expireMonthlyAllowanceOnCancellation(
     return { wallet, entry: mapLedgerRowForWallet(existing), applied: false };
   }
 
-  const expiredMc = wallet.grantMillicredits;
+  // Preserve only the grant funds actively backing open Studio holds so holds remain
+  // 100% funded until settled/released; any remaining protected grant expires automatically
+  // when those holds close (`expireGrantAfterHolds = true`).
+  const minGrantNeededForHoldsMc = Math.max(
+    0,
+    wallet.heldMillicredits - wallet.purchasedMillicredits,
+  );
+  const protectedGrantMc = Math.min(wallet.grantMillicredits, minGrantNeededForHoldsMc);
+  const expiredMc = wallet.grantMillicredits - protectedGrantMc;
   const now = new Date();
   const nextTier: CreditTier = wallet.tier === "pro_viewer" ? "free" : wallet.tier;
 
@@ -405,8 +415,9 @@ export async function expireMonthlyAllowanceOnCancellation(
     .update(schema.creditAccounts)
     .set({
       tier: nextTier,
-      grantMillicredits: 0,
+      grantMillicredits: protectedGrantMc,
       monthlyAllowanceMillicredits: 0,
+      expireGrantAfterHolds: protectedGrantMc > 0,
       version: wallet.version + 1,
       updatedAt: now,
     })
@@ -425,10 +436,15 @@ export async function expireMonthlyAllowanceOnCancellation(
       pricingSource: "stripe_subscription",
       idempotencyKey: input.ledgerId,
       description: input.description,
-      metadata: input.metadata ?? {},
+      metadata: {
+        ...(input.metadata ?? {}),
+        ...(protectedGrantMc > 0
+          ? { protectedForActiveHoldsMillicredits: protectedGrantMc }
+          : {}),
+      },
       monthlyDeltaMillicredits: -expiredMc,
       purchasedDeltaMillicredits: 0,
-      grantBalanceAfterMillicredits: 0,
+      grantBalanceAfterMillicredits: updated!.grantMillicredits,
       purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
       createdAt: now,
     })
@@ -625,19 +641,18 @@ export async function settleHouseCredits(
   const restorePurchasedMc = Math.min(reservation.purchasedDebitedMillicredits, rebateMc);
   const remainingRebateMc = rebateMc - restorePurchasedMc;
   const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
-  const restoreGrantMc = canRestoreGrant
-    ? Math.min(reservation.monthlyDebitedMillicredits, remainingRebateMc)
+  const grantHeadroomMc = canRestoreGrant
+    ? Math.max(0, wallet.monthlyAllowanceMillicredits - wallet.grantMillicredits)
     : 0;
-  // Never lose a player's Early-Exit Rebate if their subscription ended mid-game.
-  const overflowToPurchasedMc = remainingRebateMc - restoreGrantMc;
+  const actualGrantDeltaMc = Math.min(
+    reservation.monthlyDebitedMillicredits,
+    remainingRebateMc,
+    grantHeadroomMc,
+  );
+  // Never underpay a player's Early-Exit Rebate if their subscription ended or rollover cap is full.
+  const overflowToPurchasedMc = remainingRebateMc - actualGrantDeltaMc;
   const totalPurchasedCreditMc = restorePurchasedMc + overflowToPurchasedMc;
-  const nextGrantMc = canRestoreGrant
-    ? Math.min(
-        wallet.grantMillicredits + restoreGrantMc,
-        wallet.monthlyAllowanceMillicredits,
-      )
-    : wallet.grantMillicredits;
-  const actualGrantDeltaMc = nextGrantMc - wallet.grantMillicredits;
+  const nextGrantMc = wallet.grantMillicredits + actualGrantDeltaMc;
 
   const [updatedAccount] = await tx
     .update(schema.creditAccounts)
@@ -657,7 +672,7 @@ export async function settleHouseCredits(
   );
   const restoreMonthlyWhole = Math.min(
     reservation.monthlyDebited,
-    Math.floor(restoreGrantMc / MILLICREDITS_PER_CREDIT),
+    Math.floor(remainingRebateMc / MILLICREDITS_PER_CREDIT),
   );
 
   const [settled] = await tx
@@ -666,7 +681,10 @@ export async function settleHouseCredits(
       state: isFull ? "refunded" : "partially_refunded",
       refundedMonthly: restoreMonthlyWhole,
       refundedPurchased: restorePurchasedWhole,
-      refundedMonthlyMillicredits: restoreGrantMc,
+      refundedMonthlyMillicredits: Math.min(
+        reservation.monthlyDebitedMillicredits,
+        remainingRebateMc,
+      ),
       refundedPurchasedMillicredits: restorePurchasedMc,
       settledAt: nowIso,
     })
@@ -747,13 +765,14 @@ export async function refundHouseCredits(
   const remainingGrantMc =
     reservation.monthlyDebitedMillicredits - reservation.refundedMonthlyMillicredits;
   const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
-  const nextGrantMc = canRestoreGrant
-    ? Math.min(
-        wallet.grantMillicredits + remainingGrantMc,
-        wallet.monthlyAllowanceMillicredits,
-      )
-    : wallet.grantMillicredits;
-  const grantDeltaMc = nextGrantMc - wallet.grantMillicredits;
+  const grantHeadroomMc = canRestoreGrant
+    ? Math.max(0, wallet.monthlyAllowanceMillicredits - wallet.grantMillicredits)
+    : 0;
+  const grantDeltaMc = Math.min(remainingGrantMc, grantHeadroomMc);
+  // Never underpay a full cancellation/failure refund if the subscription expired or rollover cap is full.
+  const overflowGrantToPurchasedMc = remainingGrantMc - grantDeltaMc;
+  const totalPurchasedRefundMc = remainingPurchasedMc + overflowGrantToPurchasedMc;
+  const nextGrantMc = wallet.grantMillicredits + grantDeltaMc;
   const now = new Date();
   const nowIso = now.toISOString();
 
@@ -761,7 +780,7 @@ export async function refundHouseCredits(
     .update(schema.creditAccounts)
     .set({
       grantMillicredits: nextGrantMc,
-      purchasedMillicredits: wallet.purchasedMillicredits + remainingPurchasedMc,
+      purchasedMillicredits: wallet.purchasedMillicredits + totalPurchasedRefundMc,
       version: wallet.version + 1,
       updatedAt: now,
     })
@@ -787,15 +806,20 @@ export async function refundHouseCredits(
     operationKind: reasonToOperationKind(reservation.reason),
     targetId: reservation.id,
     entryType: "refund",
-    billedMillicredits: grantDeltaMc + remainingPurchasedMc,
+    billedMillicredits: grantDeltaMc + totalPurchasedRefundMc,
     unpriced: false,
     pricingSource: `house_${reservation.reason}_refund`,
     idempotencyKey: `refund:${reservation.id}`,
     description:
       input.description ?? `Refunded credits for ${reservation.reason}`,
-    metadata: input.metadata ?? {},
+    metadata: {
+      ...(input.metadata ?? {}),
+      ...(overflowGrantToPurchasedMc > 0
+        ? { overflowGrantToPurchasedMillicredits: overflowGrantToPurchasedMc }
+        : {}),
+    },
     monthlyDeltaMillicredits: grantDeltaMc,
-    purchasedDeltaMillicredits: remainingPurchasedMc,
+    purchasedDeltaMillicredits: totalPurchasedRefundMc,
     grantBalanceAfterMillicredits: updatedAccount!.grantMillicredits,
     purchasedBalanceAfterMillicredits: updatedAccount!.purchasedMillicredits,
     createdAt: now,

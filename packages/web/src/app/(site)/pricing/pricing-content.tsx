@@ -118,7 +118,7 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
     label: "Host a custom Influence or Werewolf game",
     estimate: "100 – 325 cr",
     detail:
-      "Text cast scaled by player count (Werewolf 6–8p: 100–130 cr; Influence 6–12p: 150–325 cr). Invited guests join free.",
+      "Text cast scaled by player count (Werewolf 6–8p: 100–130 cr; Influence 6–12p: 150–325 cr). Invited guests join free on standard models (Frontier model seats use each player's own credits).",
   },
   {
     label: "Frontier model seat (Opus, Astra, Fable, Neon, Sonnet)",

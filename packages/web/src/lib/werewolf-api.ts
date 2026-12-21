@@ -28,7 +28,20 @@ export const getWerewolfLobby = async (id: string, signal?: AbortSignal) => {
   const data = await apiFetch<WerewolfLobbyData>(`/api/werewolf/${encodeURIComponent(id)}/lobby`, { cache: "no-store", signal });
   return { ...data, players: data.players.map(player => ({ ...player, avatarUrl: player.avatarUrl ? resolveApiUrl(player.avatarUrl) : null })) };
 };
-export const joinWerewolfLobby = (id: string, agentProfileId: string) => apiFetch(`/api/werewolf/${encodeURIComponent(id)}/join`, { method: "POST", body: JSON.stringify({ agentProfileId }) });
+export const joinWerewolfLobby = (
+  id: string,
+  agentProfileId: string,
+  options?: { acceptedMaxFrontierCredits?: number },
+) =>
+  apiFetch(`/api/werewolf/${encodeURIComponent(id)}/join`, {
+    method: "POST",
+    body: JSON.stringify({
+      agentProfileId,
+      ...(options?.acceptedMaxFrontierCredits !== undefined
+        ? { acceptedMaxFrontierCredits: options.acceptedMaxFrontierCredits }
+        : {}),
+    }),
+  });
 export const leaveWerewolfLobby = (id: string, playerId: string) => apiFetch(`/api/werewolf/${encodeURIComponent(id)}/seats/${encodeURIComponent(playerId)}`, { method: "DELETE" });
 export const fillWerewolfLobby = (id: string) => apiFetch(`/api/werewolf/${encodeURIComponent(id)}/fill`, { method: "POST" });
 export const startWerewolfLobby = (id: string) => apiFetch(`/api/werewolf/${encodeURIComponent(id)}/start`, { method: "POST" });

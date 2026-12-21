@@ -2705,7 +2705,10 @@ export async function adminRefillInviteCodes(minCodes: number, minAgeDays?: numb
 // Player types
 // ---------------------------------------------------------------------------
 
-export type JoinGameConfig = { agentProfileId: string };
+export type JoinGameConfig = {
+  agentProfileId: string;
+  acceptedMaxFrontierCredits?: number;
+};
 
 export type PlayerGameResult = HouseParticipation;
 

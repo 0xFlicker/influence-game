@@ -698,11 +698,22 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       id: "in_test_1",
       object: "invoice",
       status: "paid",
+      billing_reason: "subscription_create",
       parent: {
         type: "subscription_details",
         subscription_details: { subscription: subId },
       },
-      lines: { data: [] },
+      lines: {
+        data: [
+          {
+            proration: false,
+            period: { start: 1_797_100_000, end: 1_799_700_000 },
+            pricing: {
+              price_details: { price: "price_1UlxCX2QlHmoCOWyE7gexo0W" },
+            },
+          },
+        ],
+      },
     } as unknown as Stripe.Invoice);
 
     const inv1Signed = await mock.signWebhook({
@@ -1720,7 +1731,12 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         tx,
         { modelRouting: gameModelPolicy({}) },
         [
-          { id: "orig-seat-1", agentProfileId: hostAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          {
+            id: "orig-seat-1",
+            agentProfileId: hostAgent.profile.id,
+            modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+            authorizedFrontierCredits: 45,
+          },
           ...Array.from({ length: 5 }, (_, i) => ({ id: `orig-bot-${i}`, agentProfileId: null, modelPreference: "default" as const })),
         ],
         false,
@@ -2685,5 +2701,678 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(adminSettled.account.purchasedMillicredits).toBe(500_000); // untouched!
     expect(adminSettled.ledgerEntry.entryType).toBe("admin_telemetry");
     expect(adminSettled.ledgerEntry.billedMillicredits).toBe(50_000); // full 50 cr cost still visible!
+  });
+
+  test("F-001: full refunds and early-exit rebates overflow into purchased credits when subscription expired or rollover cap is full", async () => {
+    const expiredUser = await seedUser("f001-expired");
+    const cappedUser = await seedUser("f001-capped");
+
+    // Case A: Reservation funded from monthly credits, subscription expires before cancellation
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f001-exp-grant",
+        userId: expiredUser.id,
+        monthlyGrant: 200,
+        rolloverCapMultiplier: 2,
+        description: "Monthly pass",
+      });
+      await reserveHouseCredits(tx, {
+        reservationId: "f001-exp-res",
+        userId: expiredUser.id,
+        amount: 80,
+        reason: "frontier_seat",
+      });
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "f001-exp-cancel",
+        userId: expiredUser.id,
+        description: "Sub canceled",
+      });
+    });
+
+    const beforeRefund = await readHouseCreditWallet(db, expiredUser.id);
+    expect(beforeRefund.monthlyBalance).toBe(0);
+    expect(beforeRefund.purchasedGrant).toBe(0);
+
+    await db.transaction(async (tx) => {
+      await refundHouseCredits(tx, {
+        reservationId: "f001-exp-res",
+        userId: expiredUser.id,
+        description: "Full refund after sub expiry",
+      });
+    });
+
+    const afterRefund = await readHouseCreditWallet(db, expiredUser.id);
+    expect(afterRefund.monthlyBalance).toBe(0);
+    expect(afterRefund.purchasedGrant).toBe(80);
+    expect(afterRefund.totalCredits).toBe(80);
+
+    // Case B: Reservation funded from monthly credits, renewal fills rollover cap before 50% early-exit rebate
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f001-cap-grant-1",
+        userId: cappedUser.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 1",
+      });
+      await reserveHouseCredits(tx, {
+        reservationId: "f001-cap-res",
+        userId: cappedUser.id,
+        amount: 100,
+        reason: "frontier_seat",
+      });
+      // Renew twice so monthly balance sits at full 3,800 cap
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f001-cap-grant-2",
+        userId: cappedUser.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 2",
+      });
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f001-cap-grant-3",
+        userId: cappedUser.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Month 3",
+      });
+    });
+    expect((await readHouseCreditWallet(db, cappedUser.id)).monthlyBalance).toBe(3800);
+
+    await db.transaction(async (tx) => {
+      await settleHouseCredits(tx, {
+        reservationId: "f001-cap-res",
+        userId: cappedUser.id,
+        rebateCredits: 50,
+        rebateDescription: "Round-1 early exit rebate",
+      });
+    });
+    const afterRebate = await readHouseCreditWallet(db, cappedUser.id);
+    expect(afterRebate.monthlyBalance).toBe(3800);
+    expect(afterRebate.purchasedGrant).toBe(50);
+    expect(afterRebate.totalCredits).toBe(3850);
+  });
+
+  test("F-002: subscription expiration preserves grant funds backing active Studio holds and sweeps leftovers when holds close", async () => {
+    const settleUser = await seedUser("f002-settle");
+    const releaseUser = await seedUser("f002-release");
+    const sessionId = randomUUID();
+
+    // Case A: 100 cr grant + 20 cr purchased + 80 cr Studio hold -> expire -> 60 cr grant preserved -> capture 70 cr
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f002-s-grant",
+        userId: settleUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Monthly pass",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f002-s-pack",
+        userId: settleUser.id,
+        credits: 20,
+        description: "Purchased pack",
+      });
+    });
+
+    const holdA = await reserveCreditHold(db, {
+      idempotencyKey: `f002-hold-a-${sessionId}`,
+      userId: settleUser.id,
+      studioSessionId: sessionId,
+      operationKind: "visual_scene",
+      targetId: "scene-f002-a",
+      holdMillicredits: 80_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+
+    await db.transaction(async (tx) => {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "f002-s-expire",
+        userId: settleUser.id,
+        description: "Sub canceled during hold",
+      });
+    });
+
+    const [acctDuringHold] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, settleUser.id));
+    expect(acctDuringHold?.grantMillicredits).toBe(60_000);
+    expect(acctDuringHold?.purchasedMillicredits).toBe(20_000);
+    expect(acctDuringHold?.heldMillicredits).toBe(80_000);
+    expect(acctDuringHold?.expireGrantAfterHolds).toBe(true);
+
+    // Settle for $0.35 COGS = 70 cr = 70,000 mCr (takes all 60 cr grant + 10 cr purchased)
+    const settledA = await settleCreditHold(db, {
+      holdId: holdA.hold.id,
+      providerCostMicrousd: 350_000,
+      pricingSource: "f002_test",
+    });
+    expect(settledA.ledgerEntry.billedMillicredits).toBe(70_000);
+    expect(settledA.account.grantMillicredits).toBe(0);
+    expect(settledA.account.purchasedMillicredits).toBe(10_000);
+    expect(settledA.account.heldMillicredits).toBe(0);
+    expect(settledA.account.expireGrantAfterHolds).toBe(false);
+
+    // Case B: Release hold after expiration -> protected 60 cr grant immediately expires
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "f002-r-grant",
+        userId: releaseUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Monthly pass",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f002-r-pack",
+        userId: releaseUser.id,
+        credits: 20,
+        description: "Purchased pack",
+      });
+    });
+    const holdB = await reserveCreditHold(db, {
+      idempotencyKey: `f002-hold-b-${sessionId}`,
+      userId: releaseUser.id,
+      studioSessionId: sessionId,
+      operationKind: "audio_track",
+      targetId: "track-f002-b",
+      holdMillicredits: 80_000,
+      isProducer: false,
+      preserveExistingBillingMode: true,
+    });
+    await db.transaction(async (tx) => {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "f002-r-expire",
+        userId: releaseUser.id,
+        description: "Sub canceled during hold",
+      });
+    });
+    const { releaseCreditHold } = await import("../services/credit-metering.js");
+    const releasedB = await releaseCreditHold(db, {
+      holdId: holdB.hold.id,
+    });
+    expect(releasedB).not.toBeNull();
+    expect(releasedB!.account.grantMillicredits).toBe(0);
+    expect(releasedB!.account.purchasedMillicredits).toBe(20_000);
+    expect(releasedB!.account.heldMillicredits).toBe(0);
+    expect(releasedB!.account.expireGrantAfterHolds).toBe(false);
+  });
+
+  test("F-003/F-004/F-005: serializes concurrent subscription checkouts, guards delayed/proration/duplicate-period invoices, and prevents stale webhook overwrite", async () => {
+    // F-003: Two concurrent subscription checkout requests with distinct idempotency keys produce only ONE Stripe session
+    const raceUser = await seedUser("f003-race");
+    const [resA, resB] = await Promise.all([
+      app.request("/api/billing/checkout/subscription", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${raceUser.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "race-sub-key-1" }),
+      }),
+      app.request("/api/billing/checkout/subscription", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${raceUser.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ idempotencyKey: "race-sub-key-2" }),
+      }),
+    ]);
+    expect(resA.status).toBe(200);
+    expect(resB.status).toBe(200);
+    const bodyA = (await resA.json()) as { sessionId: string };
+    const bodyB = (await resB.json()) as { sessionId: string };
+    expect(bodyA.sessionId).toBe(bodyB.sessionId);
+
+    // F-004: Delayed post-cancel invoice, proration invoice, and duplicate-period invoice never double-grant
+    const invUser = await seedUser("f004-invoices");
+    const subId = "sub_f004_guard";
+    const periodStart = 1_800_000_000;
+    const periodEnd = 1_802_600_000;
+    await db.insert(schema.billingCustomers).values({
+      userId: invUser.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_f004_guard",
+    });
+
+    const activeSub = {
+      id: subId,
+      object: "subscription",
+      customer: "cus_f004_guard",
+      status: "active",
+      cancel_at: null,
+      cancel_at_period_end: false,
+      canceled_at: null,
+      metadata: { userId: invUser.id, planId: "game_master" },
+      items: {
+        data: [
+          {
+            current_period_start: periodStart,
+            current_period_end: periodEnd,
+            price: {
+              id: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+              product: "prod_VnYJVwKOeCdaJN",
+            },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription;
+    mock.subscriptionsById.set(subId, activeSub);
+
+    // 1. Proration/adjustment invoice -> 0 credits granted
+    mock.invoicesById.set("in_f004_proration", {
+      id: "in_f004_proration",
+      object: "invoice",
+      status: "paid",
+      billing_reason: "subscription_update",
+      parent: { type: "subscription_details", subscription_details: { subscription: subId } },
+      lines: {
+        data: [
+          {
+            proration: true,
+            period: { start: periodStart, end: periodEnd },
+            pricing: { price_details: { price: "price_1UlxCX2QlHmoCOWyE7gexo0W" } },
+          },
+        ],
+      },
+    } as unknown as Stripe.Invoice);
+    const prorationEvt = await mock.signWebhook({
+      id: "evt_f004_proration",
+      object: "event",
+      type: "invoice.paid",
+      livemode: false,
+      data: { object: { id: "in_f004_proration", object: "invoice" } },
+    });
+    await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": prorationEvt.signature },
+      body: prorationEvt.payload,
+    });
+    expect((await readHouseCreditWallet(db, invUser.id)).monthlyBalance).toBe(0);
+
+    // 2. Qualifying cycle invoice -> grants 1,900 cr once
+    const makeCycleInvoice = (id: string) =>
+      ({
+        id,
+        object: "invoice",
+        status: "paid",
+        billing_reason: "subscription_cycle",
+        parent: { type: "subscription_details", subscription_details: { subscription: subId } },
+        lines: {
+          data: [
+            {
+              proration: false,
+              period: { start: periodStart, end: periodEnd },
+              pricing: { price_details: { price: "price_1UlxCX2QlHmoCOWyE7gexo0W" } },
+            },
+          ],
+        },
+      }) as unknown as Stripe.Invoice;
+    mock.invoicesById.set("in_f004_cycle_1", makeCycleInvoice("in_f004_cycle_1"));
+    mock.invoicesById.set("in_f004_cycle_dup", makeCycleInvoice("in_f004_cycle_dup"));
+
+    for (const [evtId, invId] of [
+      ["evt_f004_cycle_1", "in_f004_cycle_1"],
+      ["evt_f004_cycle_dup", "in_f004_cycle_dup"],
+    ]) {
+      const signed = await mock.signWebhook({
+        id: evtId,
+        object: "event",
+        type: "invoice.paid",
+        livemode: false,
+        data: { object: { id: invId, object: "invoice" } },
+      });
+      const res = await app.request("/api/webhooks/stripe", {
+        method: "POST",
+        headers: { "stripe-signature": signed.signature },
+        body: signed.payload,
+      });
+      expect(res.status).toBe(200);
+    }
+    expect((await readHouseCreditWallet(db, invUser.id)).monthlyBalance).toBe(1900);
+
+    // 3. Delayed invoice arriving AFTER cancellation -> expires monthly and does NOT re-grant!
+    mock.subscriptionsById.set(subId, {
+      ...activeSub,
+      status: "canceled",
+      canceled_at: periodEnd + 10,
+    } as unknown as Stripe.Subscription);
+    mock.invoicesById.set("in_f004_delayed_after_cancel", {
+      id: "in_f004_delayed_after_cancel",
+      object: "invoice",
+      status: "paid",
+      billing_reason: "subscription_cycle",
+      parent: { type: "subscription_details", subscription_details: { subscription: subId } },
+      lines: {
+        data: [
+          {
+            proration: false,
+            period: { start: periodEnd, end: periodEnd + 2_600_000 },
+            pricing: { price_details: { price: "price_1UlxCX2QlHmoCOWyE7gexo0W" } },
+          },
+        ],
+      },
+    } as unknown as Stripe.Invoice);
+    const delayedEvt = await mock.signWebhook({
+      id: "evt_f004_delayed",
+      object: "event",
+      type: "invoice.paid",
+      livemode: false,
+      data: { object: { id: "in_f004_delayed_after_cancel", object: "invoice" } },
+    });
+    await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": delayedEvt.signature },
+      body: delayedEvt.payload,
+    });
+    expect((await readHouseCreditWallet(db, invUser.id)).monthlyBalance).toBe(0);
+
+    // F-005: Stale active webhook cannot resurrect terminal canceled status
+    mock.subscriptionsById.set(subId, activeSub); // simulate stale read returning active
+    const staleEvt = await mock.signWebhook({
+      id: "evt_f005_stale_active",
+      object: "event",
+      type: "customer.subscription.updated",
+      livemode: false,
+      data: { object: { id: subId, object: "subscription" } },
+    });
+    await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": staleEvt.signature },
+      body: staleEvt.payload,
+    });
+    const [subRow] = await db
+      .select()
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, subId));
+    expect(subRow?.status).toBe("canceled");
+  });
+
+  test("F-006: superseding an incomplete paid Owner Learning Review refunds its credit reservation while ready reviews remain settled", async () => {
+    const now = new Date("2026-08-04T12:00:00.000Z");
+    const fixture = await insertPlayedOwnerLearningAgent(db, {
+      completedAt: "2026-08-04T01:00:00.000Z",
+    });
+    const token = await createSessionToken(fixture.ownerUserId);
+    const evidenceByGameId = new Map<string, string>([
+      [fixture.gameId, fixture.gameEvidenceId],
+    ]);
+    const reviewApp = createOwnerLearningRoutes(db, {
+      generationEnabled: true,
+      now: () => now,
+      projector: async (_db, selection) =>
+        fakeOwnerLearningProjection(selection, evidenceByGameId),
+    });
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f006-seed-credits",
+        userId: fixture.ownerUserId,
+        credits: 200,
+        description: "Review credits",
+      });
+    });
+
+    const {
+      lockOwnerLearningReviewForProfileMutation,
+      resolveOwnerLearningReviewForProfileMutation,
+    } = await import("../services/owner-learning-resolution.js");
+
+    for (const analysisStatus of ["queued", "running"] as const) {
+      const startRes = await reviewApp.request("/api/agent-learning/reviews", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          agentProfileId: fixture.agentProfileId,
+          gameIds: [fixture.gameId],
+          idempotencyKey: `f006-supersede-${analysisStatus}`,
+          modelTier: "high_craft",
+          useHouseCredits: true,
+        }),
+      });
+      expect(startRes.status).toBe(200);
+      const { reviewId } = (await startRes.json()) as { reviewId: string };
+      expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(165);
+
+      if (analysisStatus === "running") {
+        await db
+          .update(schema.agentLearningReviews)
+          .set({ analysisStatus: "running" })
+          .where(eq(schema.agentLearningReviews.id, reviewId));
+      }
+
+      await db.transaction(async (tx) => {
+        const locked = await lockOwnerLearningReviewForProfileMutation(tx, {
+          ownerUserId: fixture.ownerUserId,
+          agentProfileId: fixture.agentProfileId,
+        });
+        expect(locked?.id).toBe(reviewId);
+        const res = await resolveOwnerLearningReviewForProfileMutation(tx, {
+          review: locked,
+          analyticalRevisionChanged: true,
+          nowIso: now.toISOString(),
+        });
+        expect(res).toBe("superseded");
+      });
+
+      expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(200);
+      const { ownerLearningReviewReservationId } = await import(
+        "../services/owner-learning-models.js"
+      );
+      const [resRow] = await db
+        .select()
+        .from(schema.creditReservations)
+        .where(eq(schema.creditReservations.id, ownerLearningReviewReservationId(reviewId)));
+      expect(resRow?.state).toBe("refunded");
+    }
+
+    // Completed ("ready") review that was already settled stays settled when superseded
+    const readyRes = await reviewApp.request("/api/agent-learning/reviews", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        agentProfileId: fixture.agentProfileId,
+        gameIds: [fixture.gameId],
+        idempotencyKey: "f006-supersede-ready",
+        modelTier: "high_craft",
+        useHouseCredits: true,
+      }),
+    });
+    expect(readyRes.status).toBe(200);
+    const { reviewId: readyReviewId } = (await readyRes.json()) as { reviewId: string };
+    const { storeFields } = await import("../services/payload-storage.js");
+    await db.transaction(async (tx) => {
+      await settleOwnerLearningReviewCredits(tx, {
+        reviewId: readyReviewId,
+        ownerUserId: fixture.ownerUserId,
+      });
+      await tx
+        .update(schema.agentLearningReviews)
+        .set(
+          await storeFields(
+            {
+              analysisStatus: "no_change",
+              stage: "complete",
+              result: {
+                summary: "Strategy already fits recent games.",
+                diagnostics: [],
+                proposal: null,
+              } as unknown as NonNullable<
+                import("../services/payload-storage.js").Hydrated<
+                  typeof schema.agentLearningReviews.$inferSelect
+                >["result"]
+              >,
+            },
+            { result: "json-gzip" },
+          ),
+        )
+        .where(eq(schema.agentLearningReviews.id, readyReviewId));
+    });
+    expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(165);
+
+    await db.transaction(async (tx) => {
+      const locked = await lockOwnerLearningReviewForProfileMutation(tx, {
+        ownerUserId: fixture.ownerUserId,
+        agentProfileId: fixture.agentProfileId,
+      });
+      await resolveOwnerLearningReviewForProfileMutation(tx, {
+        review: locked,
+        analyticalRevisionChanged: true,
+        nowIso: now.toISOString(),
+      });
+    });
+    expect((await readHouseCreditWallet(db, fixture.ownerUserId)).totalCredits).toBe(165);
+  });
+
+  test("F-012: custom-game host-status and operator release-credits reject Puzzler games with 404", async () => {
+    await seedRBAC(db);
+    const ordinaryUser = await seedUser("f012-user");
+    const adminUser = await seedUser("f012-admin");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: adminUser.id,
+      roleId: adminRole!.id,
+      grantedBy: "test",
+    });
+
+    const puzzlerId = randomUUID();
+    const puzzlerSlug = `puzzler-secret-${puzzlerId.slice(0, 8)}`;
+    await db.insert(schema.games).values({
+      id: puzzlerId,
+      slug: puzzlerSlug,
+      gameKind: "puzzler",
+      trackType: "custom",
+      status: "suspended",
+      minPlayers: 4,
+      maxPlayers: 4,
+      createdById: ordinaryUser.id,
+      config: JSON.stringify({}),
+    });
+
+    const customApp = createCustomGameRoutes(db);
+    for (const ref of [puzzlerId, puzzlerSlug]) {
+      const statusRes = await customApp.request(`/api/custom-games/${ref}/host-status`, {
+        headers: { Authorization: `Bearer ${ordinaryUser.token}` },
+      });
+      expect(statusRes.status).toBe(404);
+
+      const releaseRes = await customApp.request(`/api/admin/games/${ref}/release-credits`, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminUser.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ reason: "test_puzzler_isolation" }),
+      });
+      expect(releaseRes.status).toBe(404);
+    }
+  });
+
+  test("F-013: concurrent multi-owner reservations and settlements with reversed owner ordering succeed without deadlock", async () => {
+    const ownerA = await seedUser("f013-owner-a");
+    const ownerB = await seedUser("f013-owner-b");
+    const agentA = await createOwnedAgentProfile(db, { userId: ownerA.id }, {
+      name: "LockOrderA",
+      personality: "Calm",
+    });
+    const agentB = await createOwnedAgentProfile(db, { userId: ownerB.id }, {
+      name: "LockOrderB",
+      personality: "Swift",
+    });
+    await saveModelPreference(db, ownerA.id, agentA.profile.id, {
+      catalogId: "anthropic:claude-opus-5-5",
+    });
+    await saveModelPreference(db, ownerB.id, agentB.profile.id, {
+      catalogId: "anthropic:claude-opus-5-5",
+    });
+
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f013-a",
+        userId: ownerA.id,
+        credits: 500,
+        description: "Fund A",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f013-b",
+        userId: ownerB.id,
+        credits: 500,
+        description: "Fund B",
+      });
+    });
+
+    const game1Id = randomUUID();
+    const game2Id = randomUUID();
+    await db.insert(schema.games).values([
+      {
+        id: game1Id,
+        slug: `f013-g1-${game1Id.slice(0, 6)}`,
+        gameKind: "influence",
+        status: "waiting",
+        minPlayers: 6,
+        maxPlayers: 6,
+        config: JSON.stringify({}),
+      },
+      {
+        id: game2Id,
+        slug: `f013-g2-${game2Id.slice(0, 6)}`,
+        gameKind: "influence",
+        status: "waiting",
+        minPlayers: 6,
+        maxPlayers: 6,
+        config: JSON.stringify({}),
+      },
+    ]);
+
+    // Reverse seat IDs so without global userId pre-locking, game1 locks A->B while game2 locks B->A
+    await Promise.all([
+      db.transaction((tx) =>
+        sealRosterModelRouting(
+          tx,
+          { modelRouting: gameModelPolicy({}) },
+          [
+            { id: "a-seat-1", agentProfileId: agentA.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+            { id: "z-seat-2", agentProfileId: agentB.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          ],
+          false,
+          { gameId: game1Id, gameKind: "influence", playerCount: 6, fallbackUnfundedSeats: false },
+        ),
+      ),
+      db.transaction((tx) =>
+        sealRosterModelRouting(
+          tx,
+          { modelRouting: gameModelPolicy({}) },
+          [
+            { id: "a-seat-1", agentProfileId: agentB.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+            { id: "z-seat-2", agentProfileId: agentA.profile.id, modelPreference: { catalogId: "anthropic:claude-opus-5-5" } },
+          ],
+          false,
+          { gameId: game2Id, gameKind: "influence", playerCount: 6, fallbackUnfundedSeats: false },
+        ),
+      ),
+    ]);
+
+    await Promise.all([
+      db.transaction((tx) =>
+        settleFrontierSeatsOnGameCompleted(tx, { gameId: game1Id, gameKind: "influence" }),
+      ),
+      db.transaction((tx) =>
+        settleFrontierSeatsOnGameCompleted(tx, { gameId: game2Id, gameKind: "influence" }),
+      ),
+    ]);
+
+    // Each owner paid 45 cr x 2 games = 90 cr -> 410 cr remaining
+    expect((await readHouseCreditWallet(db, ownerA.id)).totalCredits).toBe(410);
+    expect((await readHouseCreditWallet(db, ownerB.id)).totalCredits).toBe(410);
   });
 });

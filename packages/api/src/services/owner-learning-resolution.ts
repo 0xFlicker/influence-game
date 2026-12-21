@@ -162,7 +162,15 @@ export async function persistOwnerLearningResolution(
   if (updated.length !== 1) {
     throw new OwnerLearningResolutionError("review_state_conflict", 409);
   }
-  if (input.resolution === "failed" || input.review.analysisStatus === "failed") {
+  if (
+    input.resolution === "failed"
+    || input.review.analysisStatus === "failed"
+    || (
+      input.resolution === "superseded"
+      && input.review.analysisStatus !== "ready"
+      && input.review.analysisStatus !== "no_change"
+    )
+  ) {
     await refundOwnerLearningReviewCredits(tx, {
       reviewId: input.review.id,
       ownerUserId: input.review.ownerUserId,

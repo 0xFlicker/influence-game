@@ -1,6 +1,7 @@
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { freezeChampionshipInfluenceRoster } from "./championship-game-roster.js";
 import { authorizedModelPreference } from "./game-model-routing.js";
+import { resolveSeatAuthorizedFrontierCredits } from "./frontier-seat-billing.js";
 import { Hydrated } from "./payload-storage.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -228,6 +229,7 @@ export async function admitOwnedSeatInTransaction(
     agentProfileId: string;
     playerId?: string;
     overrides?: OwnedSeatOverrides;
+    acceptedMaxFrontierCredits?: number;
   },
 ): Promise<{ game: GameRow; seat: PlayerRow; projection: OwnedSeatProjection; replayed: boolean }> {
   const game = (await lockRosterGamesInTransaction(tx, [input.gameId]))[0];
@@ -295,6 +297,13 @@ export async function admitOwnedSeatInTransaction(
   let modelPreference;
   try { modelPreference = await authorizedModelPreference(tx, input.userId, projection.profile.modelPreference); }
   catch (error) { throw projectionError(error instanceof Error ? error.message : "Model access denied", "rated_roster_invalid", "model_incompatible"); }
+  const authorizedFrontierCredits = await resolveSeatAuthorizedFrontierCredits(tx, {
+    modelPreference,
+    profileAuthorizedAnchor: projection.profile.modelPreferenceMaxFrontierAnchor,
+    gameKind: game.gameKind === "werewolf" ? "werewolf" : "influence",
+    maxPlayers: game.maxPlayers,
+    acceptedMaxFrontierCredits: input.acceptedMaxFrontierCredits,
+  });
   const seat = (await tx.insert(schema.gamePlayers).values({
     id: input.playerId ?? randomUUID(),
     gameId: game.id,
@@ -304,6 +313,7 @@ export async function admitOwnedSeatInTransaction(
     persona: projection.persona,
     agentConfig: projection.agentConfig,
     modelPreference,
+    authorizedFrontierCredits,
   }).returning())[0];
   if (!seat) throw new Error("Owned seat insert returned no row");
   return { game, seat, projection, replayed: false };

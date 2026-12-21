@@ -11,6 +11,7 @@ import {
 import { ordinaryGameFilter } from "./game-visibility.js";
 import {
   FrontierSeatBillingError,
+  parseCustomModelRule,
   reserveFrontierSeatsInTransaction,
   type DowngradedFrontierSeat,
 } from "./frontier-seat-billing.js";
@@ -109,7 +110,12 @@ export interface SealRosterBillingContext {
 export async function sealRosterModelRouting(
   tx: Tx,
   config: Record<string, unknown>,
-  seats: Array<{ id: string; agentProfileId?: string | null; modelPreference?: ModelPreference }>,
+  seats: Array<{
+    id: string;
+    agentProfileId?: string | null;
+    modelPreference?: ModelPreference;
+    authorizedFrontierCredits?: number | null;
+  }>,
   needsImages = config.visualMode === true,
   billing?: SealRosterBillingContext,
 ) {
@@ -122,6 +128,7 @@ export async function sealRosterModelRouting(
         gameKind: billing.gameKind,
         playerCount: billing.playerCount,
         policy,
+        modelRule: parseCustomModelRule(config),
         seats,
         fallbackUnfundedSeats: billing.fallbackUnfundedSeats,
       });

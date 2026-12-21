@@ -173,8 +173,36 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
   });
   app.post("/api/werewolf/:id/join", requireAuth(db), async c => {
     const input = await c.req.json().catch(() => null);
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || typeof input.agentProfileId !== "string" || !input.agentProfileId.trim()) return c.json({ error: "Choose an owned agent." }, 400);
-    const joined = await joinWerewolfLobby(db, c.req.param("id"), c.get("user").id, input.agentProfileId);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return c.json({ error: "Choose an owned agent." }, 400);
+    }
+    const keys = Object.keys(input);
+    const allowedKeys = new Set(["agentProfileId", "acceptedMaxFrontierCredits"]);
+    if (
+      keys.some((k) => !allowedKeys.has(k)) ||
+      typeof input.agentProfileId !== "string" ||
+      !input.agentProfileId.trim()
+    ) {
+      return c.json({ error: "Choose an owned agent." }, 400);
+    }
+    let acceptedMaxFrontierCredits: number | undefined;
+    if (input.acceptedMaxFrontierCredits !== undefined) {
+      if (
+        typeof input.acceptedMaxFrontierCredits !== "number" ||
+        !Number.isSafeInteger(input.acceptedMaxFrontierCredits) ||
+        input.acceptedMaxFrontierCredits < 0
+      ) {
+        return c.json({ error: "acceptedMaxFrontierCredits must be a non-negative integer." }, 400);
+      }
+      acceptedMaxFrontierCredits = input.acceptedMaxFrontierCredits;
+    }
+    const joined = await joinWerewolfLobby(
+      db,
+      c.req.param("id"),
+      c.get("user").id,
+      input.agentProfileId,
+      acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : undefined,
+    );
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
     return c.json(joined);
   });

@@ -3,6 +3,7 @@ import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js
 import { recordAgentCreated, recordAgentReady } from "./campaign-conversions.js";
 import { parseAgentEntryIntent, saveAgentEntryIntent } from "./agent-entry-intents.js";
 import { authorizedModelPreference, GameModelRoutingError } from "./game-model-routing.js";
+import { resolveProfileAuthorizedFrontierAnchor } from "./frontier-seat-billing.js";
 import { normalizeModelPreference, type ModelPreference } from "@influence/engine";
 import { loadPayloads } from "./payload-storage.js";
 import { currentReviewIdentity, reviewStrategyField } from "./owner-learning-game.js";
@@ -596,10 +597,18 @@ export async function createOwnedAgentProfile(
   input: CreateAgentProfileMutationInput,
 ): Promise<AgentProfileMutationRead> {
   await getAccountRating(db, context.userId);
-  try { await authorizedModelPreference(db, context.userId, input.modelPreference); }
+  let authorizedPreference: ModelPreference;
+  try { authorizedPreference = await authorizedModelPreference(db, context.userId, input.modelPreference); }
   catch (error) { if (error instanceof GameModelRoutingError) throw new AgentProfileManagementError("invalid_agent_input", error.message, error.status); throw error; }
+  const modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(
+    db,
+    authorizedPreference,
+  );
   validateEntryIntent(input.entryIntent);
-  const values = prepareAgentProfileCreate(context, input);
+  const values = {
+    ...prepareAgentProfileCreate(context, input),
+    modelPreferenceMaxFrontierAnchor,
+  };
   if (context.avatarGenerationRequestId) throw new AgentProfileManagementError("invalid_agent_input", "Select the completed portrait before submitting.", 400);
   if (values.creationRequestId) {
     const replay = await findIdempotentCreatedAgent(
@@ -920,9 +929,11 @@ export async function updateOwnedAgentProfileInLockedTransaction(
   const updates = prepareAgentProfileUpdates(input.context, input.input, draft);
   updates.headPosition = await confirmProfileHead({ ...draft, ...updates }, draft, input.context.userId, input.context.contentAssets, input.context.publicBaseUrl);
   let modelPreference = draft.modelPreference;
+  let modelPreferenceMaxFrontierAnchor = draft.modelPreferenceMaxFrontierAnchor;
   if (input.input.modelPreference !== undefined) {
     try { modelPreference = await authorizedModelPreference(tx, input.context.userId, input.input.modelPreference); }
     catch (error) { if (error instanceof GameModelRoutingError) throw new AgentProfileManagementError("invalid_agent_input", error.message, error.status); throw error; }
+    modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(tx, modelPreference);
   }
   const [current] = await loadPayloads(tx.select().from(schema.agentRevisions).where(eq(schema.agentRevisions.id, existing.currentRevisionId!)));
   if (!current) throw new AgentProfileManagementError("agent_update_conflict", "The active revision is unavailable.", 409);
@@ -931,7 +942,7 @@ export async function updateOwnedAgentProfileInLockedTransaction(
   const posthogSessionId = channel === "web" ? input.context.posthogSessionId : undefined;
   const submitted = await recordContentSubmission(tx, profileMutationRead(existing, revision, await describeAgentMutationReceipt(tx,existing,revision)), {
     id: submissionId(input.input.submissionId), requestHash: sha256StableJson(input.input), assets: input.context.contentAssets,
-    candidate: { ...draft, ...updates, modelPreference },
+    candidate: { ...draft, ...updates, modelPreference, modelPreferenceMaxFrontierAnchor },
     voiceId: input.input.voiceId,
     avatarChangeSource:input.context.avatarChangeSource,
     sourceReviewId: input.input.sourceReviewId,

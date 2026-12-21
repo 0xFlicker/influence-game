@@ -46,9 +46,13 @@ export interface CreditLedgerEntry {
   operationKind?: string;
   monthlyDelta: number;
   purchasedDelta: number;
+  monthlyDeltaMillicredits?: number | null;
+  purchasedDeltaMillicredits?: number | null;
   billedMillicredits?: number;
   monthlyBalanceAfter: number;
   purchasedGrantAfter: number;
+  grantBalanceAfterMillicredits?: number | null;
+  purchasedBalanceAfterMillicredits?: number | null;
   referenceId: string | null;
   description: string;
   createdAt: string;

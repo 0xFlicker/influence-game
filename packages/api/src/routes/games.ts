@@ -687,9 +687,20 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       return c.json({ error: "Invalid JSON body" }, 400);
     }
 
-    const { agentProfileId } = body;
+    const { agentProfileId, acceptedMaxFrontierCredits } = body;
     if (typeof agentProfileId !== "string" || !agentProfileId.trim()) {
       return c.json({ error: "agentProfileId is required" }, 400);
+    }
+    let validatedMaxFrontierCredits: number | undefined;
+    if (acceptedMaxFrontierCredits !== undefined) {
+      if (
+        typeof acceptedMaxFrontierCredits !== "number" ||
+        !Number.isSafeInteger(acceptedMaxFrontierCredits) ||
+        acceptedMaxFrontierCredits < 0
+      ) {
+        return c.json({ error: "acceptedMaxFrontierCredits must be a non-negative integer" }, 400);
+      }
+      validatedMaxFrontierCredits = acceptedMaxFrontierCredits;
     }
 
     const joinUser = c.get("user");
@@ -743,6 +754,9 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           agentProfileId: profile.id,
           playerId,
           overrides: { temperature: 0.9 },
+          ...(validatedMaxFrontierCredits !== undefined
+            ? { acceptedMaxFrontierCredits: validatedMaxFrontierCredits }
+            : {}),
         });
       });
     } catch (error) {

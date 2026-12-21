@@ -225,12 +225,17 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
       .set({ failureCode: null })
       .where(eq(schema.agentScreenings.id, screening.id));
     await publishContentImages(tx, revision.snapshot);
+    const snapshotAnchor =
+      typeof (revision.snapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor === "number"
+        ? ((revision.snapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor as number)
+        : profile.modelPreferenceMaxFrontierAnchor;
     const [accepted] = await tx
       .update(schema.agentProfiles)
       .set({
         ...content,
         modelPreference: await currentPublishedModelPreference(tx, profile.modelPreference,
           normalizeModelPreference(revision.snapshot.modelPreference ?? profile.modelPreference), revision.createdAt),
+        modelPreferenceMaxFrontierAnchor: snapshotAnchor,
         contentRevisionId: revisionId,
         moderationVersion: profile.moderationVersion + 1,
         updatedAt: new Date().toISOString(),

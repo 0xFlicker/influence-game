@@ -114,6 +114,7 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
           const { id: _id, agentProfileId: _profile, contentRevisionId: _revision, ...houseCharacter } = originalPlayer;
           return { id: player.id, gameId: replacementGameId, agentProfileId: player.agentProfileId ?? null,
             modelPreference: originalSeat?.modelPreference ?? "default",
+            authorizedFrontierCredits: originalSeat?.authorizedFrontierCredits ?? null,
             houseCharacter: player.agentProfileId ? null : houseCharacter };
         }));
       } else await tx.insert(schema.gameTranscriptStates).values(initialGameTranscriptStateValues(replacementGameId));

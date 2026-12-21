@@ -52,6 +52,7 @@ export function ModelPreferencePicker({
     account?.roles?.some((role) => role === "admin" || role === "sysop") ??
     false;
   const [models, setModels] = useState<ProviderModelInventoryEntry[]>([]);
+  const [inventoryLoaded, setInventoryLoaded] = useState(Boolean(inventory));
   const [loadedCutoffs, setLoadedCutoffs] = useState<HouseModelCutoffs>({});
   const [hasGameMasterPass, setHasGameMasterPass] = useState(privileged);
   const [opened, setOpened] = useState(false);
@@ -66,6 +67,7 @@ export function ModelPreferencePicker({
           throw new Error("Invalid model inventory");
         if (active) {
           setModels(result.models);
+          setInventoryLoaded(true);
           setLoadedCutoffs(result.cutoffs ?? {});
           if (result.entitlements) {
             setHasGameMasterPass(
@@ -86,27 +88,39 @@ export function ModelPreferencePicker({
   }, [accountId, inventory, shouldLoad]);
   const effectiveCutoffs = cutoffs ?? loadedCutoffs;
   const effectiveProAccess = privileged || hasGameMasterPass;
+  const hasServerInventory = inventory !== undefined || inventoryLoaded;
   const selected = value === "default" ? "default" : value.catalogId;
   const discovered = new Map((inventory ?? models).map(model => [model.catalogId, model]));
   const choices = new Map<string, string>();
-  for (const id of [
-    ...FREE_MODEL_CATALOG_IDS,
-    ...PRO_INCLUDED_MODEL_CATALOG_IDS,
-    ...FRONTIER_MODEL_CATALOG_IDS,
-  ]) {
-    const entry = modelCatalogEntryById(id);
-    if (entry) choices.set(id, entry.displayName);
+  if (hasServerInventory) {
+    // Live server inventory is authoritative — never reconstruct models removed by admin policy.
+    for (const model of discovered.values()) {
+      choices.set(model.catalogId, model.displayName);
+    }
+  } else {
+    for (const id of [
+      ...FREE_MODEL_CATALOG_IDS,
+      ...PRO_INCLUDED_MODEL_CATALOG_IDS,
+      ...FRONTIER_MODEL_CATALOG_IDS,
+    ]) {
+      const entry = modelCatalogEntryById(id);
+      if (entry) choices.set(id, entry.displayName);
+    }
   }
-  for (const model of discovered.values())
-    choices.set(model.catalogId, model.displayName);
+  const selectedUnavailableByPolicy =
+    hasServerInventory && selected !== "default" && !discovered.has(selected);
   if (selected !== "default" && !choices.has(selected))
     choices.set(selected, modelCatalogEntryById(selected)?.displayName ?? selected);
   const details = discovered.get(selected);
   const metadata =
     details?.metadata ?? modelCatalogEntryById(selected)?.metadata;
-  const selectedTier = selected === "default" ? null : (details?.pricingTier ?? modelPricingTier(selected));
+  const selectedTier = selected === "default"
+    ? null
+    : selectedUnavailableByPolicy
+      ? null
+      : (details?.pricingTier ?? modelPricingTier(selected));
   const selectedFrontierSchedule =
-    selected === "default"
+    selected === "default" || selectedUnavailableByPolicy
       ? null
       : (details?.frontierSeatCredits ?? frontierSeatCreditSchedule(selected));
 
@@ -130,14 +144,18 @@ export function ModelPreferencePicker({
       : []),
     ...sortedChoices.map(([key, label]) => {
       const discoveredEntry = discovered.get(key);
+      const unavailableByPolicy = hasServerInventory && !discoveredEntry;
       const retirement = modelRetirement(key, discoveredEntry?.metadata, effectiveCutoffs[key]);
       const tier = discoveredEntry?.pricingTier ?? modelPricingTier(key);
-      const entitled =
-        discoveredEntry?.entitled ??
-        (privileged || tier === "free" || tier === "frontier" || (tier === "pro_included" && effectiveProAccess));
+      const entitled = unavailableByPolicy
+        ? false
+        : (discoveredEntry?.entitled ??
+            (privileged || tier === "free" || tier === "frontier" || (tier === "pro_included" && effectiveProAccess)));
       const schedule = discoveredEntry?.frontierSeatCredits ?? frontierSeatCreditSchedule(key);
       let tierDetail: string | undefined;
-      if (tier === "free") {
+      if (unavailableByPolicy) {
+        tierDetail = "Unavailable under current policy";
+      } else if (tier === "free") {
         tierDetail = "Free";
       } else if (tier === "pro_included") {
         tierDetail = entitled
@@ -157,7 +175,7 @@ export function ModelPreferencePicker({
         value: key,
         label,
         detail: combinedDetail,
-        disabled: Boolean(retirement?.retired || !entitled),
+        disabled: Boolean(unavailableByPolicy || retirement?.retired || !entitled),
       };
     }),
   ];
@@ -177,6 +195,11 @@ export function ModelPreferencePicker({
         />
       </div>
       <ModelRetirement catalogId={selected} metadata={metadata} cutoff={effectiveCutoffs[selected]} />
+      {selectedUnavailableByPolicy && !modelRetirement(selected, metadata, effectiveCutoffs[selected])?.retired && (
+        <p className="text-xs text-amber-300 leading-relaxed">
+          This saved model is unavailable for new selections under current House policy. Choose another model or switch to House choice.
+        </p>
+      )}
       {!compact && selectedTier === "frontier" && selectedFrontierSchedule && (
         <p className="text-xs text-text-secondary leading-relaxed">
           Frontier seat:{" "}

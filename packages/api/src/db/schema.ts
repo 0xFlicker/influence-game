@@ -766,6 +766,7 @@ export const agentProfiles = pgTable("agent_profiles", {
   backstory: text("backstory"), // Rich character backstory
   personality: text("personality").notNull(), // Personality prompt / description
   modelPreference: jsonb("model_preference").$type<import("@influence/engine").ModelPreference>().notNull().default("default"),
+  modelPreferenceMaxFrontierAnchor: integer("model_preference_max_frontier_anchor"),
   strategyStyle: text("strategy_style"), // Influence strategy only
   werewolfStrategyStyle: text("werewolf_strategy_style"),
   personaKey: text("persona_key"), // Archetype key (honest, strategic, etc.)
@@ -939,6 +940,7 @@ export const gamePlayers = pgTable("game_players", {
   agentRevisionId: text("agent_revision_id").references(() => agentRevisions.id, { onDelete: "restrict" }),
   persona: text("persona").notNull(), // JSON: { name, personality, strategyHints }
   modelPreference: jsonb("model_preference").$type<import("@influence/engine").ModelPreference>().notNull().default("default"),
+  authorizedFrontierCredits: integer("authorized_frontier_credits"),
   agentConfig: text("agent_config").notNull(), // JSON: { model, temperature, etc. }
   joinedAt: text("joined_at")
     .notNull()
@@ -5140,6 +5142,7 @@ export const creditAccounts = pgTable("credit_accounts", {
   periodStart: timestamp("period_start", { withTimezone: true }).notNull().defaultNow(),
   stripeCustomerId: text("stripe_customer_id"),
   paused: boolean("paused").notNull().default(false),
+  expireGrantAfterHolds: boolean("expire_grant_after_holds").notNull().default(false),
   version: integer("version").notNull().default(0),
   createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),

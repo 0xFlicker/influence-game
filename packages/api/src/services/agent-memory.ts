@@ -462,6 +462,25 @@ export async function clearAgentMemoryNotebook(
       compactedGameId: null,
       nowIso,
     });
+    // Cancel any queued or in-flight compaction jobs so stale workers can never
+    // resurrect erased memory after an explicit owner clear.
+    await tx
+      .update(schema.agentMemoryCompactionJobs)
+      .set({
+        status: "skipped",
+        leaseId: null,
+        leaseUntil: null,
+        errorCode: "notebook_cleared",
+        errorMessage: "Notebook was cleared by the owner.",
+        updatedAt: nowIso,
+        completedAt: nowIso,
+      })
+      .where(
+        and(
+          eq(schema.agentMemoryCompactionJobs.agentProfileId, profile.id),
+          inArray(schema.agentMemoryCompactionJobs.status, ["queued", "processing"]),
+        ),
+      );
   });
 
   return readAgentMemoryNotebook(db, {
@@ -970,8 +989,11 @@ async function extractInfluencePlayerVisibleEvidence(
         round: schema.transcripts.round,
         phase: schema.transcripts.phase,
         fromPlayerId: schema.transcripts.fromPlayerId,
+        speakerPlayerId: schema.transcripts.speakerPlayerId,
         scope: schema.transcripts.scope,
         toPlayerIds: schema.transcripts.toPlayerIds,
+        audiencePlayerIds: schema.transcripts.audiencePlayerIds,
+        safeContext: schema.transcripts.safeContext,
         text: schema.transcripts.text,
       })
       .from(schema.transcripts)
@@ -1020,26 +1042,47 @@ async function extractInfluencePlayerVisibleEvidence(
 
   // Strictly player-visible dialogue: public/system messages, agent's own speech/diary,
   // or private whispers/huddles/mingle rooms where the agent was a sender or recipient.
-  // NEVER include other players' thinking or private rooms this agent wasn't in.
+  // NEVER include other players' thinking, private rooms this agent wasn't in, or
+  // real author identity for anonymous messages (such as RUMOR posts).
   const visibleExcerpts: string[] = [];
   let charBudget = 0;
   for (const row of transcripts) {
     if (row.scope === "thinking") continue;
+    const canonicalSpeakerId = row.speakerPlayerId ?? row.fromPlayerId;
     const isSelfSender =
-      row.fromPlayerId === selfSeat.id || row.fromPlayerId === agentName;
+      canonicalSpeakerId === selfSeat.id || row.fromPlayerId === agentName;
     if (row.scope === "diary" && !isSelfSender) continue;
-    if (row.scope === "whisper" || row.scope === "huddle" || row.scope === "mingle") {
-      const recipients = parseToPlayerIds(row.toPlayerIds);
+
+    const canonicalAudience =
+      row.audiencePlayerIds && row.audiencePlayerIds.length > 0
+        ? row.audiencePlayerIds
+        : row.safeContext?.sessionAudiencePlayerIds &&
+            row.safeContext.sessionAudiencePlayerIds.length > 0
+          ? row.safeContext.sessionAudiencePlayerIds
+          : parseToPlayerIds(row.toPlayerIds);
+
+    const isPrivateScope =
+      row.scope === "whisper" || row.scope === "huddle" || row.scope === "mingle";
+    if (isPrivateScope || canonicalAudience.length > 0) {
       const isParticipant =
-        isSelfSender
-        || recipients.includes(selfSeat.id)
-        || recipients.includes(agentName);
+        isSelfSender ||
+        canonicalAudience.includes(selfSeat.id) ||
+        canonicalAudience.includes(agentName);
       if (!isParticipant) continue;
     }
 
-    const speaker = row.fromPlayerId
-      ? seatNameById.get(row.fromPlayerId) ?? row.fromPlayerId
-      : "House";
+    const isAnonymous =
+      row.safeContext?.anonymous === true ||
+      (row.phase === "RUMOR" && row.scope === "public" && Boolean(canonicalSpeakerId));
+
+    const speaker = isAnonymous
+      ? isSelfSender
+        ? `${agentName} (anonymous)`
+        : "Anonymous"
+      : canonicalSpeakerId
+        ? seatNameById.get(canonicalSpeakerId) ??
+          (row.fromPlayerId ? seatNameById.get(row.fromPlayerId) ?? row.fromPlayerId : canonicalSpeakerId)
+        : "House";
     const text = row.text.replace(/\s+/g, " ").trim();
     if (!text) continue;
     const snippet = `[R${row.round} ${row.phase}/${row.scope}] ${speaker}: ${text.slice(0, 220)}`;
@@ -1315,10 +1358,11 @@ export async function runClaimedAgentMemoryCompactionJob(
     return { status: "skipped" };
   }
 
-  const { document: currentNotebook } = await loadNotebookDocumentForProfile(
+  const { row: snapshotRow, document: currentNotebook } = await loadNotebookDocumentForProfile(
     db,
     job.agentProfileId,
   );
+  const expectedNotebookVersion = snapshotRow?.version ?? 0;
   const prompts = buildCompactionPrompts({
     gameKind: job.gameKind,
     currentNotebook,
@@ -1361,19 +1405,82 @@ export async function runClaimedAgentMemoryCompactionJob(
       throw new Error(`invalid_structured_output:${lastInvalidReason}`);
     }
 
-    await db.transaction(async (tx) => {
+    const commitOutcome = await db.transaction(async (tx) => {
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${job.agentProfileId}))`,
       );
-      const { document: freshNotebook } = await loadNotebookDocumentForProfile(
-        tx,
-        job.agentProfileId,
-      );
+      const commitNowIso = options.now ? nowIso : new Date().toISOString();
+
+      // Lock and validate the active job lease BEFORE mutating the notebook so a
+      // reclaimed, expired, or cleared worker can never write stale state.
+      const [activeJob] = await tx
+        .select()
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, job.id))
+        .for("update");
+      const leaseExpired =
+        activeJob?.leaseUntil !== null &&
+        activeJob?.leaseUntil !== undefined &&
+        Date.parse(activeJob.leaseUntil) <= Date.parse(commitNowIso);
+      if (
+        !activeJob ||
+        activeJob.status !== "processing" ||
+        activeJob.leaseId !== job.leaseId ||
+        leaseExpired
+      ) {
+        return { outcome: "lease_lost" as const };
+      }
+
+      // Re-verify memory is still enabled for this profile inside the lock.
+      const [currentProfile] = await tx
+        .select({ memoryEnabled: schema.agentProfiles.memoryEnabled })
+        .from(schema.agentProfiles)
+        .where(eq(schema.agentProfiles.id, job.agentProfileId))
+        .limit(1);
+      if (!currentProfile?.memoryEnabled) {
+        await tx
+          .update(schema.agentMemoryCompactionJobs)
+          .set({
+            status: "skipped",
+            leaseId: null,
+            leaseUntil: null,
+            errorCode: "memory_disabled",
+            updatedAt: commitNowIso,
+            completedAt: commitNowIso,
+          })
+          .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+        return { outcome: "skipped" as const };
+      }
+
+      const { row: freshRow, document: freshNotebook } =
+        await loadNotebookDocumentForProfile(tx, job.agentProfileId);
+      const freshVersion = freshRow?.version ?? 0;
+      if (freshVersion !== expectedNotebookVersion) {
+        // Owner edited/forgot entries (or another compaction committed) while
+        // inference ran. Never overwrite owner changes with stale output.
+        const canRecompute = activeJob.attempt < AGENT_MEMORY_MAX_ATTEMPTS;
+        await tx
+          .update(schema.agentMemoryCompactionJobs)
+          .set({
+            status: canRecompute ? "queued" : "skipped",
+            leaseId: null,
+            leaseUntil: null,
+            errorCode: "stale_notebook_revision",
+            errorMessage: "Notebook changed during compaction; discarded stale output.",
+            updatedAt: commitNowIso,
+            ...(canRecompute ? {} : { completedAt: commitNowIso }),
+          })
+          .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+        return {
+          outcome: canRecompute ? ("retry_queued" as const) : ("skipped" as const),
+        };
+      }
+
       const merged = mergeAgentMemoryCompaction(freshNotebook, {
         gameId: job.gameId,
         gameSlug: evidence.gameSlug,
         gameKind: job.gameKind,
-        compactedAt: nowIso,
+        compactedAt: commitNowIso,
         opponentNamesByProfileId,
         output: decodedOutput,
       });
@@ -1383,7 +1490,7 @@ export async function runClaimedAgentMemoryCompactionJob(
         document: merged,
         compactedGameId: job.gameId,
         incrementCompactedCount: true,
-        nowIso,
+        nowIso: commitNowIso,
       });
       await tx
         .update(schema.agentMemoryCompactionJobs)
@@ -1394,17 +1501,22 @@ export async function runClaimedAgentMemoryCompactionJob(
           leaseUntil: null,
           errorCode: null,
           errorMessage: null,
-          updatedAt: nowIso,
-          completedAt: nowIso,
+          updatedAt: commitNowIso,
+          completedAt: commitNowIso,
         })
-        .where(
-          and(
-            eq(schema.agentMemoryCompactionJobs.id, job.id),
-            eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
-          ),
-        );
+        .where(eq(schema.agentMemoryCompactionJobs.id, job.id));
+      return { outcome: "completed" as const };
     });
 
+    if (commitOutcome.outcome === "lease_lost" || commitOutcome.outcome === "skipped") {
+      return { status: "skipped" };
+    }
+    if (commitOutcome.outcome === "retry_queued") {
+      fireAndForgetAsyncJob("agent_memory_compaction", job.id, {
+        delaySeconds: 2,
+      });
+      return { status: "retry_queued" };
+    }
     return { status: "completed" };
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
@@ -1412,7 +1524,7 @@ export async function runClaimedAgentMemoryCompactionJob(
     const errorCode = isStructuredError ? "invalid_structured_output" : "provider_error";
     const canRetry = job.attempt < AGENT_MEMORY_MAX_ATTEMPTS;
 
-    await db
+    const updated = await db
       .update(schema.agentMemoryCompactionJobs)
       .set({
         status: canRetry ? "queued" : "failed",
@@ -1429,7 +1541,12 @@ export async function runClaimedAgentMemoryCompactionJob(
           eq(schema.agentMemoryCompactionJobs.id, job.id),
           eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
         ),
-      );
+      )
+      .returning({ id: schema.agentMemoryCompactionJobs.id });
+
+    if (updated.length === 0) {
+      return { status: "skipped" };
+    }
 
     if (canRetry) {
       fireAndForgetAsyncJob("agent_memory_compaction", job.id, {

@@ -588,7 +588,14 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
           normalizeModelPreference(selectedSnapshot.modelPreference),
           selectedRevision.createdAt,
         );
-        await tx.update(schema.agentProfiles).set({modelPreference:publishedModelPreference}).where(eq(schema.agentProfiles.id,profile.id));
+        const snapshotAnchor =
+          typeof (selectedSnapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor === "number"
+            ? ((selectedSnapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor as number)
+            : profile.modelPreferenceMaxFrontierAnchor;
+        await tx.update(schema.agentProfiles).set({
+          modelPreference: publishedModelPreference,
+          modelPreferenceMaxFrontierAnchor: snapshotAnchor,
+        }).where(eq(schema.agentProfiles.id,profile.id));
       }
       // Archive controls availability, not which competitive revision describes the profile.
       const activeRevision = await ensureActiveAgentRevisionInTransaction(tx, { profile: effective!, effectiveRuntimeSnapshot: resolveFreeTrackEffectiveRuntimeSnapshot(effective!), trigger: "moderation" });

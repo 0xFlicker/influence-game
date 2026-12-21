@@ -104,7 +104,18 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     const agentProfileId = c.req.param("id");
     const opponentProfileId = c.req.param("opponentProfileId");
     const rawKind = c.req.query("gameKind");
-    const gameKind = rawKind ? parseGameKind(rawKind) ?? undefined : undefined;
+    let gameKind: AgentMemoryGameKind | undefined;
+    if (rawKind !== undefined) {
+      const parsed = parseGameKind(rawKind);
+      if (!parsed) {
+        throw new AgentMemoryError(
+          "invalid_input",
+          "gameKind must be 'influence' or 'werewolf' when provided.",
+          400,
+        );
+      }
+      gameKind = parsed;
+    }
     const view = await forgetAgentMemoryOpponent(db, {
       agentProfileId,
       actorUserId: user.id,

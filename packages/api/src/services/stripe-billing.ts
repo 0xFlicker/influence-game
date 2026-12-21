@@ -617,29 +617,6 @@ export async function createBillingCheckout(
     );
   }
 
-  // Prevent starting a duplicate subscription when the user already has an active one.
-  if (catalogItem.kind === "subscription") {
-    const [activeSub] = await db
-      .select()
-      .from(schema.billingSubscriptions)
-      .where(
-        and(
-          eq(schema.billingSubscriptions.userId, input.userId),
-          eq(schema.billingSubscriptions.stripeMode, input.mode),
-          inArray(schema.billingSubscriptions.status, [
-            ...ACTIVE_SUBSCRIPTION_STATUSES,
-          ]),
-        ),
-      );
-    if (activeSub) {
-      throw new BillingError(
-        "subscription_already_active",
-        "You already have an active Game Master Pass. Use Manage Billing to update or cancel.",
-        409,
-      );
-    }
-  }
-
   const idempotencyKey =
     input.idempotencyKey?.trim() || `chk_${randomUUID()}`;
   const stripeCustomerId = await ensureStripeCustomer(db, client, {
@@ -649,50 +626,134 @@ export async function createBillingCheckout(
     name: input.userDisplayName,
   });
 
-  const [existing] = await db
-    .select()
-    .from(schema.billingCheckoutOperations)
-    .where(
-      and(
-        eq(schema.billingCheckoutOperations.userId, input.userId),
-        eq(schema.billingCheckoutOperations.idempotencyKey, idempotencyKey),
-      ),
-    );
-
-  let operation = existing ?? null;
-  if (operation) {
-    const requested: BillingCheckoutRequestParams = {
-      catalogItemId: catalogItem.id,
-      catalogKey: catalogItem.catalogKey,
-      kind: catalogItem.kind,
-      stripePriceId: catalogItem.stripePriceId,
-      stripeCustomerId,
-      successUrl: operation.requestParams.successUrl,
-      cancelUrl: operation.requestParams.cancelUrl,
-      integrationIdentifier: STRIPE_INTEGRATION_IDENTIFIER,
-      managedPaymentsEnabled: true,
-    };
-    if (
-      operation.catalogItemId !== catalogItem.id ||
-      operation.stripeMode !== input.mode ||
-      !sameRequestParams(operation.requestParams, requested)
-    ) {
-      throw new BillingError(
-        "idempotency_conflict",
-        "Checkout request key was reused with different parameters.",
-        409,
+  // Serialize subscription checkout admission per (userId, mode) so concurrent requests
+  // with distinct idempotency keys can never produce two payable recurring sessions.
+  const admission = await db.transaction(async (tx) => {
+    if (catalogItem.kind === "subscription") {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_checkout:' || ${input.mode} || ':' || ${input.userId}))`,
       );
+      const [activeSub] = await tx
+        .select()
+        .from(schema.billingSubscriptions)
+        .where(
+          and(
+            eq(schema.billingSubscriptions.userId, input.userId),
+            eq(schema.billingSubscriptions.stripeMode, input.mode),
+            inArray(schema.billingSubscriptions.status, [
+              ...ACTIVE_SUBSCRIPTION_STATUSES,
+            ]),
+          ),
+        );
+      if (activeSub) {
+        throw new BillingError(
+          "subscription_already_active",
+          "You already have an active Game Master Pass. Use Manage Billing to update or cancel.",
+          409,
+        );
+      }
     }
-    if (operation.stripeSessionId && operation.stripeSessionUrl) {
-      return {
-        operationId: operation.id,
-        sessionId: operation.stripeSessionId,
-        url: operation.stripeSessionUrl,
-        status: operation.status,
-        reused: true,
+
+    const [existing] = await tx
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(
+        and(
+          eq(schema.billingCheckoutOperations.userId, input.userId),
+          eq(schema.billingCheckoutOperations.idempotencyKey, idempotencyKey),
+        ),
+      )
+      .for("update");
+
+    if (existing) {
+      const requested: BillingCheckoutRequestParams = {
+        catalogItemId: catalogItem.id,
+        catalogKey: catalogItem.catalogKey,
+        kind: catalogItem.kind,
+        stripePriceId: catalogItem.stripePriceId,
+        stripeCustomerId,
+        successUrl: existing.requestParams.successUrl,
+        cancelUrl: existing.requestParams.cancelUrl,
+        integrationIdentifier: STRIPE_INTEGRATION_IDENTIFIER,
+        managedPaymentsEnabled: true,
       };
+      if (
+        existing.catalogItemId !== catalogItem.id ||
+        existing.stripeMode !== input.mode ||
+        !sameRequestParams(existing.requestParams, requested)
+      ) {
+        throw new BillingError(
+          "idempotency_conflict",
+          "Checkout request key was reused with different parameters.",
+          409,
+        );
+      }
+      if (existing.stripeSessionId && existing.stripeSessionUrl) {
+        return {
+          reusedRedirect: {
+            operationId: existing.id,
+            sessionId: existing.stripeSessionId,
+            url: existing.stripeSessionUrl,
+            status: existing.status,
+            reused: true as const,
+          },
+          operation: existing,
+        };
+      }
+      return { reusedRedirect: null, operation: existing };
     }
-  } else {
+
+    if (catalogItem.kind === "subscription") {
+      const [outstanding] = await tx
+        .select()
+        .from(schema.billingCheckoutOperations)
+        .where(
+          and(
+            eq(schema.billingCheckoutOperations.userId, input.userId),
+            eq(schema.billingCheckoutOperations.stripeMode, input.mode),
+            eq(schema.billingCheckoutOperations.kind, "subscription"),
+            inArray(schema.billingCheckoutOperations.status, [
+              "pending",
+              "open",
+              "processing",
+            ]),
+          ),
+        )
+        .orderBy(desc(schema.billingCheckoutOperations.createdAt))
+        .limit(1)
+        .for("update");
+
+      if (outstanding) {
+        // Reuse an already-open payable session for the same catalog item (created within 23h)
+        // instead of creating a second recurring Stripe Checkout Session.
+        const ageMs = Date.now() - Date.parse(outstanding.createdAt);
+        const withinSessionTtl = Number.isFinite(ageMs) && ageMs < 23 * 3_600_000;
+        if (
+          outstanding.status === "open" &&
+          outstanding.catalogItemId === catalogItem.id &&
+          outstanding.stripeSessionId &&
+          outstanding.stripeSessionUrl &&
+          withinSessionTtl
+        ) {
+          return {
+            reusedRedirect: {
+              operationId: outstanding.id,
+              sessionId: outstanding.stripeSessionId,
+              url: outstanding.stripeSessionUrl,
+              status: outstanding.status,
+              reused: true as const,
+            },
+            operation: outstanding,
+          };
+        }
+        throw new BillingError(
+          "subscription_checkout_in_progress",
+          "A Game Master Pass checkout is already in progress. Finish or cancel your existing checkout session first.",
+          409,
+        );
+      }
+    }
+
     const operationId = randomUUID();
     const successUrlWithOp = appendQueryParam(
       input.successUrl,
@@ -711,7 +772,7 @@ export async function createBillingCheckout(
       managedPaymentsEnabled: true,
     };
 
-    const [inserted] = await db
+    const [inserted] = await tx
       .insert(schema.billingCheckoutOperations)
       .values({
         id: operationId,
@@ -727,8 +788,14 @@ export async function createBillingCheckout(
         status: "pending",
       })
       .returning();
-    operation = inserted!;
+
+    return { reusedRedirect: null, operation: inserted! };
+  });
+
+  if (admission.reusedRedirect) {
+    return admission.reusedRedirect;
   }
+  const operation = admission.operation;
 
   const params = operation.requestParams;
   const sessionParams: Stripe.Checkout.SessionCreateParams = {
@@ -771,9 +838,26 @@ export async function createBillingCheckout(
       : {}),
   };
 
-  const session = await client.createCheckoutSession(sessionParams, {
-    idempotencyKey: `the-house:checkout:${operation.id}`,
-  });
+  let session: Stripe.Checkout.Session;
+  try {
+    session = await client.createCheckoutSession(sessionParams, {
+      idempotencyKey: `the-house:checkout:${operation.id}`,
+    });
+  } catch (error) {
+    // Release a pending subscription operation if Stripe rejected session creation before issuing a session.
+    if (operation.status === "pending" && !operation.stripeSessionId) {
+      await db
+        .update(schema.billingCheckoutOperations)
+        .set({ status: "failed", updatedAt: new Date().toISOString() })
+        .where(
+          and(
+            eq(schema.billingCheckoutOperations.id, operation.id),
+            eq(schema.billingCheckoutOperations.status, "pending"),
+          ),
+        );
+    }
+    throw error;
+  }
 
   if (!session.url) {
     throw new BillingError(
@@ -954,6 +1038,18 @@ async function syncFreshSubscriptionInTx(
     catalogItem?.planId ?? subscription.metadata?.planId ?? "game_master";
   const now = new Date().toISOString();
 
+  // Lock existing subscription row to enforce monotonic terminal-state safety:
+  // a Stripe subscription in terminal `canceled` state can never revert to active/trialing.
+  const [existingSub] = await tx
+    .select()
+    .from(schema.billingSubscriptions)
+    .where(eq(schema.billingSubscriptions.stripeSubscriptionId, subscription.id))
+    .for("update");
+
+  if (existingSub && existingSub.status === "canceled" && subscription.status !== "canceled") {
+    return { userId, catalogItem: catalogItem ?? null, subscription, staleSkipped: true };
+  }
+
   await tx
     .insert(schema.billingSubscriptions)
     .values({
@@ -1021,7 +1117,7 @@ async function syncFreshSubscriptionInTx(
     }
   }
 
-  return { userId, catalogItem: catalogItem ?? null, subscription };
+  return { userId, catalogItem: catalogItem ?? null, subscription, staleSkipped: false };
 }
 
 export interface HandleStripeWebhookInput {
@@ -1087,12 +1183,12 @@ export async function handleStripeWebhook(
     };
   }
 
-  // Fresh-fetch the owning Stripe object(s) BEFORE opening a DB transaction.
-  let freshSession: Stripe.Checkout.Session | null = null;
-  let freshSubscription: Stripe.Subscription | null = null;
-  let freshInvoice: Stripe.Invoice | null = null;
-  let objectId: string | null = null;
+  const payloadHash = createHash("sha256").update(input.rawBody).digest("hex");
 
+  // Determine the reconciliation lock key from the webhook event so concurrent handlers
+  // for the same subscription serialize BEFORE fresh Stripe retrieval and DB writes.
+  let subscriptionLockId: string | null = null;
+  let objectId: string | null = null;
   switch (event.type) {
     case "checkout.session.completed":
     case "checkout.session.async_payment_succeeded":
@@ -1100,24 +1196,14 @@ export async function handleStripeWebhook(
     case "checkout.session.expired": {
       const eventSession = event.data.object;
       objectId = eventSession.id;
-      freshSession = await client.retrieveCheckoutSession(eventSession.id);
-      const subId = stripeIdOf(freshSession.subscription);
-      if (subId) {
-        freshSubscription = await client.retrieveSubscription(subId);
-      }
+      subscriptionLockId = stripeIdOf(eventSession.subscription);
       break;
     }
     case "invoice.paid":
     case "invoice.payment_failed": {
       const eventInvoice = event.data.object;
-      if (eventInvoice.id) {
-        objectId = eventInvoice.id;
-        freshInvoice = await client.retrieveInvoice(eventInvoice.id);
-        const subId = extractInvoiceSubscriptionId(freshInvoice);
-        if (subId) {
-          freshSubscription = await client.retrieveSubscription(subId);
-        }
-      }
+      objectId = eventInvoice.id ?? null;
+      subscriptionLockId = extractInvoiceSubscriptionId(eventInvoice);
       break;
     }
     case "customer.subscription.created":
@@ -1126,14 +1212,11 @@ export async function handleStripeWebhook(
     case "customer.subscription.paused": {
       const eventSub = event.data.object;
       objectId = eventSub.id;
-      freshSubscription = await client.retrieveSubscription(eventSub.id);
+      subscriptionLockId = eventSub.id;
       break;
     }
     default: {
       // Unhandled event type: record as acknowledged so Stripe does not retry.
-      const payloadHash = createHash("sha256")
-        .update(input.rawBody)
-        .digest("hex");
       await db
         .insert(schema.billingWebhookEvents)
         .values({
@@ -1154,9 +1237,13 @@ export async function handleStripeWebhook(
     }
   }
 
-  const payloadHash = createHash("sha256").update(input.rawBody).digest("hex");
-
   return db.transaction(async (tx) => {
+    if (subscriptionLockId) {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_sync:' || ${input.mode} || ':' || ${subscriptionLockId}))`,
+      );
+    }
+
     const [insertedEvent] = await tx
       .insert(schema.billingWebhookEvents)
       .values({
@@ -1176,6 +1263,55 @@ export async function handleStripeWebhook(
         processed: false,
         duplicate: true,
       };
+    }
+
+    let freshSession: Stripe.Checkout.Session | null = null;
+    let freshSubscription: Stripe.Subscription | null = null;
+    let freshInvoice: Stripe.Invoice | null = null;
+
+    switch (event.type) {
+      case "checkout.session.completed":
+      case "checkout.session.async_payment_succeeded":
+      case "checkout.session.async_payment_failed":
+      case "checkout.session.expired": {
+        const eventSession = event.data.object;
+        freshSession = await client.retrieveCheckoutSession(eventSession.id);
+        const subId = stripeIdOf(freshSession.subscription);
+        if (subId) {
+          if (subId !== subscriptionLockId) {
+            await tx.execute(
+              sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_sync:' || ${input.mode} || ':' || ${subId}))`,
+            );
+          }
+          freshSubscription = await client.retrieveSubscription(subId);
+        }
+        break;
+      }
+      case "invoice.paid":
+      case "invoice.payment_failed": {
+        const eventInvoice = event.data.object;
+        if (eventInvoice.id) {
+          freshInvoice = await client.retrieveInvoice(eventInvoice.id);
+          const subId = extractInvoiceSubscriptionId(freshInvoice);
+          if (subId) {
+            if (subId !== subscriptionLockId) {
+              await tx.execute(
+                sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_sync:' || ${input.mode} || ':' || ${subId}))`,
+              );
+            }
+            freshSubscription = await client.retrieveSubscription(subId);
+          }
+        }
+        break;
+      }
+      case "customer.subscription.created":
+      case "customer.subscription.updated":
+      case "customer.subscription.deleted":
+      case "customer.subscription.paused": {
+        const eventSub = event.data.object;
+        freshSubscription = await client.retrieveSubscription(eventSub.id);
+        break;
+      }
     }
 
     if (freshSession) {
@@ -1352,6 +1488,51 @@ async function applyFreshCheckoutSessionInTx(
   }
 }
 
+const QUALIFYING_SUBSCRIPTION_INVOICE_REASONS = new Set<string>([
+  "subscription_create",
+  "subscription_cycle",
+]);
+
+function extractQualifyingInvoicePeriod(
+  invoice: Stripe.Invoice,
+  expectedPriceId: string,
+): { periodStart: number; periodEnd: number } | null {
+  const lines = invoice.lines?.data ?? [];
+  for (const line of lines) {
+    const lineAny = line as unknown as {
+      proration?: boolean;
+      parent?: { subscription_item_details?: { proration?: boolean } };
+      pricing?: { price_details?: { price?: string | { id?: string } } };
+      price?: string | { id?: string };
+      period?: { start?: number; end?: number };
+    };
+    const isProration =
+      lineAny.proration === true ||
+      lineAny.parent?.subscription_item_details?.proration === true;
+    if (isProration) continue;
+    const rawPrice = lineAny.pricing?.price_details?.price ?? lineAny.price;
+    const linePriceId =
+      typeof rawPrice === "string"
+        ? rawPrice
+        : rawPrice && typeof rawPrice === "object" && typeof rawPrice.id === "string"
+          ? rawPrice.id
+          : null;
+    if (linePriceId !== expectedPriceId) continue;
+    const start = lineAny.period?.start;
+    const end = lineAny.period?.end;
+    if (
+      typeof start === "number" &&
+      typeof end === "number" &&
+      Number.isFinite(start) &&
+      Number.isFinite(end) &&
+      end > start
+    ) {
+      return { periodStart: start, periodEnd: end };
+    }
+  }
+  return null;
+}
+
 async function applyFreshInvoiceInTx(
   tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0],
   mode: StripeMode,
@@ -1360,13 +1541,33 @@ async function applyFreshInvoiceInTx(
 ) {
   if (!subscription) return;
   const synced = await syncFreshSubscriptionInTx(tx, mode, subscription);
-  if (!synced) return;
+  if (!synced || synced.staleSkipped) return;
 
   if (invoice.status !== "paid") return;
+  // Never grant a monthly allowance if the subscription is no longer entitled (e.g. delayed invoice after cancel).
+  if (!isSubscriptionEntitled(subscription.status)) return;
   if (!synced.catalogItem || synced.catalogItem.creditsGranted <= 0) return;
 
+  // Only initial subscription creation and recurring billing-cycle renewals qualify (not prorations/manual adjustments).
+  if (
+    !invoice.billing_reason ||
+    !QUALIFYING_SUBSCRIPTION_INVOICE_REASONS.has(invoice.billing_reason)
+  ) {
+    return;
+  }
+
+  const qualifyingPeriod = extractQualifyingInvoicePeriod(
+    invoice,
+    synced.catalogItem.stripePriceId,
+  );
+  if (!qualifyingPeriod) return;
+
+  // Deduplicate monthly allowance per (subscription, qualifying service period) so multiple
+  // invoices for the same cycle can never grant a duplicate monthly allowance.
+  const periodLedgerId = `sub-period:${subscription.id}:${qualifyingPeriod.periodStart}:${qualifyingPeriod.periodEnd}`;
+
   await grantSubscriptionMonthlyCredits(tx, {
-    ledgerId: `invoice-renewal:${invoice.id}`,
+    ledgerId: periodLedgerId,
     userId: synced.userId,
     monthlyGrant: synced.catalogItem.creditsGranted,
     rolloverCapMultiplier: synced.catalogItem.rolloverCapMultiplier,
@@ -1375,6 +1576,9 @@ async function applyFreshInvoiceInTx(
     metadata: {
       stripeInvoiceId: invoice.id,
       stripeSubscriptionId: subscription.id,
+      billingReason: invoice.billing_reason,
+      periodStart: qualifyingPeriod.periodStart,
+      periodEnd: qualifyingPeriod.periodEnd,
       catalogItemId: synced.catalogItem.id,
     },
   });

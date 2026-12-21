@@ -513,6 +513,22 @@ export async function settleCreditHold(
     const now = new Date();
     const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
 
+    // For credit_enforced debits, ensure ledger billedMillicredits always reconciles with actual wallet collection.
+    if (account.billingMode === "credit_enforced") {
+      billedMillicredits = fromGrant + fromPurchased;
+    }
+
+    // If the user's subscription expired while this hold was active, sweep any now-unneeded protected grant.
+    let sweptExpiredGrantMc = 0;
+    let nextExpireGrantAfterHolds = account.expireGrantAfterHolds;
+    if (account.expireGrantAfterHolds) {
+      const stillNeededForHoldsMc = Math.max(0, nextHeld - nextPurchased);
+      const protectedRemainingMc = Math.min(nextGrant, stillNeededForHoldsMc);
+      sweptExpiredGrantMc = nextGrant - protectedRemainingMc;
+      nextGrant = protectedRemainingMc;
+      nextExpireGrantAfterHolds = protectedRemainingMc > 0;
+    }
+
     const [updatedHold] = await tx
       .update(schema.creditHolds)
       .set({
@@ -528,6 +544,7 @@ export async function settleCreditHold(
         grantMillicredits: nextGrant,
         purchasedMillicredits: nextPurchased,
         heldMillicredits: nextHeld,
+        expireGrantAfterHolds: nextExpireGrantAfterHolds,
         version: account.version + 1,
         updatedAt: now,
       })
@@ -550,11 +567,30 @@ export async function settleCreditHold(
         pricingSource,
         monthlyDeltaMillicredits: -fromGrant,
         purchasedDeltaMillicredits: -fromPurchased,
-        grantBalanceAfterMillicredits: nextGrant,
+        grantBalanceAfterMillicredits: nextGrant + sweptExpiredGrantMc,
         purchasedBalanceAfterMillicredits: nextPurchased,
         createdAt: now,
       })
       .returning();
+
+    if (sweptExpiredGrantMc > 0) {
+      await tx.insert(schema.creditLedgerEntries).values({
+        userId: hold.userId,
+        operationKind: "subscription_expiration",
+        targetId: hold.id,
+        entryType: "adjustment",
+        billedMillicredits: -sweptExpiredGrantMc,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        idempotencyKey: `hold-expire:${hold.id}`,
+        description: "Expired remaining monthly allowance after Studio hold settled",
+        monthlyDeltaMillicredits: -sweptExpiredGrantMc,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: nextPurchased,
+        createdAt: now,
+      });
+    }
 
     return {
       hold: updatedHold!,
@@ -608,6 +644,17 @@ export async function releaseCreditHold(
     const now = new Date();
     const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
 
+    let nextGrant = account.grantMillicredits;
+    let sweptExpiredGrantMc = 0;
+    let nextExpireGrantAfterHolds = account.expireGrantAfterHolds;
+    if (account.expireGrantAfterHolds) {
+      const stillNeededForHoldsMc = Math.max(0, nextHeld - account.purchasedMillicredits);
+      const protectedRemainingMc = Math.min(nextGrant, stillNeededForHoldsMc);
+      sweptExpiredGrantMc = nextGrant - protectedRemainingMc;
+      nextGrant = protectedRemainingMc;
+      nextExpireGrantAfterHolds = protectedRemainingMc > 0;
+    }
+
     const [updatedHold] = await tx
       .update(schema.creditHolds)
       .set({
@@ -620,12 +667,33 @@ export async function releaseCreditHold(
     const [updatedAccount] = await tx
       .update(schema.creditAccounts)
       .set({
+        grantMillicredits: nextGrant,
         heldMillicredits: nextHeld,
+        expireGrantAfterHolds: nextExpireGrantAfterHolds,
         version: account.version + 1,
         updatedAt: now,
       })
       .where(eq(schema.creditAccounts.userId, account.userId))
       .returning();
+
+    if (sweptExpiredGrantMc > 0) {
+      await tx.insert(schema.creditLedgerEntries).values({
+        userId: hold.userId,
+        operationKind: "subscription_expiration",
+        targetId: hold.id,
+        entryType: "adjustment",
+        billedMillicredits: -sweptExpiredGrantMc,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        idempotencyKey: `hold-release-expire:${hold.id}`,
+        description: "Expired remaining monthly allowance after Studio hold released",
+        monthlyDeltaMillicredits: -sweptExpiredGrantMc,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: account.purchasedMillicredits,
+        createdAt: now,
+      });
+    }
 
     return {
       hold: updatedHold!,
