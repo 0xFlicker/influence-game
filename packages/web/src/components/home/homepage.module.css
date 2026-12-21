@@ -48,7 +48,7 @@
   filter: blur(4px);
 }
 
-/* Layer 0: Backdrop with 2.5D layered camera parallax on thinking reveals */
+/* Layer 0: Backdrop on steady shallow-depth plane; softly dims during thinking */
 .stageBackdropLayer {
   position: absolute;
   inset: 0;
@@ -56,12 +56,11 @@
   pointer-events: none;
   overflow: hidden;
   transform-origin: var(--spot-x, 50%) 35%;
-  transform: scale(1) translate3d(0, 0, 0);
-  transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1), filter 520ms ease;
+  transform: scale(1.04) translate3d(0, 0, 0);
+  transition: transform 700ms cubic-bezier(0.22, 1, 0.36, 1), filter 480ms ease;
 }
 
 .broadcastStage[data-subphase="thinking"] .stageBackdropLayer {
-  transform: scale(1.07) translate3d(0, 6px, 0);
   filter: brightness(0.76) saturate(0.9);
 }
 
@@ -149,9 +148,9 @@
   justify-content: flex-start;
   align-items: center;
   transform-origin: center 20%;
-  transform: translate3d(-50%, 30px, 0) scale(0.9);
-  opacity: 0.78;
-  filter: brightness(0.74) saturate(0.86);
+  transform: translate3d(-50%, 34px, 0) scale(0.85);
+  opacity: 0.68;
+  filter: brightness(0.68) saturate(0.85) blur(0.6px);
   z-index: 2;
   transition:
     transform 640ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -159,30 +158,27 @@
     filter 500ms ease;
 }
 
+/* Active speaker holds one steady, zoomed-in foreground plane across both thinking and speaking */
 .stageActor[data-active="true"] {
-  transform: translate3d(-50%, 6px, 0) scale(1.05);
+  transform: translate3d(-50%, -4px, 0) scale(1.13);
   opacity: 1;
   filter:
-    brightness(1.05)
-    drop-shadow(0 20px 36px rgba(0, 0, 0, 0.72))
-    drop-shadow(0 0 28px rgb(var(--stage-accent-rgb) / 0.28));
-  z-index: 4;
+    brightness(1.06)
+    drop-shadow(0 24px 44px rgba(0, 0, 0, 0.8))
+    drop-shadow(0 0 30px rgb(var(--stage-accent-rgb) / 0.3));
+  z-index: 5;
 }
 
-/* 2.5D thinking-reveal dolly-in: thinker pushes closer into spotlight while others recede into soft depth */
 .broadcastStage[data-subphase="thinking"] .stageActor[data-active="true"] {
-  transform: translate3d(-50%, -4px, 0) scale(1.14);
   filter:
     brightness(1.08)
     drop-shadow(0 24px 44px rgba(0, 0, 0, 0.82))
     drop-shadow(0 0 34px rgba(203, 213, 225, 0.32));
-  z-index: 5;
 }
 
 .broadcastStage[data-subphase="thinking"] .stageActor[data-active="false"] {
-  transform: translate3d(-50%, 38px, 0) scale(0.84);
-  opacity: 0.42;
-  filter: brightness(0.52) saturate(0.75) blur(1.4px);
+  opacity: 0.44;
+  filter: brightness(0.52) saturate(0.75) blur(1.2px);
 }
 
 .stageActorDrift {
@@ -193,31 +189,36 @@
   justify-content: center;
 }
 
-.stageActor[data-idle-slot="0"] .stageActorDrift {
-  animation: actorIdleA 7.2s ease-in-out infinite;
+/* Active speaker stays steady up front; background cast members drift subtly in depth */
+.stageActor[data-active="true"] .stageActorDrift {
+  animation: none;
 }
 
-.stageActor[data-idle-slot="1"] .stageActorDrift {
-  animation: actorIdleB 8.4s ease-in-out infinite;
+.stageActor[data-active="false"][data-idle-slot="0"] .stageActorDrift {
+  animation: actorIdleA 7.6s ease-in-out infinite;
 }
 
-.stageActor[data-idle-slot="2"] .stageActorDrift {
-  animation: actorIdleC 6.8s ease-in-out infinite;
+.stageActor[data-active="false"][data-idle-slot="1"] .stageActorDrift {
+  animation: actorIdleB 8.8s ease-in-out infinite;
+}
+
+.stageActor[data-active="false"][data-idle-slot="2"] .stageActorDrift {
+  animation: actorIdleC 7.0s ease-in-out infinite;
 }
 
 @keyframes actorIdleA {
   0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(4px, -6px, 0) scale(1.012); }
+  50% { transform: translate3d(8px, -4px, 0) scale(1.015); }
 }
 
 @keyframes actorIdleB {
   0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(-5px, -5px, 0) scale(1.014); }
+  50% { transform: translate3d(-9px, -3px, 0) scale(1.018); }
 }
 
 @keyframes actorIdleC {
   0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(3px, -7px, 0) scale(1.01); }
+  50% { transform: translate3d(7px, -5px, 0) scale(1.012); }
 }
 
 .stageActor[data-enter="left"] .stageActorFrame {
@@ -283,11 +284,18 @@
 }
 
 /* Head-Attached House Thought & Speech Bubbles (with Carets & Thought-Tail Circles) */
+.stageBubbleAnchor {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 48px;
+  pointer-events: none;
+}
+
 .headBubbleSlot {
   position: absolute;
   z-index: 12;
   pointer-events: auto;
-  top: clamp(28px, 10svh, 82px);
+  top: clamp(14px, 4svh, 46px);
   width: min(420px, 44vw);
   animation: bubblePopIn 280ms cubic-bezier(0.22, 1, 0.36, 1) both;
 }
@@ -301,10 +309,12 @@
 }
 
 .headBubbleSlot[data-side="top"] {
-  top: 10px;
-  left: 16px;
-  right: 16px;
-  width: auto;
+  position: relative;
+  top: auto;
+  left: auto;
+  right: auto;
+  width: 100%;
+  margin-top: 12px;
 }
 
 @keyframes bubblePopIn {
@@ -500,11 +510,6 @@
 .kindTab[data-active="true"] {
   background: #e1c698;
   color: var(--gold-ink);
-}
-
-.stageSpacer {
-  flex: 1;
-  min-height: 48px;
 }
 
 .stageFooterBar {
@@ -1323,8 +1328,19 @@
     -webkit-line-clamp: 3;
   }
 
-  .stageSpacer {
+  .stageBubbleAnchor {
     min-height: 24px;
+  }
+
+  .headBubbleSlot,
+  .headBubbleSlot[data-side="right"],
+  .headBubbleSlot[data-side="left"] {
+    position: relative;
+    top: auto;
+    left: auto;
+    right: auto;
+    width: 100%;
+    margin-top: 12px;
   }
 
   .ideasGrid {

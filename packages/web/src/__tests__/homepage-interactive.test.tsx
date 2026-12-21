@@ -269,6 +269,91 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
+  test("consumes pending audio completion when Play, unhover, or blur resumes after audio end, and resets on beat change (F-022)", () => {
+    // 1. Manual pause -> audio ends -> Play resumes and consumes completion once
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    const audioEl = view.container.querySelector("audio")!;
+    audioEl.play = () => Promise.resolve();
+    audioEl.pause = () => {};
+
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    // Stepping back to thinking clears stale ended state; stepping forward again does not skip speaking
+    fireEvent.click(view.getByRole("button", { name: "Previous moment" }));
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    // Pause manually -> audio ends -> pressing Play immediately consumes ended audio and advances
+    fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+
+    // 2. Hover suspension on Milo speaking -> audio ends -> mouse leave resumes and advances to Claudia thinks
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    const stageSection = view.container.querySelector("section")!;
+    fireEvent.mouseEnter(stageSection);
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    fireEvent.mouseLeave(stageSection);
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+    // 3. Focus suspension -> advance to Claudia speaking, unpause, focus Watch, audio ends -> blur advances to Milo thinks
+    fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    const watchLink = view.getByRole("link", { name: /Watch/ });
+    fireEvent.focus(watchLink);
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.blur(watchLink, { relatedTarget: null });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+  });
+
+  test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width: 720px"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+      const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]")!;
+      expect(bubbleAnchor).toBeTruthy();
+      const thinkingEl = bubbleAnchor.querySelector("[data-in-scene-thinking]");
+      expect(thinkingEl).toBeTruthy();
+      expect(bubbleAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+      // Top bar precedes bubble anchor in DOM order inside the HUD flex column
+      const topBar = view.getByRole("heading", { level: 1 }).closest("div")!;
+      expect(Boolean(topBar.compareDocumentPosition(bubbleAnchor) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+      // Step to speaking sub-phase: bottom-pointing speech caret also renders inside bubbleAnchor
+      fireEvent.click(view.getByRole("button", { name: "Next moment" }));
+      expect(bubbleAnchor.querySelector("[data-speech-bubble]")).toBeTruthy();
+      expect(bubbleAnchor.querySelector("[data-speech-tail]")).toBeTruthy();
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
   test("falls back from cutout to avatar to monogram initials without infinite retry loops (F-003)", () => {
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
     const claudiaImg = view.getByAltText("Claudia") as HTMLImageElement;

@@ -1,7 +1,7 @@
 import { storeFields } from "./payload-storage.js";
-import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
-import { isViewerGame, publicGameFilter } from "./game-visibility.js";
+import { isViewerGame } from "./game-visibility.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 /** Called inside completion's transaction; no historical paid backfill on startup. Returns true only if this caller inserted new job rows. */
@@ -43,53 +43,59 @@ export interface HouseCutBackfillResult {
  * house-cut-recovery inspection) directly in SQL before ordering and limiting.
  */
 export async function backfillMissingHouseCuts(
-  db: Pick<DrizzleDB, "select" | "insert">,
+  db: Pick<DrizzleDB, "select" | "insert" | "execute">,
   options: HouseCutBackfillOptions = {},
 ): Promise<HouseCutBackfillResult> {
   const limit = Math.max(1, Math.min(50, Math.floor(options.limit ?? 20)));
   const kinds: ("influence" | "werewolf")[] = options.gameKind
     ? [options.gameKind]
     : ["influence", "werewolf"];
+  const kindList = sql.join(kinds.map((k) => sql`${k}`), sql`, `);
 
-  const primaryAudienceExists = sql<boolean>`EXISTS (
-    SELECT 1
-    FROM ${schema.houseCutJobs} hcj
-    WHERE hcj.game_id = "games"."id"
-      AND hcj.audience = CASE
-        WHEN "games"."game_kind" = 'werewolf' THEN 'mystery'
-        ELSE 'public'
-      END
-  )`;
-
-  // Read candidates and covered status in a single SQL snapshot so concurrent inserts
-  // cannot be double-counted across separate queries.
-  const rows = await db
-    .select({
-      id: schema.games.id,
-      covered: primaryAudienceExists,
-    })
-    .from(schema.games)
-    .where(
-      and(
-        inArray(schema.games.gameKind, kinds),
-        eq(schema.games.status, "completed"),
-        isNotNull(schema.games.endedAt),
-        publicGameFilter(),
-      ),
+  // Single CTE query under one MVCC snapshot: computes covered count and returns
+  // at most `limit` ordered missing candidate IDs without materializing full history.
+  const cteResult = await db.execute<{
+    candidate_ids: string[] | null;
+    covered_count: number;
+  }>(sql`
+    WITH eligible AS (
+      SELECT
+        g.id,
+        g.ended_at,
+        EXISTS (
+          SELECT 1
+          FROM ${schema.houseCutJobs} hcj
+          WHERE hcj.game_id = g.id
+            AND hcj.audience = CASE
+              WHEN g.game_kind = 'werewolf' THEN 'mystery'
+              ELSE 'public'
+            END
+        ) AS covered
+      FROM ${schema.games} g
+      WHERE g.game_kind IN (${kindList})
+        AND g.status = 'completed'
+        AND g.ended_at IS NOT NULL
+        AND g.hidden_at IS NULL
+        AND public.public_game_is_public(g.config)
+    ),
+    missing AS (
+      SELECT id, ended_at
+      FROM eligible
+      WHERE NOT covered
+      ORDER BY ended_at::timestamptz DESC, id ASC
+      LIMIT ${limit}
     )
-    .orderBy(desc(sql`${schema.games.endedAt}::timestamptz`), asc(schema.games.id));
+    SELECT
+      COALESCE(
+        (SELECT array_agg(id ORDER BY ended_at::timestamptz DESC, id ASC) FROM missing),
+        ARRAY[]::text[]
+      ) AS candidate_ids,
+      (SELECT count(*)::int FROM eligible WHERE covered) AS covered_count
+  `);
 
-  const candidateIds: string[] = [];
-  let skipped = 0;
-  for (const row of rows) {
-    if (row.covered) {
-      skipped += 1;
-      continue;
-    }
-    if (candidateIds.length < limit) {
-      candidateIds.push(row.id);
-    }
-  }
+  const summaryRow = cteResult[0];
+  const candidateIds = Array.isArray(summaryRow?.candidate_ids) ? summaryRow.candidate_ids : [];
+  let skipped = Number(summaryRow?.covered_count ?? 0);
 
   if (options.preview) {
     return {

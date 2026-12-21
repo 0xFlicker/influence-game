@@ -339,6 +339,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(first.status).toBe(200);
     expect(first.headers.get(PROJECTION_HEADER)).toBe("miss");
     expect(first.headers.get("etag")).toBeTruthy();
+    expect(first.headers.get("cache-control")).toBe("public, no-cache, must-revalidate");
     expect(wakeChecks).toBe(1);
 
     const rawFirst = await first.text();

@@ -533,6 +533,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
   });
 
   // Environment-specific homepage broadcast scenes derived from ready House Cuts (0 DB queries on S3 hit).
+  // Require ETag revalidation on every request so hidden games disappear immediately without stale intermediary cache.
   app.get("/api/homepage/scenes", async (c) => {
     try {
       const result = await readPublicHomepageScenesSnapshot(db, readOptions);
@@ -540,7 +541,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         source: result.source,
         dbState: result.dbState,
         cacheablePublic: result.cacheablePublic,
-        cacheControl: MUTABLE_PUBLIC_CACHE_CONTROL,
+        cacheControl: "public, no-cache, must-revalidate",
       });
     } catch (error) {
       c.header("Cache-Control", "private, no-store");

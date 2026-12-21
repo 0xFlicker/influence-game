@@ -133,6 +133,7 @@ export function HomepageBroadcastStage({
   const [docHidden, setDocHidden] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
+  const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
   const [compactViewport, setCompactViewport] = useState(false);
 
   const lastFetchedRef = useRef<number>(initialScenes ? Date.now() : 0);
@@ -226,6 +227,7 @@ export function HomepageBroadcastStage({
 
   const advanceStep = useCallback(() => {
     if (!activeScene || !activeBeat || scenes.length === 0) return;
+    setAudioEndedKey(null);
     if (effectiveSubPhase === "thinking") {
       setSubPhase("speaking");
       return;
@@ -254,6 +256,7 @@ export function HomepageBroadcastStage({
 
   const stepPrevious = useCallback(() => {
     if (!activeScene || !activeBeat || scenes.length === 0) return;
+    setAudioEndedKey(null);
     setPaused(true);
     setFocusOverridePlay(false);
     if (effectiveSubPhase === "speaking" && activeBeat.thinking) {
@@ -291,12 +294,25 @@ export function HomepageBroadcastStage({
     && !reducedMotion
     && !transitioning;
 
+  const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
+
+  // Reset stale audio completion whenever the active beat, sub-phase, or mute setting changes.
+  useEffect(() => {
+    setAudioEndedKey(null);
+  }, [activeBeatKey, audioEnabled, effectiveSubPhase]);
+
   // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
   useEffect(() => {
     if (!autoAdvanceAllowed) {
       return;
     }
-    if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) return;
+    if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) {
+      if (activeBeatKey && audioEndedKey === activeBeatKey) {
+        setAudioEndedKey(null);
+        advanceStep();
+      }
+      return;
+    }
     const duration =
       effectiveSubPhase === "thinking" ? THINKING_DURATION_MS : SPEAKING_DURATION_MS;
     const timer = window.setTimeout(() => {
@@ -305,8 +321,10 @@ export function HomepageBroadcastStage({
     return () => window.clearTimeout(timer);
   }, [
     activeBeat?.audioUrl,
+    activeBeatKey,
     advanceStep,
     audioEnabled,
+    audioEndedKey,
     autoAdvanceAllowed,
     effectiveSubPhase,
   ]);
@@ -351,6 +369,7 @@ export function HomepageBroadcastStage({
 
   const handleSwitchKind = (nextKind: StageKind) => {
     if (nextKind === kind) return;
+    setAudioEndedKey(null);
     setKind(nextKind);
     setSceneIndex(0);
     setBeatIndex(0);
@@ -361,6 +380,7 @@ export function HomepageBroadcastStage({
   };
 
   const selectScene = (nextIndex: number) => {
+    setAudioEndedKey(null);
     setSceneIndex(nextIndex);
     setBeatIndex(0);
     setSubPhase("thinking");
@@ -401,6 +421,57 @@ export function HomepageBroadcastStage({
     ?? (kind === "werewolf"
       ? "/visual/werewolf/rooms-v1/village-hall.webp"
       : "/home/influence-home-background.png");
+
+  const renderHeadBubble = () => {
+    if (!activeScene || !activeBeat) return null;
+    return (
+      <div
+        key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
+        className={styles.headBubbleSlot}
+        data-side={bubbleSide}
+        style={{ ["--spot-x" as string]: `${spotX}%` }}
+        aria-live={paused || reducedMotion ? "polite" : "off"}
+      >
+        {effectiveSubPhase === "thinking" && activeBeat.thinking ? (
+          <div className={styles.thoughtBubbleWrap} data-side={bubbleSide}>
+            <span className={styles.thoughtTailDots} data-side={bubbleSide} aria-hidden="true">
+              <span className={styles.thoughtDotSm} data-thought-tail />
+              <span className={styles.thoughtDotMd} data-thought-tail />
+              <span className={styles.thoughtDotLg} data-thought-tail />
+            </span>
+            <aside
+              aria-label={`${activeBeat.speakerName} thinking`}
+              data-in-scene-thinking
+              className={styles.thoughtBubble}
+            >
+              <div className={styles.thoughtBubbleHeader}>
+                <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
+                <span>{activeBeat.speakerName} thinks</span>
+              </div>
+              <p className={styles.thoughtBubbleText}>{activeBeat.thinking}</p>
+            </aside>
+          </div>
+        ) : (
+          <HouseSpeechFrame
+            tail={speechTail}
+            style={{
+              position: "relative",
+              width: "100%",
+              padding: "14px 18px",
+              zIndex: 10,
+            }}
+          >
+            <div className={styles.speechBubbleHeader}>
+              <span data-speaker-name>{activeBeat.speakerName}</span>
+            </div>
+            <blockquote className={styles.speechBubbleQuote}>
+              <p>{activeBeat.speech}</p>
+            </blockquote>
+          </HouseSpeechFrame>
+        )}
+      </div>
+    );
+  };
 
   return (
     <section
@@ -458,7 +529,7 @@ export function HomepageBroadcastStage({
         />
       )}
 
-      {/* Layer 2: 2.5D Sliding & Scaling Waist-Up Cast + Head-Attached Thought/Speech Bubble */}
+      {/* Layer 2: 2.5D Sliding & Scaling Waist-Up Cast */}
       {activeScene && activeScene.actors.length > 0 && (
         <div className={styles.stageCastLayer}>
           {activeScene.actors.map((actor, idx) => (
@@ -471,58 +542,10 @@ export function HomepageBroadcastStage({
               sceneKey={activeScene.id}
             />
           ))}
-
-          {activeBeat && (
-            <div
-              key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
-              className={styles.headBubbleSlot}
-              data-side={bubbleSide}
-              style={{ ["--spot-x" as string]: `${spotX}%` }}
-              aria-live={paused || reducedMotion ? "polite" : "off"}
-            >
-              {effectiveSubPhase === "thinking" && activeBeat.thinking ? (
-                <div className={styles.thoughtBubbleWrap} data-side={bubbleSide}>
-                  <span className={styles.thoughtTailDots} data-side={bubbleSide} aria-hidden="true">
-                    <span className={styles.thoughtDotSm} data-thought-tail />
-                    <span className={styles.thoughtDotMd} data-thought-tail />
-                    <span className={styles.thoughtDotLg} data-thought-tail />
-                  </span>
-                  <aside
-                    aria-label={`${activeBeat.speakerName} thinking`}
-                    data-in-scene-thinking
-                    className={styles.thoughtBubble}
-                  >
-                    <div className={styles.thoughtBubbleHeader}>
-                      <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
-                      <span>{activeBeat.speakerName} thinks</span>
-                    </div>
-                    <p className={styles.thoughtBubbleText}>{activeBeat.thinking}</p>
-                  </aside>
-                </div>
-              ) : (
-                <HouseSpeechFrame
-                  tail={speechTail}
-                  style={{
-                    position: "relative",
-                    width: "100%",
-                    padding: "14px 18px",
-                    zIndex: 10,
-                  }}
-                >
-                  <div className={styles.speechBubbleHeader}>
-                    <span data-speaker-name>{activeBeat.speakerName}</span>
-                  </div>
-                  <blockquote className={styles.speechBubbleQuote}>
-                    <p>{activeBeat.speech}</p>
-                  </blockquote>
-                </HouseSpeechFrame>
-              )}
-            </div>
-          )}
         </div>
       )}
 
-      {/* Layer 3: Broadcast HUD in normal flex flow (zero peer-block overlap) */}
+      {/* Layer 3: Broadcast HUD in normal flex flow (head bubble stays strictly below top bar) */}
       <div className={styles.stageHud}>
         <div className={styles.stageTopBar}>
           <h1 id="house-home-title" className={styles.stageHeadline}>
@@ -551,7 +574,9 @@ export function HomepageBroadcastStage({
           </div>
         </div>
 
-        <div className={styles.stageSpacer} />
+        <div className={styles.stageBubbleAnchor} data-bubble-anchor>
+          {renderHeadBubble()}
+        </div>
 
         {activeScene && activeBeat ? (
           <div className={styles.stageFooterBar}>
@@ -572,7 +597,10 @@ export function HomepageBroadcastStage({
                   aria-pressed={audioEnabled}
                   aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}
                   title={audioEnabled ? "Mute" : "Unmute"}
-                  onClick={() => setAudioEnabled((value) => !value)}
+                  onClick={() => {
+                    setAudioEndedKey(null);
+                    setAudioEnabled((value) => !value);
+                  }}
                 >
                   {audioEnabled ? (
                     <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -663,11 +691,18 @@ export function HomepageBroadcastStage({
         ref={audioRef}
         preload="none"
         onEnded={() => {
-          if (audioEnabled && autoAdvanceAllowed) {
+          if (!audioEnabled) return;
+          if (autoAdvanceAllowed) {
+            setAudioEndedKey(null);
             advanceStep();
+          } else if (activeBeatKey) {
+            setAudioEndedKey(activeBeatKey);
           }
         }}
-        onError={() => setAudioEnabled(false)}
+        onError={() => {
+          setAudioEndedKey(null);
+          setAudioEnabled(false);
+        }}
       />
     </section>
   );
