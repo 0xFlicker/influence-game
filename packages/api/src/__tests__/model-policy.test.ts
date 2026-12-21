@@ -867,8 +867,21 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
       .where(eq(schema.werewolfLobbySeats.id, migWwSeatId));
     expect(migWwSeatAfter?.cap).toBe(0);
 
-    // Publishing `cutoffAgent`'s pending edit while cutoff rejects `meta-muse:muse-ember-1.1`
-    // retains saved `openai:gpt-6-luna` AND MUST keep its own cap (0), NEVER attaching 150!
+    // F-008 (reopened Round 4): An intervening content-only edit (e.g. changing personality without
+    // touching modelPreference) after a cutoff MUST resolve the draft anchor through
+    // resolvePublishedModelPreferenceFrontierAnchor so the rejected submitted model's anchor (150)
+    // is NOT carried onto the retained published model (`openai:gpt-6-luna`, cap 0) in the new revision!
+    await updateOwnedAgentProfile(
+      db,
+      { userId: player.id },
+      cutoffAgent.profile.id,
+      {
+        personality: "Steady, updated, and personality-only edit after cutoff",
+      },
+    );
+
+    // Publishing `cutoffAgent`'s latest edit after the intervening content-only edit retains
+    // saved `openai:gpt-6-luna` AND MUST keep its own cap (0), NEVER attaching 150!
     await acceptTestAgent(db, cutoffAgent.profile.id);
     const [cutoffProfileAfter] = await db
       .select({

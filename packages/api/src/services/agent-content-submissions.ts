@@ -13,7 +13,10 @@ import { schema } from "../db/index.js";
 import type { AgentProfileMutationRead } from "./agent-profile-management.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
-import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
+import {
+  currentPublishedModelPreference,
+  resolvePublishedModelPreferenceFrontierAnchor,
+} from "./model-lifecycle-settings.js";
 import { replaceAgentReadySession } from "./campaign-conversions.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
@@ -264,11 +267,30 @@ export async function latestSubmittedProfile(db: Pick<DrizzleDB, "select">, prof
       .from(schema.agentContentRevisions)
       .where(eq(schema.agentContentRevisions.id, profile.latestContentRevisionId)),
   );
-  const snapshotAnchor =
-    latest && typeof (latest.snapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor === "number"
-      ? ((latest.snapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor as number)
-      : profile.modelPreferenceMaxFrontierAnchor;
-  return { ...profile, ...content.submitted.content, modelPreferenceMaxFrontierAnchor: snapshotAnchor };
+  const rawSubmittedPreference = latest
+    ? normalizeModelPreference(
+        latest.snapshot.modelPreference ?? profile.modelPreference,
+      )
+    : profile.modelPreference;
+  const effectivePreference = content.submitted.content.modelPreference;
+  const draftAnchor = resolvePublishedModelPreferenceFrontierAnchor({
+    savedPreference: profile.modelPreference,
+    savedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+    submittedPreference: rawSubmittedPreference,
+    publishedPreference: effectivePreference,
+    snapshotAnchor:
+      latest &&
+      typeof (latest.snapshot as Record<string, unknown>)
+        .modelPreferenceMaxFrontierAnchor === "number"
+        ? ((latest.snapshot as Record<string, unknown>)
+            .modelPreferenceMaxFrontierAnchor as number)
+        : undefined,
+  });
+  return {
+    ...profile,
+    ...content.submitted.content,
+    modelPreferenceMaxFrontierAnchor: draftAnchor,
+  };
 }
 
 /** Capture the already usable legacy version before its first enforced edit. Never invent past revisions. */

@@ -124,6 +124,7 @@ function createMockStripeClient() {
         payment_intent: params.mode === "payment" ? `pi_test_${sessionSeq}` : null,
         subscription: null,
         metadata: (params.metadata ?? {}) as Stripe.Metadata,
+        expires_at: Math.floor(Date.now() / 1000) + 24 * 3600,
         livemode: false,
       } as unknown as Stripe.Checkout.Session;
       sessionsById.set(id, session);
@@ -3473,6 +3474,120 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       .from(schema.billingCheckoutOperations)
       .where(eq(schema.billingCheckoutOperations.id, pendingOpId));
     expect(Date.parse(recoveredOpRow!.updatedAt)).toBeGreaterThan(Date.parse(created22hAgo));
+    expect(recoveredOpRow?.requestParams.stripeSessionExpiresAt).toBeTruthy();
+
+    // F-027: Late-recovered session (whose original `createdAt` is now > 24h old, while Stripe's
+    // actual `stripeSessionExpiresAt` is still ~24h in the future) remains recoverable by a fresh-key
+    // dashboard click after a lost redirect response!
+    const created25hAgo = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    await db
+      .update(schema.billingCheckoutOperations)
+      .set({ createdAt: created25hAgo })
+      .where(eq(schema.billingCheckoutOperations.id, pendingOpId));
+    const callsBeforeLostRedirectRetry = mock.createdCheckoutCalls.length;
+    const dashboardRetryRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${crashUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "fresh-dashboard-retry-after-lost-redirect" }),
+    });
+    expect(dashboardRetryRes.status).toBe(200);
+    const dashboardRetry = (await dashboardRetryRes.json()) as {
+      operationId: string;
+      sessionId: string;
+      reused: boolean;
+    };
+    expect(dashboardRetry.operationId).toBe(pendingOpId);
+    expect(dashboardRetry.sessionId).toBe(recovered.sessionId);
+    expect(dashboardRetry.reused).toBe(true);
+    expect(mock.createdCheckoutCalls.length).toBe(callsBeforeLostRedirectRetry);
+
+    // F-026: Repeated ambiguous retries NEVER extend Stripe's immutable 23h/24h replay window
+    // past `createdAt`. An operation created 25h ago and retried ambiguously 3h ago MUST NOT
+    // redispatch the original Stripe key (returns 409 with zero Stripe calls) and MUST NOT expire
+    // until 24h after its last dispatch.
+    const rollingUser = await seedUser("f026-rolling-retry");
+    const rollingOpId = randomUUID();
+    const updated3hAgo = new Date(Date.now() - 3 * 3_600_000).toISOString();
+    await db.insert(schema.billingCustomers).values({
+      userId: rollingUser.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_f026_rolling",
+    });
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: rollingOpId,
+      userId: rollingUser.id,
+      stripeMode: "test",
+      idempotencyKey: "f026-rolling-key",
+      catalogItemId: subCatalog!.id,
+      kind: "subscription",
+      expectedAmountCents: subCatalog!.unitAmountCents,
+      expectedCurrency: subCatalog!.currency,
+      creditsGranted: subCatalog!.creditsGranted,
+      requestParams: {
+        catalogItemId: subCatalog!.id,
+        catalogKey: subCatalog!.catalogKey,
+        kind: "subscription",
+        stripePriceId: subCatalog!.stripePriceId,
+        stripeCustomerId: "cus_f026_rolling",
+        successUrl: `http://localhost:3001/billing?checkout=success&operation=${rollingOpId}`,
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        integrationIdentifier: "hosted_web_0001",
+        managedPaymentsEnabled: true,
+      },
+      status: "pending",
+      createdAt: created25hAgo,
+      updatedAt: updated3hAgo,
+    });
+    const callsBeforeRollingRetry = mock.createdCheckoutCalls.length;
+    const rollingSameKeyRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rollingUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "f026-rolling-key" }),
+    });
+    expect(rollingSameKeyRes.status).toBe(409);
+    const rollingFreshKeyRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rollingUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "f026-fresh-key-too-early" }),
+    });
+    expect(rollingFreshKeyRes.status).toBe(409);
+    expect(mock.createdCheckoutCalls.length).toBe(callsBeforeRollingRetry);
+    const [rollingStillPending] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, rollingOpId));
+    expect(rollingStillPending?.status).toBe("pending");
+
+    // Once > 24h after BOTH `createdAt` AND last dispatch (`updatedAt`), a fresh key expires it cleanly.
+    const created48hAgo = new Date(Date.now() - 48 * 3_600_000).toISOString();
+    const updated25hAgo = new Date(Date.now() - 25 * 3_600_000).toISOString();
+    await db
+      .update(schema.billingCheckoutOperations)
+      .set({ createdAt: created48hAgo, updatedAt: updated25hAgo })
+      .where(eq(schema.billingCheckoutOperations.id, rollingOpId));
+    const rollingAfterExpiryRes = await app.request("/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${rollingUser.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ idempotencyKey: "f026-fresh-key-after-expiry" }),
+    });
+    expect(rollingAfterExpiryRes.status).toBe(200);
+    const [rollingExpired] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.id, rollingOpId));
+    expect(rollingExpired?.status).toBe("expired");
 
     // F-004: Delayed post-cancel invoice, proration invoice, and duplicate-period invoice never double-grant
     const invUser = await seedUser("f004-invoices");

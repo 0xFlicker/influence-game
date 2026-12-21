@@ -51,6 +51,8 @@ export interface BillingCheckoutRequestParams {
   cancelUrl: string;
   integrationIdentifier: string;
   managedPaymentsEnabled: boolean;
+  /** Actual Stripe Checkout Session expiration ISO timestamp persisted once Stripe issues the session. */
+  stripeSessionExpiresAt?: string | null;
 }
 
 export const billingCatalogItems = pgTable(

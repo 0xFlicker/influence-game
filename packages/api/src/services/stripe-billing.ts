@@ -656,7 +656,18 @@ export async function createBillingCheckout(
 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
-    const pendingDispatchAgeMs = (op: { createdAt: string; updatedAt: string }) => {
+    const STRIPE_IDEMPOTENCY_SAFE_REPLAY_MS = 23 * 3_600_000;
+    const STRIPE_IDEMPOTENCY_EXPIRY_MS = 24 * 3_600_000;
+    const OPEN_SESSION_REUSE_BUFFER_MS = 5 * 60_000;
+
+    // Immutable safe replay age measured strictly from `createdAt` (the earliest moment
+    // Stripe could have stored `the-house:checkout:${op.id}`); retries NEVER extend this deadline (F-026).
+    const replayAgeMsOf = (op: { createdAt: string }) =>
+      nowMs - Date.parse(op.createdAt);
+
+    // Latest dispatch age measured from `Math.max(createdAt, updatedAt)` so an in-flight or
+    // late-resumed dispatch cannot be expired before its own 24h Stripe session/key expires.
+    const lastDispatchAgeMsOf = (op: { createdAt: string; updatedAt: string }) => {
       const createdMs = Date.parse(op.createdAt);
       const updatedMs = Date.parse(op.updatedAt);
       const lastDispatchMs = Number.isFinite(updatedMs)
@@ -746,15 +757,20 @@ export async function createBillingCheckout(
         );
       }
 
-      // `existing` is `pending` with `stripeSessionId === null`. Check its own durable
-      // dispatch window before resuming or expiring (F-003 & F-021).
-      const existingAgeMs = pendingDispatchAgeMs(existing);
-      const existingWithinTtl =
-        Number.isFinite(existingAgeMs) && existingAgeMs < 23 * 3_600_000;
-      const existingPastIdempotencyTtl =
-        Number.isFinite(existingAgeMs) && existingAgeMs >= 24 * 3_600_000;
+      // `existing` is `pending` with `stripeSessionId === null`. Check its immutable replay
+      // deadline (`createdAt`) AND latest dispatch age (`updatedAt`) before resuming or expiring (F-003, F-021, F-026).
+      const existingReplayAgeMs = replayAgeMsOf(existing);
+      const existingLastDispatchAgeMs = lastDispatchAgeMsOf(existing);
+      const existingWithinSafeReplay =
+        Number.isFinite(existingReplayAgeMs) &&
+        existingReplayAgeMs < STRIPE_IDEMPOTENCY_SAFE_REPLAY_MS;
+      const existingPastSafeExpiry =
+        Number.isFinite(existingReplayAgeMs) &&
+        existingReplayAgeMs >= STRIPE_IDEMPOTENCY_EXPIRY_MS &&
+        Number.isFinite(existingLastDispatchAgeMs) &&
+        existingLastDispatchAgeMs >= STRIPE_IDEMPOTENCY_EXPIRY_MS;
 
-      if (existingPastIdempotencyTtl) {
+      if (existingPastSafeExpiry) {
         await tx
           .update(schema.billingCheckoutOperations)
           .set({ status: "expired", updatedAt: nowIso })
@@ -776,7 +792,7 @@ export async function createBillingCheckout(
         };
       }
 
-      if (!existingWithinTtl) {
+      if (!existingWithinSafeReplay) {
         throw new BillingError(
           "checkout_operation_in_progress",
           "This checkout session is still reconciling. Please wait or start a new checkout later.",
@@ -823,16 +839,28 @@ export async function createBillingCheckout(
         .for("update");
 
       if (outstanding) {
-        const openAgeMs = nowMs - Date.parse(outstanding.createdAt);
+        // Use Stripe's persisted session expiration for open-session redirect reuse (F-027) so
+        // a late-recovered session remains accessible to fresh-key dashboard retries until it truly expires.
+        const openExpiresAtMs = outstanding.requestParams.stripeSessionExpiresAt
+          ? Date.parse(outstanding.requestParams.stripeSessionExpiresAt)
+          : Date.parse(outstanding.createdAt) + STRIPE_IDEMPOTENCY_SAFE_REPLAY_MS;
         const withinOpenSessionTtl =
-          Number.isFinite(openAgeMs) && openAgeMs < 23 * 3_600_000;
-        const dispatchAgeMs = pendingDispatchAgeMs(outstanding);
-        const withinPendingDispatchTtl =
-          Number.isFinite(dispatchAgeMs) && dispatchAgeMs < 23 * 3_600_000;
-        const pastPendingIdempotencyTtl =
-          Number.isFinite(dispatchAgeMs) && dispatchAgeMs >= 24 * 3_600_000;
+          Number.isFinite(openExpiresAtMs) &&
+          nowMs < openExpiresAtMs - OPEN_SESSION_REUSE_BUFFER_MS;
 
-        // 1. Reuse an already-open payable session for the same catalog item within TTL.
+        // Separate immutable replay deadline (`createdAt`) from latest dispatch age (`updatedAt`) (F-026).
+        const outstandingReplayAgeMs = replayAgeMsOf(outstanding);
+        const outstandingLastDispatchAgeMs = lastDispatchAgeMsOf(outstanding);
+        const withinPendingReplayWindow =
+          Number.isFinite(outstandingReplayAgeMs) &&
+          outstandingReplayAgeMs < STRIPE_IDEMPOTENCY_SAFE_REPLAY_MS;
+        const pastPendingSafeExpiry =
+          Number.isFinite(outstandingReplayAgeMs) &&
+          outstandingReplayAgeMs >= STRIPE_IDEMPOTENCY_EXPIRY_MS &&
+          Number.isFinite(outstandingLastDispatchAgeMs) &&
+          outstandingLastDispatchAgeMs >= STRIPE_IDEMPOTENCY_EXPIRY_MS;
+
+        // 1. Reuse an already-open payable session for the same catalog item within its Stripe expiration.
         if (
           outstanding.status === "open" &&
           outstanding.catalogItemId === catalogItem.id &&
@@ -852,15 +880,16 @@ export async function createBillingCheckout(
           };
         }
 
-        // 2. Bounded recovery for an abandoned/ambiguous `pending` operation (F-003 & F-021):
+        // 2. Bounded recovery for an abandoned/ambiguous `pending` operation (F-003, F-021, F-026):
         // Resume the EXACT original operation with its persisted Stripe idempotency key
-        // (`the-house:checkout:${outstanding.id}`) and refresh `updatedAt` under the lock
-        // so another request cannot expire it while this Stripe call is in flight.
+        // (`the-house:checkout:${outstanding.id}`) ONLY within its immutable 23h replay window
+        // from `createdAt`, while refreshing `updatedAt` under lock so an in-flight dispatch
+        // cannot be expired before its own Stripe session window elapses.
         if (
           outstanding.status === "pending" &&
           !outstanding.stripeSessionId &&
           outstanding.catalogItemId === catalogItem.id &&
-          withinPendingDispatchTtl
+          withinPendingReplayWindow
         ) {
           const [refreshedOutstanding] = await tx
             .update(schema.billingCheckoutOperations)
@@ -879,12 +908,12 @@ export async function createBillingCheckout(
           };
         }
 
-        // 3. If a `pending` operation with no session exceeded Stripe's 24h idempotency window
-        // since its last dispatch, expire it so a FRESH checkout key can safely proceed.
+        // 3. Expire a sessionless `pending` operation ONLY once both the original idempotency
+        // window AND the last dispatch's 24h session window have safely elapsed.
         if (
           outstanding.status === "pending" &&
           !outstanding.stripeSessionId &&
-          pastPendingIdempotencyTtl
+          pastPendingSafeExpiry
         ) {
           await tx
             .update(schema.billingCheckoutOperations)
@@ -1070,14 +1099,23 @@ export async function createBillingCheckout(
   }
 
   const now = new Date().toISOString();
+  const sessionExpiresAtIso =
+    typeof session.expires_at === "number" && Number.isFinite(session.expires_at)
+      ? new Date(session.expires_at * 1000).toISOString()
+      : new Date(Date.now() + 24 * 3_600_000).toISOString();
+  const persistedRequestParams: BillingCheckoutRequestParams = {
+    ...operation.requestParams,
+    stripeSessionExpiresAt: sessionExpiresAtIso,
+  };
   // Compare-and-set so post-dispatch writes ONLY bind sessionId/url when the operation
-  // is still `pending` and has no issued session yet (F-003 & F-024): never overwrite an
+  // is still `pending` and has no issued session yet (F-003, F-024, F-027): never overwrite an
   // already-expired, failed, or session-assigned operation.
   const [openedOp] = await db
     .update(schema.billingCheckoutOperations)
     .set({
       stripeSessionId: session.id,
       stripeSessionUrl: session.url,
+      requestParams: persistedRequestParams,
       status: "open",
       updatedAt: now,
     })
@@ -1128,6 +1166,7 @@ export async function createBillingCheckout(
       .set({
         stripeSessionId: session.id,
         stripeSessionUrl: session.url,
+        requestParams: persistedRequestParams,
         updatedAt: now,
       })
       .where(
