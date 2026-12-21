@@ -13,21 +13,155 @@ import type { AdminGameCostSummary, AdminGameCostDetail } from "@/lib/api";
 import { setWerewolfHidden, stopWerewolf } from "@/lib/werewolf-api";
 import "../../games/episodes.css";
 import { adminAccessResource, adminReadOptions, useAdminRead, useAdminSession } from "../admin-session";
+import { AdminPostgameMediaPanel } from "../admin-postgame-media";
 import { CostEvidence } from "../cost-evidence";
 import styles from "./workspace.module.css";
 
 type Section = "overview" | "costs" | "activity";
 const sections: Section[] = ["overview", "costs", "activity"];
 const root = "/api/admin/werewolf";
-type Row = { id: string; slug: string; status: string; createdAt: string; playerCount: number; joinedPlayers?: number; hidden: boolean; viewCount?: number; progress: { day: number; phase: string } | null; error: string | null; cost: AdminGameCostSummary | null; production: { active: number; failed: number } };
+type StatusTone = "ready" | "active" | "failed" | "muted";
+export type WerewolfHouseCutsRow = { ready: number; failed: number; pending: number; missing: number; total: number; audiences: { mystery: string; omniscient: string } };
+export type WerewolfTrailerRow = { status: string; hasReady: boolean; renderVersion: number | null; currentReadyRenderVersion: number | null; failureCategory: string | null };
+export type WerewolfProductionCostRow = { knownCostMicrousd: number; attemptCount: number; unpricedAttempts: number };
+export type Row = {
+  id: string;
+  slug: string;
+  status: string;
+  createdAt: string;
+  playerCount: number;
+  joinedPlayers?: number;
+  hidden: boolean;
+  viewCount?: number;
+  progress: { day: number; phase: string } | null;
+  error: string | null;
+  cost: AdminGameCostSummary | null;
+  productionCost?: WerewolfProductionCostRow | null;
+  houseCuts?: WerewolfHouseCutsRow | null;
+  trailer?: WerewolfTrailerRow | null;
+  visualRecoveryEligible?: boolean;
+  production: { active: number; failed: number };
+};
 export type Detail = { id: string; slug: string; status: string; visualPaused?: boolean; providerSuspended?: boolean; hidden: boolean; createdAt: string; endedAt: string | null; snapshot: Pick<WerewolfView, "rulesVersion" | "day" | "phase" | "cursor" | "players" | "outcome">; capabilities: { stop: boolean; visibility: boolean; production: boolean } };
 type Costs = { gameplay: AdminGameCostDetail; production: { knownCostMicrousd: number; unpricedAttempts: number; uncertainAttempts: number; attempts: Array<{ id: string; provider: string; model: string; status: string; costMicrousd: number | null }> } };
 const money = (value: number) => `$${(value / 1_000_000).toFixed(4)}`;
 const title = (value: string) => value.charAt(0).toUpperCase() + value.slice(1).replaceAll("_", " ");
 const href = (id: string, section: Section) => `/admin/werewolf/${id}${section === "overview" ? "" : `/${section}`}`;
+
+export function werewolfCostSummary(cost: AdminGameCostSummary | null, productionCost?: WerewolfProductionCostRow | null): {
+  label: string;
+  value: string;
+  calls: string;
+  detail: string | null;
+  tone: StatusTone;
+} {
+  const actual = cost?.actualCostMicrousd ?? 0;
+  const estimated = cost?.estimatedCostMicrousd ?? 0;
+  const gameplayTotal = actual + estimated;
+  const prodKnown = productionCost?.knownCostMicrousd ?? 0;
+  const total = gameplayTotal + prodKnown;
+  const callCount = cost?.callCount ?? 0;
+  const unpricedCalls = cost?.unpricedCallCount ?? 0;
+  const visualAttempts = productionCost?.attemptCount ?? 0;
+  const unpricedVisuals = productionCost?.unpricedAttempts ?? 0;
+  const unpricedTotal = unpricedCalls + unpricedVisuals;
+  const hasEstimated = estimated > 0;
+  const hasPricedGameplay = callCount > unpricedCalls;
+  const hasPricedVisuals = visualAttempts > unpricedVisuals;
+  const hasUnpriced = unpricedTotal > 0;
+  const label = visualAttempts > 0 && callCount > 0
+    ? (hasUnpriced ? "Known cost" : "Total cost")
+    : visualAttempts > 0
+      ? (hasUnpriced ? "Known visual cost" : "Visual cost")
+      : (hasUnpriced && hasPricedGameplay ? "Known cost" : "Gameplay cost");
+  const calls = visualAttempts > 0 ? `${callCount} calls · ${visualAttempts} visual` : `${callCount} recorded calls`;
+
+  const detailParts: string[] = [];
+  if (actual > 0 && estimated > 0) detailParts.push(`${money(actual)} actual + ~${money(estimated)} est`);
+  else if (estimated > 0 && visualAttempts > 0) detailParts.push(`~${money(estimated)} gameplay`);
+  else if (actual > 0 && visualAttempts > 0) detailParts.push(`${money(actual)} gameplay`);
+  if (prodKnown > 0) detailParts.push(`${money(prodKnown)} visuals`);
+  if (hasUnpriced) detailParts.push(`${unpricedTotal} unpriced`);
+  const detail = detailParts.length > 0 ? detailParts.join(" · ") : null;
+
+  if (total > 0) {
+    return {
+      label,
+      value: `${hasEstimated ? "~" : ""}${money(total)}`,
+      calls,
+      detail,
+      tone: hasEstimated || hasUnpriced ? "active" : "ready",
+    };
+  }
+  if (hasPricedGameplay || hasPricedVisuals) {
+    return {
+      label,
+      value: money(0),
+      calls,
+      detail,
+      tone: hasUnpriced ? "active" : "ready",
+    };
+  }
+  if (callCount === 0 && visualAttempts === 0) {
+    return { label, value: "No calls", calls: "0 recorded calls", detail: null, tone: "muted" };
+  }
+  return { label, value: "Unpriced", calls, detail: `${unpricedTotal} unpriced`, tone: "failed" };
+}
+
+export function werewolfHouseCutsSummary(cuts: WerewolfHouseCutsRow | null | undefined): {
+  label: string;
+  detail: string;
+  tone: StatusTone;
+} | null {
+  if (!cuts) return null;
+  if (cuts.failed > 0) return { label: "Cuts failed", detail: `${cuts.ready}/${cuts.total} ready · ${cuts.failed} failed`, tone: "failed" };
+  if (cuts.pending > 0) return { label: "Cuts running", detail: `${cuts.ready}/${cuts.total} ready · ${cuts.pending} active`, tone: "active" };
+  if (cuts.missing > 0) return { label: "Cuts missing", detail: `${cuts.ready}/${cuts.total} ready`, tone: "muted" };
+  return { label: "Cuts ready", detail: `${cuts.ready}/${cuts.total}`, tone: "ready" };
+}
+
+const ACTIVE_TRAILER_STATUSES = new Set(["queued", "claimed", "rendering", "composing", "uploading"]);
+
+export function werewolfTrailerSummary(trailer: WerewolfTrailerRow | null | undefined): {
+  label: string;
+  detail: string;
+  tone: StatusTone;
+} | null {
+  if (!trailer) return null;
+  if (trailer.status === "ready") {
+    return { label: "Trailer ready", detail: `v${trailer.currentReadyRenderVersion ?? trailer.renderVersion ?? 1}`, tone: "ready" };
+  }
+  if (trailer.status === "failed") {
+    const detail = trailer.hasReady
+      ? `v${trailer.currentReadyRenderVersion} live · retry failed`
+      : trailer.failureCategory
+        ? title(trailer.failureCategory)
+        : "Needs retry";
+    return { label: "Trailer failed", detail, tone: "failed" };
+  }
+  if (ACTIVE_TRAILER_STATUSES.has(trailer.status)) {
+    return {
+      label: `Trailer ${trailer.status.replaceAll("_", " ")}`,
+      detail: trailer.hasReady ? `v${trailer.currentReadyRenderVersion} live` : `v${trailer.renderVersion ?? 1}`,
+      tone: "active",
+    };
+  }
+  if (trailer.status === "waiting_music" || trailer.status === "waiting_inputs") {
+    return {
+      label: trailer.status === "waiting_music" ? "Trailer waiting music" : "Trailer waiting inputs",
+      detail: trailer.hasReady ? `v${trailer.currentReadyRenderVersion} live` : "Waiting",
+      tone: "active",
+    };
+  }
+  return { label: "Trailer not requested", detail: "Backfill available", tone: "muted" };
+}
 function Notice({ children }: { children: React.ReactNode }) { return <div role="alert" className={styles.notice}>{children}</div>; }
 export function GameList() {
   const router = useRouter(), params = useSearchParams();
+  const { hasPermission, roles } = usePermissions();
+  const canManageHouseCuts = hasProducerRole(roles);
+  const canReadTrailer = hasPermission("view_admin") || hasPermission("manage_roles");
+  const canOpenVisualRecovery = roles.includes("producer");
   const query = params.get("q") ?? "", filter = params.get("status") ?? "all", visibility = params.get("visibility") ?? "visible", sort = params.get("sort") === "most_watched" ? "most_watched" : "recent";
   const apiParams = new URLSearchParams();
   if (sort === "most_watched") apiParams.set("sort", "most_watched");
@@ -52,13 +186,89 @@ export function GameList() {
     {error && <Notice>{error}</Notice>}
     {!data && !error && <p role="status" className={styles.empty}>Loading Werewolf games…</p>}
     {rows?.length === 0 && <p className={styles.empty}>No games match these filters. <Link href="/games/type/werewolf">Browse Werewolf games</Link></p>}
-    <div className={styles.list}>{rows?.map(game => <article key={game.id} className={styles.row}>
-      <div><p className={styles.eyebrow}>{title(game.status)}{game.hidden ? " · Hidden" : ""}</p><h2>{game.slug}</h2><p>{game.playerCount} players · {(game.viewCount ?? 0).toLocaleString()} {game.viewCount === 1 ? "view" : "views"} · {game.status === "waiting" ? ((game.joinedPlayers ?? 0) >= game.playerCount ? "Cast complete" : "Casting open") : game.progress ? `Day ${game.progress.day} · ${title(game.progress.phase)}` : "State unavailable"}</p>{game.error && <p className={styles.warning}>{game.error}</p>}</div>
-      <div><span className={styles.small}>Gameplay cost</span><strong className={styles.number}>{game.cost?.state === "actual" ? money(game.cost.actualCostMicrousd) : game.cost?.state === "estimated" ? `~${money(game.cost.estimatedCostMicrousd)}` : "N/C"}</strong><span className={styles.small}>{game.cost?.callCount ?? 0} recorded calls</span></div>
-      <div><span className={styles.small}>Production</span><span>{game.production.active ? `${game.production.active} active jobs` : game.production.failed ? `${game.production.failed} jobs need attention` : "Ready to inspect"}</span></div>
-      <Link className={styles.open} href={game.status === "waiting" ? `/games/${game.slug}` : `${href(game.id, "overview")}?${params}`}>Open <span aria-hidden>↗</span></Link>
-    </article>)}</div>
-    <p className={styles.footnote}>{sort === "most_watched" ? "Top 100 by views" : "Latest 100 games"} · N/C means no collected price, not zero spend.</p>
+    <div className={styles.list}>{rows?.map(game => {
+      const costSummary = werewolfCostSummary(game.cost, game.productionCost);
+      const cutsSummary = werewolfHouseCutsSummary(game.houseCuts);
+      const trailerSummary = werewolfTrailerSummary(game.trailer);
+      const qs = params.toString();
+      const costsHref = `${href(game.id, "costs")}${qs ? `?${qs}` : ""}`;
+      const costCardBody = <>
+        <span className={styles.small}>{costSummary.label}</span>
+        <strong className={styles.number}>{costSummary.value}</strong>
+        <span className={styles.small}>{costSummary.calls}</span>
+        {costSummary.detail && <span className={styles.small}>{costSummary.detail}</span>}
+      </>;
+      return <article key={game.id} className={styles.row}>
+        <div><p className={styles.eyebrow}>{title(game.status)}{game.hidden ? " · Hidden" : ""}</p><h2>{game.slug}</h2><p>{game.playerCount} players · {(game.viewCount ?? 0).toLocaleString()} {game.viewCount === 1 ? "view" : "views"} · {game.status === "waiting" ? ((game.joinedPlayers ?? 0) >= game.playerCount ? "Cast complete" : "Casting open") : game.progress ? `Day ${game.progress.day} · ${title(game.progress.phase)}` : "State unavailable"}</p>{game.error && <p className={styles.warning}>{game.error}</p>}</div>
+        <div>
+          {game.status === "waiting" ? (
+            <div className={styles.costCard} data-tone={costSummary.tone}>{costCardBody}</div>
+          ) : (
+            <Link className={styles.costCard} data-tone={costSummary.tone} href={costsHref} aria-label={`Inspect costs for ${game.slug}`}>{costCardBody}</Link>
+          )}
+        </div>
+        <div className={styles.mediaColumn}>
+          <span className={styles.small}>Production &amp; media</span>
+          <div className={styles.statusLinks}>
+            {cutsSummary && (
+              canManageHouseCuts ? (
+                <Link className={styles.statusLink} data-tone={cutsSummary.tone} href={`/admin/werewolf/${game.id}#house-cuts`} aria-label={`Inspect House Cuts for ${game.slug}`}>
+                  <strong>{cutsSummary.label}</strong>
+                  <span>{cutsSummary.detail}</span>
+                </Link>
+              ) : (
+                <div className={styles.statusLink} data-tone={cutsSummary.tone} data-static="true">
+                  <strong>{cutsSummary.label}</strong>
+                  <span>{cutsSummary.detail}</span>
+                </div>
+              )
+            )}
+            {trailerSummary && (
+              canReadTrailer ? (
+                <Link className={styles.statusLink} data-tone={trailerSummary.tone} href={`/admin/werewolf/${game.id}#trailer`} aria-label={`Inspect trailer status for ${game.slug}`}>
+                  <strong>{trailerSummary.label}</strong>
+                  <span>{trailerSummary.detail}</span>
+                </Link>
+              ) : (
+                <div className={styles.statusLink} data-tone={trailerSummary.tone} data-static="true">
+                  <strong>{trailerSummary.label}</strong>
+                  <span>{trailerSummary.detail}</span>
+                </div>
+              )
+            )}
+            {game.production.failed > 0 ? (
+              canOpenVisualRecovery && game.visualRecoveryEligible ? (
+                <Link className={styles.statusLink} data-tone="failed" href={`/admin/production/games/${game.id}?panel=recovery`}>
+                  <strong>Visual jobs</strong>
+                  <span>{game.production.failed} need attention</span>
+                </Link>
+              ) : (
+                <div className={styles.statusLink} data-tone="failed" data-static="true">
+                  <strong>Visual jobs</strong>
+                  <span>{game.production.failed} need attention</span>
+                </div>
+              )
+            ) : game.production.active > 0 ? (
+              canOpenVisualRecovery && game.visualRecoveryEligible ? (
+                <Link className={styles.statusLink} data-tone="active" href={`/admin/production/games/${game.id}?panel=recovery`}>
+                  <strong>Visual jobs</strong>
+                  <span>{game.production.active} active</span>
+                </Link>
+              ) : (
+                <div className={styles.statusLink} data-tone="active" data-static="true">
+                  <strong>Visual jobs</strong>
+                  <span>{game.production.active} active</span>
+                </div>
+              )
+            ) : !cutsSummary && !trailerSummary ? (
+              <span className={styles.small}>Ready to inspect</span>
+            ) : null}
+          </div>
+        </div>
+        <Link className={styles.open} href={game.status === "waiting" ? `/games/${game.slug}` : `${href(game.id, "overview")}?${params}`}>Open <span aria-hidden>↗</span></Link>
+      </article>;
+    })}</div>
+    <p className={styles.footnote}>{sort === "most_watched" ? "Top 100 by views" : "Latest 100 games"} · Totals combine provider-reported actuals and rate-card estimates (~ indicates estimated spend).</p>
   </div>;
 }
 
@@ -66,6 +276,8 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
   const path = usePathname(), params = useSearchParams();
   const { hasPermission, roles } = usePermissions();
   const canManageHouseCuts = hasProducerRole(roles);
+  const canReadTrailer = hasPermission("view_admin") || hasPermission("manage_roles");
+  const canManageTrailer = hasPermission("manage_postgame_media") || hasPermission("manage_roles");
   const [replacementId, setReplacementId] = useState<string | null>(null);
   const suffix = path.slice(`/admin/werewolf/${gameId}`.length).replace(/^\//, "");
   const valid = suffix === "" || sections.includes(suffix as Section);
@@ -146,6 +358,12 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
         && query.queryKey[1] === session.scope
         && adminAccessResource(String(query.queryKey[2])) === root,
     });
+  useEffect(() => {
+    if (!data || displayed !== "overview" || typeof window === "undefined") return;
+    const targetId = window.location.hash.replace(/^#/, "");
+    if (!targetId) return;
+    document.getElementById(targetId)?.scrollIntoView({ behavior: "auto", block: "start" });
+  }, [data, displayed]);
   async function action(kind: "visibility" | "stop") {
     if (!data) return;
     setBusy(true); setActionError(null);
@@ -176,7 +394,8 @@ export function GameWorkspace({ gameId, children }: { gameId: string; children: 
           {confirm && <div className={styles.notice}><p>Stop this game? Accepted history is retained. A stopped game cannot resume.</p><button disabled={busy} onClick={() => void action("stop")}>Confirm stop</button><button onClick={() => setConfirm(false)}>Keep running</button></div>}
           <p className={styles.footnote}>Hiding removes public discovery and direct viewing. Admin records remain available.</p></section>
           <section className={styles.surface}><h2>Cast</h2><p className={styles.small}>Omniscient operations view · original roles</p><div className={styles.cast}>{data.snapshot.players.map(p => <div key={p.id}><strong>{p.name}</strong><span>{title(p.role ?? "unknown")} · {p.alive ? "Alive" : "Eliminated"}</span></div>)}</div></section>
-          {data.status === "completed" && !data.hidden && canManageHouseCuts && <section className={styles.surface}><h2>House Cuts</h2><HouseCutsPanel gameId={data.id} slug={data.slug} /></section>}
+          {data.status === "completed" && !data.hidden && canManageHouseCuts && <section id="house-cuts" className={styles.surface}><h2>House Cuts</h2><HouseCutsPanel gameId={data.id} slug={data.slug} /></section>}
+          {data.status === "completed" && canReadTrailer && <section id="trailer" className={styles.surface}><h2>Trailer &amp; poster</h2><AdminPostgameMediaPanel game={{ id: data.id, slug: data.slug }} canManage={canManageTrailer} /></section>}
 
           </>}
           {displayed === "activity" && <Activity gameId={data.id} currentCursor={data.snapshot.cursor} />}

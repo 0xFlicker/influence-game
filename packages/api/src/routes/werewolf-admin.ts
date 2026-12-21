@@ -1,5 +1,5 @@
 import { loadPayloads } from "../services/payload-storage.js";
-import { werewolfVisualPause } from "../services/werewolf-visual-policy.js";
+import { readWerewolfVisualPause, werewolfVisualPause } from "../services/werewolf-visual-policy.js";
 import { Hono } from "hono";
 import { createMiddleware } from "hono/factory";
 import { and, count, desc, eq, ilike, inArray, isNotNull, isNull, or, sql, type SQL } from "drizzle-orm";
@@ -80,8 +80,10 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
           .orderBy(desc(schema.games.createdAt), desc(schema.games.id))
           .limit(100);
     const ids = games.map(g => g.id);
+    const permissions = c.get("userPermissions") ?? [];
+    const canReadTrailer = permissions.includes("view_admin") || permissions.includes("manage_roles");
     const waitingIds = games.filter(g => g.status === "waiting").map(g => g.id);
-    const [[costs, jobs, watchStats], seats] = await Promise.all([
+    const [[costs, jobs, watchStats], seats, houseCutRows, trailerRows, productionCostRows] = await Promise.all([
       loadPayloads(Promise.all([
         getGameCostSummaryMap(db, ids),
         ids.length ? db.select().from(schema.visualRepairJobs).where(inArray(schema.visualRepairJobs.gameId, ids)) : [],
@@ -90,17 +92,102 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
       waitingIds.length
         ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats).where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId)
         : Promise.resolve([]),
+      ids.length
+        ? db.select({
+            gameId: schema.houseCutJobs.gameId,
+            audience: schema.houseCutJobs.audience,
+            status: schema.houseCutJobs.status,
+          }).from(schema.houseCutJobs).where(inArray(schema.houseCutJobs.gameId, ids))
+        : Promise.resolve([]),
+      ids.length && canReadTrailer
+        ? db.select({
+            gameId: schema.gamePostgameMedia.gameId,
+            status: schema.gamePostgameMedia.status,
+            renderVersion: schema.gamePostgameMedia.renderVersion,
+            currentReadyRenderVersion: schema.gamePostgameMedia.currentReadyRenderVersion,
+            failureCategory: schema.gamePostgameMedia.failureCategory,
+          }).from(schema.gamePostgameMedia).where(and(
+            inArray(schema.gamePostgameMedia.gameId, ids),
+            eq(schema.gamePostgameMedia.mediaType, "house_highlights_trailer"),
+          ))
+        : Promise.resolve([]),
+      ids.length
+        ? db.select({
+            gameId: schema.visualRenderOperations.gameId,
+            knownCostMicrousd: sql<number>`COALESCE(SUM(COALESCE(${schema.visualRenderAttempts.costMicrousd}, 0)), 0)::bigint`,
+            attemptCount: sql<number>`COUNT(*)::int`,
+            unpricedAttempts: sql<number>`COUNT(*) FILTER (WHERE ${schema.visualRenderAttempts.costMicrousd} IS NULL)::int`,
+          })
+            .from(schema.visualRenderAttempts)
+            .innerJoin(schema.visualRenderOperations, eq(schema.visualRenderAttempts.operationId, schema.visualRenderOperations.id))
+            .where(inArray(schema.visualRenderOperations.gameId, ids))
+            .groupBy(schema.visualRenderOperations.gameId)
+        : Promise.resolve([]),
     ]);
     const joined = new Map(seats.map(row => [row.gameId, row.total]));
+    const houseCutsByGameId = new Map<string, Map<string, string>>();
+    for (const row of houseCutRows) {
+      let byAudience = houseCutsByGameId.get(row.gameId);
+      if (!byAudience) {
+        byAudience = new Map();
+        houseCutsByGameId.set(row.gameId, byAudience);
+      }
+      byAudience.set(row.audience, row.status);
+    }
+    const trailerByGameId = new Map(trailerRows.map(row => [row.gameId, row]));
+    const productionCostByGameId = new Map(productionCostRows.map(row => [row.gameId, {
+      knownCostMicrousd: Number(row.knownCostMicrousd ?? 0),
+      attemptCount: Number(row.attemptCount ?? 0),
+      unpricedAttempts: Number(row.unpricedAttempts ?? 0),
+    }]));
     const rows = await Promise.all(games.map(async game => {
       let progress: { day: number; phase: string } | null = null;
       let error: string | null = null;
       try { if (!game.startedAt) progress = { day: 0, phase: game.status }; else { const state = replayWerewolf(await readWerewolfEvents(db, game.id)); progress = { day: state.day, phase: state.phase }; } }
       catch (cause) { error = cause instanceof Error ? cause.message : "Game state unavailable"; }
       const watch = watchStats.get(game.id);
+      const houseCuts = game.status === "completed" && !game.hiddenAt ? (() => {
+        const statuses = houseCutsByGameId.get(game.id);
+        const mystery = statuses?.get("mystery") ?? "missing";
+        const omniscient = statuses?.get("omniscient") ?? "missing";
+        let ready = 0, failed = 0, pending = 0, missing = 0;
+        for (const status of [mystery, omniscient]) {
+          if (status === "ready") ready += 1;
+          else if (status === "failed") failed += 1;
+          else if (status === "queued" || status === "running") pending += 1;
+          else missing += 1;
+        }
+        return { ready, failed, pending, missing, total: 2, audiences: { mystery, omniscient } };
+      })() : null;
+      const trailerRow = trailerByGameId.get(game.id);
+      const trailer = canReadTrailer && game.status === "completed" ? {
+        status: trailerRow?.status ?? "not_requested",
+        hasReady: Boolean(trailerRow?.currentReadyRenderVersion),
+        renderVersion: trailerRow?.renderVersion ?? null,
+        currentReadyRenderVersion: trailerRow?.currentReadyRenderVersion ?? null,
+        failureCategory: trailerRow?.failureCategory ?? null,
+      } : null;
+      const productionCost = productionCostByGameId.get(game.id) ?? { knownCostMicrousd: 0, attemptCount: 0, unpricedAttempts: 0 };
+      let visualRecoveryEligible = game.status === "completed";
+      if (!visualRecoveryEligible && game.status === "suspended" && game.startedAt && !error) {
+        try {
+          visualRecoveryEligible = Boolean(await readWerewolfVisualPause(db, game.id));
+        } catch (cause) {
+          if (cause instanceof SyntaxError || cause instanceof TypeError || (cause instanceof Error && [
+            "Paused visual boundary changed",
+            "Paused scene is not at the canonical frontier",
+            "Paused wolf form is not at the canonical frontier",
+          ].includes(cause.message))) {
+            visualRecoveryEligible = false;
+          } else {
+            throw cause;
+          }
+        }
+      }
       return { id: game.id, slug: game.slug, status: game.status, createdAt: game.createdAt, playerCount: game.maxPlayers, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.maxPlayers, hidden: Boolean(game.hiddenAt), progress, error,
         viewCount: watch?.viewCount ?? 0,
-        cost: costs.get(game.id) ?? null, production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
+        cost: costs.get(game.id) ?? null, productionCost, houseCuts, trailer, visualRecoveryEligible,
+        production: { active: jobs.filter(j => j.gameId === game.id && ["queued", "rendering", "verifying"].includes(j.status)).length,
           failed: jobs.filter(j => j.gameId === game.id && j.status === "failed").length } };
     }));
     return c.json(rows);
