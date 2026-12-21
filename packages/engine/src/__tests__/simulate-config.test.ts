@@ -300,23 +300,16 @@ describe("simulation variant config", () => {
     expect(config.enableHouseLongFormSummaries).toBe(false);
   });
 
-  it("selects the post-vote Power Lobby experiment through an explicit option", () => {
-    expect(parseArgs([]).powerLobbyAfterVote).toBe(false);
-    expect(parseArgs(["--power-lobby-after-vote"]).powerLobbyAfterVote).toBe(true);
-    expect(parseArgs(["--power-lobby"]).powerLobbyAfterVote).toBe(true);
-    expect(parseArgs(["--power-lobby-after-vote", "--no-power-lobby-after-vote"]).powerLobbyAfterVote).toBe(false);
-    expect(parseArgs(["--power-lobby", "--no-power-lobby"]).powerLobbyAfterVote).toBe(false);
-
-    const enabledConfig = buildSimulationConfig({ powerLobbyAfterVote: true });
-    expect(enabledConfig.powerLobbyAfterVote).toBe(true);
-    expect(enabledConfig.mingleSessionsPerRound).toBeUndefined();
-    expect("minglePairCooldownRounds" in enabledConfig).toBe(false);
+  it("rejects the retired classic Power Lobby option before provider work", () => {
+    expect(() => parseArgs(["--power-lobby-after-vote"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--power-lobby"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby-after-vote"])).toThrow("classic Power phase has been retired");
+    expect(() => parseArgs(["--no-power-lobby"])).toThrow("classic Power phase has been retired");
 
     const previous = process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE;
     process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE = "true";
     try {
-      expect(parseArgs([]).powerLobbyAfterVote).toBe(true);
-      expect(parseArgs(["--no-power-lobby-after-vote"]).powerLobbyAfterVote).toBe(false);
+      expect(() => parseArgs([])).toThrow("classic Power phase has been retired");
     } finally {
       if (previous === undefined) {
         delete process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE;

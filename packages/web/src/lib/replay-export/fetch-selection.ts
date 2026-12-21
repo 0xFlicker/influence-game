@@ -456,6 +456,11 @@ export function buildProductionSelectionFromCli(options: FetchSelectionRecipeOpt
       }
       predicate[key] = value;
     }
+    if (options.opening === "off" || options.result === "off") {
+      throw new Error(
+        "--opening off and --result off are not supported with --tag because tagged cuts only control forced inclusion; use recipe mode with --exclude-id instead",
+      );
+    }
     const validatedPredicate = validateProductionTags(predicate, true);
     return decodeProductionSelection({
       mode: "tagged",
@@ -581,11 +586,14 @@ export async function bindPublishedRecordingsForSelection(input: {
   const { loaded, selectedIds, publication, boardMode } = input;
   if (!publication || publication.clips.length === 0) return [];
   const selectedSet = new Set(selectedIds);
-  const clipsByMoment = new Map(
-    publication.clips
-      .filter((clip) => selectedSet.has(clip.momentId) && Number.isFinite(clip.durationMs) && clip.durationMs > 0)
-      .map((clip) => [clip.momentId, clip]),
-  );
+  const clipsByMoment = new Map<string, PublishedAudioTrack["clips"][number]>();
+  for (const clip of publication.clips) {
+    if (!selectedSet.has(clip.momentId)) continue;
+    if (!Number.isFinite(clip.durationMs) || clip.durationMs <= 0) {
+      throw new Error(`Generated audio clip has invalid duration: ${clip.momentId}`);
+    }
+    clipsByMoment.set(clip.momentId, clip);
+  }
   if (clipsByMoment.size === 0) return [];
 
   const source = loaded.source;
@@ -621,11 +629,17 @@ export async function bindPublishedRecordingsForSelection(input: {
     const clip = clipsByMoment.get(moment.id);
     if (!clip) continue;
     const candidates = moment.segments.filter((cue) => recordingIdentity(cue));
-    if (candidates.length !== 1) continue;
+    if (candidates.length !== 1) {
+      throw new Error(`Audio moment lacks one unambiguous accepted line: ${moment.id}`);
+    }
     const cue = candidates[0]!;
     const identity = recordingIdentity(cue)!;
-    if (identity.speakerId !== clip.speakerId) continue;
-    if (sha256(cue.speech?.recordingText ?? identity.text) !== clip.textHash) continue;
+    if (identity.speakerId !== clip.speakerId) {
+      throw new Error("Generated audio text or speaker changed");
+    }
+    if (sha256(cue.speech?.recordingText ?? identity.text) !== clip.textHash) {
+      throw new Error("Generated audio text or speaker changed");
+    }
     recordings.push({
       momentId: moment.id,
       messageId: identity.messageId,
@@ -689,6 +703,17 @@ export async function fetchAndFreezeProductionSelection(input: {
     throw new Error("Export requires a completed game; paused snapshots are preview-only");
   }
 
+  if (selection.mode === "recipe") {
+    const catalogIds = new Set(loaded.catalog.moments.map((moment) => moment.id));
+    const unknownIds = [
+      ...(selection.includeIds ?? []),
+      ...(selection.excludeIds ?? []),
+    ].filter((id) => !catalogIds.has(id));
+    if (unknownIds.length > 0) {
+      throw new Error(`Unknown moment ID(s) not in game catalog: ${unknownIds.join(", ")}`);
+    }
+  }
+
   const annotationsMap: Record<string, ProductionTags> = Object.fromEntries(
     loaded.annotations.map((row) => [row.momentId, row.tags]),
   );
@@ -737,9 +762,22 @@ export async function saveProductionSelectionFile(
   descriptor: ProductionExportDescriptor,
   overwrite: boolean,
 ): Promise<void> {
-  if (!overwrite && (await Bun.file(filePath).exists())) {
-    throw new Error("Selection output exists; choose another path or --overwrite");
-  }
   await mkdir(dirname(filePath), { recursive: true });
-  await writeFile(filePath, `${JSON.stringify(descriptor, null, 2)}\n`, "utf8");
+  try {
+    await writeFile(filePath, `${JSON.stringify(descriptor, null, 2)}\n`, {
+      encoding: "utf8",
+      flag: overwrite ? "w" : "wx",
+    });
+  } catch (error) {
+    if (
+      !overwrite
+      && typeof error === "object"
+      && error !== null
+      && "code" in error
+      && (error as { code?: unknown }).code === "EEXIST"
+    ) {
+      throw new Error("Selection output exists; choose another path or --overwrite");
+    }
+    throw error;
+  }
 }

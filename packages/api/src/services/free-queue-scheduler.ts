@@ -332,7 +332,10 @@ export async function executeFreeGameDraw(
 
 export async function executeFreeGameStart(
   db: DrizzleDB,
-  options: { gameId?: string } = {},
+  options: {
+    gameId?: string;
+    validateReadiness?: typeof validateGameStartReadiness;
+  } = {},
 ): Promise<FreeGameStartResult> {
   const requestedGameId = options.gameId?.trim();
   const gameConditions = [
@@ -393,7 +396,8 @@ export async function executeFreeGameStart(
     };
   }
 
-  const readiness = await validateGameStartReadiness(db, game.id);
+  const validateReadiness = options.validateReadiness ?? validateGameStartReadiness;
+  const readiness = await validateReadiness(db, game.id);
   if (readiness.error) {
     const statusCode: 409 | 500 | 503 =
       readiness.code === "deployment_admission_closed"
@@ -423,7 +427,7 @@ export async function executeFreeGameStart(
       started: false,
       statusCode,
       failureCode: "owner_claim_failed",
-      retryable: statusCode >= 500,
+      retryable: requested.retryable ?? statusCode >= 500,
       body: gameOwnerClaimErrorBody(requested),
     };
   }

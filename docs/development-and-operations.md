@@ -506,9 +506,6 @@ Options:
                    Catalog-backed provider/model selection, e.g. katana:grok-4-3
   --reasoning-policy low|medium|high|action-policy
                    Requested model reasoning policy for catalog or compatible model runs
-  --power-lobby-after-vote
-                   Enable the experimental post-vote Power Lobby discussion phase
-                   (default: off; normal Lobby + Mingle gameplay runs by default)
   --chatty         Print live formatted transcript output
   --house-summaries
                    Print concise House MC summaries live without chatty

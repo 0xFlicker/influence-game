@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
-import { resolveScheduledFreeGameDrawKey } from "../services/free-queue-scheduler.js";
+import { executeFreeGameStart, resolveScheduledFreeGameDrawKey } from "../services/free-queue-scheduler.js";
 import { abortAllGames } from "../services/game-lifecycle.js";
 import { recordProviderHealthOutcomeInTransaction } from "../services/provider-health.js";
 import { createSeason } from "../services/seasons.js";
@@ -268,6 +268,74 @@ describe("EventBridge native free-game scheduler events", () => {
       retryable: true,
     });
 
+    const [gameRow] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+    expect(gameRow?.status).toBe("waiting");
+  });
+
+  test("executeFreeGameStart preserves retryable=true when transactional requestGameStart returns 409 retryable", async () => {
+    const db = await setupTestDB();
+    await createSeason(db, { slug: "sched-tx-retry-season", name: "Sched Tx Retry Season" });
+    await addQueuedAgents(db, "eb-tx-retry", 12);
+
+    const drawRes = await invokeInternalEvent(db, {
+      source: "house.free-game-draw",
+      scheduledTime: "2026-12-26T23:00:00Z",
+    });
+    expect(drawRes.status).toBe(201);
+    const { gameId } = await drawRes.json() as { gameId: string };
+
+    // Close provider admission after preflight readiness would have succeeded,
+    // exercising the transactional check inside requestGameStart (409 + retryable: true).
+    await db.transaction((tx) => recordProviderHealthOutcomeInTransaction(tx, {
+      providerProfileId: "openai",
+      catalogId: "openai:gpt-6-luna",
+      outcome: { kind: "authentication", message: "expired key", retryable: false },
+    }));
+
+    const result = await executeFreeGameStart(db, {
+      gameId,
+      validateReadiness: async () => ({}),
+    });
+    expect(result.started).toBe(false);
+    if (!result.started) {
+      expect(result.statusCode).toBe(409);
+      expect(result.failureCode).toBe("owner_claim_failed");
+      expect(result.retryable).toBe(true);
+      expect(result.body).toMatchObject({
+        code: "provider_admission_closed",
+        retryable: true,
+      });
+    }
+
+    const [gameRow] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+    expect(gameRow?.status).toBe("waiting");
+  });
+
+  test("house.free-game-start rejects malformed gameId (blank, null, non-string) without starting another waiting game", async () => {
+    const db = await setupTestDB();
+    await createSeason(db, { slug: "sched-bad-id-season", name: "Sched Bad ID Season" });
+    await addQueuedAgents(db, "eb-bad-id", 12);
+
+    const drawRes = await invokeInternalEvent(db, {
+      source: "house.free-game-draw",
+      scheduledTime: "2026-12-27T23:00:00Z",
+    });
+    expect(drawRes.status).toBe(201);
+    const { gameId } = await drawRes.json() as { gameId: string };
+
+    for (const malformedGameId of ["", "   ", null, 123, { id: gameId }]) {
+      const res = await invokeInternalEvent(db, {
+        source: "house.free-game-start",
+        gameId: malformedGameId,
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({
+        ok: false,
+        started: false,
+      });
+    }
+
+    // Waiting game must remain untouched
     const [gameRow] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
     expect(gameRow?.status).toBe("waiting");
   });

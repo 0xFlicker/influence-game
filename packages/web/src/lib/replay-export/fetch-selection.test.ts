@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
@@ -17,6 +17,7 @@ import { parseTimingProfile } from "@influence/engine/production-moments/setting
 import { sha256 } from "./assets";
 import {
   assertNoFetchOnlyFlagsWithoutFetch,
+  bindPublishedRecordingsForSelection,
   buildFetchPresentationSettings,
   buildProductionSelectionFromCli,
   fetchAndFreezeProductionSelection,
@@ -274,21 +275,28 @@ describe("buildProductionSelectionFromCli", () => {
     });
   });
 
-  test("builds tagged selection from --tag pairs and rejects mixing with recipe flags", () => {
+  test("builds tagged selection from --tag pairs and rejects mixing with recipe flags or off exclusions", () => {
     expect(
       buildProductionSelectionFromCli({
         tags: ["arc=betrayal", "label.smart=true"],
         thinking: "on",
         opening: "on",
-        result: "off",
+        result: "on",
       }),
     ).toEqual({
       mode: "tagged",
       thinking: true,
       predicate: { arc: "betrayal", "label.smart": "true" },
       includeOpening: true,
-      includeResult: false,
+      includeResult: true,
     });
+
+    expect(() =>
+      buildProductionSelectionFromCli({ tags: ["arc=betrayal"], opening: "off" }),
+    ).toThrow(/--opening off and --result off are not supported with --tag/);
+    expect(() =>
+      buildProductionSelectionFromCli({ tags: ["arc=betrayal"], result: "off" }),
+    ).toThrow(/--opening off and --result off are not supported with --tag/);
 
     expect(() =>
       buildProductionSelectionFromCli({ tags: ["arc=betrayal"], base: "empty" }),
@@ -672,5 +680,300 @@ describe("fetchAndFreezeProductionSelection & saveProductionSelectionFile", () =
     const existsErr = await new Response(existsProc.stderr).text();
     expect(await existsProc.exited).toBe(1);
     expect(existsErr).toContain("Selection output exists");
+
+    // F-006: reject selection path inside the sibling .bundle directory even with --overwrite
+    const outMp4 = join(tempDir, "nested-export.mp4");
+    const existingBundleDir = join(tempDir, "nested-export.bundle");
+    await mkdir(existingBundleDir, { recursive: true });
+    const nestedSelection = join(existingBundleDir, "selection.json");
+    const nestedProc = Bun.spawn(
+      [
+        "bun",
+        "run",
+        scriptPath,
+        "my-slug",
+        "--fetch-selection",
+        nestedSelection,
+        "--output",
+        outMp4,
+        "--overwrite",
+      ],
+      { stdout: "pipe", stderr: "pipe" },
+    );
+    const nestedErr = await new Response(nestedProc.stderr).text();
+    expect(await nestedProc.exited).toBe(1);
+    expect(nestedErr).toContain("cannot be inside the replay .bundle directory");
+  });
+
+  test("F-002: bindPublishedRecordingsForSelection rejects ambiguous cues, speaker mismatch, text hash mismatch, and invalid duration", async () => {
+    const gameId = "game-audio-bind-1";
+    const speechText = "We should vote together tonight.";
+    const catalog = assembleProductionCatalog({
+      gameId,
+      gameKind: "influence",
+      audience: "public",
+      sources: [
+        { kind: "opening", gameKind: "influence", order: { anchor: 0, offset: 0 } },
+        {
+          kind: "influence-transcript",
+          transcriptId: "msg-1",
+          presentation: "speech",
+          actorId: "p1",
+          order: { anchor: 1, offset: 0 },
+        },
+      ],
+    });
+    const openingId = catalog.moments[0]!.id;
+    const speechId = catalog.moments[1]!.id;
+    const loaded: LoadedProductionReplay = {
+      source: {
+        kind: "influence",
+        game: {
+          id: gameId,
+          slug: "audio-bind-ep",
+          status: "completed",
+          gameKernel: "classic",
+          currentRound: 1,
+          currentPhase: "LOBBY",
+          players: [
+            {
+              id: "p1",
+              name: "Atlas",
+              status: "alive",
+              avatarUrl: null,
+              portraitUrl: null,
+              fullBodyUrl: null,
+              headshotUrl: null,
+            },
+          ],
+          winner: null,
+        } as unknown as Extract<LoadedProductionReplay["source"], { kind: "influence" }>["game"],
+        messages: [
+          {
+            id: "msg-1",
+            round: 1,
+            phase: "LOBBY",
+            from: "Atlas",
+            fromPlayerId: "p1",
+            scope: "public",
+            text: speechText,
+            thinking: null,
+            timestamp: 1000,
+          },
+        ] as unknown as Extract<LoadedProductionReplay["source"], { kind: "influence" }>["messages"],
+        frames: [],
+        visual: {
+          portraits: {},
+          fullBodies: {},
+          headshots: {},
+          scenes: [],
+          sceneVersions: {},
+        },
+        projectionVersion: 12,
+      } as unknown as LoadedProductionReplay["source"],
+      catalog,
+      annotations: [],
+      status: "completed",
+      title: "Audio Bind Episode",
+      snapshot: {
+        gameId,
+        gameKind: "influence",
+        audience: "public",
+        thinking: false,
+        throughEventSequence: 1,
+        publicationCutoff: "2026-12-20T00:00:00.000Z",
+        sourceHash: `sha256:${"a".repeat(64)}`,
+      },
+      acceptedThoughts: [],
+      thoughts: [],
+      provenance: [],
+    };
+
+    const validClip = {
+      momentId: speechId,
+      speakerId: "p1",
+      textHash: sha256(speechText),
+      sha256: "a".repeat(64),
+      durationMs: 2400,
+      versionId: "ver-1",
+      url: "/api/audio/ver-1",
+    };
+
+    // Valid published clip binds cleanly
+    const bound = await bindPublishedRecordingsForSelection({
+      loaded,
+      selectedIds: [openingId, speechId],
+      publication: { revision: 1, clips: [validClip] } as unknown as Parameters<typeof bindPublishedRecordingsForSelection>[0]["publication"],
+    });
+    expect(bound).toHaveLength(1);
+    expect(bound[0]).toMatchObject({
+      momentId: speechId,
+      speakerId: "p1",
+      versionId: "ver-1",
+      durationMs: 2400,
+    });
+
+    // Speaker mismatch throws
+    await expect(
+      bindPublishedRecordingsForSelection({
+        loaded,
+        selectedIds: [speechId],
+        publication: {
+          revision: 1,
+          clips: [{ ...validClip, speakerId: "p2" }],
+        } as unknown as Parameters<typeof bindPublishedRecordingsForSelection>[0]["publication"],
+      }),
+    ).rejects.toThrow("Generated audio text or speaker changed");
+
+    // Text hash mismatch throws
+    await expect(
+      bindPublishedRecordingsForSelection({
+        loaded,
+        selectedIds: [speechId],
+        publication: {
+          revision: 1,
+          clips: [{ ...validClip, textHash: sha256("Different spoken text.") }],
+        } as unknown as Parameters<typeof bindPublishedRecordingsForSelection>[0]["publication"],
+      }),
+    ).rejects.toThrow("Generated audio text or speaker changed");
+
+    // Ambiguous / non-speech moment throws
+    await expect(
+      bindPublishedRecordingsForSelection({
+        loaded,
+        selectedIds: [openingId],
+        publication: {
+          revision: 1,
+          clips: [{ ...validClip, momentId: openingId }],
+        } as unknown as Parameters<typeof bindPublishedRecordingsForSelection>[0]["publication"],
+      }),
+    ).rejects.toThrow(/lacks one unambiguous accepted line/);
+
+    // Non-positive duration throws
+    await expect(
+      bindPublishedRecordingsForSelection({
+        loaded,
+        selectedIds: [speechId],
+        publication: {
+          revision: 1,
+          clips: [{ ...validClip, durationMs: 0 }],
+        } as unknown as Parameters<typeof bindPublishedRecordingsForSelection>[0]["publication"],
+      }),
+    ).rejects.toThrow(/invalid duration/);
+  });
+
+  test("F-005: saveProductionSelectionFile uses exclusive creation so concurrent writes without --overwrite cannot clobber", async () => {
+    const targetPath = join(tempDir, "concurrent-selection.json");
+    const descriptor = signDescriptor({
+      schema: "house.production-selection",
+      version: 1,
+      gameId: "game-race-1",
+      gameKind: "influence",
+      audience: "public",
+      sourceSnapshot: {
+        gameId: "game-race-1",
+        gameKind: "influence",
+        audience: "public",
+        thinking: false,
+        throughEventSequence: 1,
+        publicationCutoff: "2026-12-20T00:00:00.000Z",
+        sourceHash: `sha256:${"b".repeat(64)}`,
+      },
+      momentIds: ["m1"],
+      selection: { mode: "recipe", thinking: false, base: "full", policies: { speech: { mode: "all" }, thinking: { mode: "none" } } },
+      settings: {
+        width: 1920,
+        height: 1080,
+        fps: 30,
+        reducedMotion: false,
+        music: true,
+        volume: 1,
+        profile: parseTimingProfile({}),
+      },
+      copy: { title: "Race" },
+      recordings: [],
+      annotations: [{ momentId: "m1", tags: {}, revision: 0 }],
+    });
+
+    const results = await Promise.allSettled([
+      saveProductionSelectionFile(targetPath, descriptor, false),
+      saveProductionSelectionFile(targetPath, descriptor, false),
+    ]);
+    const fulfilled = results.filter((r) => r.status === "fulfilled");
+    const rejected = results.filter((r) => r.status === "rejected");
+    expect(fulfilled).toHaveLength(1);
+    expect(rejected).toHaveLength(1);
+    expect(String((rejected[0] as PromiseRejectedResult).reason)).toContain("Selection output exists");
+  });
+
+  test("F-008: fetchAndFreezeProductionSelection rejects unknown --include-id or --exclude-id even when remaining selection is non-empty", async () => {
+    const catalog = makeInfluenceCatalog("game-unknown-id-1");
+    const snapshot = {
+      gameId: "game-unknown-id-1",
+      gameKind: "influence" as const,
+      audience: "public" as const,
+      thinking: false,
+      throughEventSequence: 10,
+      publicationCutoff: "2026-12-20T00:00:00.000Z",
+      sourceHash: `sha256:${"c".repeat(64)}`,
+    };
+    const loaded: LoadedProductionReplay = {
+      source: { kind: "influence" } as unknown as LoadedProductionReplay["source"],
+      catalog,
+      annotations: [],
+      status: "completed",
+      title: "Unknown ID Test",
+      snapshot,
+      acceptedThoughts: [],
+      thoughts: [],
+      provenance: [],
+    };
+    const read = async <T>(path: string): Promise<T> => {
+      if (path.startsWith("/api/game-entries/")) {
+        return { id: "game-unknown-id-1", slug: "unknown-id-ep", gameKind: "influence" } as T;
+      }
+      return null as T;
+    };
+    const baseSettings = {
+      width: 1920,
+      height: 1080,
+      fps: 30,
+      reducedMotion: false,
+      music: true,
+      volume: 1,
+      profile: parseTimingProfile({}),
+    };
+    let postCalled = false;
+
+    await expect(
+      fetchAndFreezeProductionSelection({
+        gameIdOrSlug: "unknown-id-ep",
+        recipe: { excludeIds: ["pm1:does-not-exist"] },
+        settings: baseSettings,
+        read,
+        loadSource: async () => loaded,
+        bindRecordings: async () => [],
+        postSelection: async () => {
+          postCalled = true;
+          return {};
+        },
+      }),
+    ).rejects.toThrow(/Unknown moment ID\(s\) not in game catalog: pm1:does-not-exist/);
+
+    await expect(
+      fetchAndFreezeProductionSelection({
+        gameIdOrSlug: "unknown-id-ep",
+        recipe: { includeIds: ["pm1:also-missing"] },
+        settings: baseSettings,
+        read,
+        loadSource: async () => loaded,
+        bindRecordings: async () => [],
+        postSelection: async () => {
+          postCalled = true;
+          return {};
+        },
+      }),
+    ).rejects.toThrow(/Unknown moment ID\(s\) not in game catalog: pm1:also-missing/);
+    expect(postCalled).toBe(false);
   });
 });

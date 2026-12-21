@@ -339,7 +339,20 @@ export function createLambdaSqsEventRoutes(
     }
 
     if (payload.source === "house.free-game-start") {
-      const requestedGameId = typeof payload.gameId === "string" ? payload.gameId.trim() : undefined;
+      let requestedGameId: string | undefined;
+      if (payload.gameId !== undefined) {
+        if (typeof payload.gameId !== "string" || payload.gameId.trim().length === 0) {
+          return c.json(
+            {
+              ok: false,
+              started: false,
+              error: "Invalid gameId: when provided, gameId must be a non-empty string",
+            },
+            400,
+          );
+        }
+        requestedGameId = payload.gameId.trim();
+      }
       try {
         if (isServerlessDatabaseWakeEnabled()) {
           await waitForDatabaseReady(db);

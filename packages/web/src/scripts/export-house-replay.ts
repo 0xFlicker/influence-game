@@ -5,7 +5,7 @@ import type { PublishedAudioTrack } from "@influence/engine/audio-track";
 import { prepareReplayBundle } from "../lib/replay-export/prepare";
 import { renderReplay } from "../lib/replay-export/render";
 import { parseArgs } from "node:util";
-import { resolve, join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import { readFile, writeFile } from "node:fs/promises";
 import { buildPuzzlerExportCues } from "../components/games/puzzler/puzzler-cues";
 import {loadProductionReplaySource,type ProductionSnapshot} from "../lib/replay-export/production-source";
@@ -152,6 +152,13 @@ Use the actual downloaded filename for --selection if your browser renamed or mo
   if (fetchSelectionTarget && !args.overwrite && (await Bun.file(fetchSelectionTarget).exists()))
     throw new Error("Selection output exists; choose another path or --overwrite");
   const output = args.output ? resolveInput(args.output) : null;
+  if (fetchSelectionTarget && output && !args.bundle) {
+    const plannedBundleDir = resolve(output.replace(/\.mp4$/, ".bundle"));
+    const rel = relative(plannedBundleDir, resolve(fetchSelectionTarget));
+    if (rel === "" || (!rel.startsWith("..") && !isAbsolute(rel))) {
+      throw new Error("Selection output path cannot be inside the replay .bundle directory being prepared");
+    }
+  }
   if (output && !args.overwrite && (await Bun.file(output).exists()))
     throw new Error("Output exists; choose another path or --overwrite");
   const abort = new AbortController();

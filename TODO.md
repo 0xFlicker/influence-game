@@ -12,7 +12,7 @@ Reviewed December 20, 2026 against `main`, merged PRs, linked release records an
 
 Only open rollout checks are listed here. Check existing records or operator confirmation before scheduling a rerun. Move closed checks to [Checked off during the audit](#checked-off-during-the-audit).
 
-No open rollout checks as of December 20, 2026. All previously tracked rollout verifications have moved to [Checked off during the audit](#checked-off-during-the-audit).
+- [ ] **Cut over weekly free-game draw/start to AWS-native EventBridge Scheduler.** Application and `falsefloor/infra` implementations landed (`FreeGameDrawRule` / `FreeGameStartRule` invoking `/api/internal/lambda-sqs-events` with zero JWT/SSM secret); pending operator cutover (`FreeGameScheduleState=ENABLED`) and retirement of `terraform-house-crons` and `/house/crons/PROD_GAME_TOKEN`. [Refactor queue](docs/refactor-queue.md#account-rbac-rollout-follow-up-2026-09-30)
 
 ## Ideas awaiting a decision or evidence
 
@@ -27,7 +27,7 @@ No open rollout checks as of December 20, 2026. All previously tracked rollout v
 
 ## Checked off during the audit
 
-- [x] **Clean up duplicate simulator variants (R30).** Closed on December 20, 2026: removed the stale `--variant` / `INFLUENCE_SIM_VARIANT` matrix and duplicate `mingle` alias in `packages/engine/src/simulate.ts`, replacing it with the explicit `--power-lobby-after-vote` / `INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE` option while preserving normal Lobby + Mingle gameplay as the default and updating simulator docs and tests. [Simulator configuration tests](packages/engine/src/__tests__/simulate-config.test.ts) · [Refactor queue](docs/refactor-queue.md#r30-remove-stale-simulator-variant-aliases)
+- [x] **Clean up duplicate simulator variants (R30).** Closed on December 20, 2026: removed the stale `--variant` / `INFLUENCE_SIM_VARIANT` matrix and duplicate `mingle` alias in `packages/engine/src/simulate.ts`, rejected the retired classic `--power-lobby-after-vote` / `INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE` option (since new simulations run the format kernel `vote -> format_menu`), preserved normal Lobby + Mingle gameplay as the default, and updated simulator docs and tests. [Simulator configuration tests](packages/engine/src/__tests__/simulate-config.test.ts) · [Refactor queue](docs/refactor-queue.md#r30-remove-stale-simulator-variant-aliases)
 - [x] **CLI download for frozen Studio selection JSONs (`replay:export`).** Closed on December 20, 2026: added `--fetch-selection` to `replay:export` using the cached Producer CLI API session to freeze and download `<slug>-selection.json` directly via `POST /api/admin/production/games/:id/selection` without a manual browser download. [Selection fetcher](packages/web/src/lib/replay-export/fetch-selection.ts) · [Local replay exporter](packages/web/src/scripts/export-house-replay.ts)
 
 - [x] **Large game contexts.** Closed on December 20, 2026: operator confirmed context sizes are steady with limits and vector search, and PRs #528 and #530 landed cache-preserving length-repair and in-place resume. [Evaluation](docs/evaluations/2026-10-18-context-compaction.md) · [Runtime contract](docs/context-adaptation.md) · [Refactor queue](docs/refactor-queue.md#highest-priority--eliminate-context-size-game-failures--2026-10-16)

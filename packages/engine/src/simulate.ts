@@ -232,7 +232,6 @@ import { HOUSE_CAST } from "./house-personas";
  *   bun run simulate
  *   bun run simulate -- --games 5 --players 6
  *   bun run simulate -- --games 3 --players 6 --personas Atlas,Vera,Finn,Mira,Rex,Lyra
- *   bun run simulate -- --power-lobby-after-vote
  *   bun run simulate -- --diary
  *   bun run simulate -- --house-summaries
  *   bun run simulate -- --rich-producer
@@ -550,8 +549,6 @@ export interface SimArgs {
   /** Ordered provider route sealed into simulation evidence and used for bounded fallback traversal. */
   providerManifest?: GameProviderManifest;
   reasoningPolicy?: ModelReasoningPolicy;
-  /** Enable the experimental post-vote Power Lobby discussion phase. */
-  powerLobbyAfterVote: boolean;
   /**
    * Whole-game wall-clock timeout in ms. Null means no game-level timeout —
    * only set when the user passes --game-timeout-* or INFLUENCE_SIM_GAME_TIMEOUT_MS.
@@ -609,7 +606,12 @@ function parseReasoningSummaryArg(value: string | undefined): OpenAIReasoningSum
 export function parseArgs(argv = process.argv.slice(2)): SimArgs {
   if (process.env.INFLUENCE_SIM_VARIANT) {
     throw new Error(
-      "INFLUENCE_SIM_VARIANT has been removed; normal gameplay (Lobby + Mingle) is the default. Use INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE=true or --power-lobby-after-vote to enable the post-vote Power Lobby experiment.",
+      "INFLUENCE_SIM_VARIANT has been removed; normal format-kernel gameplay (Lobby + Mingle) is the default.",
+    );
+  }
+  if (process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE) {
+    throw new Error(
+      "INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE is unavailable: the classic Power phase has been retired and new simulations run the format kernel (vote -> format_menu).",
     );
   }
   const envGameTimeout = process.env.INFLUENCE_SIM_GAME_TIMEOUT_MS;
@@ -628,7 +630,6 @@ export function parseArgs(argv = process.argv.slice(2)): SimArgs {
     ...(normalizeReasoningPolicy(process.env.INFLUENCE_SIM_REASONING_POLICY) && {
       reasoningPolicy: normalizeReasoningPolicy(process.env.INFLUENCE_SIM_REASONING_POLICY)!,
     }),
-    powerLobbyAfterVote: process.env.INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE === "true",
     // No whole-game timeout unless env or CLI sets one (local/LLM sims regularly exceed 10m).
     gameTimeoutMs: envGameTimeout ? readPositiveInt(envGameTimeout, 0) || null : null,
     llmTimeoutMs: readPositiveInt(process.env.INFLUENCE_SIM_LLM_TIMEOUT_MS, DEFAULT_LLM_TIMEOUT_MS),
@@ -696,12 +697,17 @@ export function parseArgs(argv = process.argv.slice(2)): SimArgs {
       i++;
     } else if (arg === "--variant" || arg?.startsWith("--variant=")) {
       throw new Error(
-        "--variant has been removed; normal gameplay (Lobby + Mingle) is the default. Use --power-lobby-after-vote to enable the post-vote Power Lobby experiment.",
+        "--variant has been removed; normal format-kernel gameplay (Lobby + Mingle) is the default.",
       );
-    } else if (arg === "--power-lobby-after-vote" || arg === "--power-lobby") {
-      args.powerLobbyAfterVote = true;
-    } else if (arg === "--no-power-lobby-after-vote" || arg === "--no-power-lobby") {
-      args.powerLobbyAfterVote = false;
+    } else if (
+      arg === "--power-lobby-after-vote" ||
+      arg === "--power-lobby" ||
+      arg === "--no-power-lobby-after-vote" ||
+      arg === "--no-power-lobby"
+    ) {
+      throw new Error(
+        `${arg} is unavailable: the classic Power phase has been retired and new simulations run the format kernel (vote -> format_menu).`,
+      );
     } else if ((arg === "--formats" || arg === "--format-manifest") && next !== undefined) {
       args.formatManifest = resolveFormatManifest(
         next.split(",").map((value) => value.trim()).filter(Boolean),
@@ -814,7 +820,6 @@ function buildRunMetadata(
   modelRuntime?: SimulationModelRuntime,
 ): SimulationRunMetadata {
   return {
-    powerLobbyAfterVote: args.powerLobbyAfterVote,
     timestamp,
     command: process.argv.join(" "),
     cwd: process.cwd(),
@@ -833,7 +838,6 @@ function buildRunMetadata(
       ...(args.providerManifest && {
         providerManifest: args.providerManifest.map((entry) => ({ ...entry })),
       }),
-      powerLobbyAfterVote: args.powerLobbyAfterVote,
       gameTimeoutMs: args.gameTimeoutMs,
       llmTimeoutMs: args.llmTimeoutMs,
       operatorFeed: args.operatorFeed,
@@ -860,7 +864,6 @@ export interface SimulationConfigOptions {
   agentActionTimeoutMs?: number;
   richProducer?: boolean;
   enableDiary?: boolean;
-  powerLobbyAfterVote?: boolean;
   maxRounds?: number;
   formatManifest?: readonly LaunchFormatId[];
 }
@@ -870,7 +873,6 @@ export function buildSimulationConfig(
 ): GameConfig {
   const richProducer = options.richProducer === true;
   const enableDiary = options.enableDiary === true || richProducer;
-  const powerLobbyAfterVote = options.powerLobbyAfterVote === true;
   const maxRounds = options.maxRounds ?? 10;
 
   return {
@@ -879,7 +881,7 @@ export function buildSimulationConfig(
     maxRounds,
     formatManifest: resolveFormatManifest(options.formatManifest),
     diaryRoomAfterPhases: enableDiary ? [Phase.FORMAT_RESOLVE, Phase.COUNCIL] : [],
-    powerLobbyAfterVote,
+    powerLobbyAfterVote: false,
     agentActionTimeoutMs: options.agentActionTimeoutMs ?? 90_000,
     enableHouseRoundSummaries: true,
     enableHouseLongFormSummaries: richProducer,
@@ -2206,7 +2208,6 @@ async function main() {
 
   console.log(`\n=== Influence Batch Simulation ===`);
   console.log(`Games: ${args.games} | Players per game: ${args.players} | Max rounds: ${args.maxRounds} | Model: ${modelRuntime.modelId}`);
-  if (args.powerLobbyAfterVote) console.log("Power Lobby after vote: on (experimental post-vote discussion).");
   if (modelRuntime.catalogId) console.log(`Model catalog: ${modelRuntime.catalogId}`);
   console.log(`Reasoning policy: ${modelRuntime.reasoningPolicy}`);
   console.log(`Provider: ${describeLlmProvider(llmConfig)} | API key: ${llmConfig.apiKeySource} | Output: JSON Schema`);
@@ -2249,7 +2250,6 @@ async function main() {
     agentActionTimeoutMs: Math.max(args.llmTimeoutMs * 2, args.llmTimeoutMs + 5_000),
     richProducer: args.richProducer ?? false,
     enableDiary: args.enableDiary ?? false,
-    powerLobbyAfterVote: args.powerLobbyAfterVote,
     maxRounds: args.maxRounds,
     formatManifest: args.formatManifest,
   });
@@ -2344,7 +2344,6 @@ async function main() {
     writeProgress(progressPath, g, startTime, {
       event: "game_start",
       players: agents.map((agent) => agent.name),
-      powerLobbyAfterVote: args.powerLobbyAfterVote,
       model: args.model,
       ...(modelRuntime.catalogId && { modelCatalogId: modelRuntime.catalogId }),
       providerProfileId: modelRuntime.providerProfileId,
