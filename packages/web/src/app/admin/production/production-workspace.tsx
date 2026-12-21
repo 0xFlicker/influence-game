@@ -255,7 +255,15 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
     review?.thinking !== false &&
     (params.has("thinking") ? params.get("thinking") !== "off" : true);
   const library = productionLibraryFilters(new URLSearchParams(params.get("return") ?? ""));
-  const [gamePanel, setGamePanel] = useState<GamePanel | null>(null);
+  const requestedPanelParam = params.get("panel");
+  const requestedGamePanel: GamePanel | null =
+    requestedPanelParam && gamePanels.some((panel) => panel === requestedPanelParam)
+      ? (requestedPanelParam as GamePanel)
+      : null;
+  const [gamePanelState, setGamePanelState] = useState<{ panel: GamePanel | null; dismissedParam: GamePanel | null }>({
+    panel: null,
+    dismissedParam: null,
+  });
   const [navigation, setNavigation] = useState(false);
   const sourceGeneration = useRef(0);
 
@@ -330,8 +338,14 @@ function GameWorkspace({ game, review }: { game: ProductionLibraryGame; review?:
       )
     ) : null,
   };
-
   const availableGamePanels = gamePanels.filter((panel) => gameContent[panel]);
+  const gamePanel =
+    gamePanelState.panel ??
+    (requestedGamePanel && gamePanelState.dismissedParam !== requestedGamePanel && gameContent[requestedGamePanel]
+      ? requestedGamePanel
+      : null);
+  const setGamePanel = (next: GamePanel | null) =>
+    setGamePanelState({ panel: next, dismissedParam: requestedGamePanel });
   const gameActions = (
     <>
       {availableGamePanels.map((panel) => (
@@ -532,7 +546,6 @@ function MomentWorkspace({
   const [refreshing, setRefreshing] = useState(false);
   const [bulkBusy, setBulkBusy] = useState(false);
   const [exportCommand, setExportCommand] = useState<string | null>(null);
-
   const settingsRef = useRef(settings);
   const selectionRef = useRef(selection);
   const savedRef = useRef(saved);
@@ -560,7 +573,22 @@ function MomentWorkspace({
     setHistory(fresh);
   }, [game.id, audience]);
 
-  const [opsSection, setOpsSection] = useState<OpsSection | null>(null);
+  const requestedPanelParam = params.get("panel");
+  const requestedGamePanel: GamePanel | null =
+    requestedPanelParam && gamePanels.some((key) => key === requestedPanelParam)
+      ? (requestedPanelParam as GamePanel)
+      : null;
+  const [opsSectionState, setOpsSectionState] = useState<{ section: OpsSection | null; dismissedParam: GamePanel | null }>({
+    section: null,
+    dismissedParam: null,
+  });
+  const opsSection =
+    opsSectionState.section ??
+    (requestedGamePanel && opsSectionState.dismissedParam !== requestedGamePanel && gameContent[requestedGamePanel]
+      ? requestedGamePanel
+      : null);
+  const setOpsSection = (next: OpsSection | null) =>
+    setOpsSectionState({ section: next, dismissedParam: requestedGamePanel });
   const [taskDrawerOpen, setTaskDrawerOpen] = useState(false);
   const [taskDrawerWarning, setTaskDrawerWarning] = useState<string | null>(null);
   const [navigationOpen, setNavigationOpen] = useState(false);

@@ -524,7 +524,7 @@ function RecentGameRow({
           />
           <AdminHighlightsPill game={game} onClick={onOpenHighlights} />
           {canManageHouseCuts && <AdminHouseCutsPill game={game} onClick={onOpenHouseCuts} />}
-          <AdminPostgameMediaPill game={game} onClick={()=>router.push(`/admin/production/games/${game.id}`)} />
+          <AdminPostgameMediaPill game={game} onClick={()=>router.push(`/admin/production/games/${game.id}?panel=trailer`)} />
           <AdminProviderFailuresPill
             summary={game.providerFailures}
             onClick={onOpenProviderFailures}
