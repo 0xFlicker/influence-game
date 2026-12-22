@@ -439,9 +439,12 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           assert.equal(selections[0].opts.acceptedMaxFrontierCredits, 35);
           cleanup();
 
-          // 3. AgentSelector: insufficient credits (F-009) uses real ApiError positional args + proves server payload precedence (45 cr / 12 cr vs local 35 cr) + focus/Escape (F-006)
+          // 3. AgentSelector: insufficient credits (F-009) uses real ApiError positional args + proves server payload precedence (45 cr / 12 cr vs local 35 cr) + native cancel/Escape (F-006) + wallet refresh (F-005) + default-model retry persistence (F-011)
           resolveInventory = null;
           const fallbackSelections = [];
+          let paidSelectCalls = 0;
+          let failFirstDefault = true;
+          let closeCount = 0;
           const { ApiError } = await import("@/lib/api");
           let walletMockBalance = 100;
           let holdWalletPromise = null;
@@ -462,9 +465,12 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
             createElement(AgentSelector, {
               description: "Pick an agent",
               createHref: "/create",
-              onClose: () => {},
+              onClose: () => {
+                closeCount += 1;
+              },
               onSelect: async (agent, opts) => {
                 if (!opts?.useDefaultModel) {
+                  paidSelectCalls += 1;
                   throw new ApiError(
                     402,
                     "Insufficient credits",
@@ -472,6 +478,10 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
                     undefined,
                     { code: "insufficient_credits", requiredCredits: 45, availableCredits: 12 },
                   );
+                }
+                if (failFirstDefault) {
+                  failFirstDefault = false;
+                  throw new Error("Transient default join failure");
                 }
                 fallbackSelections.push({ agentId: agent.id, opts });
               },
@@ -487,6 +497,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           await waitFor(() => assert.ok(brokeView.queryByText(/35 cr reserved on join/i)));
           fireEvent.click(brokeView.container.querySelector("button.agent-selector-submit"));
           await waitFor(() => assert.ok(brokeView.queryByRole("alertdialog", { name: /Not enough credits for this Frontier model/i })));
+          assert.equal(paidSelectCalls, 1);
           // Proves server-provided 45 cr / 12 cr took precedence over local 35 cr / 0 cr (F-009)!
           const { within } = await import("@testing-library/react");
           const alertDialog = brokeView.getByRole("alertdialog");
@@ -496,23 +507,31 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           // Focus moved into recovery control (F-006)
           const defaultBtn = brokeView.getByRole("button", { name: /Join with room default/i });
           assert.equal(document.activeElement, defaultBtn);
-          // Delayed initial wallet response arriving AFTER 402 MUST NOT overwrite 12 cr (F-005)!
+          // Delayed initial wallet response arriving AFTER 402 MUST NOT overwrite 12 cr in dialog OR footer (F-005)!
           walletMockBalance = 100;
           if (resolveDelayedWallet) resolveDelayedWallet();
           await new Promise((r) => setTimeout(r, 20));
           assert.ok(within(brokeView.getByRole("alertdialog")).queryByText(/12 cr/i));
-          // Escape dismisses warning without joining (F-006)
-          fireEvent.keyDown(brokeView.getByRole("alertdialog"), { key: "Escape" });
+          assert.ok(brokeView.queryByText(/you have 12 cr/i));
+          // Native <dialog> cancel event (Escape) dismisses ONLY the warning, keeping the picker open (F-006)
+          const nativeDialog = brokeView.container.querySelector("dialog.agent-selector");
+          fireEvent(nativeDialog, new Event("cancel", { cancelable: true }));
           await waitFor(() => assert.equal(brokeView.queryByRole("alertdialog"), null));
+          assert.equal(closeCount, 0);
           assert.equal(fallbackSelections.length, 0);
-          // Re-trigger via top-up test (F-005): cached wallet is 12 cr, top up to 100 cr without remounting -> retry succeeds!
+          // Top-up test (F-005): cached wallet is 12 cr, top up to 100 cr without remounting -> retry reaches server (paidSelectCalls === 2)!
           holdWalletPromise = false;
           walletMockBalance = 100;
           fireEvent.click(brokeView.container.querySelector("button.agent-selector-submit"));
-          // Server still throws 402 (proving cached 12 cr did NOT block retry after top-up!)
+          await waitFor(() => assert.equal(paidSelectCalls, 2));
           await waitFor(() => assert.ok(brokeView.queryByRole("alertdialog")));
+          // F-011: choose room default -> first attempt fails transiently -> wallet topped up to 100 -> clicking submit MUST STILL send useDefaultModel=true & acceptedMaxFrontierCredits=0!
           fireEvent.click(brokeView.getByRole("button", { name: /Join with room default/i }));
+          await waitFor(() => assert.ok(brokeView.queryByText(/Transient default join failure/i)));
+          walletMockBalance = 100;
+          fireEvent.click(brokeView.container.querySelector("button.agent-selector-submit"));
           await waitFor(() => assert.equal(fallbackSelections.length, 1));
+          assert.equal(paidSelectCalls, 2);
           assert.equal(fallbackSelections[0].opts.useDefaultModel, true);
           assert.equal(fallbackSelections[0].opts.acceptedMaxFrontierCredits, 0);
           cleanup();

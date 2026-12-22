@@ -59,9 +59,13 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     requiredCredits: number;
     availableCredits: number;
   } | null>(null);
+  const [preferDefaultModelForAgentId, setPreferDefaultModelForAgentId] = useState<string | null>(null);
   const availableAgents = agents.filter(agent => !excludedIds.includes(agent.id));
   const selectedAgent = availableAgents.find(agent => agent.id === selectedAgentId)
     ?? (availableAgents.length === 1 ? availableAgents[0] : undefined);
+  const selectedUsesRoomDefault = Boolean(
+    selectedAgent && preferDefaultModelForAgentId === selectedAgent.id,
+  );
 
   const hasCustomModelAgent = availableAgents.some(
     (agent) => agent.modelPreference && agent.modelPreference !== "default",
@@ -197,7 +201,12 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   }, [createHref, loadAttempt, router]);
 
   function close() {
-    if (!submitPending.current) onClose();
+    if (submitPending.current) return;
+    if (insufficientCreditsPrompt) {
+      dismissInsufficientPrompt();
+      return;
+    }
+    onClose();
   }
 
   async function executeJoin(
@@ -253,6 +262,13 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     captureProductEvent("join_agent_selected", { game_kind: gameKind });
     if (!hasEntryReadyAgentArt(selectedAgent)) {
       router.push(agentPreparationHref(selectedAgent.id, intent));
+      return;
+    }
+    if (selectedUsesRoomDefault) {
+      await executeJoin(selectedAgent, {
+        acceptedMaxFrontierCredits: 0,
+        useDefaultModel: true,
+      });
       return;
     }
     if (
@@ -327,7 +343,14 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       disabled={submitting}
       selectedIds={selectedAgent ? [selectedAgent.id] : []}
       excludedIds={excludedIds}
-      onChoose={id => { setSelectedAgentId(id); setError(null); setInsufficientCreditsPrompt(null); }}
+      onChoose={id => {
+        setSelectedAgentId(id);
+        setError(null);
+        setInsufficientCreditsPrompt(null);
+        if (preferDefaultModelForAgentId && preferDefaultModelForAgentId !== id) {
+          setPreferDefaultModelForAgentId(null);
+        }
+      }}
       record={record}
       toolbar={<button type="button" disabled={submitting} onClick={() => router.push(createHref)} className="agent-selector-create"><span aria-hidden="true">＋</span> Create new agent <span aria-hidden="true">↗</span></button>}
       empty={fetchError
@@ -341,6 +364,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
           aria-labelledby="insufficient-credits-title"
           onKeyDown={(e) => {
             if (e.key === "Escape" && !submitting) {
+              e.preventDefault();
               e.stopPropagation();
               dismissInsufficientPrompt();
             }
@@ -370,12 +394,13 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
               ref={insufficientDefaultBtnRef}
               type="button"
               disabled={submitting}
-              onClick={() =>
+              onClick={() => {
+                setPreferDefaultModelForAgentId(insufficientCreditsPrompt.agent.id);
                 void executeJoin(insufficientCreditsPrompt.agent, {
                   acceptedMaxFrontierCredits: 0,
                   useDefaultModel: true,
-                })
-              }
+                });
+              }}
               className="influence-button-secondary rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-50"
             >
               Join with room default (0 cr)
@@ -398,20 +423,38 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
               : selectedAgent && agentNeedsPortraitCrop(selectedAgent) ? "Confirm this agent’s headshot crop before joining."
                 : !selectedAgent ? "Choose an agent to take the next seat."
                   : checkingPricing ? "Checking live model pricing…"
-                    : selectedHasCustomModel && inventoryStatus === "error"
-                      ? "Live model pricing unavailable — joining will use the room default if a paid model is required."
-                      : selectedFrontierCredits !== null && selectedFrontierCredits > 0
-                        ? !isOperatorExempt && walletCredits !== null && walletCredits < selectedFrontierCredits
-                          ? `Frontier seat requires ${selectedFrontierCredits} cr (you have ${walletCredits} cr).`
-                          : `Frontier seat: ${selectedFrontierCredits} cr reserved on join (100% refund if you leave or the game doesn’t finish · 50% early-exit rebate).`
-                        : null}
+                    : selectedUsesRoomDefault
+                      ? "Joining with the room default model for 0 cr."
+                      : selectedHasCustomModel && inventoryStatus === "error"
+                        ? "Live model pricing unavailable — joining will use the room default if a paid model is required."
+                        : selectedFrontierCredits !== null && selectedFrontierCredits > 0
+                          ? !isOperatorExempt && walletCredits !== null && walletCredits < selectedFrontierCredits
+                            ? `Frontier seat requires ${selectedFrontierCredits} cr (you have ${walletCredits} cr).`
+                            : `Frontier seat: ${selectedFrontierCredits} cr reserved on join (100% refund if you leave or the game doesn’t finish · 50% early-exit rebate).`
+                          : null}
         </p>
-        <button ref={submitButtonRef} type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent || checkingPricing}>
-          {submitting ? pendingLabel : checkingPricing ? "Checking pricing…" : selectedAgent
-            ? hasEntryReadyAgentArt(selectedAgent) ? `Join with ${selectedAgent.name}` : `Prepare ${selectedAgent.name} & join`
-            : submitLabel}
-          <span aria-hidden="true">↗</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {selectedUsesRoomDefault && selectedFrontierCredits !== null && selectedFrontierCredits > 0 && (
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setPreferDefaultModelForAgentId(null)}
+              className="influence-button-quiet rounded-lg px-3 py-2 text-xs"
+            >
+              Use Frontier ({selectedFrontierCredits} cr)
+            </button>
+          )}
+          <button ref={submitButtonRef} type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent || checkingPricing}>
+            {submitting ? pendingLabel : checkingPricing ? "Checking pricing…" : selectedAgent
+              ? hasEntryReadyAgentArt(selectedAgent)
+                ? selectedUsesRoomDefault
+                  ? `Join with room default (0 cr)`
+                  : `Join with ${selectedAgent.name}`
+                : `Prepare ${selectedAgent.name} & join`
+              : submitLabel}
+            <span aria-hidden="true">↗</span>
+          </button>
+        </div>
       </div>
     </AgentPicker>
   );

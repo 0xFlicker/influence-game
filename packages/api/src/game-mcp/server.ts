@@ -13,6 +13,7 @@ import {
 import type {RenderExecution} from "@influence/engine/render-execution-config";
 import {editorialToolNames,editorialInputSchemas,editorialOutputSchemas,editorialContent,type EditorialToolName} from "./production-editorial-contracts.js";
 import { readGameModelRouting, saveModelPreference } from "../services/game-model-routing.js";
+import { MAX_AUTHORIZED_FRONTIER_CREDITS } from "../services/frontier-seat-billing.js";
 import { providerModelInventory } from "../routes/provider-models.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import {guardInfluenceInspection} from "../services/house-game-kind-guard.js";
@@ -2409,7 +2410,11 @@ function userAgentWriteTools(): GameMcpToolDescriptor[] {
         agentId: { type: "string" },
         gameIdOrSlug: { type: "string" },
         useDefaultModel: { type: "boolean" },
-        acceptedMaxFrontierCredits: { type: "integer", minimum: 0, maximum: 50000 },
+        acceptedMaxFrontierCredits: {
+          type: "integer",
+          minimum: 0,
+          maximum: MAX_AUTHORIZED_FRONTIER_CREDITS,
+        },
       },
       required: ["queueType", "agentId"],
       scopes: writeScopes,

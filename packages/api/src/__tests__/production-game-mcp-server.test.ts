@@ -1577,6 +1577,13 @@ describe("ProductionGameMcpJsonRpcServer", () => {
     expect(JSON.stringify(byName.get("create_agent")?.outputSchema)).toContain("profileRevision");
     expect(JSON.stringify(byName.get("update_agent")?.outputSchema)).toContain("waitingSeats");
     expect(byName.get("join_queue")?.description).toContain("Side effect");
+    expect(byName.get("join_queue")?.description).toContain("House Credits");
+    const { MAX_AUTHORIZED_FRONTIER_CREDITS } = await import("../services/frontier-seat-billing.js");
+    const joinQueueProps = (byName.get("join_queue")?.inputSchema as {
+      properties?: Record<string, { type?: string; maximum?: number }>;
+    } | undefined)?.properties;
+    expect(joinQueueProps?.useDefaultModel?.type).toBe("boolean");
+    expect(joinQueueProps?.acceptedMaxFrontierCredits?.maximum).toBe(MAX_AUTHORIZED_FRONTIER_CREDITS);
     expect(byName.get("apply_learning_review")?.description).toContain("exact persisted before/after diff");
     expect(byName.get("apply_learning_review")?.description).toContain("fresh affirmative user message");
     expect(byName.get("update_agent")?.description).toContain("sourceReviewId");

@@ -1605,5 +1605,91 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
       .where(eq(schema.creditReservations.id, frontierSeatStartReservationId(f4GameB.id, f4SeatB)));
     expect(oldJoinRowB?.state).toBe("refunded");
     expect(newStartRowB).toEqual({ state: "reserved", totalCredits: 45 });
+
+    // --- F-010: Funded join followed by account pause + underfilled start with fallbackUnfundedSeats=true
+    // MUST refund original join hold and downgrade seat cleanly instead of blocking game start!
+    const pausedPlayer = await createUser({ credits: 100 });
+    const { profile: pausedNeonAgent } = await createOwnedAgentProfile(
+      db,
+      { userId: pausedPlayer.id, bypassRosterLimit: true },
+      {
+        name: "PausedUnderfill",
+        backstory: "Steady.",
+        personality: "Calm.",
+        strategyStyle: "Careful.",
+        personaKey: "strategic",
+        gender: "female",
+        modelPreference: { catalogId: "google:gemini-4-neon" },
+        acceptedMaxFrontierAnchor: 120,
+      },
+    );
+    await acceptTestAgent(db, pausedNeonAgent.id);
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        avatarUrl: "/avatars/paused-underfill-head.png",
+        fullBodyReferenceUrl: "/avatars/paused-underfill-full.png",
+      })
+      .where(eq(schema.agentProfiles.id, pausedNeonAgent.id));
+
+    const f10Game = (await (await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 10, visibility: "unlisted", modelRule: "all" }),
+    })).json()) as { id: string };
+    const joinF10 = await gamesApp.request(`/api/games/${f10Game.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${pausedPlayer.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ agentProfileId: pausedNeonAgent.id, acceptedMaxFrontierCredits: 50 }),
+    });
+    expect(joinF10.status).toBe(201);
+    const { playerId: f10SeatId } = (await joinF10.json()) as { playerId: string };
+    expect((await readHouseCreditWallet(db, pausedPlayer.id)).totalCredits).toBe(50);
+
+    // Pause the player's wallet AFTER joining the 10p lobby, then start underfilled with 6 players
+    await db
+      .update(schema.creditAccounts)
+      .set({ paused: true })
+      .where(eq(schema.creditAccounts.userId, pausedPlayer.id));
+
+    const f10Downgrades: string[] = [];
+    const sealedF10 = await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: f10SeatId,
+            agentProfileId: pausedNeonAgent.id,
+            modelPreference: { catalogId: "google:gemini-4-neon" },
+            authorizedFrontierCredits: 50,
+          },
+        ],
+        false,
+        {
+          gameId: f10Game.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            f10Downgrades.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(f10Downgrades).toEqual(["credit_account_paused"]);
+    expect(sealedF10.modelRouting.contestants?.[f10SeatId]?.[0]?.catalogId).not.toBe("google:gemini-4-neon");
+    // Original 50 cr hold was refunded -> full 100 cr restored, and zero active start reservation!
+    expect((await readHouseCreditWallet(db, pausedPlayer.id)).totalCredits).toBe(100);
+    const [f10JoinRow] = await db
+      .select({ state: schema.creditReservations.state })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, frontierSeatReservationId(f10Game.id, f10SeatId)));
+    const [f10StartRow] = await db
+      .select({ state: schema.creditReservations.state })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, frontierSeatStartReservationId(f10Game.id, f10SeatId)));
+    expect(f10JoinRow?.state).toBe("refunded");
+    expect(f10StartRow).toBeUndefined();
   });
 });

@@ -781,6 +781,25 @@ describe("queue enrollment service", () => {
     expect(reclassJoin.ok).toBe(true);
     // Zero credits charged without explicit owner confirmation!
     expect((await readHouseCreditWallet(db, USER_B_ID)).totalCredits).toBe(100);
+
+    // 4. F-012: acceptedMaxFrontierCredits boundary checks (MAX succeeds, MAX + 1 rejects with 400)
+    const { MAX_AUTHORIZED_FRONTIER_CREDITS } = await import("../services/frontier-seat-billing.js");
+    await expect(
+      joinQueue(db, { userId: USER_B_ID }, {
+        queueType: "open-game",
+        agentId: "agent-reclass-mcp",
+        gameIdOrSlug: "open-frontier-game",
+        acceptedMaxFrontierCredits: MAX_AUTHORIZED_FRONTIER_CREDITS + 1,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_queue_input", statusCode: 400 });
+
+    const maxBoundaryJoin = await joinQueue(db, { userId: USER_B_ID }, {
+      queueType: "open-game",
+      agentId: "agent-reclass-mcp",
+      gameIdOrSlug: "open-frontier-game",
+      acceptedMaxFrontierCredits: MAX_AUTHORIZED_FRONTIER_CREDITS,
+    });
+    expect(maxBoundaryJoin.ok).toBe(true);
   });
 });
 

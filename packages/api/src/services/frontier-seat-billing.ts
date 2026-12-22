@@ -194,6 +194,7 @@ export interface DowngradedFrontierSeat {
   requestedCatalogId: string;
   reason:
     | "insufficient_credits"
+    | "credit_account_paused"
     | "subscription_required"
     | "operator_only"
     | "excluded_by_lobby"
@@ -779,31 +780,55 @@ export async function reserveFrontierSeatsInTransaction(
       // by refunding the join-time hold and creating an exact start-time hold for the frozen cast size.
       await refundExistingIfPresent("underfilled_lobby_reconciliation");
       if (reconciledCredits > 0) {
-        await reserveHouseCredits(tx, {
-          reservationId: startReservationId,
-          userId: profile.userId,
-          amount: reconciledCredits,
-          reason: FRONTIER_SEAT_RESERVATION_REASON,
-          description: `Frontier model seat (${preference.catalogId}, ${input.playerCount}p ${input.gameKind})`,
-          metadata: {
-            gameId: input.gameId,
-            activeGameId: input.gameId,
-            gameKind: input.gameKind,
+        try {
+          await reserveHouseCredits(tx, {
+            reservationId: startReservationId,
+            userId: profile.userId,
+            amount: reconciledCredits,
+            reason: FRONTIER_SEAT_RESERVATION_REASON,
+            description: `Frontier model seat (${preference.catalogId}, ${input.playerCount}p ${input.gameKind})`,
+            metadata: {
+              gameId: input.gameId,
+              activeGameId: input.gameId,
+              gameKind: input.gameKind,
+              seatId: seat.id,
+              agentProfileId: seat.agentProfileId,
+              catalogId: preference.catalogId,
+              playerCount: input.playerCount,
+              ...(lockedAnchor !== null ? { anchorCredits: lockedAnchor } : {}),
+              reconciledFromReservationId: existingReservation.id,
+            },
+          });
+          reserved.push({
+            reservationId: startReservationId,
             seatId: seat.id,
-            agentProfileId: seat.agentProfileId,
+            userId: profile.userId,
             catalogId: preference.catalogId,
-            playerCount: input.playerCount,
-            ...(lockedAnchor !== null ? { anchorCredits: lockedAnchor } : {}),
-            reconciledFromReservationId: existingReservation.id,
-          },
-        });
-        reserved.push({
-          reservationId: startReservationId,
-          seatId: seat.id,
-          userId: profile.userId,
-          catalogId: preference.catalogId,
-          credits: reconciledCredits,
-        });
+            credits: reconciledCredits,
+          });
+        } catch (error) {
+          if (
+            error instanceof HouseCreditsError &&
+            (error.code === "credit_account_paused" || error.code === "insufficient_credits")
+          ) {
+            if (fallback) {
+              resolvedById.set(seat.id, "default");
+              downgraded.push({
+                seatId: seat.id,
+                userId: profile.userId,
+                requestedCatalogId: preference.catalogId,
+                reason: error.code,
+              });
+              continue;
+            }
+            throw new FrontierSeatBillingError(
+              error.message,
+              error.code === "credit_account_paused" ? 403 : 402,
+              error.code,
+            );
+          }
+          throw error;
+        }
       }
       resolvedById.set(seat.id, preference);
       continue;
@@ -901,18 +926,25 @@ export async function reserveFrontierSeatsInTransaction(
         credits,
       });
     } catch (error) {
-      if (error instanceof HouseCreditsError && error.code === "insufficient_credits") {
+      if (
+        error instanceof HouseCreditsError &&
+        (error.code === "insufficient_credits" || error.code === "credit_account_paused")
+      ) {
         if (fallback) {
           resolvedById.set(seat.id, "default");
           downgraded.push({
             seatId: seat.id,
             userId: profile.userId,
             requestedCatalogId: preference.catalogId,
-            reason: "insufficient_credits",
+            reason: error.code,
           });
           continue;
         }
-        throw new FrontierSeatBillingError(error.message, 402);
+        throw new FrontierSeatBillingError(
+          error.message,
+          error.code === "credit_account_paused" ? 403 : 402,
+          error.code,
+        );
       }
       throw error;
     }
