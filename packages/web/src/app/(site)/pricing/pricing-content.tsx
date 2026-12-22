@@ -2,7 +2,6 @@
 
 import { useEffect, useMemo, useState } from "react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { ApiError } from "@/lib/api";
 import {
   getPublicBillingCatalog,
@@ -177,8 +176,7 @@ function makeClientIdempotencyKey(prefix: string): string {
 }
 
 export function PricingContent() {
-  const router = useRouter();
-  const { authenticated } = useAuth();
+  const { authenticated, openSignIn } = useAuth();
   const [catalogResponse, setCatalogResponse] =
     useState<PublicBillingCatalogResponse | null>(null);
   const [walletSummary, setWalletSummary] = useState<UserBillingSummary | null>(
@@ -240,7 +238,7 @@ export function PricingContent() {
 
   async function handleSubscribe() {
     if (!authenticated) {
-      router.push("/sign-in?redirect_url=%2Fpricing");
+      openSignIn();
       return;
     }
     setActionError(null);
@@ -263,7 +261,7 @@ export function PricingContent() {
 
   async function handleBuyPack(pack: BillingCatalogItem) {
     if (!authenticated) {
-      router.push("/sign-in?redirect_url=%2Fpricing%23packs");
+      openSignIn();
       return;
     }
     setActionError(null);

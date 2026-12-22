@@ -189,7 +189,14 @@ export function BillingContent() {
 
   if (!summary) return null;
 
-  const { wallet, subscription, entitlements } = summary;
+  const { wallet, subscription, entitlements, rosterQuota } = summary;
+  const rosterSummary = rosterQuota.unlimited
+    ? "Unlimited agent slots."
+    : rosterQuota.grandfatheredOverLimit && rosterQuota.limit !== null
+      ? `${rosterQuota.activeCount} saved agents (${rosterQuota.limit}-agent limit for new creations; existing agents remain playable).`
+      : rosterQuota.limit !== null
+        ? `${rosterQuota.activeCount} of ${rosterQuota.limit} agent slots used.`
+        : null;
   const rolloverPct =
     wallet.monthlyAllowanceCap > 0
       ? Math.min(
@@ -404,7 +411,8 @@ export function BillingContent() {
                     <span className="text-text-primary font-medium">
                       {formatDate(subscription?.currentPeriodEnd)}
                     </span>
-                    . Includes Pro models, up to 10 agents, and Cross-Game Memory.
+                    . Includes Pro models and Cross-Game Memory.
+                    {rosterSummary ? ` ${rosterSummary}` : ""}
                   </>
                 )
               ) : subscription ? (
@@ -414,9 +422,13 @@ export function BillingContent() {
                     {subscription.status}
                   </span>
                   . Purchased credits remain spendable with no subscription required.
+                  {rosterSummary ? ` ${rosterSummary}` : ""}
                 </>
               ) : (
-                "Up to 2 saved agents, Daily Free games, and standalone Credit Packs anytime."
+                <>
+                  Daily Free games and standalone Credit Packs anytime.
+                  {rosterSummary ? ` ${rosterSummary}` : ""}
+                </>
               )}
             </p>
           </div>

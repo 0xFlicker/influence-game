@@ -647,4 +647,71 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     }
     expect(result.exitCode).toBe(0);
   });
+
+  test("PricingContent opens in-place sign-in when a signed-out shopper clicks Subscribe or Buy Pack", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import { mock } from "bun:test";
+          import { strict as assert } from "node:assert";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/pricing" });
+          for (const name of ["window", "document", "navigator", "HTMLElement", "HTMLButtonElement", "Element", "Node", "Event"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          const realBillingApi = await import("@/lib/billing-api");
+          mock.module("@/lib/billing-api", () => ({
+            ...realBillingApi,
+            getPublicBillingCatalog: async () => ({
+              stripeConfigured: true,
+              stripeMode: "test",
+              items: [],
+            }),
+          }));
+
+          const { createElement } = await import("react");
+          const { render, fireEvent, cleanup } = await import("@testing-library/react");
+          const { InfluenceAuthContext } = await import("@/hooks/use-auth");
+          const { PricingContent } = await import("./src/app/(site)/pricing/pricing-content");
+
+          let openSignInCalls = 0;
+          const view = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              {
+                value: {
+                  ready: true,
+                  authenticated: false,
+                  account: null,
+                  openSignIn: () => {
+                    openSignInCalls += 1;
+                  },
+                },
+              },
+              createElement(PricingContent),
+            ),
+          );
+
+          fireEvent.click(view.getByRole("button", { name: /Get Game Master Pass/i }));
+          assert.equal(openSignInCalls, 1);
+
+          fireEvent.click(view.getAllByRole("button", { name: /Sign in to buy/i })[0]);
+          assert.equal(openSignInCalls, 2);
+
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `PricingContent sign-in subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
+  });
 });

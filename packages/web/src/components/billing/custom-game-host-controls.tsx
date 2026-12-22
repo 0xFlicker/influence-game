@@ -160,7 +160,7 @@ export function CustomGameHostControls({
       {!activeStatus.canAfford && (
         <p className="text-xs text-amber-300">
           Insufficient House Credits to start ({activeStatus.quotedCredits.toLocaleString()} cr required).{" "}
-          <Link href="/billing" className="underline hover:opacity-80">
+          <Link href="/pricing#packs" className="underline hover:opacity-80">
             Add credits
           </Link>
         </p>

@@ -1068,7 +1068,7 @@ function CustomGameHostWizard({
                 </p>
                 <div className="flex gap-2">
                   <Link
-                    href="/billing"
+                    href="/pricing#packs"
                     className="influence-button-primary rounded-lg px-3.5 py-1.5 text-xs font-medium"
                   >
                     Buy Credits
