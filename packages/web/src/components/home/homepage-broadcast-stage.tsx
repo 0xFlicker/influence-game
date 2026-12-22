@@ -17,6 +17,7 @@ import {
 } from "@/lib/api";
 import {
   getActorImageCandidates,
+  getInFlightAudioPreload,
   getPreferredActorImageSrc,
   getPreloadedActorDimensions,
   getPreloadedAudioObjectUrl,
@@ -45,7 +46,6 @@ const LOADING_HINT_DELAY_MS = 180;
 const INITIAL_PREFETCH_FALLBACK_MS = 1400;
 const AUDIO_START_STALL_TIMEOUT_MS = 6000;
 const AUDIO_PREFETCH_AHEAD_CLIPS = 3;
-const TOUCH_HOVER_GUARD_MS = 800;
 // Tiny 1-sample silent PCM WAV used only to unlock <audio> synchronously during an Unmute click
 // when the current sub-phase has no clip yet so subsequent clips are allowed under Safari/Chrome autoplay policies.
 const SILENT_AUDIO_UNLOCK_URI =
@@ -490,10 +490,6 @@ export function HomepageBroadcastStage({
   const [initialSceneSettled, setInitialSceneSettled] = useState(() => !isHomepagePreloadingEnabled());
   const [userInteracted, setUserInteracted] = useState(false);
   const [paused, setPaused] = useState(false);
-  const [hovered, setHovered] = useState(false);
-  const [hoverOverridePlay, setHoverOverridePlay] = useState(false);
-  const [focused, setFocused] = useState(false);
-  const [focusOverridePlay, setFocusOverridePlay] = useState(false);
   const [docHidden, setDocHidden] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
@@ -538,7 +534,6 @@ export function HomepageBroadcastStage({
   const audioUnlockedRef = useRef(false);
   const unlockingSilentAudioRef = useRef(false);
   const pendingAudioPageSeekRef = useRef<{ key: string; fraction: number } | null>(null);
-  const lastTouchAtRef = useRef(0);
   const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
@@ -1178,8 +1173,19 @@ export function HomepageBroadcastStage({
 
     const current = audioPrefetchCurrentRef.current;
     const pendingPriorityUrl = pendingTarget ? nextQueue[0] : undefined;
+    // If playback just advanced into the exact clip currently downloading, keep that in-flight
+    // fetch alive so <audio> adopts its warm blob on completion instead of restarting from byte 0.
+    const keepActiveInFlight = Boolean(
+      eligible
+      && !pendingTarget
+      && current
+      && activeAudioUrl
+      && audioFailedKey !== activeSubPhaseAudioKey
+      && current.url === activeAudioUrl,
+    );
     const shouldPreemptCurrent = Boolean(
       current
+      && !keepActiveInFlight
       && (!nextQueue.includes(current.url)
         || (pendingPriorityUrl !== undefined && current.url !== pendingPriorityUrl)),
     );
@@ -1219,7 +1225,17 @@ export function HomepageBroadcastStage({
         audioPrefetchWorkerRunningRef.current = false;
       }
     })();
-  }, [activeAudioUrl, audioEnabled, cursor, docHidden, pendingTarget, snapshot, transitioning]);
+  }, [
+    activeAudioUrl,
+    activeSubPhaseAudioKey,
+    audioEnabled,
+    audioFailedKey,
+    cursor,
+    docHidden,
+    pendingTarget,
+    snapshot,
+    transitioning,
+  ]);
 
   const isAudioElementLoadedFor = useCallback(
     (audio: HTMLAudioElement, subPhaseKey: string | null, canonicalUrl: string | null): boolean => {
@@ -1278,19 +1294,22 @@ export function HomepageBroadcastStage({
             ? safePageIndex - 1
             : activePages.length - 1;
         setUserInteracted(true);
-        setPaused(true);
-        setFocusOverridePlay(false);
-        setHoverOverridePlay(false);
         setAudioEndedKey(null);
         setAudioFailedKey(null);
         setPageCharOffset(activePageStarts[nextPage] ?? 0);
         if (audioEnabled && activeSubPhaseAudioKey) {
-          setAudioHoldPageKey(activeSubPhaseAudioKey);
           const fraction = speechPageStarts(activePages)[nextPage] ?? 0;
           const audio = audioRef.current;
+          if (paused) {
+            setAudioHoldPageKey(activeSubPhaseAudioKey);
+            if (audio) {
+              audioPlayTokenRef.current += 1;
+              audio.pause();
+            }
+          } else {
+            setAudioHoldPageKey(null);
+          }
           if (audio) {
-            audioPlayTokenRef.current += 1;
-            audio.pause();
             if (Number.isFinite(audio.duration) && audio.duration > 0) {
               pendingAudioPageSeekRef.current = null;
               try {
@@ -1310,9 +1329,6 @@ export function HomepageBroadcastStage({
     const prev = computeBackwardCursor(snapshot, base);
     if (!prev) return;
     setUserInteracted(true);
-    setPaused(true);
-    setFocusOverridePlay(false);
-    setHoverOverridePlay(false);
     setAudioHoldPageKey(null);
     requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
   }, [
@@ -1321,6 +1337,7 @@ export function HomepageBroadcastStage({
     activeSubPhaseAudioKey,
     audioEnabled,
     hasMultipleCursorSteps,
+    paused,
     requestTransition,
     safePageIndex,
     snapshot,
@@ -1335,19 +1352,22 @@ export function HomepageBroadcastStage({
             ? safePageIndex + 1
             : 0;
         setUserInteracted(true);
-        setPaused(true);
-        setFocusOverridePlay(false);
-        setHoverOverridePlay(false);
         setAudioEndedKey(null);
         setAudioFailedKey(null);
         setPageCharOffset(activePageStarts[nextPage] ?? 0);
         if (audioEnabled && activeSubPhaseAudioKey) {
-          setAudioHoldPageKey(activeSubPhaseAudioKey);
           const fraction = speechPageStarts(activePages)[nextPage] ?? 0;
           const audio = audioRef.current;
+          if (paused) {
+            setAudioHoldPageKey(activeSubPhaseAudioKey);
+            if (audio) {
+              audioPlayTokenRef.current += 1;
+              audio.pause();
+            }
+          } else {
+            setAudioHoldPageKey(null);
+          }
           if (audio) {
-            audioPlayTokenRef.current += 1;
-            audio.pause();
             if (Number.isFinite(audio.duration) && audio.duration > 0) {
               pendingAudioPageSeekRef.current = null;
               try {
@@ -1364,9 +1384,6 @@ export function HomepageBroadcastStage({
       }
     }
     setUserInteracted(true);
-    setPaused(true);
-    setFocusOverridePlay(false);
-    setHoverOverridePlay(false);
     setAudioHoldPageKey(null);
     advanceStep(true);
   }, [
@@ -1377,24 +1394,21 @@ export function HomepageBroadcastStage({
     advanceStep,
     audioEnabled,
     hasMultipleCursorSteps,
+    paused,
     safePageIndex,
     scenes.length,
   ]);
 
-  const hoverSuspended = hovered && !hoverOverridePlay;
-  const focusSuspended = focused && !focusOverridePlay;
   const autoPlayEligible =
     Boolean(activeScene)
     && hasMultipleSteps
     && !paused
-    && !hoverSuspended
-    && !focusSuspended
     && !docHidden
     && !reducedMotion
     && !transitioning;
   const autoAdvanceAllowed = autoPlayEligible && pendingTarget === null;
 
-  // Cancel any in-flight automatic scene transition if the visitor pauses, hovers, focuses,
+  // Cancel any in-flight automatic scene transition if the visitor pauses,
   // hides the tab, enables reduced motion, or starts leaving the page (F-002).
   useEffect(() => {
     if (!autoPlayEligible && pendingTarget?.source === "auto") {
@@ -1515,7 +1529,12 @@ export function HomepageBroadcastStage({
           stallTimer = null;
           const currentAudio = audioRef.current;
           if (!currentAudio) return;
-          if (!currentAudio.ended && currentAudio.currentTime <= lastObservedTime) {
+          const loadedForActive = isAudioElementLoadedFor(
+            currentAudio,
+            activeSubPhaseAudioKey,
+            activeAudioUrl,
+          );
+          if (!loadedForActive || (!currentAudio.ended && currentAudio.currentTime <= lastObservedTime)) {
             setAudioFailedKey(activeSubPhaseAudioKey);
             return;
           }
@@ -1527,7 +1546,13 @@ export function HomepageBroadcastStage({
       };
       const handleTimeUpdate = () => {
         const currentAudio = audioRef.current;
-        if (!currentAudio || currentAudio.ended) return;
+        if (
+          !currentAudio
+          || currentAudio.ended
+          || !isAudioElementLoadedFor(currentAudio, activeSubPhaseAudioKey, activeAudioUrl)
+        ) {
+          return;
+        }
         if (currentAudio.currentTime > lastObservedTime) {
           lastObservedTime = currentAudio.currentTime;
           scheduleStallCheck();
@@ -1650,20 +1675,40 @@ export function HomepageBroadcastStage({
     unlockingSilentAudioRef.current = false;
     audio.muted = false;
 
-    loadClipOntoAudio(audio, activeSubPhaseAudioKey, activeAudioUrl);
+    const startPlayback = () => {
+      loadClipOntoAudio(audio, activeSubPhaseAudioKey, activeAudioUrl);
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        void playPromise
+          .then(() => {
+            if (!cancelled && audioPlayTokenRef.current === token) {
+              audioUnlockedRef.current = true;
+            }
+          })
+          .catch((err: unknown) => {
+            if (cancelled) return;
+            handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
+          });
+      }
+    };
 
-    const playPromise = audio.play();
-    if (playPromise && typeof playPromise.then === "function") {
-      void playPromise
-        .then(() => {
-          if (!cancelled && audioPlayTokenRef.current === token) {
-            audioUnlockedRef.current = true;
-          }
-        })
-        .catch((err: unknown) => {
-          if (cancelled) return;
-          handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
-        });
+    // If this clip is already being prefetched in-flight (e.g. Beat 1 finished slightly before
+    // Beat 2's background fetch completed), await that download and play its warm blob instead
+    // of aborting and starting a duplicate network request from byte 0.
+    const inFlight =
+      !isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)
+      && getPreloadedAudioObjectUrl(activeAudioUrl) === null
+        ? getInFlightAudioPreload(activeAudioUrl)
+        : null;
+
+    if (inFlight) {
+      audio.pause();
+      void inFlight.then(() => {
+        if (cancelled || audioPlayTokenRef.current !== token) return;
+        startPlayback();
+      });
+    } else {
+      startPlayback();
     }
 
     return () => {
@@ -1679,6 +1724,7 @@ export function HomepageBroadcastStage({
     audioHoldPageKey,
     docHidden,
     handleAudioPlayRejection,
+    isAudioElementLoadedFor,
     loadClipOntoAudio,
   ]);
 
@@ -1689,11 +1735,6 @@ export function HomepageBroadcastStage({
     const nextEnabled = !audioEnabled;
     if (nextEnabled) {
       setUserInteracted(true);
-    }
-    // Clicking Mute/Unmute should never suspend auto-progression via button focus or desktop hover.
-    if (!paused) {
-      setFocusOverridePlay(true);
-      setHoverOverridePlay(true);
     }
     setAudioEnabled(nextEnabled);
 
@@ -1775,7 +1816,6 @@ export function HomepageBroadcastStage({
     if (nextKind === activeKind) return;
     setUserInteracted(true);
     setPaused(false);
-    setFocusOverridePlay(false);
     requestTransition(
       { kind: nextKind, sceneIndex: 0, beatIndex: 0, subPhase: "thinking" },
       {
@@ -2190,38 +2230,11 @@ export function HomepageBroadcastStage({
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
       aria-keyshortcuts={hasMultipleSteps ? "ArrowLeft ArrowRight" : undefined}
-      onPointerDownCapture={(event) => {
-        if (event.pointerType === "touch") {
-          lastTouchAtRef.current = Date.now();
-        }
-      }}
-      onMouseEnter={() => {
-        if (Date.now() - lastTouchAtRef.current < TOUCH_HOVER_GUARD_MS) return;
-        setHoverOverridePlay(false);
-        setHovered(true);
-      }}
-      onMouseLeave={() => {
-        setHovered(false);
-        setHoverOverridePlay(false);
-      }}
       onPointerDown={handleStagePointerDown}
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerCancel}
       onClick={handleStageClick}
       onKeyDown={handleStageKeyDown}
-      onFocusCapture={(event) => {
-        setFocused(true);
-        const target = event.target as HTMLElement | null;
-        if (target?.dataset.playControl !== "true") {
-          setFocusOverridePlay(false);
-        }
-      }}
-      onBlurCapture={(event) => {
-        if (!event.currentTarget.contains(event.relatedTarget)) {
-          setFocused(false);
-          setFocusOverridePlay(false);
-        }
-      }}
     >
       {/* Layer 0: Single steady room plate (swaps preloaded src in place without unmount or cross-dissolve flash) */}
       <div
@@ -2357,7 +2370,6 @@ export function HomepageBroadcastStage({
               {hasMultipleSteps && !reducedMotion && (
                 <button
                   type="button"
-                  data-play-control="true"
                   className={styles.stageGhostIconBtn}
                   aria-pressed={paused}
                   aria-label={paused ? "Play scenes" : "Pause scenes"}
@@ -2365,8 +2377,6 @@ export function HomepageBroadcastStage({
                   onClick={() => {
                     const nextPaused = !paused;
                     setPaused(nextPaused);
-                    setFocusOverridePlay(!nextPaused);
-                    setHoverOverridePlay(!nextPaused);
                     if (!nextPaused && audioHoldPageKey !== null) {
                       setAudioHoldPageKey(null);
                       setAudioEndedKey(null);
@@ -2403,7 +2413,6 @@ export function HomepageBroadcastStage({
               {sceneHasAudio && (
                 <button
                   type="button"
-                  data-play-control="true"
                   className={styles.stageGhostIconBtn}
                   aria-pressed={audioEnabled}
                   aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}

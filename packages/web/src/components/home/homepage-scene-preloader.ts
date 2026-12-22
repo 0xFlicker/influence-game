@@ -412,6 +412,19 @@ export function getPreloadedAudioObjectUrl(url: string | null | undefined): stri
   return entry.objectUrl;
 }
 
+/** Synchronous lookup for an active, non-aborted in-flight audio preload promise. */
+export function getInFlightAudioPreload(
+  url: string | null | undefined,
+): Promise<PreloadedAudioResult> | null {
+  if (!url || !isHomepageAudioPreloadingEnabled()) return null;
+  const entry = audioCache.get(url);
+  if (!entry || entry.status !== "loading" || entry.abortController?.signal.aborted) {
+    return null;
+  }
+  touchAudioCacheEntry(url, entry);
+  return entry.promise;
+}
+
 /** Evict a cached audio URL (e.g. if playback reports a media error) so a retry fetches fresh bytes. */
 export function invalidatePreloadedAudioUrl(url: string | null | undefined): void {
   if (!url) return;
