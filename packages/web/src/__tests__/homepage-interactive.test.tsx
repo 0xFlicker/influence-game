@@ -1016,6 +1016,25 @@ describe("HomepageBroadcastStage", () => {
       fireEvent.ended(audioEl);
       expect(view.getByText("Beat two short reply.")).toBeTruthy();
       expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/mb-2?audience=public&thinking=on");
+
+      // Manually stepping back into multi-page Beat 1 pauses auto-advance while Beat 1's audio plays:
+      // captions must still follow timeupdate across pages while no manual page hold is active.
+      clickStageSide(view.container, "left");
+      expect(view.getByRole("button", { name: "Play scenes" })).toBeTruthy();
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`1/${totalPages}`);
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages}/${totalPages}`);
+
+      // Pressing Pause directly during active multi-page playback also keeps captions synced with the playing audio.
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+      currentTimeVal = 0.5;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`1/${totalPages}`);
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages}/${totalPages}`);
     } finally {
       window.matchMedia = prevMatchMedia;
     }

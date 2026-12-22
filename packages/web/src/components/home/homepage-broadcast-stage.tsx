@@ -1271,10 +1271,11 @@ export function HomepageBroadcastStage({
   }, [activeBeatKey, effectiveSubPhase]);
 
   // When actively playing audio and page boundaries shift (resize/font settlement), derive the page from playback progress.
-  // Verify the shared <audio> element already belongs to the active clip so transitions to a new beat never inherit
+  // Synchronize whenever audio is playing (even if scene auto-advance is paused) unless a manual page hold is active,
+  // and verify the shared <audio> element already belongs to the active clip so beat transitions never inherit
   // the outgoing clip's currentTime before the playback effect installs and rewinds the new source (F-007).
   useEffect(() => {
-    if (paused || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
+    if (docHidden || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
     if (audioHoldPageKey === activeSubPhaseAudioKey) return;
     const audio = audioRef.current;
     if (!audio || audio.ended || audio.currentTime <= 0) return;
@@ -1299,8 +1300,8 @@ export function HomepageBroadcastStage({
     activeSubPhaseAudioKey,
     applyPendingAudioPageSeek,
     audioHoldPageKey,
+    docHidden,
     effectiveSubPhase,
-    paused,
   ]);
 
   // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
@@ -2305,7 +2306,7 @@ export function HomepageBroadcastStage({
         }}
         onTimeUpdate={(event) => {
           if (unlockingSilentAudioRef.current) return;
-          if (paused || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
+          if (docHidden || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
           if (audioHoldPageKey === activeSubPhaseAudioKey) return;
           const audio = event.currentTarget;
           if (audio.ended || lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
