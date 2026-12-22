@@ -471,6 +471,8 @@ function holdWhere(lookup: HoldLookup) {
 export type SettleCreditHoldInput = HoldLookup & {
   /** True provider COGS in integer micro-USD, or `null` when provider pricing is unknown (`unpriced: true`). */
   providerCostMicrousd: number | null;
+  /** Explicit pricing-incompleteness flag (true whenever any attempt lacked a known cost, even if known subtotal >= 0). */
+  unpriced?: boolean;
   pricingSource: string;
   /**
    * Optional billable cap in millicredits for `credit_enforced` preemption/retry 1x billing protection.
@@ -548,8 +550,9 @@ export async function settleCreditHold(
       throw new CreditMeteringInputError("Cannot settle a released credit hold");
     }
 
-    const unpriced = providerCostMicrousd === null;
-    const rawBilled = unpriced ? 0 : microusdToMillicredits(providerCostMicrousd);
+    const hasKnownCost = providerCostMicrousd !== null;
+    const unpriced = input.unpriced ?? !hasKnownCost;
+    const rawBilled = !hasKnownCost ? 0 : microusdToMillicredits(providerCostMicrousd);
 
     const now = new Date();
     const otherHeldMc = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
@@ -1001,6 +1004,7 @@ export async function settleActiveCreditHoldForTarget(
     operationKind: CreditOperationKind;
     targetId: string;
     providerCostMicrousd: number | null;
+    unpriced?: boolean;
     pricingSource: string;
     maxBilledMillicredits?: number;
     enforceMinBillable?: boolean;
@@ -1011,6 +1015,7 @@ export async function settleActiveCreditHoldForTarget(
   return settleCreditHold(dbOrTx, {
     holdId: active.id,
     providerCostMicrousd: input.providerCostMicrousd,
+    ...(input.unpriced !== undefined ? { unpriced: input.unpriced } : {}),
     pricingSource: input.pricingSource,
     ...(input.maxBilledMillicredits !== undefined ? { maxBilledMillicredits: input.maxBilledMillicredits } : {}),
     ...(input.enforceMinBillable !== undefined ? { enforceMinBillable: input.enforceMinBillable } : {}),

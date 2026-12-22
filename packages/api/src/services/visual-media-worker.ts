@@ -76,10 +76,12 @@ async function finalizeVisualRepairJobMetering(
     return;
   }
   const providerCostMicrousd = rollup.attemptCount === 0 ? 0 : rollup.costMicrousd;
+  const hasUnpricedAttempts = rollup.attemptCount > 0 && rollup.pricedCount < rollup.attemptCount;
   await settleActiveCreditHoldForTarget(tx, {
     operationKind: "visual_scene",
     targetId: jobId,
     providerCostMicrousd,
+    unpriced: hasUnpricedAttempts,
     pricingSource: "visual-render-journal",
   });
 }
@@ -111,6 +113,34 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
   try {
     await guard();
     const imageModel = job.renderContext.imageModel ?? await readGameVisualImageModel(db, job.gameId);
+    // Player-funded fixed-price/exempt upgrades atomically reconcile and advance any abandoned
+    // crashed generation BEFORE resolving character variants or dispatching any further work,
+    // and enforce ownership + retry eligibility up front.
+    const autoRecoverableBeforeRender = await isPlayerAutoRecoverableVisualJob(db, job.id);
+    const conservativeSceneCostMicrousd = estimateVisualSceneQuote({
+      imageModel,
+      sceneCount: 1,
+      mode: "regenerate",
+    }).estimatedProviderCostMicrousd;
+    if (autoRecoverableBeforeRender && job.owner) {
+      const prePrep = await preparePlayerVisualJobRetry(db, {
+        jobId: job.id,
+        gameId: job.gameId,
+        owner: job.owner,
+        conservativeCostMicrousd: conservativeSceneCostMicrousd,
+        maxFailedGenerations: MAX_PLAYER_VISUAL_AUTO_ATTEMPTS,
+        advanceGeneration: true,
+        recordAbandonedPickup: true,
+      });
+      if (!prePrep.owned) return;
+      if (!prePrep.eligible) {
+        throw new Error(
+          prePrep.nonRetryable
+            ? "Visual upgrade encountered a non-retryable provider error"
+            : "Visual upgrade exhausted automatic retry allowance",
+        );
+      }
+    }
     if (job.mode === "forms") {
       const { readWerewolfVisualPause } = await import("./werewolf-visual-policy.js");
       const formGuard: VisualBoundaryGuard = async tx => {
@@ -138,25 +168,6 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     const plan = source ? job.plan : await resolveVariants(db, job.gameId, job.plan, { signal, guard, sceneId, jobId: job.id, onStep, imageModel });
     signal.throwIfAborted();
     const scene: StoredVisualScene = { ...original, plan, status: "preparing", candidateArtifactId: job.sourceImageId, repairMode: job.sourceImageId ? "verify" : "regenerate" };
-    // Player-funded fixed-price/exempt upgrades atomically reconcile and advance any failed/abandoned
-    // journal generation from a prior crashed lease while reusing all completed operations.
-    const autoRecoverableBeforeRender = await isPlayerAutoRecoverableVisualJob(db, job.id);
-    const conservativeSceneCostMicrousd = estimateVisualSceneQuote({
-      imageModel,
-      sceneCount: 1,
-      mode: "regenerate",
-    }).estimatedProviderCostMicrousd;
-    if (autoRecoverableBeforeRender && job.owner) {
-      await preparePlayerVisualJobRetry(db, {
-        jobId: job.id,
-        gameId: job.gameId,
-        owner: job.owner,
-        conservativeCostMicrousd: conservativeSceneCostMicrousd,
-        maxFailedGenerations: MAX_PLAYER_VISUAL_AUTO_ATTEMPTS,
-        advanceGeneration: true,
-        recordAbandonedPickup: true,
-      });
-    }
     const result = await render(db, scene, signal, guard, { jobId: job.id, renderContext: job.renderContext, operationPrefix: `media:${job.id}`, reusePrefix: job.reusePrefix ?? undefined,
       sourcePanels: source?.shots?.groups,
       onStep,
@@ -250,7 +261,9 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       || errorMessage === "Scene repair requires a scene"
       || errorMessage === "Wolf-form repair is no longer current"
       || errorMessage === "Saved harmonization panels are unavailable"
-      || errorMessage === "Media job lease lost";
+      || errorMessage === "Media job lease lost"
+      || errorMessage === "Visual upgrade exhausted automatic retry allowance"
+      || errorMessage === "Visual upgrade encountered a non-retryable provider error";
     const startedAtMs = job.startedAt ? Date.parse(job.startedAt) : Date.now();
     const withinRetryWindow = !Number.isFinite(startedAtMs) || Date.now() - startedAtMs < 15 * 60_000;
     if (autoRecoverable && !isPermanentStructuralError && withinRetryWindow && job.owner) {

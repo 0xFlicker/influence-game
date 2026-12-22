@@ -115,6 +115,7 @@ async function finalizeAudioTrackMetering(
   await settleCreditHold(tx, {
     holdId: activeHold.id,
     providerCostMicrousd,
+    unpriced: attemptCount > 0 && hasUnpricedAttempts,
     pricingSource: "audio-provider-rates-2027-01",
   });
 }
@@ -1471,39 +1472,129 @@ export async function runAudioTrack(
           throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
         }
         // Player-funded fixed-price/exempt upgrades self-heal abandoned mid-clip crashes on lease
-        // reclaim: close the abandoned attempt with conservative COGS and continue within the 3-attempt cap.
+        // reclaim while preserving any retained provider response audio & evidence (resuming
+        // validation/acceptance of stored audio before ever spending another paid attempt).
         const chars = audioCharacters(entry.recipe.synthesisText);
         const clipProvider = entry.recipe.voice.provider === "xai" ? "xai" : "google";
         const attemptTier: "flex" | "standard" =
           clipProvider === "google" && track.geminiDeliveryMode !== "standard" ? "flex" : "standard";
         const abandonedCostMicrousd = estimateAudioAttemptCostMicrousd(chars, clipProvider, attemptTier);
         const canRetryAbandoned = (entry.clip.attempts ?? 0) < 3;
-        const abandonedEvidence = await storeJson({
-          provider: clipProvider,
-          abandonedAfterLeaseExpiry: true,
-          autoRecovered: canRetryAbandoned,
-        });
-        await db.transaction(async tx => {
-          await fence(tx, true);
-          await tx.update(schema.gameAudioAttempts).set({
-            status: "failed",
-            costMicrousd: abandonedCostMicrousd,
-            evidence: abandonedEvidence,
-          }).where(
+
+        const dispatchedAttempts = await db
+          .select({
+            id: schema.gameAudioAttempts.id,
+            responseAudio: schema.gameAudioAttempts.responseAudio,
+            evidence: schema.gameAudioAttempts.evidence,
+            costMicrousd: schema.gameAudioAttempts.costMicrousd,
+            provider: schema.gameAudioAttempts.provider,
+            serviceTier: schema.gameAudioAttempts.serviceTier,
+          })
+          .from(schema.gameAudioAttempts)
+          .where(
             and(
               eq(schema.gameAudioAttempts.clipId, entry.clip.id),
               eq(schema.gameAudioAttempts.status, "dispatched"),
             ),
-          );
-          await tx.update(clips).set(
-            canRetryAbandoned
-              ? { status: "pending", error: null }
-              : { status: "failed", error: "Audio clip exhausted its attempts" },
-          ).where(and(eq(clips.id, entry.clip.id), sql`${clips.activeVersionId} IS NULL`));
-        });
-        entry.clip.status = canRetryAbandoned ? "pending" : "failed";
-        if (!canRetryAbandoned) {
-          entry.clip.error = "Audio clip exhausted its attempts";
+          )
+          .orderBy(desc(schema.gameAudioAttempts.createdAt), desc(schema.gameAudioAttempts.id));
+
+        const latestWithAudio = dispatchedAttempts.find((row) => row.responseAudio !== null) ?? null;
+        let recoveredFromStoredAudio = false;
+        if (latestWithAudio?.responseAudio) {
+          try {
+            const storedBytes = await readPayload(latestWithAudio.responseAudio);
+            if (storedBytes.byteLength > 0) {
+              const durationMs = await measureAudio(storedBytes);
+              if (Number.isFinite(durationMs) && durationMs > 0) {
+                const effectiveProvider: "gemini" | "xai" =
+                  latestWithAudio.provider === "gemini" || latestWithAudio.provider === "xai"
+                    ? latestWithAudio.provider
+                    : clipProvider === "google"
+                      ? "gemini"
+                      : "xai";
+                const effectiveServiceTier: "flex" | "standard" =
+                  latestWithAudio.serviceTier === "flex" || latestWithAudio.serviceTier === "standard"
+                    ? latestWithAudio.serviceTier
+                    : attemptTier;
+                const directionMeta: AudioClipTakeDirectionMeta = {
+                  voiceId: entry.recipe.voice.voiceId,
+                  provider: effectiveProvider,
+                  serviceTier: effectiveServiceTier,
+                };
+                const acceptedCost =
+                  latestWithAudio.costMicrousd
+                  ?? estimateAudioAttemptCostMicrousd(chars, clipProvider, effectiveServiceTier);
+                await db.transaction(async (tx) => {
+                  await fence(tx, true);
+                  const [version] = await tx.insert(versions).values({
+                    clipId: entry.clip.id,
+                    recipeHash: entry.clip.recipeHash,
+                    recipe: entry.clip.recipe,
+                    directionMeta,
+                    costMicrousd: acceptedCost,
+                    unpriced: false,
+                    audio: latestWithAudio.responseAudio!,
+                    durationMs,
+                  }).returning({ id: versions.id });
+                  await tx.update(clips).set({
+                    status: "ready",
+                    activeVersionId: version!.id,
+                    error: null,
+                  }).where(and(eq(clips.id, entry.clip.id), sql`${clips.activeVersionId} IS NULL`));
+                  // Preserve existing provider evidence & responseAudio untouched!
+                  await tx.update(schema.gameAudioAttempts).set({
+                    status: "succeeded",
+                    costMicrousd: acceptedCost,
+                  }).where(eq(schema.gameAudioAttempts.id, latestWithAudio.id));
+                  for (const other of dispatchedAttempts) {
+                    if (other.id === latestWithAudio.id) continue;
+                    await tx.update(schema.gameAudioAttempts).set({
+                      status: "failed",
+                      costMicrousd: other.costMicrousd ?? abandonedCostMicrousd,
+                    }).where(eq(schema.gameAudioAttempts.id, other.id));
+                  }
+                });
+                entry.clip.status = "ready";
+                entry.clip.error = null;
+                recoveredFromStoredAudio = true;
+              }
+            }
+          } catch (probeErr) {
+            // Only fall through to retry on invalid audio artifact; rethrow local IO/abort errors.
+            if (!(probeErr instanceof InvalidAudioArtifactError)) {
+              throw probeErr;
+            }
+          }
+        }
+
+        if (!recoveredFromStoredAudio) {
+          const syntheticEvidence = await storeJson({
+            provider: clipProvider,
+            abandonedAfterLeaseExpiry: true,
+            autoRecovered: canRetryAbandoned,
+          });
+          await db.transaction(async (tx) => {
+            await fence(tx, true);
+            for (const row of dispatchedAttempts) {
+              // Preserve any already-stored provider evidence; only write synthetic abandonment
+              // evidence when the attempt had no provider evidence yet.
+              await tx.update(schema.gameAudioAttempts).set({
+                status: "failed",
+                costMicrousd: row.costMicrousd ?? abandonedCostMicrousd,
+                ...(row.evidence === null ? { evidence: syntheticEvidence } : {}),
+              }).where(eq(schema.gameAudioAttempts.id, row.id));
+            }
+            await tx.update(clips).set(
+              canRetryAbandoned
+                ? { status: "pending", error: null }
+                : { status: "failed", error: "Audio clip exhausted its attempts" },
+            ).where(and(eq(clips.id, entry.clip.id), sql`${clips.activeVersionId} IS NULL`));
+          });
+          entry.clip.status = canRetryAbandoned ? "pending" : "failed";
+          if (!canRetryAbandoned) {
+            entry.clip.error = "Audio clip exhausted its attempts";
+          }
         }
       }
     }
@@ -1603,6 +1694,9 @@ export async function runAudioTrack(
 
     for (const { clip, recipe } of syncQueue) {
       const clipProvider = recipe.voice.provider;
+      if (clip.status === "ready") {
+        continue;
+      }
       if (isBackfill && clip.status === "failed") {
         clipFailures.push(clip.error ?? "Audio generation failed");
         continue;
