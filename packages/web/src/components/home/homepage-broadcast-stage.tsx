@@ -496,6 +496,7 @@ export function HomepageBroadcastStage({
   const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
   const [audioFailedKey, setAudioFailedKey] = useState<string | null>(null);
   const [audioHoldPageKey, setAudioHoldPageKey] = useState<string | null>(null);
+  const [adoptionRetryNonce, setAdoptionRetryNonce] = useState(0);
   const [pageCharOffset, setPageCharOffset] = useState(0);
   const [measuredPagination, setMeasuredPagination] = useState<{
     key: string;
@@ -516,6 +517,10 @@ export function HomepageBroadcastStage({
   cursorRef.current = cursor;
   const pendingTargetRef = useRef<PendingStageTransition | null>(pendingTarget);
   pendingTargetRef.current = pendingTarget;
+  const transitioningRef = useRef(transitioning);
+  transitioningRef.current = transitioning;
+  const autoAdvanceAllowedRef = useRef(false);
+  const supersededAdoptionKeyRef = useRef<string | null>(null);
   const transitionTokenRef = useRef(0);
   const settledInitialAssetsRef = useRef<{ sceneId: string | null; keys: Set<string> }>({
     sceneId: null,
@@ -1310,7 +1315,11 @@ export function HomepageBroadcastStage({
             setAudioHoldPageKey(null);
           }
           if (audio) {
-            if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            if (
+              isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)
+              && Number.isFinite(audio.duration)
+              && audio.duration > 0
+            ) {
               pendingAudioPageSeekRef.current = null;
               try {
                 audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
@@ -1332,11 +1341,13 @@ export function HomepageBroadcastStage({
     setAudioHoldPageKey(null);
     requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
   }, [
+    activeAudioUrl,
     activePageStarts,
     activePages,
     activeSubPhaseAudioKey,
     audioEnabled,
     hasMultipleCursorSteps,
+    isAudioElementLoadedFor,
     paused,
     requestTransition,
     safePageIndex,
@@ -1368,7 +1379,11 @@ export function HomepageBroadcastStage({
             setAudioHoldPageKey(null);
           }
           if (audio) {
-            if (Number.isFinite(audio.duration) && audio.duration > 0) {
+            if (
+              isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)
+              && Number.isFinite(audio.duration)
+              && audio.duration > 0
+            ) {
               pendingAudioPageSeekRef.current = null;
               try {
                 audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
@@ -1387,6 +1402,7 @@ export function HomepageBroadcastStage({
     setAudioHoldPageKey(null);
     advanceStep(true);
   }, [
+    activeAudioUrl,
     activePageStarts,
     activePages,
     activeScene,
@@ -1394,6 +1410,7 @@ export function HomepageBroadcastStage({
     advanceStep,
     audioEnabled,
     hasMultipleCursorSteps,
+    isAudioElementLoadedFor,
     paused,
     safePageIndex,
     scenes.length,
@@ -1407,6 +1424,7 @@ export function HomepageBroadcastStage({
     && !reducedMotion
     && !transitioning;
   const autoAdvanceAllowed = autoPlayEligible && pendingTarget === null;
+  autoAdvanceAllowedRef.current = autoAdvanceAllowed;
 
   // Cancel any in-flight automatic scene transition if the visitor pauses,
   // hides the tab, enables reduced motion, or starts leaving the page (F-002).
@@ -1418,12 +1436,27 @@ export function HomepageBroadcastStage({
     }
   }, [autoPlayEligible, pendingTarget]);
 
+  // Re-evaluate playback if an adopted download was superseded by a pending transition or page
+  // exit that was later cancelled while staying on the same clip (F-002).
+  useEffect(() => {
+    if (
+      pendingTarget === null
+      && !transitioning
+      && activeSubPhaseAudioKey !== null
+      && supersededAdoptionKeyRef.current === activeSubPhaseAudioKey
+    ) {
+      supersededAdoptionKeyRef.current = null;
+      setAdoptionRetryNonce((n) => n + 1);
+    }
+  }, [activeSubPhaseAudioKey, pendingTarget, transitioning]);
+
   // Reset stale audio completion/failure/hold whenever the active beat, sub-phase, or mute setting changes.
   useEffect(() => {
     setAudioEndedKey(null);
     setAudioFailedKey(null);
     setAudioHoldPageKey(null);
     pendingAudioPageSeekRef.current = null;
+    supersededAdoptionKeyRef.current = null;
   }, [activeBeatKey, audioEnabled, effectiveSubPhase]);
 
   const applyPendingAudioPageSeek = useCallback(
@@ -1514,7 +1547,7 @@ export function HomepageBroadcastStage({
       // Safety net in real browsers: monitor playback progress continuously (re-arming on each
       // advancing timeupdate) so either a startup buffering hang or a mid-clip stall with
       // paused === false falls back to timed progression instead of freezing the stage indefinitely.
-      if (!isHomepagePreloadingEnabled()) {
+      if (!isHomepagePreloadingEnabled() && !isHomepageAudioPreloadingEnabled()) {
         return;
       }
       const audio = audioRef.current;
@@ -1677,6 +1710,7 @@ export function HomepageBroadcastStage({
 
     const startPlayback = () => {
       loadClipOntoAudio(audio, activeSubPhaseAudioKey, activeAudioUrl);
+      applyPendingAudioPageSeek(audio);
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.then === "function") {
         void playPromise
@@ -1701,11 +1735,46 @@ export function HomepageBroadcastStage({
         ? getInFlightAudioPreload(activeAudioUrl)
         : null;
 
+    let adoptionTimer: number | null = null;
     if (inFlight) {
+      let adoptionHandled = false;
       audio.pause();
-      void inFlight.then(() => {
-        if (cancelled || audioPlayTokenRef.current !== token) return;
+      const finishAdoption = (timedOut: boolean) => {
+        if (adoptionHandled || cancelled || audioPlayTokenRef.current !== token) return;
+        if (pendingTargetRef.current !== null || transitioningRef.current) {
+          adoptionHandled = true;
+          if (adoptionTimer !== null) {
+            window.clearTimeout(adoptionTimer);
+            adoptionTimer = null;
+          }
+          supersededAdoptionKeyRef.current = activeSubPhaseAudioKey;
+          return;
+        }
+        adoptionHandled = true;
+        if (adoptionTimer !== null) {
+          window.clearTimeout(adoptionTimer);
+          adoptionTimer = null;
+        }
+        if (timedOut) {
+          if (audioPrefetchCurrentRef.current?.url === activeAudioUrl) {
+            audioPrefetchCurrentRef.current.controller.abort();
+            audioPrefetchCurrentRef.current = null;
+          }
+          invalidatePreloadedAudioUrl(activeAudioUrl);
+        }
         startPlayback();
+      };
+      adoptionTimer = window.setTimeout(() => {
+        adoptionTimer = null;
+        if (cancelled || audioPlayTokenRef.current !== token) return;
+        // When auto-advance is active, the stall watchdog handles failure + timed progression;
+        // when paused or under reduced-motion, abort the hung prefetch and recover via canonical
+        // playback without advancing the scene (F-003).
+        if (autoAdvanceAllowedRef.current) return;
+        finishAdoption(true);
+      }, AUDIO_START_STALL_TIMEOUT_MS);
+      void inFlight.then(() => {
+        finishAdoption(false);
       });
     } else {
       startPlayback();
@@ -1713,11 +1782,17 @@ export function HomepageBroadcastStage({
 
     return () => {
       cancelled = true;
+      if (adoptionTimer !== null) {
+        window.clearTimeout(adoptionTimer);
+        adoptionTimer = null;
+      }
       audio.pause();
     };
   }, [
     activeAudioUrl,
     activeSubPhaseAudioKey,
+    adoptionRetryNonce,
+    applyPendingAudioPageSeek,
     audioEnabled,
     audioEndedKey,
     audioFailedKey,
@@ -2383,7 +2458,11 @@ export function HomepageBroadcastStage({
                       const audio = audioRef.current;
                       if (audio && activePages.length > 1 && activeSubPhaseAudioKey) {
                         const fraction = speechPageStarts(activePages)[safePageIndex] ?? 0;
-                        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                        if (
+                          isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)
+                          && Number.isFinite(audio.duration)
+                          && audio.duration > 0
+                        ) {
                           pendingAudioPageSeekRef.current = null;
                           try {
                             audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);

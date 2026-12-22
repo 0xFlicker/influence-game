@@ -3389,7 +3389,7 @@ describe("HomepageBroadcastStage", () => {
       expect(getPreloadedAudioObjectUrl(warmBlobUrl)).toBeNull();
       expect(revokedUrls).toContain("blob:https://thehouse.game/warm-long-1");
 
-      timers.advanceBy(15000);
+      timers.advanceBy(6000);
       expect(view.getByText("Short follow-up beat.")).toBeTruthy();
 
       // Fresh preload fetches a new blob cleanly rather than serving the failed one.
@@ -3662,6 +3662,414 @@ describe("HomepageBroadcastStage", () => {
       expect(view.getByText("Werewolf second line.")).toBeTruthy();
     } finally {
       timers.restore();
+    }
+  });
+
+  test("defers page seeks during in-flight audio adoption instead of seeking the outgoing clip (F-001)", async () => {
+    const prevMatchMedia = window.matchMedia;
+    const resolvers = new Map<string, (res: { status: "ready" | "error"; objectUrl: string | null }) => void>();
+    setHomepageAudioLoaderForTests(
+      (url) =>
+        new Promise((resolve) => {
+          resolvers.set(url, resolve);
+        }),
+    );
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longBeat2 =
+        "Adopted beat paragraph one opens the second speech across multiple pages on compact mobile screens tonight. "
+        + "Adopted beat paragraph two lays out the full alliance count and hidden vote split across every seat at council. "
+        + "Adopted beat paragraph three adds extra hallway context so the remaining copy spills squarely onto page two. "
+        + "Adopted beat paragraph four carries the second half of the pitch that must stay active cleanly after adoption. "
+        + "Adopted beat paragraph five details the fallback plan if a swing voter breaks rank before the doors close. "
+        + "Adopted beat paragraph six finishes the closing statement with unmistakable clarity before ballots lock in.";
+
+      const snap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: "Short outgoing beat.",
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/f001-1?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: longBeat2,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/f001-2?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={snap} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      let durationVal = 20; // Finite duration on outgoing Beat 1
+      let currentSrcVal = "";
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => durationVal });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      Object.defineProperty(audioEl, "src", {
+        configurable: true,
+        get: () => currentSrcVal,
+        set: (v: string) => {
+          currentSrcVal = v.startsWith("http") || v.startsWith("blob:") ? v : new URL(v, window.location.origin).href;
+          audioEl.setAttribute("src", v);
+          // Simulate browser resetting metadata & currentTime when a new blob attaches.
+          currentTimeVal = 0;
+          durationVal = Number.NaN;
+        },
+      });
+      audioEl.play = () => Promise.resolve();
+      audioEl.pause = () => {};
+
+      // Unmute on Beat 1 -> prefetch for Beat 2 starts in-flight.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(resolvers.has("/api/games/inf-1/audio/f001-2?audience=public&thinking=on")).toBe(true);
+      });
+
+      // Advance to Beat 2 while f001-2 is still in-flight (outgoing Beat 1 still has finite duration=20!).
+      fireEvent.ended(audioEl);
+      const totalPages = Number(view.container.querySelector("[data-bubble-page-indicator]")!.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      // Step to page 2 BEFORE f001-2 finishes downloading -> must NOT seek outgoing Beat 1!
+      clickStageSide(view.container, "right");
+      expect(currentTimeVal).toBe(0);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Resolve f001-2 -> incoming blob attaches, metadata arrives, seeks cleanly to page 2!
+      await act(async () => {
+        resolvers.get("/api/games/inf-1/audio/f001-2?audience=public&thinking=on")!({
+          status: "ready",
+          objectUrl: "blob:https://thehouse.game/f001-2",
+        });
+        await Promise.resolve();
+      });
+      expect(audioEl.getAttribute("src")).toBe("blob:https://thehouse.game/f001-2");
+      durationVal = 24;
+      fireEvent.loadedMetadata(audioEl);
+      expect(currentTimeVal).toBeGreaterThan(0);
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("does not restart outgoing canonical clip when pending navigation preempts an adopted download, and recovers if navigation cancels (F-002)", async () => {
+    const pendingImages = new Map<string, Array<(r: { status: "ready" | "error"; width: number; height: number }) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise((resolve) => {
+          if (url === "/home/influence-home-background.png" || url === "/avatars/claudia-cutout.png" || url === "/avatars/milo.png") {
+            resolve({ status: "ready", width: 800, height: 1200 });
+            return;
+          }
+          const list = pendingImages.get(url) ?? [];
+          list.push(resolve);
+          pendingImages.set(url, list);
+        }),
+    );
+
+    const requested: string[] = [];
+    const signals = new Map<string, AbortSignal | undefined>();
+    const resolvers = new Map<string, (res: { status: "ready" | "error"; objectUrl: string | null }) => void>();
+    setHomepageAudioLoaderForTests(
+      (url, signal) =>
+        new Promise((resolve) => {
+          requested.push(url);
+          signals.set(url, signal);
+          resolvers.set(url, resolve);
+        }),
+    );
+
+    const twoSceneSnap: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "scene-a",
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinking: null,
+              speech: "Scene A beat 1.",
+              thinkingAudioUrl: null,
+              audioUrl: "/api/games/inf-1/audio/f002-a1?audience=public&thinking=on",
+            },
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+              thinking: null,
+              speech: "Scene A beat 2.",
+              thinkingAudioUrl: null,
+              audioUrl: "/api/games/inf-1/audio/f002-a2?audience=public&thinking=on",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "scene-b",
+          backdropUrl: "/visual/influence/rooms-v1/vault.jpg",
+          actors: [{ playerId: "b1", name: "Nora", avatarUrl: "/avatars/nora.png", cutoutUrl: "/avatars/nora.png", personaKey: "nora" }],
+          beats: [
+            {
+              id: "b-b1",
+              speakerId: "b1",
+              speakerName: "Nora",
+              thinking: null,
+              speech: "Scene B opening.",
+              thinkingAudioUrl: null,
+              audioUrl: "/api/games/inf-2/audio/f002-b1?audience=public&thinking=on",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={twoSceneSnap} />);
+    const audioEl = view.container.querySelector("audio")!;
+    const playedSrcs: string[] = [];
+    audioEl.play = () => {
+      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Unmute on Scene A beat 1 -> starts downloading f002-a2.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    await waitFor(() => {
+      expect(requested).toEqual(["/api/games/inf-1/audio/f002-a2?audience=public&thinking=on"]);
+    });
+
+    // Advance to Scene A beat 2 -> adopts in-flight f002-a2.
+    fireEvent.ended(audioEl);
+    expect(view.getByText("Scene A beat 2.")).toBeTruthy();
+    expect(playedSrcs).toEqual(["/api/games/inf-1/audio/f002-a1?audience=public&thinking=on"]);
+
+    // Click right into uncached Scene B while f002-a2 is still being adopted:
+    // Prefetch aborts f002-a2 in favor of f002-b1, and adoption MUST NOT restart canonical f002-a2!
+    clickStageSide(view.container, "right");
+    expect(signals.get("/api/games/inf-1/audio/f002-a2?audience=public&thinking=on")?.aborted).toBe(true);
+    await act(async () => {
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(playedSrcs).toEqual(["/api/games/inf-1/audio/f002-a1?audience=public&thinking=on"]);
+
+    // Reversing back to Scene A beat 2 cancels pending Scene B and re-evaluates playback for beat 2!
+    clickStageSide(view.container, "left");
+    await waitFor(() => {
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/f002-a2?audience=public&thinking=on");
+    });
+
+    // Now navigate to Scene B again and let Scene B's images + audio finish -> plays Scene B's warm blob cleanly.
+    clickStageSide(view.container, "right");
+    await waitFor(() => {
+      expect(pendingImages.has("/visual/influence/rooms-v1/vault.jpg")).toBe(true);
+      expect(resolvers.has("/api/games/inf-2/audio/f002-b1?audience=public&thinking=on")).toBe(true);
+    });
+    await act(async () => {
+      resolvers.get("/api/games/inf-2/audio/f002-b1?audience=public&thinking=on")!({
+        status: "ready",
+        objectUrl: "blob:https://thehouse.game/f002-b1",
+      });
+      for (const list of pendingImages.values()) {
+        for (const fn of list) fn({ status: "ready", width: 800, height: 1200 });
+      }
+      pendingImages.clear();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(playedSrcs.at(-1)).toBe("blob:https://thehouse.game/f002-b1");
+    });
+  });
+
+  test("bounds stalled adopted downloads under explicit Pause and reduced-motion without advancing the scene, and handles error fallback & late cancellation cleanly (F-003, F-004, F-005)", async () => {
+    const origRevoke = URL.revokeObjectURL;
+    const revokedUrls: string[] = [];
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    const prevMatchMedia = window.matchMedia;
+    const timers = installFakeWindowTimers();
+    const requested: string[] = [];
+    const signals = new Map<string, AbortSignal | undefined>();
+    const resolvers = new Map<string, (res: { status: "ready" | "error"; objectUrl: string | null }) => void>();
+    setHomepageAudioLoaderForTests(
+      (url, signal) =>
+        new Promise((resolve) => {
+          requested.push(url);
+          signals.set(url, signal);
+          resolvers.set(url, resolve);
+        }),
+    );
+
+    try {
+      const snap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: "Clip one.",
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/f003-1?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: "Clip two hung while paused.",
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/f003-2?audience=public&thinking=on",
+              },
+              {
+                id: "b3",
+                speakerId: "p1",
+                speakerName: "Claudia",
+                thinking: null,
+                speech: "Clip three error fallback.",
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/f003-3?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={snap} />);
+      const audioEl = view.container.querySelector("audio")!;
+      const playedSrcs: string[] = [];
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // 1. Explicit Pause + hung adopted download (F-003): must bound at 6s, abort prefetch, release worker, and fall back to canonical playback without advancing.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(requested).toEqual(["/api/games/inf-1/audio/f003-2?audience=public&thinking=on"]);
+      });
+      fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+      clickStageSide(view.container, "right");
+      expect(view.getByText("Clip two hung while paused.")).toBeTruthy();
+      expect(playedSrcs).toEqual(["/api/games/inf-1/audio/f003-1?audience=public&thinking=on"]);
+
+      timers.advanceBy(6000);
+      expect(signals.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")?.aborted).toBe(true);
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/f003-2?audience=public&thinking=on");
+      // Scene stays paused on Clip two (no unintended advance) and worker moves on to f003-3!
+      expect(view.getByText("Clip two hung while paused.")).toBeTruthy();
+      await waitFor(() => {
+        expect(requested).toContain("/api/games/inf-1/audio/f003-3?audience=public&thinking=on");
+      });
+
+      // Late completion of aborted f003-2 loader must revoke its late blob and NOT restart playback (F-005).
+      const playCountBeforeLate = playedSrcs.length;
+      await act(async () => {
+        resolvers.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")!({
+          status: "ready",
+          objectUrl: "blob:https://thehouse.game/late-f003-2",
+        });
+        await Promise.resolve();
+      });
+      expect(revokedUrls).toContain("blob:https://thehouse.game/late-f003-2");
+      expect(playedSrcs).toHaveLength(playCountBeforeLate);
+      expect(getPreloadedAudioObjectUrl("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")).toBeNull();
+
+      // 2. Genuine download error on adopted f003-3 falls back cleanly to canonical URL once and advances on ended (F-004).
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      clickStageSide(view.container, "right");
+      expect(view.getByText("Clip three error fallback.")).toBeTruthy();
+      await act(async () => {
+        resolvers.get("/api/games/inf-1/audio/f003-3?audience=public&thinking=on")!({
+          status: "error",
+          objectUrl: null,
+        });
+        await Promise.resolve();
+      });
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/f003-3?audience=public&thinking=on");
+      expect(getPreloadedAudioObjectUrl("/api/games/inf-1/audio/f003-3?audience=public&thinking=on")).toBeNull();
+      fireEvent.ended(audioEl);
+      expect(view.getByText("Clip one.")).toBeTruthy();
+
+      // 3. Reduced-motion + hung adopted download (F-003): bounds at 6s and recovers canonically without advancing.
+      view.unmount();
+      resetHomepageScenePreloaderForTests();
+      requested.length = 0;
+      signals.clear();
+      resolvers.clear();
+      setHomepageAudioLoaderForTests(
+        (url, signal) =>
+          new Promise((resolve) => {
+            requested.push(url);
+            signals.set(url, signal);
+            resolvers.set(url, resolve);
+          }),
+      );
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("prefers-reduced-motion"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const rmView = render(<HomepageBroadcastStage initialScenes={snap} />);
+      const rmAudio = rmView.container.querySelector("audio")!;
+      const rmPlayed: string[] = [];
+      rmAudio.play = () => {
+        rmPlayed.push(rmAudio.getAttribute("src") ?? rmAudio.src);
+        return Promise.resolve();
+      };
+      rmAudio.pause = () => {};
+
+      fireEvent.click(rmView.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(requested).toEqual(["/api/games/inf-1/audio/f003-2?audience=public&thinking=on"]);
+      });
+      clickStageSide(rmView.container, "right");
+      expect(rmView.getByText("Clip two hung while paused.")).toBeTruthy();
+
+      timers.advanceBy(6000);
+      expect(signals.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")?.aborted).toBe(true);
+      expect(rmPlayed.at(-1)).toBe("/api/games/inf-1/audio/f003-2?audience=public&thinking=on");
+      expect(rmView.getByText("Clip two hung while paused.")).toBeTruthy();
+    } finally {
+      timers.restore();
+      window.matchMedia = prevMatchMedia;
+      URL.revokeObjectURL = origRevoke;
     }
   });
 });
