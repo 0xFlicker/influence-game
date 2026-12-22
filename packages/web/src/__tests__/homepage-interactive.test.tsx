@@ -3212,6 +3212,79 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
+  test("invalidates and revokes a retained warm blob on delayed media error after navigating to a silent subphase (F-007)", async () => {
+    const origRevoke = URL.revokeObjectURL;
+    const revokedUrls: string[] = [];
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    try {
+      setHomepageAudioLoaderForTests(async (url) => ({
+        status: "ready",
+        objectUrl: `blob:https://thehouse.game/${encodeURIComponent(url)}`,
+      }));
+
+      const clip1Url = "/api/games/inf-1/audio/silent-neighbor-1?audience=public&thinking=on";
+      const warm1 = await preloadAudioUrl(clip1Url);
+      expect(warm1.status).toBe("ready");
+
+      const voicedThenSilentSnap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: "Voiced first beat.",
+                thinkingAudioUrl: null,
+                audioUrl: clip1Url,
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: "Silent second beat.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={voicedThenSilentSnap} />);
+      const audioEl = view.container.querySelector("audio")!;
+      const playedSrcs: string[] = [];
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // Unmute on Beat 1 (loads warm1), mute (retains warm1), then advance to silent Beat 2.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playedSrcs[0]).toBe(warm1.objectUrl!);
+      fireEvent.click(view.getByRole("button", { name: "Mute scene audio" }));
+      clickStageSide(view.container, "right");
+      expect(view.getByText("Silent second beat.")).toBeTruthy();
+
+      // Delayed error arrives while on the silent subphase:
+      // Retained Beat 1 blob must still be attributed, invalidated, and revoked cleanly.
+      fireEvent.error(audioEl);
+      expect(getPreloadedAudioObjectUrl(clip1Url)).toBeNull();
+      expect(revokedUrls).toContain(warm1.objectUrl!);
+
+      // Returning to Beat 1 and unmuting must NOT reuse the invalidated blob URL.
+      clickStageSide(view.container, "left");
+      expect(view.getByText("Voiced first beat.")).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playedSrcs.at(-1)).toBe(clip1Url);
+    } finally {
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
   test("supports multi-page timeupdate, deferred metadata seek, and media error invalidation/revocation on warm blob URLs (F-005)", async () => {
     const prevMatchMedia = window.matchMedia;
     const origRevoke = URL.revokeObjectURL;

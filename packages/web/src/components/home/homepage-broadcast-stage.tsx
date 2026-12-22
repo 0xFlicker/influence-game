@@ -1226,9 +1226,6 @@ export function HomepageBroadcastStage({
       if (!subPhaseKey || !canonicalUrl || lastAudioPlayKeyRef.current !== subPhaseKey) {
         return false;
       }
-      if (audio.src === resolveAudioHref(canonicalUrl)) {
-        return true;
-      }
       const loaded = loadedAudioClipRef.current;
       return Boolean(
         loaded
@@ -1602,8 +1599,10 @@ export function HomepageBroadcastStage({
     if (!activeAudioUrl || !activeSubPhaseAudioKey) {
       gestureStartedKeyRef.current = null;
       if (!unlockingSilentAudioRef.current) {
-        loadedAudioClipRef.current = null;
-        setActiveHomepageAudioObjectUrl(null);
+        audioPlayTokenRef.current += 1;
+        // Preserve loadedAudioClipRef and active blob protection while the previous src remains
+        // attached so delayed media errors on silent subphases still attribute & invalidate the
+        // retained clip cleanly and LRU eviction never revokes an attached blob (F-007).
         audio.pause();
         try {
           audio.currentTime = 0;
