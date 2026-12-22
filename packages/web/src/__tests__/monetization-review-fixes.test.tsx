@@ -1052,4 +1052,195 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     }
     expect(result.exitCode).toBe(0);
   });
+
+  test("Dashboard hero shows non-link credit balance readout only when credits > 0 or Game Master Pass is active, and isolates across account switches", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import assert from "node:assert/strict";
+          import { mock } from "bun:test";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/dashboard" });
+          for (const name of ["window", "document", "navigator", "HTMLElement", "HTMLButtonElement", "Element", "Node", "Event"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          const { createElement } = await import("react");
+          const { render, waitFor, cleanup } = await import("@testing-library/react");
+
+          let currentAccount = { id: "acct-free", roles: ["user"] };
+          let currentAuthenticated = true;
+          let walletHandler = async () => ({
+            wallet: { totalCredits: 0, monthlyBalance: 0, purchasedGrant: 0 },
+            entitlements: { gameMasterActive: false, planId: "free" },
+          });
+          let walletCalls = 0;
+
+          mock.module("next/navigation", () => ({
+            useRouter: () => ({ push: () => {}, replace: () => {} }),
+            useSearchParams: () => new URLSearchParams(),
+          }));
+          mock.module("next/link", () => ({
+            default: ({ href, children, ...props }) => createElement("a", { href, ...props }, children),
+          }));
+          mock.module("@/hooks/use-auth", () => ({
+            useAuth: () => ({ account: currentAccount, authenticated: currentAuthenticated }),
+          }));
+          mock.module("@/hooks/use-permissions", () => ({
+            usePermissions: () => ({ hasPermission: () => false }),
+          }));
+          mock.module("@/app/providers", () => ({
+            useAuthenticatedPublicIdentity: () => ({
+              displayName: "PaidPlayer",
+              handle: "paid",
+              publicIdentityOnboarding: { state: "complete" },
+            }),
+          }));
+          mock.module("@/components/cta/house-next-action-ui", () => ({
+            HouseNextActionSlot: () => null,
+          }));
+          mock.module("@/app/dashboard/use-dashboard-history", () => ({
+            useDashboardHistory: () => ({
+              entries: [],
+              loading: false,
+              error: null,
+              kind: "all",
+              page: 0,
+              nextCursor: null,
+              hasAnyHistory: false,
+              setKind: () => {},
+              previous: () => {},
+              next: () => {},
+              retry: () => {},
+              reload: () => {},
+            }),
+          }));
+          const realApi = await import("@/lib/api");
+          mock.module("@/lib/api", () => ({
+            ...realApi,
+            getAuthToken: () => "test-token",
+            listAgents: async () => [],
+            listGames: async () => [],
+          }));
+          const realBilling = await import("@/lib/billing-api");
+          mock.module("@/lib/billing-api", () => ({
+            ...realBilling,
+            getUserBillingWallet: async () => {
+              walletCalls += 1;
+              return walletHandler();
+            },
+          }));
+
+          const { DashboardContent } = await import("@/app/dashboard/dashboard-content");
+
+          // 1. Free user with 0 credits and no Pass -> NO credit readout in hero
+          const view = render(createElement(DashboardContent));
+          await waitFor(() => assert.equal(walletCalls, 1));
+          assert.equal(view.queryByText(/credits?/i, { selector: "span" }), null);
+          assert.equal(view.queryByText(/Game Master Pass/i), null);
+
+          // 2. Independent branch A: 1 credit, NO Pass (exact singular label, NOT a link, privacy-masked)
+          currentAccount = { id: "acct-one-cr", roles: ["user"] };
+          walletHandler = async () => ({
+            wallet: { totalCredits: 1, monthlyBalance: 0, purchasedGrant: 1 },
+            entitlements: { gameMasterActive: false, planId: "free" },
+          });
+          view.rerender(createElement(DashboardContent));
+          await waitFor(() => assert.ok(view.queryByText(/^1 credit$/i)));
+          const oneCreditEl = view.getByText(/^1 credit$/i);
+          assert.equal(oneCreditEl.closest("a"), null);
+          assert.equal(view.queryByText(/Game Master Pass/i), null);
+          const privateContainer = oneCreditEl.closest("p");
+          assert.ok(privateContainer?.className.includes("ph-no-capture"));
+          assert.equal(privateContainer?.hasAttribute("data-analytics-private"), true);
+
+          // 3. Independent branch B: 0 credits WITH active Game Master Pass (NOT a link)
+          currentAccount = { id: "acct-pass-zero", roles: ["user"] };
+          walletHandler = async () => ({
+            wallet: { totalCredits: 0, monthlyBalance: 0, purchasedGrant: 0 },
+            entitlements: { gameMasterActive: true, planId: "game_master" },
+          });
+          view.rerender(createElement(DashboardContent));
+          await waitFor(() => assert.ok(view.queryByText(/^0 credits$/i)));
+          assert.ok(view.queryByText(/^Game Master Pass$/i));
+          assert.equal(view.getByText(/^0 credits$/i).closest("a"), null);
+
+          // 4. Synchronous render-time isolation on switch + stale response fence
+          let resolveStaleWallet = null;
+          currentAccount = { id: "acct-paid", roles: ["user"] };
+          walletHandler = async () => ({
+            wallet: { totalCredits: 2400, monthlyBalance: 1900, purchasedGrant: 500 },
+            entitlements: { gameMasterActive: true, planId: "game_master" },
+          });
+          view.rerender(createElement(DashboardContent));
+          await waitFor(() => assert.ok(view.queryByText(/^2,400 credits$/i)));
+
+          walletHandler = () =>
+            new Promise((resolve) => {
+              resolveStaleWallet = () =>
+                resolve({
+                  wallet: { totalCredits: 9999, monthlyBalance: 9999, purchasedGrant: 0 },
+                  entitlements: { gameMasterActive: true, planId: "game_master" },
+                });
+            });
+          window.dispatchEvent(new Event("auth:session-ready"));
+          await waitFor(() => assert.ok(resolveStaleWallet));
+
+          // Switch to acct-b: previous 2,400 credits MUST vanish synchronously on rerender!
+          currentAccount = { id: "acct-b", roles: ["user"] };
+          walletHandler = async () => ({
+            wallet: { totalCredits: 350, monthlyBalance: 0, purchasedGrant: 350 },
+            entitlements: { gameMasterActive: false, planId: "free" },
+          });
+          view.rerender(createElement(DashboardContent));
+          assert.equal(view.queryByText(/^2,400 credits$/i), null);
+          assert.equal(view.queryByText(/^Game Master Pass$/i), null);
+
+          // Resolve stale 9,999 response after acct-b renders 350 -> MUST be ignored!
+          await waitFor(() => assert.ok(view.queryByText(/^350 credits$/i)));
+          resolveStaleWallet();
+          await new Promise((r) => setTimeout(r, 20));
+          assert.ok(view.queryByText(/^350 credits$/i));
+          assert.equal(view.queryByText(/^9,999 credits$/i), null);
+
+          // 5. Same-account auth:session-ready refresh updates balance, and failed refresh clears stale balance
+          walletHandler = async () => ({
+            wallet: { totalCredits: 600, monthlyBalance: 0, purchasedGrant: 600 },
+            entitlements: { gameMasterActive: false, planId: "free" },
+          });
+          window.dispatchEvent(new Event("auth:session-ready"));
+          await waitFor(() => assert.ok(view.queryByText(/^600 credits$/i)));
+
+          const callsBeforeError = walletCalls;
+          walletHandler = async () => { throw new Error("network down"); };
+          window.dispatchEvent(new Event("auth:session-ready"));
+          await waitFor(() => assert.equal(walletCalls, callsBeforeError + 1));
+          await waitFor(() => assert.equal(view.queryByText(/^600 credits$/i), null));
+
+          // 6. Restore balance then verify sign-out hides readout immediately
+          walletHandler = async () => ({
+            wallet: { totalCredits: 420, monthlyBalance: 0, purchasedGrant: 420 },
+            entitlements: { gameMasterActive: false, planId: "free" },
+          });
+          window.dispatchEvent(new Event("auth:session-ready"));
+          await waitFor(() => assert.ok(view.queryByText(/^420 credits$/i)));
+          currentAuthenticated = false;
+          currentAccount = null;
+          view.rerender(createElement(DashboardContent));
+          assert.equal(view.queryByText(/^420 credits$/i), null);
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Dashboard hero credit readout subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
+  });
 });

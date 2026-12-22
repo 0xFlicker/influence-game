@@ -7,6 +7,7 @@ import { useAuthenticatedPublicIdentity } from "@/app/providers";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import { getAuthToken, listAgents, listGames, type GameSummary, type SavedAgent } from "@/lib/api";
+import { getUserBillingWallet } from "@/lib/billing-api";
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { HOUSE_VENUE } from "@/lib/product-identity";
 import { DashboardAgentBench } from "./dashboard-agent-bench";
@@ -82,6 +83,11 @@ export function DashboardContent() {
   const history = useDashboardHistory(accountId, authenticated);
   const [agentsLoading, setAgentsLoading] = useState(true);
   const [agentsError, setAgentsError] = useState<string | null>(null);
+  const [walletSummary, setWalletSummary] = useState<{
+    ownerId: string;
+    totalCredits: number;
+    gameMasterActive: boolean;
+  } | null>(null);
   const [dataOwner, setDataOwner] = useState<string | null>(null);
   const dataRequest = useRef(0);
   const invalidateDataRequest = useCallback(() => { dataRequest.current++; }, []);
@@ -93,9 +99,22 @@ export function DashboardContent() {
     const request = ++dataRequest.current;
     setAgentsError(null);
     listAgents().then(value => { if (request === dataRequest.current) setAgents(value); }).catch(() => { if (request === dataRequest.current) setAgentsError("Could not load your agents."); }).finally(() => { if (request === dataRequest.current) setAgentsLoading(false); });
+    getUserBillingWallet()
+      .then((summary) => {
+        if (request === dataRequest.current) {
+          setWalletSummary({
+            ownerId: accountId,
+            totalCredits: summary.wallet.totalCredits,
+            gameMasterActive: Boolean(summary.entitlements?.gameMasterActive),
+          });
+        }
+      })
+      .catch(() => {
+        if (request === dataRequest.current) setWalletSummary(null);
+      });
   }, [accountId, authenticated]);
   useEffect(() => {
-    const initial = window.setTimeout(() => { setAgents([]); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
+    const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
     window.addEventListener("auth:session-ready", fetchData);
     return () => { invalidateDataRequest(); window.clearTimeout(initial); window.removeEventListener("auth:session-ready", fetchData); };
   }, [accountId, fetchData, invalidateDataRequest]);
@@ -111,6 +130,13 @@ export function DashboardContent() {
   }, [requestedJoinGameId]);
   const displayName = identity?.displayName && identity.displayName !== "Anonymous" ? identity.displayName : account?.walletAddress?.slice(0, 10) ?? "Player";
   const visibleAgents = authenticated && dataOwner === accountId ? agents : [];
+  const visibleWallet =
+    authenticated && accountId && walletSummary && walletSummary.ownerId === accountId
+      ? walletSummary
+      : null;
+  const showCreditReadout = Boolean(
+    visibleWallet && (visibleWallet.totalCredits > 0 || visibleWallet.gameMasterActive),
+  );
   const dashboardLoading = dataOwner !== accountId || agentsLoading || history.loading;
   const wakeStage = useColdStartStage(dashboardLoading);
   const closeJoin = () => { setJoinTarget(null); setJoinError(null); router.replace("/dashboard"); };
@@ -147,6 +173,20 @@ export function DashboardContent() {
             </span>
           )}
         </p>
+        {showCreditReadout && visibleWallet && (
+          <p className={`${styles.mastheadWallet} ph-no-capture`} data-analytics-private>
+            <span className={styles.mastheadWalletAmount}>
+              {visibleWallet.totalCredits.toLocaleString()}{" "}
+              {visibleWallet.totalCredits === 1 ? "credit" : "credits"}
+            </span>
+            {visibleWallet.gameMasterActive && (
+              <>
+                <span aria-hidden="true" className={styles.mastheadWalletSep}>·</span>
+                <span className={styles.mastheadWalletPass}>Game Master Pass</span>
+              </>
+            )}
+          </p>
+        )}
       </div>
       <div className="flex flex-wrap gap-3">{(authenticated || hasPermission("create_game")) && <Link href="/games/new" className={styles.settingsButton}>＋ Create game</Link>}<Link href="/billing" className={styles.settingsButton}>Billing &amp; Credits</Link><button type="button" className={styles.settingsButton} onClick={() => setSettingsOpen(true)}>⚙ &nbsp; Settings</button></div>
     </header>

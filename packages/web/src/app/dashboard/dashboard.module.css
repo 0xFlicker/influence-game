@@ -26,6 +26,10 @@
 .mastheadSubline::after { content: attr(data-reserve-b); }
 .mastheadSublineText { min-height: 1.65rem; display: flex; align-items: center; }
 .mastheadWakeInline { display: grid; grid-template-columns: 1.65rem minmax(0, 1fr); align-items: center; gap: 10px; min-height: 1.65rem; color: #ebd2a2; }
+.mastheadWallet { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: #e9d1aa; }
+.mastheadWalletAmount { font-variant-numeric: tabular-nums; font-weight: 600; color: #f4dfbd; }
+.mastheadWalletSep { color: #8a765a; }
+.mastheadWalletPass { color: #d6b579; }
 .skeletonAvatar { display: block; width: 64px; height: 64px; border-radius: 999px; background: #26211b; }
 .skeletonStack { display: grid; gap: 8px; min-width: 0; }
 .skeletonTitle { display: block; width: min(170px, 72%); height: 22px; border-radius: 4px; background: #2b251e; }
