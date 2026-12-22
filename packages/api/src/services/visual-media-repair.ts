@@ -288,6 +288,9 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
               ? "verify"
               : "regenerate";
         const panelCount = visualScenePanelCount(plan.cast.length);
+        const allWolfIds = plan.cast
+          .filter(member => Boolean(member.variant))
+          .map(member => member.id);
         const unresolvedWolfIds = plan.cast
           .filter(member => Boolean(member.variant && !member.variant.resolved))
           .map(member => member.id);
@@ -336,7 +339,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           forceCreditEnforcement: options.forceCreditEnforcement,
           fixedPrice: options.fixedPrice,
         });
-        if (unresolvedWolfIds.length > 0 && effectivePricingMode === "regenerate") {
+        if (allWolfIds.length > 0 && effectivePricingMode === "regenerate") {
           const perWolfMillicredits = options.fixedPrice
             ? computeFixedVisualSceneMillicredits({
                 imageModel: renderContext.imageModel,

@@ -5294,5 +5294,186 @@ describe("Post-game player-funded production upgrades", () => {
       .where(eq(schema.visualRepairJobs.id, f018JobId));
     expect(f018Final?.status).toBe("failed");
     expect(f018Final?.failure).toContain("Wolf-form funding is unavailable");
-  }, 15_000);
+
+    // 4. F-015 (Round 5): Primary caches wolf forms BEFORE a later sibling is planned (so the
+    //    sibling's plan marks those variants `resolved: true` and receives base-only pricing).
+    //    Sibling MUST still wait while primary holds unsettled wolf-form funding, receive the
+    //    transferred wolf-form hold if primary exhausts retries, and settle with exact 1 wolf-form charge!
+    await db
+      .delete(schema.visualCharacterVariants)
+      .where(eq(schema.visualCharacterVariants.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    // Admit primary w0 FIRST (uncached -> primary funds wolf forms).
+    const primaryOnly = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f015-r5-primary-${randomUUID()}`,
+        scenes: [{ key: w0.key, previewHash: w0.previewHash }],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(primaryOnly.queued).toHaveLength(1);
+    const primaryJobId = primaryOnly.queued[0]!.jobId;
+    const [primaryJobRow] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, primaryJobId));
+
+    // Primary populates visual_character_variants BEFORE sibling w1 is even planned!
+    for (const m of primaryJobRow!.plan.cast) {
+      if (!m.variant) continue;
+      await db.insert(schema.visualCharacterVariants).values({
+        id: randomUUID(),
+        gameId: fixture.werewolf.id,
+        playerId: m.id,
+        sourceArtifactId: m.variant.sourceArtifactId,
+        artifactId: cachedArtId,
+        revision: m.variant.revision,
+        generation: m.variant.generation,
+        head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+      });
+    }
+
+    // Now admit sibling w1 AFTER cache population (so werewolfVariantCast marks resolved=true).
+    const lateSibling = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f015-r5-sibling-${randomUUID()}`,
+        scenes: [{ key: w1.key, previewHash: w1.previewHash }],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(lateSibling.queued).toHaveLength(1);
+    const lateSiblingJobId = lateSibling.queued[0]!.jobId;
+    const [lateSiblingRow] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, lateSiblingJobId));
+    const resolvedPlanWolves = lateSiblingRow!.plan.cast.filter((m) => Boolean(m.variant));
+    expect(resolvedPlanWolves.length).toBeGreaterThan(0);
+    expect(resolvedPlanWolves.every((m) => m.variant?.resolved === true)).toBe(true);
+
+    // Late sibling runs while primary still holds unsettled wolf-form funding -> MUST wait!
+    const lateWaitOwner = `worker-r5-wait-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: lateWaitOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, lateSiblingJobId));
+    const [lateClaim1] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, lateSiblingJobId));
+    let lateRenderedEarly = false;
+    await executeVisualMediaJob(
+      db,
+      { ...lateClaim1!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async () => {
+        lateRenderedEarly = true;
+        throw new Error("late-planned sibling must wait while primary wolf hold is unsettled");
+      },
+      async (_db, _gid, plan) => plan,
+    );
+    expect(lateRenderedEarly).toBe(false);
+    const [lateAfterWait] = await db
+      .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, lateSiblingJobId));
+    expect(lateAfterWait?.status).toBe("queued");
+    expect(lateAfterWait?.step).toBe("waiting for character forms");
+
+    // Primary now exhausts retries and fails terminally -> wolf-form hold MUST transfer to the late-planned sibling!
+    const r5PrimaryFailOwner = `worker-r5-primary-fail-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: r5PrimaryFailOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, primaryJobId));
+    const [r5PrimaryClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, primaryJobId));
+    await executeVisualMediaJob(
+      db,
+      { ...r5PrimaryClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+      new AbortController().signal,
+      async () => {
+        throw new Error("Visual upgrade exhausted automatic retry allowance");
+      },
+      async (_db, _gid, plan) => plan,
+    );
+
+    const [transferredHold] = await db
+      .select({ state: schema.creditHolds.state, heldMillicredits: schema.creditHolds.heldMillicredits })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.operationKind, "visual_scene"),
+          eq(schema.creditHolds.targetId, lateSiblingJobId),
+        ),
+      );
+    expect(transferredHold?.state).toBe("held");
+    expect(transferredHold?.heldMillicredits).toBe(w1WithWolvesHold);
+
+    // Late-planned sibling now renders and settles with the exact transferred wolf-form charge!
+    const lateFinishOwner = `worker-r5-finish-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: lateFinishOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, lateSiblingJobId));
+    const [lateClaim2] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, lateSiblingJobId));
+    await executeVisualMediaJob(
+      db,
+      { ...lateClaim2!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async (_db, scene) => ({
+        imageArtifactId: cachedArtId,
+        localization: {
+          count: scene.plan.cast.length,
+          anchors: scene.plan.cast.map((m, idx) => ({
+            playerId: m.id,
+            label: idx + 1,
+            confidence: "clear" as const,
+            head: { x: 0.2 + idx * 0.2, y: 0.2, width: 0.1, height: 0.1 },
+          })),
+          verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+        },
+      }),
+      async (_db, _gid, plan) => plan,
+    );
+    const [lateSettledHold] = await db
+      .select({ state: schema.creditHolds.state })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.operationKind, "visual_scene"),
+          eq(schema.creditHolds.targetId, lateSiblingJobId),
+        ),
+      );
+    expect(lateSettledHold?.state).toBe("captured");
+    const [lateSettledLedger] = await db
+      .select({ billedMillicredits: schema.creditLedgerEntries.billedMillicredits })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.targetId, lateSiblingJobId),
+          eq(schema.creditLedgerEntries.entryType, "debit"),
+        ),
+      );
+    expect(lateSettledLedger?.billedMillicredits).toBe(w1WithWolvesHold);
+  }, 20_000);
 });
