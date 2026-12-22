@@ -337,9 +337,9 @@ export function BillingContent() {
               </span>
             </div>
             {wallet.monthlyAllowanceCap > 0 && (
-              <div className="h-2 w-full rounded-full bg-white/10 overflow-hidden">
+              <div className="h-2.5 w-full rounded-full bg-white/10 overflow-hidden">
                 <div
-                  className="h-full rounded-full bg-accent transition-all"
+                  className="h-full rounded-full bg-gradient-to-r from-accent-primary to-accent shadow-[0_0_12px_rgb(var(--accent-rgb)/0.45)] transition-all"
                   style={{ width: `${rolloverPct}%` }}
                 />
               </div>

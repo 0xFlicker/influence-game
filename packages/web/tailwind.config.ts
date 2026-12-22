@@ -25,6 +25,8 @@ const config: Config = {
         "border-strong": "rgb(var(--border-strong) / <alpha-value>)",
 
         phase: "rgb(var(--phase-rgb) / <alpha-value>)",
+        accent: "rgb(var(--accent-rgb) / <alpha-value>)",
+        "accent-primary": "rgb(var(--accent-rgb-strong) / <alpha-value>)",
         "brand-light": "rgb(var(--brand-light) / <alpha-value>)",
         "brand-silver": "rgb(var(--brand-silver) / <alpha-value>)",
 
