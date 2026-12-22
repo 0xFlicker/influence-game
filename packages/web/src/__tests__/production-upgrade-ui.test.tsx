@@ -167,9 +167,11 @@ describe("Post-game production upgrade UI & CTA model", () => {
   });
 
   test("formatProductionTaskSummary and ProductionTasksModal render progress, ready, and failed states", () => {
-    const activeTask = makeTask();
+    const activeTask = makeTask({
+      audio: { status: "running", readyClips: 42, totalClips: 143 },
+    });
     expect(formatProductionTaskSummary(activeTask)).toBe(
-      "Visuals 4/10 scenes · Audio generating…",
+      "Visuals 4/10 scenes · Audio 42/143 clips",
     );
 
     const failedTask = makeTask({
@@ -205,6 +207,7 @@ describe("Post-game production upgrade UI & CTA model", () => {
       />,
     );
     expect(modalHtml).toContain("The Bell of Crimson Iron");
+    expect(modalHtml).toContain("42/143 clips (29%)");
     expect(modalHtml).toContain('role="progressbar"');
     expect(modalHtml).toContain("Amber Dusk Gate");
     expect(modalHtml).toContain("Retry remaining ✨");

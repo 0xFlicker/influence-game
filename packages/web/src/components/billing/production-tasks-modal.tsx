@@ -27,10 +27,21 @@ export function formatProductionTaskSummary(task: UserProductionTaskItem): strin
     }
   }
   if (task.audio) {
-    if (task.audio.status === "queued") parts.push("Audio queued");
-    else if (task.audio.status === "running") parts.push("Audio generating…");
-    else if (task.audio.status === "failed") parts.push("Audio failed");
-    else parts.push("Audio ready");
+    const readyClips = task.audio.readyClips ?? 0;
+    const totalClips = task.audio.totalClips ?? 0;
+    if (task.audio.status === "queued") {
+      parts.push(totalClips > 0 ? `Audio queued (${readyClips}/${totalClips} clips)` : "Audio queued");
+    } else if (task.audio.status === "running") {
+      parts.push(
+        totalClips > 0 ? `Audio ${readyClips}/${totalClips} clips` : "Audio generating…",
+      );
+    } else if (task.audio.status === "failed") {
+      parts.push(
+        totalClips > 0 ? `Audio ${readyClips}/${totalClips} clips (incomplete)` : "Audio failed",
+      );
+    } else {
+      parts.push(totalClips > 0 ? `Audio ready (${totalClips} clips)` : "Audio ready");
+    }
   }
   return parts.join(" · ") || "Production updated";
 }
@@ -108,6 +119,15 @@ export function ProductionTasksModal({
                 task.visuals && task.visuals.total > 0
                   ? Math.round((task.visuals.ready / task.visuals.total) * 100)
                   : null;
+              const audioTotal = task.audio?.totalClips ?? 0;
+              const audioReady = task.audio?.readyClips ?? 0;
+              const audioActive =
+                task.audio?.status === "queued" || task.audio?.status === "running";
+              const audioPct =
+                audioActive && audioTotal > 0
+                  ? Math.round((audioReady / audioTotal) * 100)
+                  : null;
+              const visualsActive = (task.visuals?.active ?? 0) > 0;
               return (
                 <li
                   key={task.gameId}
@@ -145,19 +165,60 @@ export function ProductionTasksModal({
                     </span>
                   </div>
 
-                  {task.status === "active" && visualsPct !== null && (
-                    <div
-                      className="h-1.5 w-full overflow-hidden rounded-full bg-white/10"
-                      role="progressbar"
-                      aria-valuenow={visualsPct}
-                      aria-valuemin={0}
-                      aria-valuemax={100}
-                      aria-label={`Visual scenes progress for ${task.gameTitle}`}
-                    >
-                      <div
-                        className="h-full rounded-full bg-[#d6b579] transition-all"
-                        style={{ width: `${Math.max(8, visualsPct)}%` }}
-                      />
+                  {task.status === "active" && (visualsActive || audioActive) && (
+                    <div className="space-y-2">
+                      {visualsActive && visualsPct !== null && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] text-[#b9aa95]">
+                            <span>Visual scenes</span>
+                            <span className="font-mono text-[#f4dfbd]">
+                              {task.visuals!.ready}/{task.visuals!.total} ({visualsPct}%)
+                            </span>
+                          </div>
+                          <div
+                            className="h-1.5 w-full overflow-hidden rounded-full bg-white/10"
+                            role="progressbar"
+                            aria-valuenow={visualsPct}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-label={`Visual scenes progress for ${task.gameTitle}`}
+                          >
+                            <div
+                              className="h-full rounded-full bg-[#d6b579] transition-all duration-300"
+                              style={{ width: `${Math.max(4, visualsPct)}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
+                      {audioActive && (
+                        <div className="space-y-1">
+                          <div className="flex items-center justify-between text-[11px] text-[#b9aa95]">
+                            <span>Voice audio</span>
+                            <span className="font-mono text-[#f4dfbd]">
+                              {audioTotal > 0
+                                ? `${audioReady}/${audioTotal} clips (${audioPct}%)`
+                                : task.audio?.status === "queued"
+                                  ? "Queued…"
+                                  : "Starting…"}
+                            </span>
+                          </div>
+                          <div
+                            className="h-1.5 w-full overflow-hidden rounded-full bg-white/10"
+                            role="progressbar"
+                            aria-valuenow={audioPct ?? 0}
+                            aria-valuemin={0}
+                            aria-valuemax={100}
+                            aria-label={`Voice audio progress for ${task.gameTitle}`}
+                          >
+                            <div
+                              className={`h-full rounded-full bg-[#d6b579] transition-all duration-300 ${
+                                audioPct === null || audioPct === 0 ? "animate-pulse" : ""
+                              }`}
+                              style={{ width: `${Math.max(4, audioPct ?? 6)}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
 

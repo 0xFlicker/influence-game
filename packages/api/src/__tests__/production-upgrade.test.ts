@@ -11,6 +11,7 @@ import { ensureCreditAccount, findActiveCreditHoldForTarget, settleCreditHold } 
 import { grantPurchasedCredits } from "../services/house-credits.js";
 import { setPayloadObjectStoreForTests, storeJson } from "../services/payload-storage.js";
 import { queueSparseAudioGenerate } from "../services/audio-tracks.js";
+import { sha256StableJson } from "../services/stable-hash.js";
 import {
   readGamesMediaProductionFlags,
   readUserProductionTasks,
@@ -818,5 +819,190 @@ describe("Post-game player-funded production upgrades", () => {
     const recTasks = await readUserProductionTasks(db, viewerId);
     expect(recTasks.tasks[0]?.reconciling).toBe(true);
     expect(recTasks.tasks[0]?.status).toBe("failed");
+  });
+
+  test("F-004 crash recovery, F-006/F-017 user+exemption-bound planHash, F-008 unpublished v2, F-005 existing scene, and F-015 combined-request non-reassignment", async () => {
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: viewerId,
+        credits: 500,
+        ledgerId: `seed-r2-a-${randomUUID()}`,
+        description: "Pack A",
+      });
+      await grantPurchasedCredits(tx, {
+        userId: secondViewerId,
+        credits: 500,
+        ledgerId: `seed-r2-b-${randomUUID()}`,
+        description: "Pack B",
+      });
+    });
+
+    // F-006: Account A's planHash cannot be submitted by Account B (409 stale_plan)
+    const quoteARes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    const quoteA = await quoteARes.json() as { planHash: string };
+    const crossAccountRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(secondViewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: quoteA.planHash,
+          requestId: `cross-acct-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(crossAccountRes.status).toBe(409);
+    expect(((await crossAccountRes.json()) as { code: string }).code).toBe("stale_plan");
+
+    // F-017: Revoking operator role after quoting invalidates planHash (409 stale_plan)
+    const opQuoteRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
+      { headers: authHeaders(fixture.producer.token) },
+    );
+    const opQuote = await opQuoteRes.json() as { planHash: string; operatorExempt: boolean };
+    expect(opQuote.operatorExempt).toBe(true);
+    await db
+      .delete(schema.userRoles)
+      .where(eq(schema.userRoles.userId, fixture.producer.userId));
+    const demotedSubmit = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(fixture.producer.token),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: opQuote.planHash,
+          requestId: `demoted-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(demotedSubmit.status).toBe(409);
+    expect(((await demotedSubmit.json()) as { code: string }).code).toBe("stale_plan");
+
+    // F-004 crash recovery: downgrade accepted receipt to pending and verify replay recovers exact track
+    const reqId = `crash-rec-${randomUUID()}`;
+    const enqueueA = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: quoteA.planHash,
+          requestId: reqId,
+        }),
+      },
+    );
+    expect(enqueueA.status).toBe(202);
+    const bodyA = await enqueueA.json() as { audioTrackId: string; queuedAudioClipCount: number };
+    expect(bodyA.audioTrackId).toBeTruthy();
+
+    // Verify clip-level audio progress is reported on tasks and quote
+    const tasksWithClips = await readUserProductionTasks(db, viewerId);
+    expect(tasksWithClips.tasks[0]?.audio?.totalClips).toBeGreaterThan(0);
+    expect(tasksWithClips.tasks[0]?.audio?.readyClips).toBe(0);
+
+    const recDigest = sha256StableJson({
+      gameId: fixture.influence.id,
+      userId: viewerId,
+      requestId: reqId,
+    }).replace(/^sha256:/, "");
+    const recKey = `production_upgrade_receipt:${recDigest}`;
+    await db
+      .update(schema.appSettings)
+      .set({
+        value: JSON.stringify({
+          status: "pending",
+          gameId: fixture.influence.id,
+          gameSlug: fixture.influence.slug,
+          userId: viewerId,
+          requestId: reqId,
+          fingerprint: sha256StableJson({ includeVisuals: false, includeAudio: true }),
+          includeVisuals: false,
+          includeAudio: true,
+          targetSceneRequestIds: [],
+          createdAt: new Date().toISOString(),
+        }),
+      })
+      .where(eq(schema.appSettings.key, recKey));
+
+    const recovered = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: quoteA.planHash,
+          requestId: reqId,
+        }),
+      },
+    );
+    expect(recovered.status).toBe(202);
+    const recoveredBody = await recovered.json() as { audioTrackId: string };
+    expect(recoveredBody.audioTrackId).toBe(bodyA.audioTrackId);
+
+    // F-008: published v1 + newer unpublished v2 marks visualsReady=false (matching planner)
+    const [scene] = await db
+      .select()
+      .from(schema.visualScenes)
+      .where(eq(schema.visualScenes.id, fixture.influence.sceneId))
+      .limit(1);
+    const nowIso = new Date().toISOString();
+    const v1Id = `ver1-${randomUUID().slice(0, 8)}`;
+    const v2Id = `ver2-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.visualMediaVersions).values([
+      {
+        id: v1Id,
+        gameId: fixture.influence.id,
+        sceneId: fixture.influence.sceneId,
+        version: 1,
+        plan: scene!.plan,
+        imageArtifactId: scene!.imageArtifactId!,
+        annotatedArtifactId: scene!.imageArtifactId!,
+        localization: { count: 0, anchors: [] },
+        verificationVersion: "1",
+        createdAt: nowIso,
+      },
+      {
+        id: v2Id,
+        gameId: fixture.influence.id,
+        sceneId: fixture.influence.sceneId,
+        version: 2,
+        plan: scene!.plan,
+        imageArtifactId: scene!.imageArtifactId!,
+        annotatedArtifactId: scene!.imageArtifactId!,
+        localization: { count: 0, anchors: [] },
+        verificationVersion: "1",
+        createdAt: nowIso,
+      },
+    ]);
+    await db.insert(schema.visualMediaPublications).values({
+      id: `pub1-${randomUUID().slice(0, 8)}`,
+      gameId: fixture.influence.id,
+      sceneId: fixture.influence.sceneId,
+      audience: "public",
+      versionId: v1Id,
+      revision: 1,
+      operatorId: viewerId,
+      createdAt: nowIso,
+    });
+    const staleV2Flags = await readGamesMediaProductionFlags(db, [
+      {
+        id: fixture.influence.id,
+        status: "completed",
+        gameKind: "influence",
+        config: JSON.stringify({ visualMode: true }),
+      },
+    ]);
+    expect(staleV2Flags.get(fixture.influence.id)?.visualsReady).toBe(false);
   });
 });

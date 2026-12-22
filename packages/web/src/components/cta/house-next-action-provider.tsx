@@ -32,6 +32,7 @@ import {
   type SubscribeBrowserPushResult,
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
+import { readSessionTokenClaims } from "@/lib/session-token";
 import {
   getUserProductionTasks,
   HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT,
@@ -157,9 +158,11 @@ export function HouseNextActionProvider({
   const fetchEpoch = useRef(0);
   const productionTasksEpoch = useRef(0);
   const productionPollInFlight = useRef(false);
+  const activeAccountIdRef = useRef<string | null>(accountId);
 
-  // Invalidate any in-flight production task fetches when account ownership changes.
+  // Sync active account ref and invalidate any in-flight production task fetches when account ownership changes.
   useEffect(() => {
+    activeAccountIdRef.current = accountId;
     productionTasksEpoch.current += 1;
     productionPollInFlight.current = false;
   }, [accountId, authenticated]);
@@ -177,7 +180,12 @@ export function HouseNextActionProvider({
   }, []);
 
   const refreshProductionTasksOnly = useCallback(() => {
-    if (!authenticated || !accountId || !getAuthToken()) {
+    const token = getAuthToken();
+    if (!authenticated || !accountId || !token) {
+      return;
+    }
+    const tokenClaimsUser = readSessionTokenClaims(token)?.userId;
+    if (tokenClaimsUser && tokenClaimsUser !== accountId) {
       return;
     }
     const targetOwnerId = accountId;
@@ -185,7 +193,16 @@ export function HouseNextActionProvider({
     productionPollInFlight.current = true;
     void getUserProductionTasks()
       .then((nextProductionTasks) => {
-        if (tasksEpoch !== productionTasksEpoch.current) return;
+        if (
+          tasksEpoch !== productionTasksEpoch.current ||
+          activeAccountIdRef.current !== targetOwnerId
+        ) {
+          return;
+        }
+        const latestTokenUser = readSessionTokenClaims(getAuthToken())?.userId;
+        if (latestTokenUser && latestTokenUser !== targetOwnerId) {
+          return;
+        }
         setProductionTasksState({ ownerId: targetOwnerId, data: nextProductionTasks });
       })
       .catch(() => {})
@@ -432,13 +449,13 @@ export function HouseNextActionProvider({
           }}
         />
       )}
-      {activeUpgradeModalTask && (
+      {activeUpgradeModalTask && accountId && (
         <ProductionUpgradeModal
+          key={accountId}
           gameId={activeUpgradeModalTask.gameId}
           gameSlug={activeUpgradeModalTask.gameSlug}
           gameTitle={activeUpgradeModalTask.gameTitle}
           onClose={() => setUpgradeModalState(null)}
-          onSubmitted={() => refreshProductionTasksOnly()}
           onOpenTasks={() => {
             setUpgradeModalState(null);
             openProductionTasks();

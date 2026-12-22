@@ -774,6 +774,8 @@ export interface BatchVisualEnqueueOptions {
   studioSessionId?: string;
   isProducer?: boolean;
   bypassCreditEnforcement?: boolean;
+  /** Optional lease-ownership fencing check invoked right before each scene admission. */
+  onBeforeUnitDispatch?: () => Promise<void>;
 }
 
 function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number {
@@ -975,6 +977,9 @@ export async function enqueueBatchVisuals(
     }
 
     const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    if (options.onBeforeUnitDispatch) {
+      await options.onBeforeUnitDispatch();
+    }
     if (!effectiveSceneId) {
       try {
         const receipt = await renderMissingReplayScene(
@@ -1067,6 +1072,7 @@ export async function enqueueBatchVisuals(
           studioSessionId: options.studioSessionId,
           autoPublishVerified,
           isProducer: options.isProducer,
+          bypassCreditEnforcement: options.bypassCreditEnforcement,
         },
       );
       if (receipt.accepted && receipt.jobId) {
@@ -1121,7 +1127,12 @@ export async function enqueueStudioMedia(
   gameIdOrSlug: string,
   operatorId: string,
   request: StudioMediaEnqueueRequest,
-  options: { studioSessionId?: string; isProducer?: boolean; bypassCreditEnforcement?: boolean } = {},
+  options: {
+    studioSessionId?: string;
+    isProducer?: boolean;
+    bypassCreditEnforcement?: boolean;
+    onBeforeUnitDispatch?: () => Promise<void>;
+  } = {},
 ): Promise<StudioMediaEnqueueResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   const currentPlan = await planStudioMedia(db, game.id, {
@@ -1225,6 +1236,7 @@ export async function enqueueStudioMedia(
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        onBeforeUnitDispatch: options.onBeforeUnitDispatch,
       },
     );
     for (const item of batchResult.queued) {
@@ -1249,6 +1261,9 @@ export async function enqueueStudioMedia(
   let audioError: StudioMediaEnqueueAudioError | undefined;
 
   if (willQueueAudio) {
+    if (options.onBeforeUnitDispatch) {
+      await options.onBeforeUnitDispatch();
+    }
     try {
       const audioResult = await queueSparseAudioGenerate(db, game.id, operatorId, {
         requestId: request.requestId,

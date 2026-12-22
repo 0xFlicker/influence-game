@@ -34,6 +34,8 @@ export interface ProductionUpgradeAudioStatus {
   totalMoments: number;
   voicedMoments: number;
   unvoicedMoments: number;
+  readyClips?: number;
+  totalClips?: number;
   activeTrackId: string | null;
   activeTrackStatus: "queued" | "running" | "failed" | "ready" | null;
   alreadyComplete: boolean;
@@ -104,6 +106,8 @@ export interface UserProductionTaskItem {
   } | null;
   audio: {
     status: "queued" | "running" | "ready" | "failed";
+    readyClips?: number;
+    totalClips?: number;
   } | null;
   updatedAt: string;
 }
