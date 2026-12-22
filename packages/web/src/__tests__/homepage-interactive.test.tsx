@@ -195,6 +195,56 @@ function clickStageSide(container: HTMLElement, side: "left" | "right") {
   fireEvent.click(stage, { clientX: side === "right" ? 960 : 240, clientY: 320 });
 }
 
+function installFakeWindowTimers() {
+  const origSetTimeout = window.setTimeout;
+  const origClearTimeout = window.clearTimeout;
+  let nextId = 1;
+  let now = 0;
+  const scheduled = new Map<number, { fireAt: number; fn: () => void }>();
+
+  window.setTimeout = ((fn: TimerHandler, delay?: number) => {
+    const id = nextId++;
+    const ms = Math.max(0, Number(delay ?? 0));
+    scheduled.set(id, {
+      fireAt: now + ms,
+      fn: typeof fn === "function" ? (fn as () => void) : () => {},
+    });
+    return id;
+  }) as unknown as typeof window.setTimeout;
+
+  window.clearTimeout = ((id?: number) => {
+    if (typeof id === "number") scheduled.delete(id);
+  }) as unknown as typeof window.clearTimeout;
+
+  const advanceBy = (ms: number) => {
+    const target = now + ms;
+    while (true) {
+      let nextEntry: [number, { fireAt: number; fn: () => void }] | null = null;
+      for (const entry of scheduled.entries()) {
+        if (entry[1].fireAt <= target && (!nextEntry || entry[1].fireAt < nextEntry[1].fireAt)) {
+          nextEntry = entry;
+        }
+      }
+      if (!nextEntry) break;
+      const [id, entry] = nextEntry;
+      scheduled.delete(id);
+      now = entry.fireAt;
+      act(() => {
+        entry.fn();
+      });
+    }
+    now = target;
+  };
+
+  return {
+    advanceBy,
+    restore: () => {
+      window.setTimeout = origSetTimeout;
+      window.clearTimeout = origClearTimeout;
+    },
+  };
+}
+
 describe("HomepageBroadcastStage", () => {
   test("renders minimal Watch/Pause/Mute controls, supports left/right stage click, mobile swipe, keyboard arrows, and switches cleanly to Werewolf", () => {
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
@@ -691,9 +741,13 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
-  test("renders full 200-char thinking and 240-char speech with dense fitting instead of clipping", () => {
-    const longThinking = "A".repeat(165) + " decisive final thought clause.";
-    const longSpeech = "B".repeat(205) + " decisive final speech clause.";
+  test("renders full unclipped long messages in a wider desktop bubble and paginates overflow cleanly across timed, audio-synced, and manual navigation", () => {
+    const mediumThinking =
+      "I saw the exit coming the moment Lyra framed it as a clean count, and I tried to split that trust before it hardened. "
+      + "With no stage left for me, I want my last line to sound gracious while making every remaining player question whether they are next on the chopping block tonight.";
+    const mediumSpeech =
+      "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+      + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
     const longSnapshot: PublicHomepageScenesSnapshot = {
       ...SAMPLE_SCENES,
       influence: [
@@ -702,8 +756,8 @@ describe("HomepageBroadcastStage", () => {
           beats: [
             {
               ...SAMPLE_SCENES.influence[0]!.beats[0]!,
-              thinking: longThinking,
-              speech: longSpeech,
+              thinking: mediumThinking,
+              speech: mediumSpeech,
             },
           ],
         },
@@ -711,12 +765,613 @@ describe("HomepageBroadcastStage", () => {
     };
 
     const view = render(<HomepageBroadcastStage initialScenes={longSnapshot} />);
-    const thoughtP = view.getByText(longThinking);
+    const thoughtP = view.getByText(mediumThinking);
     expect(thoughtP.getAttribute("data-dense")).toBe("true");
+    // Comfortably fits on a single desktop page without ellipsis clipping or pagination counter.
+    expect(view.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
 
     clickStageSide(view.container, "right");
-    const speechP = view.getByText(longSpeech);
+    const speechP = view.getByText(mediumSpeech);
     expect(speechP.getAttribute("data-dense")).toBe("true");
+    expect(view.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
+    view.unmount();
+
+    // Very long message on compact mobile viewport falls back to clean sentence-boundary pagination
+    // (zero clipping, zero scrollbars) synced to timers, audio progress, and manual stepping.
+    const prevMatchMedia = window.matchMedia;
+    const timers = installFakeWindowTimers();
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const sentenceA = "First sentence lays out the alliance math clearly for every listener in the room.";
+      const sentenceB = "Second sentence explains why the swing vote cannot trust the center trio after round two.";
+      const sentenceC = "Third sentence reveals the quiet deal made in the hallway before the bell rang.";
+      const sentenceD = "Fourth sentence warns that waiting one more round hands the crown away immediately.";
+      const sentenceE = "Fifth sentence seals the closing pitch with an unmistakable final call to action.";
+      const veryLongSpeech = `${sentenceA} ${sentenceB} ${sentenceC} ${sentenceD} ${sentenceE} ${sentenceA} ${sentenceB} ${sentenceE}`;
+
+      const paginatedSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: veryLongSpeech,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/long-speech?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const mobileView = render(<HomepageBroadcastStage initialScenes={paginatedSnapshot} />);
+      const indicator = mobileView.container.querySelector("[data-bubble-page-indicator]");
+      expect(indicator).toBeTruthy();
+      expect(indicator!.textContent).toMatch(/^1\/[2-9]\d*$/);
+      const totalPages = Number(indicator!.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      // Timed playback advances automatically through pages without clipping any text.
+      const seenPages: string[] = [];
+      const readCurrentPage = () =>
+        mobileView.container.querySelector("blockquote p")?.textContent ?? "";
+      seenPages.push(readCurrentPage());
+      for (let i = 1; i < totalPages; i++) {
+        timers.advanceBy(15000);
+        expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+          `${i + 1}/${totalPages}`,
+        );
+        seenPages.push(readCurrentPage());
+      }
+      // Joining all pages reproduces the full unclipped message with zero "..." truncation.
+      expect(seenPages.join("").replace(/\s+/g, " ").trim()).toBe(veryLongSpeech);
+
+      // Wrapping on a single-beat stage returns cleanly to page 1.
+      timers.advanceBy(15000);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `1/${totalPages}`,
+      );
+
+      // Verify compact speech frame renders matching 12px 16px padding (F-003).
+      const compactSpeechFrame = mobileView.container.querySelector("[data-speech-bubble]") as HTMLElement;
+      expect(compactSpeechFrame.style.padding).toBe("12px 16px");
+
+      // Audio-synced pagination updates page index as audio.currentTime advances across audio.duration.
+      const audioEl = mobileView.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      let playCount = 0;
+      let pauseCount = 0;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => {
+        playCount += 1;
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pauseCount += 1;
+      };
+      fireEvent.click(mobileView.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playCount).toBe(1);
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages}/${totalPages}`,
+      );
+
+      // Single-beat paginated audio completion wraps cleanly back to page 1, rewinds, and replays (F-001).
+      fireEvent.ended(audioEl);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `1/${totalPages}`,
+      );
+      expect(currentTimeVal).toBe(0);
+      expect(playCount).toBe(2);
+
+      // Move to last page, then manually step backward -> pauses audio at selected page boundary, ignores stale ended,
+      // and pressing Play resumes cleanly from that selected page (F-001, F-002).
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      const pausesBeforeStep = pauseCount;
+      clickStageSide(mobileView.container, "left");
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages - 1}/${totalPages}`,
+      );
+      expect(currentTimeVal).toBeLessThan(19);
+      expect(pauseCount).toBeGreaterThan(pausesBeforeStep);
+
+      // Stale timeupdate/ended while held on manual page cannot advance or strand playback.
+      const soughtTime = currentTimeVal;
+      fireEvent.timeUpdate(audioEl);
+      fireEvent.ended(audioEl);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages - 1}/${totalPages}`,
+      );
+
+      fireEvent.click(mobileView.getByRole("button", { name: "Play scenes" }));
+      expect(playCount).toBe(3);
+      expect(currentTimeVal).toBeCloseTo(soughtTime, 2);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages - 1}/${totalPages}`,
+      );
+    } finally {
+      timers.restore();
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("keeps multi-beat paginated audio synchronized across manual seek and Play resume without skipping unread pages (F-002)", () => {
+    const prevMatchMedia = window.matchMedia;
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longBeat1 =
+        "Beat one first paragraph explains the vote math across every alliance in the house tonight. "
+        + "Beat one second paragraph details the quiet hallway promise that could flip the whole round. "
+        + "Beat one third paragraph warns that hesitation hands control straight to the dominant pair. "
+        + "Beat one fourth paragraph closes with a pointed question for every remaining voter in earshot. "
+        + "Beat one fifth paragraph reinforces the exact count before anyone can walk away from the deal.";
+
+      const multiBeatSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: longBeat1,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/mb-1?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: "Beat two short reply.",
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/mb-2?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={multiBeatSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      const playedSrcs: string[] = [];
+      let pauseCount = 0;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pauseCount += 1;
+      };
+
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      const indicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      const totalPages = Number(indicator.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      // Advance audio to final page, then step backward manually.
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages}/${totalPages}`);
+
+      const pausesBefore = pauseCount;
+      clickStageSide(view.container, "left");
+      expect(pauseCount).toBeGreaterThan(pausesBefore);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages - 1}/${totalPages}`);
+
+      // Simulated background timeupdate + ended while paused/held must NOT skip to beat 2 on Play.
+      currentTimeVal = 19.5;
+      fireEvent.timeUpdate(audioEl);
+      fireEvent.ended(audioEl);
+      expect(view.queryByText("Beat two short reply.")).toBeNull();
+
+      // Pressing Play resumes Beat 1 from the selected page instead of consuming stale completion and skipping to Beat 2.
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      expect(view.queryByText("Beat two short reply.")).toBeNull();
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages - 1}/${totalPages}`);
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/mb-1?audience=public&thinking=on");
+      expect(currentTimeVal).toBeLessThan(19);
+
+      // Only once Beat 1 finishes after resuming does it advance cleanly into Beat 2.
+      fireEvent.ended(audioEl);
+      expect(view.getByText("Beat two short reply.")).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/mb-2?audience=public&thinking=on");
+
+      // Manually stepping back into multi-page Beat 1 pauses auto-advance while Beat 1's audio plays:
+      // captions must still follow timeupdate across pages while no manual page hold is active.
+      clickStageSide(view.container, "left");
+      expect(view.getByRole("button", { name: "Play scenes" })).toBeTruthy();
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`1/${totalPages}`);
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages}/${totalPages}`);
+
+      // Pressing Pause directly during active multi-page playback also keeps captions synced with the playing audio.
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+      currentTimeVal = 0.5;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`1/${totalPages}`);
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages}/${totalPages}`);
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("starts a newly transitioned paginated clip on page 1 without inheriting the outgoing clip's currentTime (F-007)", () => {
+    const prevMatchMedia = window.matchMedia;
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longBeat1 =
+        "Outgoing beat paragraph one sets the stage for the first half of the vote debate across the house. "
+        + "Outgoing beat paragraph two expands on the trust split across the alliance table before council. "
+        + "Outgoing beat paragraph three adds more reasoning so compact mobile splits multiple pages cleanly. "
+        + "Outgoing beat paragraph four warns every swing voter about the looming tiebreaker tonight. "
+        + "Outgoing beat paragraph five finishes the first player's full argument before the transition.";
+      const longBeat2 =
+        "Incoming beat paragraph one MUST appear immediately on page one after the transition completes. "
+        + "Incoming beat paragraph two adds context about the rival alliance meeting in the courtyard. "
+        + "Incoming beat paragraph three continues explaining why the second speaker cannot fold yet. "
+        + "Incoming beat paragraph four lays out the counter-offer for the remaining players in the room. "
+        + "Incoming beat paragraph five closes the second speaker's speech cleanly on the final page.";
+
+      const twoPaginatedSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: longBeat1,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/pag-1?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: longBeat2,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/pag-2?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={twoPaginatedSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      let endedVal = false;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
+      Object.defineProperty(audioEl, "ended", { configurable: true, get: () => endedVal });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => {
+        const src = audioEl.getAttribute("src") ?? audioEl.src;
+        // Simulate delayed playback start/buffering on beat 2 (no immediate timeupdate).
+        if (src.includes("pag-2")) {
+          return new Promise<void>(() => {});
+        }
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      currentTimeVal = 19.5;
+      fireEvent.timeUpdate(audioEl);
+      const beat1Indicator = view.container.querySelector("[data-bubble-page-indicator]")!.textContent!;
+      expect(beat1Indicator).toMatch(/^([2-9]\d*)\/\1$/);
+
+      // End Beat 1 while currentTime is near the end -> Beat 2 must start on page 1 (NOT inherit Beat 1's final page).
+      endedVal = true;
+      fireEvent.ended(audioEl);
+      const beat2Indicator = view.container.querySelector("[data-bubble-page-indicator]")!.textContent!;
+      expect(beat2Indicator).toMatch(/^1\/[2-9]\d*$/);
+      expect(view.container.querySelector("blockquote p")?.textContent).toContain("Incoming beat paragraph one");
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("retains a manually selected page across Play resume before audio metadata loads and seeks once duration becomes finite (F-010)", () => {
+    const prevMatchMedia = window.matchMedia;
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longSpeech =
+        "Metadata pending paragraph one explains the opening vote count across every seat in the room. "
+        + "Metadata pending paragraph two details the quiet deal struck before the doors closed tonight. "
+        + "Metadata pending paragraph three pushes the remaining text cleanly onto page two on mobile. "
+        + "Metadata pending paragraph four holds the closing argument that must remain visible on resume. "
+        + "Metadata pending paragraph five reinforces the alliance count before ballots lock in.";
+
+      const snap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: longSpeech,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/meta-late?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={snap} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let durationVal = Number.NaN;
+      let currentTimeVal = 0;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => durationVal });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => Promise.resolve();
+      audioEl.pause = () => {};
+
+      // Unmute while duration is still NaN, step manually to page 2, then press Play while duration is still NaN.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      const totalPages = Number(view.container.querySelector("[data-bubble-page-indicator]")!.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      clickStageSide(view.container, "right");
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+
+      // Early timeupdate at currentTime=0 before metadata loads must NOT snap back to page 1.
+      currentTimeVal = 0;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Once duration becomes finite (loadedmetadata), audio seeks to page 2's start offset and stays on page 2.
+      durationVal = 20;
+      fireEvent.loadedMetadata(audioEl);
+      expect(currentTimeVal).toBeGreaterThan(0);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Subsequent timeupdate at the sought position keeps page 2 active cleanly.
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Reverse ordering (F-011): metadata arrives BEFORE Play is pressed (finite duration with downward IEEE-754 rounding).
+      clickStageSide(view.container, "left");
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`1/${totalPages}`);
+      durationVal = Number.NaN;
+      clickStageSide(view.container, "right");
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+      durationVal = 20;
+      fireEvent.loadedMetadata(audioEl);
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("preserves unread reading position across viewport repagination and measures real DOM probes including wrapped headers and font settlement (F-003, F-004, F-006)", async () => {
+    const prevMatchMedia = window.matchMedia;
+    const prevGetRect = Element.prototype.getBoundingClientRect;
+    const prevFonts = Object.getOwnPropertyDescriptor(document, "fonts");
+    let compact = true;
+    const compactListeners: Array<() => void> = [];
+    let fontScale = 1;
+    let resolveFonts!: () => void;
+    const fontsReadyPromise = new Promise<void>((resolve) => {
+      resolveFonts = resolve;
+    });
+
+    try {
+      window.matchMedia = ((query: string) => ({
+        get matches() {
+          return query.includes("max-width: 720px") ? compact : false;
+        },
+        media: query,
+        onchange: null,
+        addEventListener: (_event: string, cb: () => void) => {
+          if (query.includes("max-width: 720px")) compactListeners.push(cb);
+        },
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      // Simulate realistic browser layout geometry on the offscreen measurement probe (header + body).
+      Element.prototype.getBoundingClientRect = function mockProbeRect(): DOMRect {
+        if (this instanceof HTMLElement && this.parentElement?.dataset.homepageMeasureProbe === "true") {
+          const width = Number.parseFloat(this.style.width) || 300;
+          if (this.dataset.probeRole === "header") {
+            const titleText = this.firstElementChild?.textContent ?? "";
+            const counterEl = this.children[1] as HTMLElement | undefined;
+            const counterReserve = counterEl && counterEl.style.display !== "none" ? 50 : 0;
+            const avail = Math.max(80, width - counterReserve);
+            const charsPerLine = Math.max(10, Math.floor(avail / (8 * fontScale)));
+            const lines = Math.max(1, Math.ceil(titleText.length / charsPerLine));
+            const h = lines * 18;
+            return { left: 0, top: 0, width, height: h, right: width, bottom: h, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+          }
+          if (this.dataset.probeRole === "body") {
+            const text = this.textContent ?? "";
+            const fontSize = Number.parseFloat(this.style.fontSize) || 13;
+            const lineHeight = Number.parseFloat(this.style.lineHeight) || 1.4;
+            const charsPerLine = Math.max(12, Math.floor(width / (fontSize * 0.62 * fontScale)));
+            const lines = Math.max(1, Math.ceil(text.length / charsPerLine));
+            const h = lines * fontSize * lineHeight;
+            return { left: 0, top: 0, width, height: h, right: width, bottom: h, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+          }
+        }
+        return prevGetRect.call(this);
+      };
+
+      Object.defineProperty(document, "fonts", {
+        configurable: true,
+        value: { ready: fontsReadyPromise },
+      });
+
+      const longSpeaker = "Archduchess Seraphina-Katarina of the Northern Observatory";
+      const page1Lead = "Opening premise lays out the exact four-vote ledger across the room.";
+      const midAnchor = "CRITICAL_UNREAD_MARKER_AT_MIDPOINT explains the hidden tiebreaker.";
+      const longCopy =
+        `${page1Lead} Additional context fills the upper lines of the mobile bubble cleanly so a page split happens right before the midpoint. `
+        + `Extra hallway recap details fill out the remainder of the opening page so every line on compact mobile is occupied cleanly. `
+        + `More background detail about yesterday's huddle pushes the marker cleanly onto page two on compact mobile screens. `
+        + `${midAnchor} Final sentences close out the pitch with unmistakable clarity for every remaining player in the house.`;
+
+      const snapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                speakerName: longSpeaker,
+                thinking: null,
+                speech: longCopy,
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={snapshot} />);
+      const initialIndicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      expect(initialIndicator).toBeTruthy();
+      const compactTotal = Number(initialIndicator.textContent!.split("/")[1]);
+      expect(compactTotal).toBeGreaterThanOrEqual(2);
+
+      // Step forward cleanly with a bounded loop until the midpoint marker is on screen on compact mobile (F-009).
+      let foundMarker = (view.container.querySelector("blockquote p")?.textContent ?? "").includes(
+        "CRITICAL_UNREAD_MARKER_AT_MIDPOINT",
+      );
+      for (let step = 0; !foundMarker && step < compactTotal; step++) {
+        clickStageSide(view.container, "right");
+        foundMarker = (view.container.querySelector("blockquote p")?.textContent ?? "").includes(
+          "CRITICAL_UNREAD_MARKER_AT_MIDPOINT",
+        );
+      }
+      expect(foundMarker).toBe(true);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).not.toMatch(/^1\//);
+      const mobilePageText = view.container.querySelector("blockquote p")!.textContent!;
+      expect(mobilePageText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
+
+      // Widen viewport to desktop -> repagination preserves reading position without skipping unread marker (F-004).
+      compact = false;
+      act(() => {
+        for (const cb of compactListeners) cb();
+      });
+      const widenedText = view.container.querySelector("blockquote p")!.textContent!;
+      expect(widenedText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
+
+      // Return to compact mobile and settle viewport BEFORE changing fontScale so only document.fonts.ready triggers re-measurement (F-008).
+      compact = true;
+      act(() => {
+        for (const cb of compactListeners) cb();
+      });
+      const preFontIndicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      const preFontTotal = Number(preFontIndicator.textContent!.split("/")[1]);
+      const preFontPageText = view.container.querySelector("blockquote p")!.textContent!;
+      const preFontLeadingWords = preFontPageText.trim().split(/\s+/).slice(0, 4).join(" ");
+      expect(preFontPageText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
+
+      // Now increase fontScale with viewport fixed and resolve fonts.ready -> strictly increases page count
+      // while preserving the reader's current starting reading offset without skipping unread text.
+      fontScale = 1.4;
+      await act(async () => {
+        resolveFonts();
+        await fontsReadyPromise;
+      });
+      const postFontIndicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      const postFontTotal = Number(postFontIndicator.textContent!.split("/")[1]);
+      expect(postFontTotal).toBeGreaterThan(preFontTotal);
+      expect(view.container.querySelector("blockquote p")?.textContent).toContain(preFontLeadingWords);
+    } finally {
+      Element.prototype.getBoundingClientRect = prevGetRect;
+      window.matchMedia = prevMatchMedia;
+      if (prevFonts) Object.defineProperty(document, "fonts", prevFonts);
+      else Reflect.deleteProperty(document, "fonts");
+    }
   });
 
   test("falls back from cutout to avatar to monogram initials without infinite retry loops (F-003)", () => {
@@ -1691,6 +2346,420 @@ describe("HomepageBroadcastStage", () => {
       expect(view.getByText("Resumed next scene.")).toBeTruthy();
     });
     expect(playCalls).toBe(1);
+  });
+
+  test("activates thinking audio synchronously during Unmute click dispatch, keeps playback running while hovered/focused on Unmute, and advances through thinking -> speaking clips", () => {
+    const thinkingAudioSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+            },
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/v2-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/v2-speech?audience=public&thinking=on",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={thinkingAudioSnapshot} />);
+    const stage = view.container.querySelector("section")!;
+    const audioEl = view.container.querySelector("audio")!;
+    const unmuteBtn = view.getByRole("button", { name: "Unmute scene audio" });
+    const playedEvents: Array<{ src: string; pressedBeforeCommit: string | null }> = [];
+    audioEl.play = () => {
+      playedEvents.push({
+        src: audioEl.getAttribute("src") ?? audioEl.src,
+        pressedBeforeCommit: unmuteBtn.getAttribute("aria-pressed"),
+      });
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Simulate desktop visitor moving cursor onto stage, focusing Unmute, and clicking Unmute on thinking sub-phase.
+    fireEvent.mouseEnter(stage);
+    fireEvent.focus(unmuteBtn);
+
+    let playedDuringClickDispatch: string[] = [];
+    const onWindowClick = () => {
+      playedDuringClickDispatch = playedEvents.map((e) => e.src);
+    };
+    window.addEventListener("click", onWindowClick);
+    try {
+      fireEvent.click(unmuteBtn);
+    } finally {
+      window.removeEventListener("click", onWindowClick);
+    }
+
+    // Play MUST happen synchronously during click dispatch (before React commits state / flushes useEffect),
+    // and must NOT trigger a duplicate play in the post-commit useEffect.
+    expect(playedDuringClickDispatch).toEqual([
+      "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+    ]);
+    expect(playedEvents).toEqual([
+      {
+        src: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+        pressedBeforeCommit: "false",
+      },
+    ]);
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+    // Ending thinking audio must advance immediately to speaking even though pointer/focus stayed on Unmute.
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(playedEvents.map((e) => e.src)).toEqual([
+      "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+      "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+    ]);
+
+    // Ending speaking audio advances into Milo's thinking clip automatically.
+    fireEvent.ended(audioEl);
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+    expect(playedEvents.at(-1)?.src).toBe("/api/games/inf-1/audio/v2-think?audience=public&thinking=on");
+
+    // Leaving and re-entering the stage restores normal hover-pause behavior.
+    fireEvent.mouseLeave(stage);
+    fireEvent.mouseEnter(stage);
+    fireEvent.ended(audioEl);
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+    fireEvent.mouseLeave(stage);
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+  });
+
+  test("unlocks audio synchronously with a muted silent clip when unmuted on a text-only thinking beat and hands off audibly to speaking", async () => {
+    setHomepageImageLoaderForTests(async () => ({ status: "ready", width: 800, height: 1200 }));
+    const timers = installFakeWindowTimers();
+    try {
+      const textOnlyThinkingSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={textOnlyThinkingSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      const unmuteBtn = view.getByRole("button", { name: "Unmute scene audio" });
+      const playCalls: Array<{ src: string; muted: boolean; pressed: string | null }> = [];
+      let pauseCount = 0;
+      audioEl.play = () => {
+        playCalls.push({
+          src: audioEl.getAttribute("src") ?? audioEl.src,
+          muted: audioEl.muted,
+          pressed: unmuteBtn.getAttribute("aria-pressed"),
+        });
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pauseCount += 1;
+      };
+
+      let callsDuringClickDispatch = 0;
+      const onWindowClick = () => {
+        callsDuringClickDispatch = playCalls.length;
+      };
+      window.addEventListener("click", onWindowClick);
+      try {
+        fireEvent.click(unmuteBtn);
+      } finally {
+        window.removeEventListener("click", onWindowClick);
+      }
+
+      // Silent unlock runs synchronously during the click gesture with muted=true.
+      expect(callsDuringClickDispatch).toBe(1);
+      expect(playCalls).toHaveLength(1);
+      expect(playCalls[0]!.src.startsWith("data:audio/wav;base64,")).toBe(true);
+      expect(playCalls[0]!.muted).toBe(true);
+      expect(playCalls[0]!.pressed).toBe("false");
+
+      // Flush unlock Promise resolution -> element pauses and unmutes for subsequent clips.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(pauseCount).toBeGreaterThanOrEqual(1);
+      expect(audioEl.muted).toBe(false);
+
+      // Reading timer advances from text-only thinking to audible speaking clip.
+      timers.advanceBy(8000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+      expect(playCalls).toHaveLength(2);
+      expect(playCalls[1]).toEqual({
+        src: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+        muted: false,
+        pressed: "true",
+      });
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("ignores touch-simulated mouseEnter after tapping Unmute and automatically recovers from NotAllowedError, media errors, and non-NotAllowedError rejections", async () => {
+    const timers = installFakeWindowTimers();
+    try {
+      const twoBeatSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinkingAudioUrl: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+                audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinkingAudioUrl: "/api/games/inf-1/audio/v2-think?audience=public&thinking=on",
+                audioUrl: "/api/games/inf-1/audio/v2-speech?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={twoBeatSnapshot} />);
+      const stage = view.container.querySelector("section")!;
+      const audioEl = view.container.querySelector("audio")!;
+      let nextPlayBehavior: "not-allowed" | "not-supported" | "ok" = "not-allowed";
+      const playedSrcs: string[] = [];
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        if (nextPlayBehavior === "not-allowed") {
+          const err = new Error("Autoplay blocked");
+          err.name = "NotAllowedError";
+          return Promise.reject(err);
+        }
+        if (nextPlayBehavior === "not-supported") {
+          const err = new Error("Unsupported media source");
+          err.name = "NotSupportedError";
+          return Promise.reject(err);
+        }
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // 1. NotAllowedError cleanly re-mutes so timed playback resumes instead of stranding the stage.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Unmute scene audio" }).getAttribute("aria-pressed")).toBe("false");
+      });
+
+      // 2. Touch tap followed by synthetic mouseEnter AFTER the click must NOT cancel hoverOverridePlay or freeze playback.
+      nextPlayBehavior = "ok";
+      fireEvent.pointerDown(stage, { pointerId: 9, pointerType: "touch", clientX: 300, clientY: 600, button: 0 });
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      fireEvent.mouseEnter(stage);
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+
+      // 3. Per-clip media error on Beat 1 thinking keeps audioEnabled=true and advances AUTOMATICALLY via reading timer (no manual click).
+      nextPlayBehavior = "not-supported";
+      fireEvent.error(audioEl);
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      timers.advanceBy(8000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v1-speech?audience=public&thinking=on");
+
+      // 4. Non-NotAllowedError play() rejection on Beat 1 speaking keeps audioEnabled=true and advances AUTOMATICALLY via reading timer into Beat 2 thinking.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      nextPlayBehavior = "ok";
+      timers.advanceBy(8000);
+      expect(view.getByText("Milo thinks")).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v2-think?audience=public&thinking=on");
+
+      // 5. And Beat 2 thinking audio completion still advances automatically (confirming post-click touch mouseEnter did not set hovered=true).
+      fireEvent.ended(audioEl);
+      expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v2-speech?audience=public&thinking=on");
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("recovers automatically when buffering audio stalls with paused=false and an unresolved play() promise, then plays the next clip", () => {
+    setHomepageImageLoaderForTests(async () => ({ status: "ready", width: 800, height: 1200 }));
+    const timers = installFakeWindowTimers();
+    try {
+      const stalledSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinkingAudioUrl: "/api/games/inf-1/audio/v1-think-stall?audience=public&thinking=on",
+                audioUrl: "/api/games/inf-1/audio/v1-speech-ok?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={stalledSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let pausedState = true;
+      let currentTimeState = 0;
+      Object.defineProperty(audioEl, "paused", {
+        configurable: true,
+        get: () => pausedState,
+      });
+      Object.defineProperty(audioEl, "ended", {
+        configurable: true,
+        get: () => false,
+      });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeState,
+        set: (value: number) => {
+          currentTimeState = value;
+        },
+      });
+
+      const playedSrcs: string[] = [];
+      let pauseCalls = 0;
+      audioEl.play = () => {
+        const src = audioEl.getAttribute("src") ?? audioEl.src;
+        playedSrcs.push(src);
+        pausedState = false;
+        if (src.includes("v1-think-stall")) {
+          // Simulate browser buffering forever: paused=false, ended=false, currentTime=0, unresolved play() promise.
+          return new Promise<void>(() => {});
+        }
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pausedState = true;
+        pauseCalls += 1;
+      };
+
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playedSrcs).toEqual(["/api/games/inf-1/audio/v1-think-stall?audience=public&thinking=on"]);
+      expect(audioEl.paused).toBe(false);
+      expect(audioEl.currentTime).toBe(0);
+
+      // Pausing before 6s cancels the stall watchdog so paused clips never spuriously fail.
+      timers.advanceBy(4000);
+      fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+      timers.advanceBy(10000);
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+      // Resuming starts a fresh 6s watchdog window; still waiting just before 6s expires.
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      timers.advanceBy(5999);
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+      // At 6000ms, stall guard marks only the stalled thinking clip failed, pauses it, and starts reading timer.
+      timers.advanceBy(1);
+      expect(pauseCalls).toBeGreaterThanOrEqual(1);
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+      // After the reading interval, stage automatically advances to speaking and plays the next clip cleanly.
+      timers.advanceBy(8000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+      expect(playedSrcs).toEqual([
+        "/api/games/inf-1/audio/v1-think-stall?audience=public&thinking=on",
+        "/api/games/inf-1/audio/v1-speech-ok?audience=public&thinking=on",
+      ]);
+
+      // Normal continuous playback (advancing currentTime periodically) NEVER falsely trips the watchdog,
+      // while a subsequent mid-clip stall (stops advancing with paused=false) DOES recover after 6000ms (F-005).
+      currentTimeState = 0.5;
+      fireEvent.timeUpdate(audioEl);
+      timers.advanceBy(4000);
+      currentTimeState = 4.5;
+      fireEvent.timeUpdate(audioEl);
+      timers.advanceBy(4000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+      // Now stall mid-clip at currentTime=4.5 with paused=false: after 6000ms without further progress,
+      // watchdog marks the stalled clip failed and resumes timed fallback cleanly.
+      timers.advanceBy(6000);
+      expect(pauseCalls).toBeGreaterThanOrEqual(2);
+      timers.advanceBy(8000);
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("continues advancing across consecutive text-only beats with identical speech (F-004)", () => {
+    const timers = installFakeWindowTimers();
+    try {
+      const identicalTextSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                id: "same-1",
+                speakerId: "p1",
+                speakerName: "Claudia",
+                thinking: null,
+                speech: "I agree.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+              {
+                id: "same-2",
+                speakerId: "p2",
+                speakerName: "Milo",
+                thinking: null,
+                speech: "I agree.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+              {
+                id: "distinct-3",
+                speakerId: "p1",
+                speakerName: "Claudia",
+                thinking: null,
+                speech: "Then we lock the vote now.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={identicalTextSnapshot} />);
+      expect(view.container.querySelector("[data-speaker-name]")?.textContent).toBe("Claudia");
+      expect(view.getByText("I agree.")).toBeTruthy();
+
+      // Advance from beat 1 ("Claudia": "I agree.") -> beat 2 ("Milo": "I agree.").
+      timers.advanceBy(6000);
+      expect(view.container.querySelector("[data-speaker-name]")?.textContent).toBe("Milo");
+      expect(view.getByText("I agree.")).toBeTruthy();
+
+      // Advance from beat 2 ("Milo": "I agree.") -> beat 3 ("Claudia": "Then we lock the vote now.").
+      timers.advanceBy(6000);
+      expect(view.container.querySelector("[data-speaker-name]")?.textContent).toBe("Claudia");
+      expect(view.getByText("Then we lock the vote now.")).toBeTruthy();
+    } finally {
+      timers.restore();
+    }
   });
 });
 

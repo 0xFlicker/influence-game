@@ -23,8 +23,6 @@ const MAX_SCENES_PER_KIND = 12;
 const MAX_CUTS_PER_GAME = 2;
 const MAX_BEATS_PER_SCENE = 4;
 const MAX_ACTORS_PER_SCENE = 4;
-const MAX_SPEECH_CHARS = 240;
-const MAX_THINKING_CHARS = 200;
 
 const INFLUENCE_ROOM_PLATES = {
   lobby: "/visual/influence/rooms-v1/lobby.jpg",
@@ -154,6 +152,7 @@ export interface HomepageSceneBeat {
   thinking: string | null;
   speech: string;
   audioUrl: string | null;
+  thinkingAudioUrl: string | null;
 }
 
 export interface HomepageHeadRectangle {
@@ -208,6 +207,7 @@ function isHomepageSceneBeat(value: unknown): value is HomepageSceneBeat {
     && typeof value.speech === "string"
     && value.speech.length > 0
     && (value.audioUrl === null || typeof value.audioUrl === "string")
+    && (value.thinkingAudioUrl === null || typeof value.thinkingAudioUrl === "string")
   );
 }
 
@@ -258,15 +258,10 @@ export function isHomepageScenesSnapshot(value: unknown): value is PublicHomepag
   );
 }
 
-function clampCopy(raw: string | null | undefined, maxChars: number): string | null {
+function normalizeCopy(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const normalized = raw.replace(/\s+/g, " ").trim();
-  if (!normalized) return null;
-  if (normalized.length <= maxChars) return normalized;
-  const sliced = normalized.slice(0, maxChars - 1);
-  const lastSpace = sliced.lastIndexOf(" ");
-  const cut = lastSpace > maxChars * 0.65 ? sliced.slice(0, lastSpace) : sliced;
-  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+  return normalized || null;
 }
 
 function formatInfluencePhaseLabel(round: number, phase: string): string {
@@ -471,7 +466,7 @@ async function hydrateInfluenceGameScenes(
           .orderBy(asc(schema.gameEvents.sequence))
       : Promise.resolve([]),
     readCharacterArtwork(db, row.gameId).catch(() => []),
-    readAudioPublication(db, row.gameId, "public", false).catch(() => null),
+    readAudioPublication(db, row.gameId, "public", true).catch(() => null),
   ]);
 
   const transcriptBySeq = new Map(
@@ -515,11 +510,19 @@ async function hydrateInfluenceGameScenes(
     });
   }
 
-  const audioByEntrySeq = new Map<number, string>();
+  const speechAudioByEntrySeq = new Map<number, string>();
+  const thinkingAudioByEntrySeq = new Map<number, string>();
   if (audioTrack) {
     for (const clip of audioTrack.clips) {
-      if (clip.watch?.kind === "influence" && typeof clip.watch.entrySequence === "number" && !audioByEntrySeq.has(clip.watch.entrySequence)) {
-        audioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+      if (clip.watch?.kind !== "influence" || typeof clip.watch.entrySequence !== "number") continue;
+      if (clip.watch.part === "thinking") {
+        if (!thinkingAudioByEntrySeq.has(clip.watch.entrySequence)) {
+          thinkingAudioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+        }
+      } else if (clip.watch.part === "speech") {
+        if (!speechAudioByEntrySeq.has(clip.watch.entrySequence)) {
+          speechAudioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+        }
       }
     }
   }
@@ -534,7 +537,7 @@ async function hydrateInfluenceGameScenes(
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
       const tr = transcriptBySeq.get(seq);
       if (!tr || !tr.speakerPlayerId) continue;
-      const speech = clampCopy(tr.text, MAX_SPEECH_CHARS);
+      const speech = normalizeCopy(tr.text);
       if (!speech) continue;
       if (!firstTranscript) {
         firstTranscript = tr;
@@ -543,20 +546,22 @@ async function hydrateInfluenceGameScenes(
         actorById.get(tr.speakerPlayerId)?.name
         ?? cut.participants.find((p) => p.id === tr.speakerPlayerId)?.name
         ?? "Contestant";
+      const thinking = normalizeCopy(tr.thinking);
       beats.push({
         id: `i:dialogue:${seq}`,
         speakerId: tr.speakerPlayerId,
         speakerName,
-        thinking: clampCopy(tr.thinking, MAX_THINKING_CHARS),
+        thinking,
         speech,
-        audioUrl: audioByEntrySeq.get(seq) ?? null,
+        audioUrl: speechAudioByEntrySeq.get(seq) ?? null,
+        thinkingAudioUrl: thinking ? (thinkingAudioByEntrySeq.get(seq) ?? null) : null,
       });
     }
 
     // Fallback to published canonical quotes when transcript refs did not resolve
     if (beats.length === 0) {
       for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
-        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        const speech = normalizeCopy(quote.text);
         if (!speech) continue;
         const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
         beats.push({
@@ -566,6 +571,7 @@ async function hydrateInfluenceGameScenes(
           thinking: null,
           speech,
           audioUrl: null,
+          thinkingAudioUrl: null,
         });
       }
     }
@@ -705,7 +711,7 @@ async function hydrateWerewolfGameScenes(
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
       const entry = mysteryDialogueByCursor.get(cursor);
       if (!entry) continue;
-      const speech = clampCopy(entry.text, MAX_SPEECH_CHARS);
+      const speech = normalizeCopy(entry.text);
       if (!speech) continue;
       if (firstDay === null) firstDay = entry.day;
       const speakerName =
@@ -720,12 +726,13 @@ async function hydrateWerewolfGameScenes(
         thinking: null,
         speech,
         audioUrl: audioByCursor.get(cursor) ?? null,
+        thinkingAudioUrl: null,
       });
     }
 
     if (beats.length === 0) {
       for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
-        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        const speech = normalizeCopy(quote.text);
         if (!speech) continue;
         const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
         beats.push({
@@ -735,6 +742,7 @@ async function hydrateWerewolfGameScenes(
           thinking: null,
           speech,
           audioUrl: null,
+          thinkingAudioUrl: null,
         });
       }
     }

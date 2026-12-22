@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { paginateSpeech, speechPageIndex, speechPageStarts } from "@/app/games/[slug]/components/speech-pages";
 import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import { HouseSpeechFrame } from "@/components/watch/house-speech-frame";
 import { thoughtTail } from "@/components/watch/thought-tail";
@@ -11,6 +12,7 @@ import {
   type HomepageCuratedScene,
   type HomepageHeadRectangle,
   type HomepageSceneActor,
+  type HomepageSceneBeat,
   type PublicHomepageScenesSnapshot,
 } from "@/lib/api";
 import {
@@ -36,14 +38,33 @@ const SCENE_PRELOAD_TIMEOUT_MS = 1800;
 const SPECULATIVE_PRELOAD_TIMEOUT_MS = 2000;
 const LOADING_HINT_DELAY_MS = 180;
 const INITIAL_PREFETCH_FALLBACK_MS = 1400;
+const AUDIO_START_STALL_TIMEOUT_MS = 6000;
+const TOUCH_HOVER_GUARD_MS = 800;
+// Tiny 1-sample silent PCM WAV used only to unlock <audio> synchronously during an Unmute click
+// when the current sub-phase has no clip yet so subsequent clips are allowed under Safari/Chrome autoplay policies.
+const SILENT_AUDIO_UNLOCK_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+function clipUrlForSubPhase(
+  beat: HomepageSceneBeat | null,
+  subPhase: BeatSubPhase,
+): string | null {
+  if (!beat) return null;
+  if (subPhase === "thinking") {
+    return beat.thinking ? (beat.thinkingAudioUrl ?? null) : null;
+  }
+  return beat.audioUrl ?? null;
+}
 
 function readingDurationMs(subPhase: BeatSubPhase, text: string): number {
   const length = text.trim().length;
   if (subPhase === "thinking") {
-    return clamp(1800 + length * 22, THINKING_DURATION_MS, 6400);
+    return clamp(1800 + length * 22, THINKING_DURATION_MS, 12000);
   }
-  return clamp(2200 + length * 24, SPEAKING_DURATION_MS, 7600);
+  return clamp(2200 + length * 24, SPEAKING_DURATION_MS, 14000);
 }
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 // Mirrors composed-room.tsx default head box and active foreground CSS framing in homepage.module.css.
 const DEFAULT_CUTOUT_HEAD: HomepageHeadRectangle = { x: 0.39, y: 0.03, width: 0.22, height: 0.14 };
@@ -53,6 +74,85 @@ const ACTIVE_ACTOR_TRANSLATE_Y = -4;
 const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.2;
 const ACTOR_IMG_HEIGHT_RATIO = 1.48;
 const MIN_BESIDE_BUBBLE_WIDTH = 220;
+const DESKTOP_BUBBLE_MAX_WIDTH = 580;
+const DESKTOP_TOP_BUBBLE_MAX_WIDTH = 720;
+const MOBILE_BUBBLE_MAX_HEIGHT = 220;
+const BUBBLE_MIN_HEIGHT = 180;
+
+function seekTimeForPageFraction(fraction: number, duration: number): number {
+  if (fraction <= 0) return 0;
+  // Add a 10ms nudge past the exact boundary so IEEE-754 division and browser audio sample
+  // quantization never land 1 ULP below starts[page] and snap back to the preceding page.
+  return Math.min(duration, fraction * duration + 0.01);
+}
+
+function pageStartOffsets(pages: readonly string[]): number[] {
+  const offsets: number[] = [];
+  let offset = 0;
+  for (const page of pages) {
+    offsets.push(offset);
+    offset += page.length;
+  }
+  return offsets;
+}
+
+function pageIndexForCharOffset(pages: readonly string[], charOffset: number): number {
+  if (pages.length <= 1 || charOffset <= 0) return 0;
+  const offsets = pageStartOffsets(pages);
+  let matched = 0;
+  for (let i = 0; i < offsets.length; i++) {
+    if (offsets[i]! <= charOffset) matched = i;
+    else break;
+  }
+  return matched;
+}
+
+/**
+ * Deterministic word-wrapped text height fallback for SSR and headless DOM tests where
+ * layout geometry is unavailable. Real browsers refine pagination with an offscreen DOM probe.
+ */
+function estimateWrappedHeight(
+  text: string,
+  contentWidth: number,
+  fontSize: number,
+  lineHeight: number,
+): number {
+  const safeWidth = Math.max(40, contentWidth);
+  const charsPerLine = Math.max(8, Math.floor(safeWidth / (fontSize * 0.56)));
+  const paragraphs = text.split(/\r?\n/);
+  let lines = 0;
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      lines += 1;
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let currentLen = 0;
+    let paraLines = 1;
+    for (const word of words) {
+      if (word.length > charsPerLine) {
+        if (currentLen > 0) {
+          paraLines += 1;
+          currentLen = 0;
+        }
+        paraLines += Math.ceil(word.length / charsPerLine) - 1;
+        currentLen = word.length % charsPerLine || charsPerLine;
+        continue;
+      }
+      if (currentLen === 0) {
+        currentLen = word.length;
+      } else if (currentLen + 1 + word.length <= charsPerLine) {
+        currentLen += 1 + word.length;
+      } else {
+        paraLines += 1;
+        currentLen = word.length;
+      }
+    }
+    lines += paraLines;
+  }
+  return Math.ceil(lines * fontSize * lineHeight);
+}
 
 interface MeasuredHeadAnchor {
   headX: number;
@@ -340,12 +440,22 @@ export function HomepageBroadcastStage({
   const [userInteracted, setUserInteracted] = useState(false);
   const [paused, setPaused] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const [hoverOverridePlay, setHoverOverridePlay] = useState(false);
   const [focused, setFocused] = useState(false);
   const [focusOverridePlay, setFocusOverridePlay] = useState(false);
   const [docHidden, setDocHidden] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
+  const [audioFailedKey, setAudioFailedKey] = useState<string | null>(null);
+  const [audioHoldPageKey, setAudioHoldPageKey] = useState<string | null>(null);
+  const [pageCharOffset, setPageCharOffset] = useState(0);
+  const [measuredPagination, setMeasuredPagination] = useState<{
+    key: string;
+    pages: string[];
+    tallestTextHeight: number;
+    chromeHeight: number;
+  } | null>(null);
   const [compactViewport, setCompactViewport] = useState(false);
   const [measuredHead, setMeasuredHead] = useState<MeasuredHeadAnchor | null>(null);
   const [imageDimsByActor, setImageDimsByActor] = useState<
@@ -368,7 +478,12 @@ export function HomepageBroadcastStage({
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
-  const lastAudioBeatKeyRef = useRef<string | null>(null);
+  const lastAudioPlayKeyRef = useRef<string | null>(null);
+  const gestureStartedKeyRef = useRef<string | null>(null);
+  const audioUnlockedRef = useRef(false);
+  const unlockingSilentAudioRef = useRef(false);
+  const pendingAudioPageSeekRef = useRef<{ key: string; fraction: number } | null>(null);
+  const lastTouchAtRef = useRef(0);
   const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
@@ -473,8 +588,278 @@ export function HomepageBroadcastStage({
     effectiveSubPhase,
   } = useMemo(() => resolveCursorPosition(snapshot, cursor), [snapshot, cursor]);
 
-  const hasMultipleSteps =
+  const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
+  const activeAudioUrl = clipUrlForSubPhase(activeBeat, effectiveSubPhase);
+  const activeSubPhaseAudioKey =
+    activeBeatKey && activeAudioUrl ? `${activeBeatKey}:${effectiveSubPhase}` : null;
+  const activeAudioPlayable =
+    Boolean(audioEnabled && activeAudioUrl && activeSubPhaseAudioKey && audioFailedKey !== activeSubPhaseAudioKey);
+
+  const isThinkingSubPhase = effectiveSubPhase === "thinking" && Boolean(activeBeat?.thinking);
+  const activeFullText =
+    isThinkingSubPhase && activeBeat?.thinking
+      ? activeBeat.thinking
+      : (activeBeat?.speech ?? "");
+
+  // Pick the side with the most horizontal clearance from the speaker's head/ears.
+  // Use the beat's widest required gap (thinking if present) for the beside-vs-top decision
+  // so cramped desktop actors never jump height between thinking and speaking (F-028).
+  const desktopBubbleGeometry = useMemo(() => {
+    if (compactViewport || !measuredHead) return null;
+    const margin = 12;
+    const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
+    const worstRoomRight =
+      measuredHead.anchorWidth - (measuredHead.besideHeadX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
+    const worstRoomLeft =
+      measuredHead.besideHeadX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
+    if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
+      return null;
+    }
+    const gap = effectiveSubPhase === "thinking" ? 80 : 26;
+    const rightStart = measuredHead.headX + measuredHead.headRadius + gap;
+    const leftEnd = measuredHead.headX - measuredHead.headRadius - gap;
+    const roomRight = measuredHead.anchorWidth - rightStart - margin;
+    const roomLeft = leftEnd - margin;
+    const side: "left" | "right" = roomRight >= roomLeft ? "right" : "left";
+    const availableRoom = side === "right" ? roomRight : roomLeft;
+    const width = Math.min(DESKTOP_BUBBLE_MAX_WIDTH, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
+    const left = side === "right" ? rightStart : leftEnd - width;
+    const maxHeight = Math.max(BUBBLE_MIN_HEIGHT, Math.floor(measuredHead.anchorHeight - 16));
+    return { side, left, width, maxHeight };
+  }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
+
+  const bubbleBudget = useMemo(() => {
+    const isDense = activeFullText.length > DENSE_EXCERPT_CHARS;
+    const fontSize = compactViewport
+      ? (isDense ? 12.25 : 13)
+      : (isDense ? 13.5 : (isThinkingSubPhase ? 14.5 : 15));
+    const lineHeight = compactViewport
+      ? (isDense ? 1.36 : 1.4)
+      : (isDense ? 1.4 : 1.44);
+    const paddingX = compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18);
+    const paddingY = compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14);
+    const width = desktopBubbleGeometry
+      ? desktopBubbleGeometry.width
+      : !compactViewport
+        ? Math.min(DESKTOP_TOP_BUBBLE_MAX_WIDTH, Math.max(260, Math.floor(measuredHead?.anchorWidth ?? 640)))
+        : Math.max(240, Math.floor(measuredHead?.anchorWidth ?? 358));
+    const maxHeight = desktopBubbleGeometry
+      ? desktopBubbleGeometry.maxHeight
+      : !compactViewport
+        ? Math.max(BUBBLE_MIN_HEIGHT, Math.floor((measuredHead?.anchorHeight ?? 380) * 0.58))
+        : MOBILE_BUBBLE_MAX_HEIGHT;
+    const contentWidth = Math.max(120, width - paddingX * 2 - 4);
+    const speakerLabel = activeBeat?.speakerName ?? "";
+    const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
+    const headerFontSize = isThinkingSubPhase ? 13.5 : 14;
+    const headerFontWeight = isThinkingSubPhase ? "500" : "600";
+    // Reserve ~44px for the optional inline "88/88" page indicator + gap when estimating wrapped header height.
+    const estimatedHeaderHeight =
+      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + 6;
+    const chromeHeight = paddingY * 2 + 4 + estimatedHeaderHeight;
+    const maxTextHeight = Math.max(60, maxHeight - chromeHeight);
+    return {
+      fontSize,
+      lineHeight,
+      paddingY,
+      contentWidth,
+      headerText,
+      headerFontSize,
+      headerFontWeight,
+      chromeHeight,
+      maxHeight,
+      maxTextHeight,
+    };
+  }, [
+    activeBeat?.speakerName,
+    activeFullText.length,
+    compactViewport,
+    desktopBubbleGeometry,
+    isThinkingSubPhase,
+    measuredHead?.anchorHeight,
+    measuredHead?.anchorWidth,
+  ]);
+
+  const estimatedPagination = useMemo(() => {
+    if (!activeFullText) {
+      return { pages: [""], tallestTextHeight: 0 };
+    }
+    const measure = (candidate: string) =>
+      estimateWrappedHeight(candidate, bubbleBudget.contentWidth, bubbleBudget.fontSize, bubbleBudget.lineHeight);
+    const pages = paginateSpeech(activeFullText, (candidate) => measure(candidate) <= bubbleBudget.maxTextHeight);
+    const tallestTextHeight = Math.max(...pages.map((page) => measure(page)));
+    return { pages, tallestTextHeight };
+  }, [activeFullText, bubbleBudget]);
+
+  const paginationKey = useMemo(
+    () =>
+      JSON.stringify([
+        activeFullText,
+        bubbleBudget.headerText,
+        bubbleBudget.headerFontSize,
+        bubbleBudget.headerFontWeight,
+        bubbleBudget.contentWidth,
+        bubbleBudget.paddingY,
+        bubbleBudget.maxHeight,
+        bubbleBudget.fontSize,
+        bubbleBudget.lineHeight,
+      ]),
+    [
+      activeFullText,
+      bubbleBudget.contentWidth,
+      bubbleBudget.fontSize,
+      bubbleBudget.headerFontSize,
+      bubbleBudget.headerFontWeight,
+      bubbleBudget.headerText,
+      bubbleBudget.lineHeight,
+      bubbleBudget.maxHeight,
+      bubbleBudget.paddingY,
+    ],
+  );
+
+  // Refine pagination with a real offscreen DOM probe in real browsers (measuring both wrapped
+  // speaker header + page counter and body copy) so unusual glyphs/fonts never overflow the frame;
+  // headless DOM environments (height === 0) keep estimatedPagination.
+  useIsomorphicLayoutEffect(() => {
+    if (!activeFullText || typeof document === "undefined" || !document.body) return;
+    const anchorEl = bubbleAnchorRef.current;
+    if (!anchorEl) return;
+    let active = true;
+    const runProbe = () => {
+      if (!active || !document.body) return;
+      const fontFamily =
+        typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle(anchorEl).fontFamily
+          : "";
+      const wrapper = document.createElement("div");
+      wrapper.setAttribute("aria-hidden", "true");
+      wrapper.dataset.homepageMeasureProbe = "true";
+      Object.assign(wrapper.style, {
+        position: "fixed",
+        left: "-10000px",
+        top: "0",
+        visibility: "hidden",
+        pointerEvents: "none",
+        fontFamily,
+        width: `${bubbleBudget.contentWidth}px`,
+      });
+
+      const headerProbe = document.createElement("div");
+      headerProbe.dataset.probeRole = "header";
+      Object.assign(headerProbe.style, {
+        display: "flex",
+        alignItems: "baseline",
+        justifyContent: "space-between",
+        gap: "10px",
+        fontSize: `${bubbleBudget.headerFontSize}px`,
+        fontWeight: bubbleBudget.headerFontWeight,
+        lineHeight: "1.3",
+        width: `${bubbleBudget.contentWidth}px`,
+      });
+      const headerTitle = document.createElement("span");
+      Object.assign(headerTitle.style, { minWidth: "0", overflowWrap: "anywhere" });
+      headerTitle.textContent = bubbleBudget.headerText;
+      const counterProbe = document.createElement("span");
+      Object.assign(counterProbe.style, {
+        flex: "0 0 auto",
+        fontSize: "11.5px",
+        fontWeight: "500",
+        whiteSpace: "nowrap",
+      });
+      counterProbe.textContent = "88/88";
+      headerProbe.append(headerTitle, counterProbe);
+
+      const bodyProbe = document.createElement("div");
+      bodyProbe.dataset.probeRole = "body";
+      Object.assign(bodyProbe.style, {
+        whiteSpace: "normal",
+        overflowWrap: "anywhere",
+        fontWeight: "400",
+        fontSize: `${bubbleBudget.fontSize}px`,
+        lineHeight: String(bubbleBudget.lineHeight),
+        width: `${bubbleBudget.contentWidth}px`,
+      });
+
+      wrapper.append(headerProbe, bodyProbe);
+      document.body.append(wrapper);
+      try {
+        const measureBody = (candidate: string) => {
+          bodyProbe.textContent = candidate || " ";
+          return bodyProbe.getBoundingClientRect().height;
+        };
+        const fullHeight = measureBody(activeFullText);
+        if (fullHeight <= 0) return;
+
+        // First check single-page fit using the header without counter reserve; if multi-page is
+        // needed, re-measure header with the page counter present so wrapped headers never clip.
+        counterProbe.style.display = "none";
+        const singleHeaderHeight = headerProbe.getBoundingClientRect().height;
+        const singleChromeHeight =
+          singleHeaderHeight > 0
+            ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(singleHeaderHeight) + 6
+            : bubbleBudget.chromeHeight;
+        const singleMaxTextHeight = Math.max(60, bubbleBudget.maxHeight - singleChromeHeight);
+
+        let chromeHeight = singleChromeHeight;
+        let pages: string[];
+        if (fullHeight <= singleMaxTextHeight) {
+          pages = [activeFullText];
+        } else {
+          counterProbe.style.display = "";
+          const multiHeaderHeight = headerProbe.getBoundingClientRect().height;
+          chromeHeight =
+            multiHeaderHeight > 0
+              ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(multiHeaderHeight) + 6
+              : singleChromeHeight;
+          const multiMaxTextHeight = Math.max(60, bubbleBudget.maxHeight - chromeHeight);
+          pages = paginateSpeech(activeFullText, (candidate) => measureBody(candidate) <= multiMaxTextHeight);
+        }
+
+        const tallestTextHeight = Math.ceil(Math.max(...pages.map((page) => measureBody(page))));
+        setMeasuredPagination((prev) => {
+          if (
+            prev
+            && prev.key === paginationKey
+            && prev.chromeHeight === chromeHeight
+            && prev.tallestTextHeight === tallestTextHeight
+            && prev.pages.length === pages.length
+            && prev.pages.every((page, idx) => page === pages[idx])
+          ) {
+            return prev;
+          }
+          return { key: paginationKey, pages, tallestTextHeight, chromeHeight };
+        });
+      } finally {
+        wrapper.remove();
+      }
+    };
+    runProbe();
+    const fontsReady = document.fonts?.ready;
+    if (fontsReady && typeof fontsReady.then === "function") {
+      void fontsReady.then(runProbe);
+    }
+    return () => {
+      active = false;
+    };
+  }, [activeFullText, bubbleBudget, paginationKey]);
+
+  const activePages =
+    measuredPagination?.key === paginationKey
+      ? measuredPagination.pages
+      : estimatedPagination.pages;
+  const activePageStarts = useMemo(() => pageStartOffsets(activePages), [activePages]);
+  const effectiveBubbleHeight = Math.min(
+    bubbleBudget.maxHeight,
+    measuredPagination?.key === paginationKey
+      ? measuredPagination.chromeHeight + measuredPagination.tallestTextHeight
+      : bubbleBudget.chromeHeight + estimatedPagination.tallestTextHeight,
+  );
+  const safePageIndex = pageIndexForCharOffset(activePages, pageCharOffset);
+  const activePageText = activePages[safePageIndex] ?? activeFullText;
+
+  const hasMultipleCursorSteps =
     scenes.length > 1 || beats.length > 1 || Boolean(activeBeat?.thinking);
+  const hasMultipleSteps = hasMultipleCursorSteps || activePages.length > 1;
 
   // Track when the very first visible scene's backdrop + cast images finish settling so
   // speculative background preloads never compete with initial homepage LCP/first-load assets.
@@ -529,6 +914,10 @@ export function HomepageBroadcastStage({
       pendingTargetRef.current = null;
       if (positionChanged) {
         setAudioEndedKey(null);
+        setAudioFailedKey(null);
+        setAudioHoldPageKey(null);
+        pendingAudioPageSeekRef.current = null;
+        setPageCharOffset(0);
       }
       setCursor(next);
       setPendingTarget(null);
@@ -708,29 +1097,123 @@ export function HomepageBroadcastStage({
   );
 
   const stepPrevious = useCallback(() => {
+    if (pendingTargetRef.current === null && activePages.length > 1) {
+      if (safePageIndex > 0 || !hasMultipleCursorSteps) {
+        const nextPage =
+          safePageIndex > 0
+            ? safePageIndex - 1
+            : activePages.length - 1;
+        setUserInteracted(true);
+        setPaused(true);
+        setFocusOverridePlay(false);
+        setHoverOverridePlay(false);
+        setAudioEndedKey(null);
+        setAudioFailedKey(null);
+        setPageCharOffset(activePageStarts[nextPage] ?? 0);
+        if (audioEnabled && activeSubPhaseAudioKey) {
+          setAudioHoldPageKey(activeSubPhaseAudioKey);
+          const fraction = speechPageStarts(activePages)[nextPage] ?? 0;
+          const audio = audioRef.current;
+          if (audio) {
+            audioPlayTokenRef.current += 1;
+            audio.pause();
+            if (Number.isFinite(audio.duration) && audio.duration > 0) {
+              pendingAudioPageSeekRef.current = null;
+              try {
+                audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
+              } catch {
+                // Synthetic test elements may not support seeking before metadata.
+              }
+            } else {
+              pendingAudioPageSeekRef.current = { key: activeSubPhaseAudioKey, fraction };
+            }
+          }
+        }
+        return;
+      }
+    }
     const base = pendingTargetRef.current?.cursor ?? cursorRef.current;
     const prev = computeBackwardCursor(snapshot, base);
     if (!prev) return;
     setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
+    setHoverOverridePlay(false);
+    setAudioHoldPageKey(null);
     requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
-  }, [requestTransition, snapshot]);
+  }, [
+    activePageStarts,
+    activePages,
+    activeSubPhaseAudioKey,
+    audioEnabled,
+    hasMultipleCursorSteps,
+    requestTransition,
+    safePageIndex,
+    snapshot,
+  ]);
 
   const stepNext = useCallback(() => {
     if (!activeScene || scenes.length === 0) return;
+    if (pendingTargetRef.current === null && activePages.length > 1) {
+      if (safePageIndex < activePages.length - 1 || !hasMultipleCursorSteps) {
+        const nextPage =
+          safePageIndex < activePages.length - 1
+            ? safePageIndex + 1
+            : 0;
+        setUserInteracted(true);
+        setPaused(true);
+        setFocusOverridePlay(false);
+        setHoverOverridePlay(false);
+        setAudioEndedKey(null);
+        setAudioFailedKey(null);
+        setPageCharOffset(activePageStarts[nextPage] ?? 0);
+        if (audioEnabled && activeSubPhaseAudioKey) {
+          setAudioHoldPageKey(activeSubPhaseAudioKey);
+          const fraction = speechPageStarts(activePages)[nextPage] ?? 0;
+          const audio = audioRef.current;
+          if (audio) {
+            audioPlayTokenRef.current += 1;
+            audio.pause();
+            if (Number.isFinite(audio.duration) && audio.duration > 0) {
+              pendingAudioPageSeekRef.current = null;
+              try {
+                audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
+              } catch {
+                // Synthetic test elements may not support seeking before metadata.
+              }
+            } else {
+              pendingAudioPageSeekRef.current = { key: activeSubPhaseAudioKey, fraction };
+            }
+          }
+        }
+        return;
+      }
+    }
     setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
+    setHoverOverridePlay(false);
+    setAudioHoldPageKey(null);
     advanceStep(true);
-  }, [activeScene, advanceStep, scenes.length]);
+  }, [
+    activePageStarts,
+    activePages,
+    activeScene,
+    activeSubPhaseAudioKey,
+    advanceStep,
+    audioEnabled,
+    hasMultipleCursorSteps,
+    safePageIndex,
+    scenes.length,
+  ]);
 
+  const hoverSuspended = hovered && !hoverOverridePlay;
   const focusSuspended = focused && !focusOverridePlay;
   const autoPlayEligible =
     Boolean(activeScene)
     && hasMultipleSteps
     && !paused
-    && !hovered
+    && !hoverSuspended
     && !focusSuspended
     && !docHidden
     && !reducedMotion
@@ -747,97 +1230,368 @@ export function HomepageBroadcastStage({
     }
   }, [autoPlayEligible, pendingTarget]);
 
-  const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
-
-  // Reset stale audio completion whenever the active beat, sub-phase, or mute setting changes.
+  // Reset stale audio completion/failure/hold whenever the active beat, sub-phase, or mute setting changes.
   useEffect(() => {
     setAudioEndedKey(null);
+    setAudioFailedKey(null);
+    setAudioHoldPageKey(null);
+    pendingAudioPageSeekRef.current = null;
   }, [activeBeatKey, audioEnabled, effectiveSubPhase]);
 
-  // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
-  useEffect(() => {
-    if (!autoAdvanceAllowed) {
-      return;
-    }
-    if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) {
-      if (activeBeatKey && audioEndedKey === activeBeatKey) {
-        advanceStep();
+  const applyPendingAudioPageSeek = useCallback(
+    (audio: HTMLAudioElement): boolean => {
+      const pending = pendingAudioPageSeekRef.current;
+      if (!pending || !activeSubPhaseAudioKey || pending.key !== activeSubPhaseAudioKey) {
+        return false;
       }
-      return;
-    }
-    const activeText =
-      effectiveSubPhase === "thinking" && activeBeat?.thinking
-        ? activeBeat.thinking
-        : (activeBeat?.speech ?? "");
-    const duration = readingDurationMs(effectiveSubPhase, activeText);
-    const timer = window.setTimeout(() => {
-      advanceStep();
-    }, duration);
-    return () => window.clearTimeout(timer);
+      if (activeAudioUrl) {
+        const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+        if (audio.src && audio.src !== resolvedHref) {
+          return true;
+        }
+      }
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        pendingAudioPageSeekRef.current = null;
+        try {
+          audio.currentTime = seekTimeForPageFraction(pending.fraction, audio.duration);
+        } catch {
+          // Synthetic test elements may not support seeking before metadata.
+        }
+        return true;
+      }
+      // Still awaiting usable duration metadata: preserve the selected page instead of snapping back to page 1.
+      return true;
+    },
+    [activeAudioUrl, activeSubPhaseAudioKey],
+  );
+
+  // Reset bubble pagination when moving to a new beat or sub-phase (preserving reading position on mute toggle or resize).
+  useEffect(() => {
+    setPageCharOffset(0);
+  }, [activeBeatKey, effectiveSubPhase]);
+
+  // When actively playing audio and page boundaries shift (resize/font settlement), derive the page from playback progress.
+  // Synchronize whenever audio is playing (even if scene auto-advance is paused) unless a manual page hold is active,
+  // and verify the shared <audio> element already belongs to the active clip so beat transitions never inherit
+  // the outgoing clip's currentTime before the playback effect installs and rewinds the new source (F-007).
+  useEffect(() => {
+    if (docHidden || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
+    if (audioHoldPageKey === activeSubPhaseAudioKey) return;
+    const audio = audioRef.current;
+    if (!audio || audio.ended || audio.currentTime <= 0) return;
+    if (lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
+    const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+    if (audio.src !== resolvedHref) return;
+    if (applyPendingAudioPageSeek(audio)) return;
+    const durationSec =
+      Number.isFinite(audio.duration) && audio.duration > 0
+        ? audio.duration
+        : readingDurationMs(effectiveSubPhase, activeFullText) / 1000;
+    if (durationSec <= 0) return;
+    const nextPage = speechPageIndex(activePages, audio.currentTime / durationSec);
+    const nextOffset = activePageStarts[nextPage] ?? 0;
+    setPageCharOffset((prev) => (prev === nextOffset ? prev : nextOffset));
   }, [
-    activeBeat?.audioUrl,
-    activeBeat?.speech,
-    activeBeat?.thinking,
-    activeBeatKey,
-    advanceStep,
-    audioEnabled,
-    audioEndedKey,
-    autoAdvanceAllowed,
+    activeAudioPlayable,
+    activeAudioUrl,
+    activeFullText,
+    activePageStarts,
+    activePages,
+    activeSubPhaseAudioKey,
+    applyPendingAudioPageSeek,
+    audioHoldPageKey,
+    docHidden,
     effectiveSubPhase,
   ]);
 
-  // Play real beat voice clip when the visitor explicitly enables audio (independent of auto-rotation pause/reduced-motion).
+  // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
+  useEffect(() => {
+    if (!autoAdvanceAllowed || !activeBeatKey) {
+      return;
+    }
+    if (activeAudioPlayable && activeSubPhaseAudioKey) {
+      if (audioEndedKey === activeSubPhaseAudioKey) {
+        if (hasMultipleCursorSteps) {
+          advanceStep();
+        } else if (activePages.length > 1) {
+          setPageCharOffset(0);
+          const audio = audioRef.current;
+          if (audio) {
+            try {
+              audio.currentTime = 0;
+            } catch {
+              // Synthetic test elements may not support seeking before metadata.
+            }
+          }
+          setAudioEndedKey(null);
+        }
+        return;
+      }
+      // Safety net in real browsers: monitor playback progress continuously (re-arming on each
+      // advancing timeupdate) so either a startup buffering hang or a mid-clip stall with
+      // paused === false falls back to timed progression instead of freezing the stage indefinitely.
+      if (!isHomepagePreloadingEnabled()) {
+        return;
+      }
+      const audio = audioRef.current;
+      const resolvedHref =
+        audio && activeAudioUrl ? new URL(activeAudioUrl, window.location.origin).href : null;
+      let lastObservedTime =
+        audio && resolvedHref && audio.src === resolvedHref && !audio.ended
+          ? audio.currentTime
+          : 0;
+      let stallTimer: number | null = null;
+      const scheduleStallCheck = () => {
+        if (stallTimer !== null) window.clearTimeout(stallTimer);
+        stallTimer = window.setTimeout(() => {
+          stallTimer = null;
+          const currentAudio = audioRef.current;
+          if (!currentAudio) return;
+          if (!currentAudio.ended && currentAudio.currentTime <= lastObservedTime) {
+            setAudioFailedKey(activeSubPhaseAudioKey);
+            return;
+          }
+          if (!currentAudio.ended) {
+            lastObservedTime = currentAudio.currentTime;
+            scheduleStallCheck();
+          }
+        }, AUDIO_START_STALL_TIMEOUT_MS);
+      };
+      const handleTimeUpdate = () => {
+        const currentAudio = audioRef.current;
+        if (!currentAudio || currentAudio.ended) return;
+        if (currentAudio.currentTime > lastObservedTime) {
+          lastObservedTime = currentAudio.currentTime;
+          scheduleStallCheck();
+        }
+      };
+      audio?.addEventListener("timeupdate", handleTimeUpdate);
+      scheduleStallCheck();
+      return () => {
+        audio?.removeEventListener("timeupdate", handleTimeUpdate);
+        if (stallTimer !== null) window.clearTimeout(stallTimer);
+      };
+    }
+    const duration = readingDurationMs(effectiveSubPhase, activePageText);
+    const timer = window.setTimeout(() => {
+      if (safePageIndex < activePages.length - 1) {
+        setPageCharOffset(activePageStarts[safePageIndex + 1] ?? 0);
+      } else if (hasMultipleCursorSteps) {
+        advanceStep();
+      } else if (activePages.length > 1) {
+        setPageCharOffset(0);
+      }
+    }, duration);
+    return () => window.clearTimeout(timer);
+  }, [
+    activeAudioPlayable,
+    activeAudioUrl,
+    activeBeatKey,
+    activePageStarts,
+    activePageText,
+    activePages.length,
+    activeSubPhaseAudioKey,
+    advanceStep,
+    audioEndedKey,
+    autoAdvanceAllowed,
+    effectiveSubPhase,
+    hasMultipleCursorSteps,
+    safePageIndex,
+  ]);
+
+  const handleAudioPlayRejection = useCallback(
+    (token: number, err: unknown, subPhaseAudioKey: string | null) => {
+      if (audioPlayTokenRef.current !== token) return;
+      const name =
+        err && typeof err === "object" && "name" in err
+          ? String((err as { name: unknown }).name)
+          : "";
+      if (name === "AbortError") return;
+      if (name === "NotAllowedError") {
+        setAudioEnabled(false);
+        return;
+      }
+      if (subPhaseAudioKey) {
+        setAudioFailedKey(subPhaseAudioKey);
+      } else {
+        setAudioEnabled(false);
+      }
+    },
+    [],
+  );
+
+  // Play real beat voice clip (both thinking and speaking when published) when audio is enabled.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    const keyChanged = lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey;
+    lastAudioPlayKeyRef.current = activeSubPhaseAudioKey;
+
+    if (!activeAudioUrl || !activeSubPhaseAudioKey) {
+      gestureStartedKeyRef.current = null;
+      if (!unlockingSilentAudioRef.current) {
+        audio.pause();
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Synthetic test elements may not support seeking before metadata.
+        }
+      }
+      return;
+    }
+
+    if (keyChanged && gestureStartedKeyRef.current !== activeSubPhaseAudioKey) {
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // Synthetic test elements may not support seeking before metadata.
+      }
+    }
+
+    if (
+      !audioEnabled
+      || docHidden
+      || audioEndedKey === activeSubPhaseAudioKey
+      || audioFailedKey === activeSubPhaseAudioKey
+      || audioHoldPageKey === activeSubPhaseAudioKey
+    ) {
+      gestureStartedKeyRef.current = null;
+      if (!unlockingSilentAudioRef.current) {
+        audioPlayTokenRef.current += 1;
+        audio.pause();
+      }
+      return;
+    }
+
+    // If handleToggleAudio already activated this exact clip synchronously inside the Unmute click
+    // gesture, avoid pausing/re-calling play() while still installing the cleanup pause hook.
+    if (gestureStartedKeyRef.current === activeSubPhaseAudioKey) {
+      gestureStartedKeyRef.current = null;
+      return () => {
+        audio.pause();
+      };
+    }
+
     const token = ++audioPlayTokenRef.current;
     let cancelled = false;
-    const beatChanged = lastAudioBeatKeyRef.current !== activeBeatKey;
-    lastAudioBeatKeyRef.current = activeBeatKey;
+    unlockingSilentAudioRef.current = false;
+    audio.muted = false;
 
-    if (effectiveSubPhase !== "speaking" || !activeBeat?.audioUrl) {
-      audio.pause();
-      try {
-        audio.currentTime = 0;
-      } catch {
-        // Synthetic test elements may not support seeking before metadata.
-      }
-      return;
-    }
-
-    if (beatChanged) {
-      try {
-        audio.currentTime = 0;
-      } catch {
-        // Synthetic test elements may not support seeking before metadata.
-      }
-    }
-
-    if (!audioEnabled || docHidden || (activeBeatKey !== null && audioEndedKey === activeBeatKey)) {
-      audio.pause();
-      return;
-    }
-
-    const resolvedHref = new URL(activeBeat.audioUrl, window.location.origin).href;
+    const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
     if (audio.src !== resolvedHref) {
-      audio.src = activeBeat.audioUrl;
+      audio.src = activeAudioUrl;
     }
 
     const playPromise = audio.play();
-    if (playPromise && typeof playPromise.catch === "function") {
-      void playPromise.catch((err: unknown) => {
-        if (cancelled || audioPlayTokenRef.current !== token) return;
-        const name = err && typeof err === "object" && "name" in err ? String((err as { name: unknown }).name) : "";
-        if (name === "AbortError") return;
-        setAudioEnabled(false);
-      });
+    if (playPromise && typeof playPromise.then === "function") {
+      void playPromise
+        .then(() => {
+          if (!cancelled && audioPlayTokenRef.current === token) {
+            audioUnlockedRef.current = true;
+          }
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
+        });
     }
 
     return () => {
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, audioEndedKey, docHidden, effectiveSubPhase]);
+  }, [
+    activeAudioUrl,
+    activeSubPhaseAudioKey,
+    audioEnabled,
+    audioEndedKey,
+    audioFailedKey,
+    audioHoldPageKey,
+    docHidden,
+    handleAudioPlayRejection,
+  ]);
+
+  const handleToggleAudio = () => {
+    setAudioEndedKey(null);
+    setAudioFailedKey(null);
+    setAudioHoldPageKey(null);
+    const nextEnabled = !audioEnabled;
+    // Clicking Mute/Unmute should never suspend auto-progression via button focus or desktop hover.
+    if (!paused) {
+      setFocusOverridePlay(true);
+      setHoverOverridePlay(true);
+    }
+    setAudioEnabled(nextEnabled);
+
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (!nextEnabled) {
+      audioPlayTokenRef.current += 1;
+      gestureStartedKeyRef.current = null;
+      unlockingSilentAudioRef.current = false;
+      audio.pause();
+      return;
+    }
+
+    if (docHidden) return;
+
+    // Activate/unlock <audio> synchronously inside the user-gesture click handler so Safari/iOS/Chrome
+    // allow immediate playback and subsequent sub-phase/scene audio clips without NotAllowedError.
+    if (activeAudioUrl && activeSubPhaseAudioKey) {
+      const token = ++audioPlayTokenRef.current;
+      unlockingSilentAudioRef.current = false;
+      audio.muted = false;
+      const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+      if (audio.src !== resolvedHref) {
+        audio.src = activeAudioUrl;
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Synthetic test elements may not support seeking before metadata.
+        }
+      }
+      lastAudioPlayKeyRef.current = activeSubPhaseAudioKey;
+      gestureStartedKeyRef.current = activeSubPhaseAudioKey;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        void playPromise
+          .then(() => {
+            if (audioPlayTokenRef.current === token) {
+              audioUnlockedRef.current = true;
+            }
+          })
+          .catch((err: unknown) => {
+            gestureStartedKeyRef.current = null;
+            handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
+          });
+      }
+    } else if (!audioUnlockedRef.current && isHomepagePreloadingEnabled()) {
+      const token = ++audioPlayTokenRef.current;
+      unlockingSilentAudioRef.current = true;
+      audio.muted = true;
+      audio.src = SILENT_AUDIO_UNLOCK_URI;
+      const unlockPromise = audio.play();
+      if (unlockPromise && typeof unlockPromise.then === "function") {
+        void unlockPromise
+          .then(() => {
+            if (audioPlayTokenRef.current !== token) return;
+            audio.pause();
+            audio.muted = false;
+            unlockingSilentAudioRef.current = false;
+            audioUnlockedRef.current = true;
+          })
+          .catch(() => {
+            if (audioPlayTokenRef.current !== token) return;
+            audio.muted = false;
+            unlockingSilentAudioRef.current = false;
+          });
+      } else {
+        audio.muted = false;
+        unlockingSilentAudioRef.current = false;
+      }
+    }
+  };
 
   const handleSwitchKind = (nextKind: StageKind) => {
     const activeKind = pendingTargetRef.current?.cursor.kind ?? cursorRef.current.kind;
@@ -1072,32 +1826,17 @@ export function HomepageBroadcastStage({
     return () => observer.disconnect();
   }, [activeActor, activeActorDims, activeScene, compactViewport, spotX]);
 
-  // Pick the side with the most horizontal clearance from the speaker's head/ears.
-  // Use the beat's widest required gap (thinking if present) for the beside-vs-top decision
-  // so cramped desktop actors never jump height between thinking and speaking (F-028).
+  // Anchor the desktop beside-head bubble near the speaker's head while shifting taller
+  // unclipped bubbles gently upward so they stay clear of the footer controls.
   const desktopBubbleBox = useMemo(() => {
-    if (compactViewport || !measuredHead) return null;
-    const margin = 12;
-    const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
-    const worstRoomRight =
-      measuredHead.anchorWidth - (measuredHead.besideHeadX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
-    const worstRoomLeft =
-      measuredHead.besideHeadX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
-    if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
-      return null;
-    }
-    const gap = effectiveSubPhase === "thinking" ? 80 : 26;
-    const rightStart = measuredHead.headX + measuredHead.headRadius + gap;
-    const leftEnd = measuredHead.headX - measuredHead.headRadius - gap;
-    const roomRight = measuredHead.anchorWidth - rightStart - margin;
-    const roomLeft = leftEnd - margin;
-    const side: "left" | "right" = roomRight >= roomLeft ? "right" : "left";
-    const availableRoom = side === "right" ? roomRight : roomLeft;
-    const width = Math.min(420, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
-    const left = side === "right" ? rightStart : leftEnd - width;
-    const top = clamp(measuredHead.headY - 56, 8, Math.max(8, measuredHead.anchorHeight - 236));
+    if (!desktopBubbleGeometry || !measuredHead) return null;
+    const { side, left, width } = desktopBubbleGeometry;
+    const bubbleHeight = Math.max(96, effectiveBubbleHeight);
+    const maxTop = Math.max(8, measuredHead.anchorHeight - bubbleHeight - 8);
+    const top = clamp(measuredHead.headY - 56, 8, maxTop);
     // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
-    const tailTop = clamp(measuredHead.headY - top - 10, 20, 116);
+    const maxTailTop = Math.max(20, Math.min(bubbleHeight - 36, 280));
+    const tailTop = clamp(measuredHead.headY - top - 10, 20, maxTailTop);
     const thoughtCircles =
       effectiveSubPhase === "thinking"
         ? thoughtTail(
@@ -1107,13 +1846,13 @@ export function HomepageBroadcastStage({
             },
             {
               x: side === "right" ? left : left + width,
-              y: clamp(measuredHead.headY, top + 28, top + 104),
+              y: clamp(measuredHead.headY, top + 28, top + Math.max(28, bubbleHeight - 28)),
             },
             0.7,
           )
         : [];
     return { side, left, top, width, tailTop, thoughtCircles };
-  }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
+  }, [desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
 
   const bubbleSide: "left" | "right" | "top" = compactViewport
     ? "top"
@@ -1137,7 +1876,11 @@ export function HomepageBroadcastStage({
         ? { side: "left" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } }
         : { side: "right" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } };
 
-  const sceneHasAudio = Boolean(activeScene?.beats.some((beat) => Boolean(beat.audioUrl)));
+  const sceneHasAudio = Boolean(
+    activeScene?.beats.some(
+      (beat) => Boolean(beat.audioUrl) || Boolean(beat.thinking && beat.thinkingAudioUrl),
+    ),
+  );
   const backdropUrl =
     activeScene?.backdropUrl
     ?? (kind === "werewolf"
@@ -1204,16 +1947,23 @@ export function HomepageBroadcastStage({
                 className={styles.thoughtBubble}
               >
                 <div className={styles.thoughtBubbleHeader}>
-                  <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
-                  <span>{activeBeat.speakerName} thinks</span>
+                  <span className={styles.thoughtBubbleTitle}>
+                    <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
+                    <span>{activeBeat.speakerName} thinks</span>
+                  </span>
+                  {activePages.length > 1 && (
+                    <span className={styles.bubblePageIndicator} data-bubble-page-indicator>
+                      {safePageIndex + 1}/{activePages.length}
+                    </span>
+                  )}
                 </div>
                 <p
                   className={styles.thoughtBubbleText}
                   data-dense={
-                    (activeBeat.thinking?.length ?? 0) > DENSE_EXCERPT_CHARS ? "true" : undefined
+                    activeFullText.length > DENSE_EXCERPT_CHARS ? "true" : undefined
                   }
                 >
-                  {activeBeat.thinking}
+                  {activePageText}
                 </p>
               </aside>
             </div>
@@ -1223,20 +1973,25 @@ export function HomepageBroadcastStage({
               style={{
                 position: "relative",
                 width: "100%",
-                padding: "14px 18px",
+                padding: compactViewport ? "12px 16px" : "14px 18px",
                 zIndex: 10,
               }}
             >
               <div className={styles.speechBubbleHeader}>
                 <span data-speaker-name>{activeBeat.speakerName}</span>
+                {activePages.length > 1 && (
+                  <span className={styles.bubblePageIndicator} data-bubble-page-indicator>
+                    {safePageIndex + 1}/{activePages.length}
+                  </span>
+                )}
               </div>
               <blockquote className={styles.speechBubbleQuote}>
                 <p
                   data-dense={
-                    activeBeat.speech.length > DENSE_EXCERPT_CHARS ? "true" : undefined
+                    activeFullText.length > DENSE_EXCERPT_CHARS ? "true" : undefined
                   }
                 >
-                  {activeBeat.speech}
+                  {activePageText}
                 </p>
               </blockquote>
             </HouseSpeechFrame>
@@ -1258,8 +2013,20 @@ export function HomepageBroadcastStage({
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
       aria-keyshortcuts={hasMultipleSteps ? "ArrowLeft ArrowRight" : undefined}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onPointerDownCapture={(event) => {
+        if (event.pointerType === "touch") {
+          lastTouchAtRef.current = Date.now();
+        }
+      }}
+      onMouseEnter={() => {
+        if (Date.now() - lastTouchAtRef.current < TOUCH_HOVER_GUARD_MS) return;
+        setHoverOverridePlay(false);
+        setHovered(true);
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        setHoverOverridePlay(false);
+      }}
       onPointerDown={handleStagePointerDown}
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerCancel}
@@ -1419,11 +2186,28 @@ export function HomepageBroadcastStage({
                   aria-label={paused ? "Play scenes" : "Pause scenes"}
                   title={paused ? "Play" : "Pause"}
                   onClick={() => {
-                    setPaused((currentlyPaused) => {
-                      const nextPaused = !currentlyPaused;
-                      setFocusOverridePlay(!nextPaused);
-                      return nextPaused;
-                    });
+                    const nextPaused = !paused;
+                    setPaused(nextPaused);
+                    setFocusOverridePlay(!nextPaused);
+                    setHoverOverridePlay(!nextPaused);
+                    if (!nextPaused && audioHoldPageKey !== null) {
+                      setAudioHoldPageKey(null);
+                      setAudioEndedKey(null);
+                      const audio = audioRef.current;
+                      if (audio && activePages.length > 1 && activeSubPhaseAudioKey) {
+                        const fraction = speechPageStarts(activePages)[safePageIndex] ?? 0;
+                        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                          pendingAudioPageSeekRef.current = null;
+                          try {
+                            audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
+                          } catch {
+                            // Synthetic test elements may not support seeking before metadata.
+                          }
+                        } else {
+                          pendingAudioPageSeekRef.current = { key: activeSubPhaseAudioKey, fraction };
+                        }
+                      }
+                    }
                   }}
                 >
                   {paused ? (
@@ -1442,14 +2226,12 @@ export function HomepageBroadcastStage({
               {sceneHasAudio && (
                 <button
                   type="button"
+                  data-play-control="true"
                   className={styles.stageGhostIconBtn}
                   aria-pressed={audioEnabled}
                   aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}
                   title={audioEnabled ? "Mute" : "Unmute"}
-                  onClick={() => {
-                    setAudioEndedKey(null);
-                    setAudioEnabled((value) => !value);
-                  }}
+                  onClick={handleToggleAudio}
                 >
                   {audioEnabled ? (
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1518,18 +2300,65 @@ export function HomepageBroadcastStage({
       <audio
         ref={audioRef}
         preload="none"
+        onLoadedMetadata={(event) => {
+          if (unlockingSilentAudioRef.current) return;
+          applyPendingAudioPageSeek(event.currentTarget);
+        }}
+        onTimeUpdate={(event) => {
+          if (unlockingSilentAudioRef.current) return;
+          if (docHidden || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
+          if (audioHoldPageKey === activeSubPhaseAudioKey) return;
+          const audio = event.currentTarget;
+          if (audio.ended || lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
+          const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+          if (audio.src !== resolvedHref) return;
+          if (applyPendingAudioPageSeek(audio)) return;
+          const durationSec =
+            Number.isFinite(audio.duration) && audio.duration > 0
+              ? audio.duration
+              : readingDurationMs(effectiveSubPhase, activeFullText) / 1000;
+          if (durationSec <= 0) return;
+          const nextPage = speechPageIndex(activePages, audio.currentTime / durationSec);
+          const nextOffset = activePageStarts[nextPage] ?? 0;
+          setPageCharOffset((prev) => (prev === nextOffset ? prev : nextOffset));
+        }}
         onEnded={() => {
-          if (!audioEnabled) return;
-          if (activeBeatKey) {
-            setAudioEndedKey(activeBeatKey);
+          if (unlockingSilentAudioRef.current) return;
+          if (!audioEnabled || !activeSubPhaseAudioKey) return;
+          if (audioHoldPageKey === activeSubPhaseAudioKey) return;
+          if (autoAdvanceAllowed && !hasMultipleCursorSteps && activePages.length > 1) {
+            setAudioEndedKey(null);
+            setPageCharOffset(0);
+            const audio = audioRef.current;
+            if (audio && activeAudioUrl) {
+              const token = ++audioPlayTokenRef.current;
+              try {
+                audio.currentTime = 0;
+              } catch {
+                // Synthetic test elements may not support seeking before metadata.
+              }
+              const playPromise = audio.play();
+              if (playPromise && typeof playPromise.then === "function") {
+                void playPromise.catch((err: unknown) => {
+                  handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
+                });
+              }
+            }
+            return;
           }
-          if (autoAdvanceAllowed) {
+          setAudioEndedKey(activeSubPhaseAudioKey);
+          if (autoAdvanceAllowed && hasMultipleCursorSteps) {
             advanceStep();
           }
         }}
         onError={() => {
+          if (unlockingSilentAudioRef.current) return;
           setAudioEndedKey(null);
-          setAudioEnabled(false);
+          if (activeSubPhaseAudioKey) {
+            setAudioFailedKey(activeSubPhaseAudioKey);
+          } else {
+            setAudioEnabled(false);
+          }
         }}
       />
     </section>

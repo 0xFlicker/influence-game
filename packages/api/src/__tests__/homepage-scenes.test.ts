@@ -10,6 +10,7 @@ import {
 import type { HouseCutsPublication } from "@influence/engine/house-cuts/publication";
 import { cutInfluenceFixture, cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
 import { werewolfCutSource } from "@influence/engine/house-cuts/werewolf-source";
+import { HOUSE_VOICE } from "@influence/engine/voice-catalog";
 import { insertCanonicalEventRows, insertGame, insertOwner } from "./durable-run-test-utils";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -29,7 +30,8 @@ import {
   isHomepageScenesSnapshot,
   resolveInfluenceHomepageBackdrop,
 } from "../services/homepage-scenes.js";
-import { storeFields } from "../services/payload-storage.js";
+import { audioRecipe, audioSourceHash, type AudioSourceManifest } from "../services/audio-source.js";
+import { storeBinary, storeFields, storeJson } from "../services/payload-storage.js";
 import { readViewerMedia } from "../services/visual-media-viewer.js";
 import { storeVisualArtifact } from "../services/visual-scene-store.js";
 import {
@@ -629,6 +631,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
           thinking: null,
           speech: "Hello.",
           audioUrl: null,
+          thinkingAudioUrl: null,
         },
       ],
     };
@@ -659,6 +662,10 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     // Out-of-bounds rectangle extending past right or bottom edge must be rejected
     expect(isHomepageScenesSnapshot(makeSnap({ x: 0.9, y: 0.1, width: 0.4, height: 0.2 }))).toBe(false);
     expect(isHomepageScenesSnapshot(makeSnap({ x: 0.2, y: 0.85, width: 0.2, height: 0.25 }))).toBe(false);
+    // Legacy cached beats missing thinkingAudioUrl must be rejected so S3 auto-rebuilds with thinking audio
+    const legacyNoThinkingAudio = makeSnap(null);
+    delete (legacyNoThinkingAudio.influence[0]!.beats[0] as Record<string, unknown>).thinkingAudioUrl;
+    expect(isHomepageScenesSnapshot(legacyNoThinkingAudio)).toBe(false);
   });
 
   test("hydrates historical Influence cuts with null stored replayHref via canonical source anchors", async () => {
@@ -1015,6 +1022,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
               thinking: null,
               speech: "Tell me where your first vote goes and I will back you.",
               audioUrl: null,
+              thinkingAudioUrl: null,
             },
           ],
         },
@@ -1147,5 +1155,204 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       expect(failedRelevant.deletedKeys).toContain(PROJECTION_KEYS.homepageScenes);
       expect(failedRelevant.stillCached).toBe(false);
     }
+  });
+
+  test("hydrates both Influence thinking and speaking audio URLs (and omits thinkingAudioUrl when thinking text is absent)", async () => {
+    const gameId = "inf-thinking-audio";
+    const slug = "thinking-audio-game";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug,
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    // Clear thinking text on entrySequence 11 to verify thinkingAudioUrl stays null when no thinking bubble is shown.
+    await db
+      .update(schema.transcripts)
+      .set({ thinking: null })
+      .where(eq(schema.transcripts.entrySequence, 11));
+
+    const trRows = await db
+      .select({ id: schema.transcripts.id, entrySequence: schema.transcripts.entrySequence })
+      .from(schema.transcripts)
+      .where(eq(schema.transcripts.gameId, gameId));
+    const tr10 = trRows.find((r) => r.entrySequence === 10)!;
+    const tr11 = trRows.find((r) => r.entrySequence === 11)!;
+
+    const lines = [
+      {
+        momentId: "m-10-think",
+        speakerId: `${gameId}-p1`,
+        text: "She wants safety, so I will lock her vote before revealing mine.",
+        synthesisText: "She wants safety, so I will lock her vote before revealing mine.",
+        context: "thinking" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr10.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p1`,
+            part: "thinking" as const,
+          },
+        },
+      },
+      {
+        momentId: "m-10-speech",
+        speakerId: `${gameId}-p1`,
+        text: "Tell me where your first vote goes and I will back you.",
+        synthesisText: "Tell me where your first vote goes and I will back you.",
+        context: "speech" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr10.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p1`,
+            part: "speech" as const,
+          },
+        },
+      },
+      {
+        momentId: "m-11-think",
+        speakerId: `${gameId}-p2`,
+        text: "Orphaned thinking audio when transcript thinking is null.",
+        synthesisText: "Orphaned thinking audio when transcript thinking is null.",
+        context: "thinking" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr11.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p2`,
+            part: "thinking" as const,
+          },
+        },
+      },
+      {
+        momentId: "m-11-speech",
+        speakerId: `${gameId}-p2`,
+        text: "Deal. My abacus says we survive tonight together.",
+        synthesisText: "Deal. My abacus says we survive tonight together.",
+        context: "speech" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr11.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p2`,
+            part: "speech" as const,
+          },
+        },
+      },
+    ];
+
+    const manifest: AudioSourceManifest = {
+      version: 1,
+      gameId,
+      throughEventSequence: 5,
+      lines,
+    };
+
+    const [track] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        status: "ready",
+        active: true,
+        voices: await storeJson({ house: HOUSE_VOICE }),
+        manifest: await storeJson(manifest),
+        budgetUsd: 1,
+        throughEventSequence: 5,
+        readyEventSequence: 5,
+      })
+      .returning();
+
+    const audioBytes = await storeBinary(Buffer.from("fake-mp3-bytes"));
+    const versionsByMoment = new Map<string, string>();
+    for (const [idx, line] of lines.entries()) {
+      const recipe = audioRecipe(line, HOUSE_VOICE);
+      const recipeHash = `${idx}`.repeat(64);
+      const [clip] = await db
+        .insert(schema.gameAudioClips)
+        .values({
+          trackId: track!.id,
+          momentId: line.momentId,
+          sourceHash: audioSourceHash(line),
+          recipeHash,
+          recipe: await storeJson(recipe),
+          status: "ready",
+        })
+        .returning();
+      const [version] = await db
+        .insert(schema.gameAudioVersions)
+        .values({
+          clipId: clip!.id,
+          recipeHash,
+          audio: audioBytes,
+          durationMs: 1400,
+        })
+        .returning();
+      await db
+        .update(schema.gameAudioClips)
+        .set({ activeVersionId: version!.id })
+        .where(eq(schema.gameAudioClips.id, clip!.id));
+      versionsByMoment.set(line.momentId, version!.id);
+    }
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(snap.data.influence).toHaveLength(1);
+    const beats = snap.data.influence[0]!.beats;
+    expect(beats).toHaveLength(2);
+    expect(beats[0]?.thinkingAudioUrl).toBe(
+      `/api/games/${gameId}/audio/${versionsByMoment.get("m-10-think")}?audience=public&thinking=on`,
+    );
+    expect(beats[0]?.audioUrl).toBe(
+      `/api/games/${gameId}/audio/${versionsByMoment.get("m-10-speech")}?audience=public&thinking=on`,
+    );
+    // Beat 11 has null thinking text -> thinkingAudioUrl must remain null even if an audio clip existed.
+    expect(beats[1]?.thinking).toBeNull();
+    expect(beats[1]?.thinkingAudioUrl).toBeNull();
+    expect(beats[1]?.audioUrl).toBe(
+      `/api/games/${gameId}/audio/${versionsByMoment.get("m-11-speech")}?audience=public&thinking=on`,
+    );
+  });
+
+  test("preserves full unclipped thinking and speech text beyond legacy 200/240 char caps", async () => {
+    const gameId = "inf-unclipped-1";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug: "full-unclipped-speech",
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    const longThinking =
+      "I saw the exit coming the moment Lyra framed it as a clean count, and I tried to split that trust before it hardened. "
+      + "With no stage left for me, I want my last line to sound gracious while making every remaining player question whether they are next on the chopping block tonight.";
+    const longSpeech =
+      "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+      + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
+    expect(longThinking.length).toBeGreaterThan(260);
+    expect(longSpeech.length).toBeGreaterThan(290);
+
+    await db
+      .update(schema.transcripts)
+      .set({ thinking: `  ${longThinking}  `, text: `${longSpeech}\n` })
+      .where(eq(schema.transcripts.gameId, gameId));
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    const beat = snap.data.influence[0]?.beats[0];
+    expect(beat?.thinking).toBe(longThinking);
+    expect(beat?.speech).toBe(longSpeech);
+    expect(beat?.thinking?.endsWith("…")).toBe(false);
+    expect(beat?.speech.endsWith("…")).toBe(false);
   });
 });
