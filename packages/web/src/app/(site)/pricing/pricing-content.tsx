@@ -240,7 +240,7 @@ export function PricingContent() {
 
   async function handleSubscribe() {
     if (!authenticated) {
-      router.push("/sign-in?redirect_url=%2Fbilling");
+      router.push("/sign-in?redirect_url=%2Fpricing");
       return;
     }
     setActionError(null);
@@ -263,7 +263,7 @@ export function PricingContent() {
 
   async function handleBuyPack(pack: BillingCatalogItem) {
     if (!authenticated) {
-      router.push("/sign-in?redirect_url=%2Fbilling");
+      router.push("/sign-in?redirect_url=%2Fpricing%23packs");
       return;
     }
     setActionError(null);
@@ -320,9 +320,9 @@ export function PricingContent() {
         <p className="influence-copy text-base sm:text-lg leading-relaxed">
           Enter Daily Free games and watch every replay at no cost. Upgrade to{" "}
           <span className="text-text-primary font-medium">Game Master Pass</span>{" "}
-          for recurring credits, deeper agent tools, and upcoming cross-game
-          memory — or pick up a standalone Credit Pack anytime with zero
-          subscription required.
+          for recurring credits, deeper agent tools, and cross-game memory — or
+          pick up a standalone Credit Pack anytime with zero subscription
+          required.
         </p>
 
         {activeWalletSummary && (
@@ -342,7 +342,7 @@ export function PricingContent() {
               href="/billing"
               className="influence-link py-1.5 text-xs font-medium"
             >
-              Manage wallet &amp; invoices →
+              Billing &amp; history →
             </Link>
           </div>
         )}
@@ -554,7 +554,7 @@ export function PricingContent() {
       </section>
 
       {/* Standalone Credit Packs */}
-      <section aria-label="Standalone Credit Packs" className="space-y-6">
+      <section id="packs" aria-label="Standalone Credit Packs" className="scroll-mt-24 space-y-6">
         <div className="flex flex-col gap-2 sm:flex-row sm:items-end sm:justify-between">
           <div>
             <h2 className="influence-section-title">Standalone Credit Packs</h2>

@@ -91,12 +91,6 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
         </Link>
       )}
 
-      {authenticated && (
-        <Link href="/billing" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>
-          Billing
-        </Link>
-      )}
-
       {authenticated && hasPermission("review_agent_content") && (
         <Link href="/moderation" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>Moderation</Link>
       )}

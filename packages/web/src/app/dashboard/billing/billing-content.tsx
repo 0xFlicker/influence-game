@@ -4,14 +4,10 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
-import { CreditPackGrid } from "@/components/billing/credit-pack-grid";
 import { ApiError } from "@/lib/api";
 import {
   getUserBillingWallet,
   openBillingPortal,
-  startCreditPackCheckout,
-  startSubscriptionCheckout,
-  type BillingCatalogItem,
   type CreditLedgerEntry,
   type UserBillingSummary,
 } from "@/lib/billing-api";
@@ -83,13 +79,6 @@ function formatDate(iso: string | null | undefined): string {
   });
 }
 
-function makeClientIdempotencyKey(prefix: string): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `${prefix}_${crypto.randomUUID()}`;
-  }
-  return `${prefix}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-}
-
 export function BillingContent() {
   const searchParams = useSearchParams();
   const checkoutParam = searchParams.get("checkout");
@@ -152,49 +141,6 @@ export function BillingContent() {
     () => summary?.catalog.find((item) => item.kind === "subscription") ?? null,
     [summary],
   );
-  const packItems = useMemo(
-    () =>
-      summary?.catalog.filter((item) => item.kind === "credit_pack") ?? [],
-    [summary],
-  );
-
-  async function handleSubscribe(item: BillingCatalogItem) {
-    setActionError(null);
-    setActionBusy(item.catalogKey);
-    try {
-      const result = await startSubscriptionCheckout(
-        item.catalogKey,
-        makeClientIdempotencyKey("sub"),
-      );
-      window.location.assign(result.url);
-    } catch (err) {
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Could not start subscription checkout.",
-      );
-      setActionBusy(null);
-    }
-  }
-
-  async function handleBuyPack(item: BillingCatalogItem) {
-    setActionError(null);
-    setActionBusy(item.catalogKey);
-    try {
-      const result = await startCreditPackCheckout(
-        item.catalogKey,
-        makeClientIdempotencyKey("pack"),
-      );
-      window.location.assign(result.url);
-    } catch (err) {
-      setActionError(
-        err instanceof ApiError
-          ? err.message
-          : "Could not start credit pack checkout.",
-      );
-      setActionBusy(null);
-    }
-  }
 
   async function handleManageBilling() {
     setActionError(null);
@@ -259,7 +205,7 @@ export function BillingContent() {
         <div>
           <div className="flex flex-wrap items-center gap-2 mb-2">
             <span className="text-xs uppercase tracking-[0.18em] text-accent font-semibold">
-              House Treasury
+              Account
             </span>
             {summary.stripeMode === "test" && (
               <span className="rounded-full border border-amber-400/40 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-200">
@@ -268,44 +214,18 @@ export function BillingContent() {
             )}
           </div>
           <h1 className="influence-phase-title text-3xl font-bold tracking-tight">
-            House Credits &amp; Billing
+            Credits &amp; Billing
           </h1>
           <p className="influence-copy-muted text-sm mt-1">
-            One unified credit balance across custom games, Frontier model seats,
-            and scene production. Purchased packs never expire and never require
-            a subscription.
+            Your House Credits balance, plan status, and transaction history.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3 shrink-0">
           <Link
-            href="/games/new"
-            className="influence-button-primary min-h-11 inline-flex items-center whitespace-nowrap px-4 py-2 rounded-lg text-sm font-medium"
+            href="/pricing#packs"
+            className="influence-button-secondary min-h-11 inline-flex items-center whitespace-nowrap px-4 py-2 rounded-lg text-sm font-medium"
           >
-            Host Custom Game
-          </Link>
-          {summary.hasBillingCustomer && summary.stripeConfigured && (
-            <button
-              type="button"
-              disabled={actionBusy !== null}
-              onClick={() => void handleManageBilling()}
-              className="influence-button-secondary min-h-11 whitespace-nowrap px-4 py-2 rounded-lg text-sm disabled:opacity-50"
-            >
-              {actionBusy === "portal"
-                ? "Opening Portal…"
-                : "Manage Billing & Invoices"}
-            </button>
-          )}
-          <Link
-            href="/pricing"
-            className="influence-link whitespace-nowrap text-sm px-2 py-2"
-          >
-            View Pricing
-          </Link>
-          <Link
-            href="/profile"
-            className="influence-link whitespace-nowrap text-sm px-2 py-2"
-          >
-            ← Profile
+            Buy Credits
           </Link>
         </div>
       </header>
@@ -440,130 +360,104 @@ export function BillingContent() {
         </div>
       </section>
 
-      {/* Game Master Pass Subscription */}
-      {subscriptionItem && (
-        <section className="influence-panel rounded-xl p-6 space-y-4">
-          <div className="flex flex-col gap-4 md:flex-row md:items-start md:justify-between">
-            <div className="space-y-2 max-w-2xl">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="influence-section-title">
-                  {subscriptionItem.name}
-                </h2>
+      {/* Plan & Invoices */}
+      <section className="influence-panel rounded-xl p-6">
+        <div className="flex flex-col gap-4 md:flex-row md:items-center md:justify-between">
+          <div className="space-y-1.5 max-w-2xl">
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="influence-section-title">
+                {entitlements.gameMasterActive
+                  ? (subscriptionItem?.name ?? "Game Master Pass")
+                  : "Free Contender"}
+              </h2>
+              {entitlements.gameMasterActive && subscriptionItem && (
                 <span className="font-mono text-sm font-semibold text-accent">
                   {formatUsd(subscriptionItem.unitAmountCents)}/mo
                 </span>
-                {entitlements.gameMasterActive && (
-                  <span className="rounded-full bg-emerald-500/15 border border-emerald-400/40 px-2.5 py-0.5 text-xs font-medium text-emerald-200">
-                    Active
-                  </span>
-                )}
-                {subscription?.status === "past_due" && (
-                  <span className="rounded-full bg-red-500/15 border border-red-400/40 px-2.5 py-0.5 text-xs font-medium text-red-200">
-                    Past Due
-                  </span>
-                )}
-              </div>
-              <p className="influence-copy text-sm">
-                {subscriptionItem.description}
-              </p>
-              {subscription && (
-                <p className="influence-copy-muted text-xs">
-                  {entitlements.gameMasterActive ? (
-                    subscription.cancelAtPeriodEnd ? (
-                      <>
-                        Cancels on{" "}
-                        <span className="text-text-primary font-medium">
-                          {formatDate(
-                            subscription.cancelAt ??
-                              subscription.currentPeriodEnd,
-                          )}
-                        </span>
-                        . Purchased credits remain yours to spend.
-                      </>
-                    ) : (
-                      <>
-                        Renews on{" "}
-                        <span className="text-text-primary font-medium">
-                          {formatDate(subscription.currentPeriodEnd)}
-                        </span>
-                        .
-                      </>
-                    )
-                  ) : (
-                    <>
-                      Last subscription status:{" "}
-                      <span className="text-text-primary font-medium">
-                        {subscription.status}
-                      </span>
-                      .
-                    </>
-                  )}
-                </p>
+              )}
+              {entitlements.gameMasterActive && (
+                <span className="rounded-full bg-emerald-500/15 border border-emerald-400/40 px-2.5 py-0.5 text-xs font-medium text-emerald-200">
+                  Active
+                </span>
+              )}
+              {subscription?.status === "past_due" && (
+                <span className="rounded-full bg-red-500/15 border border-red-400/40 px-2.5 py-0.5 text-xs font-medium text-red-200">
+                  Past Due
+                </span>
               )}
             </div>
-
-            <div className="shrink-0">
+            <p className="influence-copy-muted text-xs">
               {entitlements.gameMasterActive ? (
-                <button
-                  type="button"
-                  disabled={!summary.stripeConfigured || actionBusy !== null}
-                  onClick={() => void handleManageBilling()}
-                  className="influence-button-secondary min-h-11 px-5 py-2.5 rounded-lg text-sm disabled:opacity-50"
-                >
-                  {actionBusy === "portal"
-                    ? "Opening Portal…"
-                    : "Manage Subscription"}
-                </button>
+                subscription?.cancelAtPeriodEnd ? (
+                  <>
+                    Cancels on{" "}
+                    <span className="text-text-primary font-medium">
+                      {formatDate(
+                        subscription.cancelAt ?? subscription.currentPeriodEnd,
+                      )}
+                    </span>
+                    . Purchased credits remain yours to spend.
+                  </>
+                ) : (
+                  <>
+                    Renews on{" "}
+                    <span className="text-text-primary font-medium">
+                      {formatDate(subscription?.currentPeriodEnd)}
+                    </span>
+                    . Includes Pro models, up to 10 agents, and Cross-Game Memory.
+                  </>
+                )
+              ) : subscription ? (
+                <>
+                  Previous plan status:{" "}
+                  <span className="text-text-primary font-medium">
+                    {subscription.status}
+                  </span>
+                  . Purchased credits remain spendable with no subscription required.
+                </>
               ) : (
-                <button
-                  type="button"
-                  disabled={!summary.stripeConfigured || actionBusy !== null}
-                  onClick={() => void handleSubscribe(subscriptionItem)}
-                  className="influence-button-primary min-h-11 px-5 py-2.5 rounded-lg text-sm font-semibold disabled:opacity-50"
-                >
-                  {actionBusy === subscriptionItem.catalogKey
-                    ? "Redirecting to Stripe…"
-                    : `Subscribe · ${formatUsd(subscriptionItem.unitAmountCents)}/mo`}
-                </button>
+                "Up to 2 saved agents, Daily Free games, and standalone Credit Packs anytime."
               )}
-            </div>
+            </p>
           </div>
-        </section>
-      )}
 
-      {/* Standalone Credit Packs */}
-      {packItems.length > 0 && (
-        <section className="influence-panel rounded-xl p-6 space-y-5">
-          <div className="flex flex-col gap-1 sm:flex-row sm:items-end sm:justify-between">
-            <div>
-              <h2 className="influence-section-title">Standalone Credit Packs</h2>
-              <p className="influence-copy-muted text-xs mt-1">
-                One-time top-ups for custom games, Frontier seats, reviews,
-                artwork, and scene production. Never expire · No subscription
-                required.
-              </p>
-            </div>
-            <span className="font-mono text-xs text-text-secondary shrink-0">
-              Base rate: 100 cr = $1
-            </span>
+          <div className="flex flex-wrap items-center gap-3 shrink-0">
+            {summary.hasBillingCustomer && summary.stripeConfigured && (
+              <button
+                type="button"
+                disabled={actionBusy !== null}
+                onClick={() => void handleManageBilling()}
+                className="influence-button-secondary min-h-11 px-4 py-2 rounded-lg text-sm disabled:opacity-50"
+              >
+                {actionBusy === "portal"
+                  ? "Opening Portal…"
+                  : entitlements.gameMasterActive
+                    ? "Manage Subscription & Invoices"
+                    : "Billing & Invoices"}
+              </button>
+            )}
+            {!entitlements.gameMasterActive && (
+              <Link
+                href="/pricing"
+                className="influence-button-primary min-h-11 inline-flex items-center px-4 py-2 rounded-lg text-sm font-medium"
+              >
+                Upgrade Plan
+              </Link>
+            )}
           </div>
-          <CreditPackGrid
-            packs={packItems}
-            authenticated={true}
-            stripeConfigured={summary.stripeConfigured}
-            actionBusy={actionBusy}
-            onBuyPack={(pack) => void handleBuyPack(pack)}
-          />
-        </section>
-      )}
+        </div>
+      </section>
 
       {/* Recent Ledger Entries */}
       <section className="influence-panel rounded-xl p-6 space-y-4">
         <h2 className="influence-section-title">Recent Credit Activity</h2>
         {wallet.recentEntries.length === 0 ? (
           <p className="influence-copy-muted text-sm">
-            No credit transactions yet. Subscribe to Game Master Pass or grab a
-            credit pack above to fund your wallet.
+            No credit transactions yet. Visit{" "}
+            <Link href="/pricing#packs" className="influence-link">
+              Pricing
+            </Link>{" "}
+            to subscribe or pick up a credit pack.
           </p>
         ) : (
           <div className="overflow-x-auto">
