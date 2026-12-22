@@ -16,7 +16,6 @@ import {
   VISUAL_LOCALIZATION_VERSION,
   visualWolfFundingKey,
 } from "./visual-media-repair.js";
-import { WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { preparePlayerVisualJobRetry, rollupVisualRepairJobCost } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -273,13 +272,24 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     if ((job.mode === "harmonize" || job.sourceVersionId) && (!source?.shots || source.shots.mode === "portraits" || source.shots.groups.length < 2)) throw new Error("Saved harmonization panels are unavailable");
     const onStep = async (step: string) => { await db.transaction(async tx => { await guard(tx); await tx.update(jobs).set({ step, status: step.startsWith("verifying") ? "verifying" : "rendering" }).where(eq(jobs.id, job.id)); }); };
     signal.throwIfAborted();
-    // Before generating any uncached wolf forms on a fixed-price sibling job, verify that this
-    // job either owns their funding or waits cleanly while the funded sibling completes/transfers.
+    // Before resolving wolf forms or settling on a fixed-price sibling job, verify both:
+    // (1) no active sibling still holds unsettled wolf-form funding for wolves this job depends on
+    //     (even if variants were already cached before a primary retry cooldown — preventing
+    //     a sibling from settling before primary either captures or transfers the wolf-form hold),
+    // (2) any remaining uncached variant matching the exact (playerId, sourceArtifactId, revision,
+    //     generation) identity is funded by this job's own hold.
     if (!source) {
       const unresolvedWolves = job.plan.cast.filter(
         (member) => Boolean(member.variant && !member.variant.resolved),
       );
       if (unresolvedWolves.length > 0) {
+        const variantKey = (v: {
+          playerId: string;
+          sourceArtifactId: string;
+          revision: string;
+          generation: string;
+        }) => `${v.playerId}:${v.sourceArtifactId}:${v.revision}:${v.generation}`;
+
         const [activeHold, fundingRow, cachedVariants] = await Promise.all([
           findActiveCreditHoldForTarget(db, "visual_scene", job.id),
           db
@@ -291,28 +301,18 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
             .select({
               playerId: schema.visualCharacterVariants.playerId,
               sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+              revision: schema.visualCharacterVariants.revision,
+              generation: schema.visualCharacterVariants.generation,
             })
             .from(schema.visualCharacterVariants)
-            .where(
-              and(
-                eq(schema.visualCharacterVariants.gameId, job.gameId),
-                eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION),
-              ),
-            ),
+            .where(eq(schema.visualCharacterVariants.gameId, job.gameId)),
         ]);
         const myFunding = parseVisualWolfFunding(fundingRow[0]?.value);
         if (activeHold?.idempotencyKey.startsWith("fixed:") && myFunding) {
-          const cachedSet = new Set(
-            cachedVariants.map((v) => `${v.playerId}:${v.sourceArtifactId}`),
+          const notFundedByMe = unresolvedWolves.filter(
+            (m) => !myFunding.wolfIds.includes(m.id),
           );
-          const unfundedUncached = unresolvedWolves
-            .filter(
-              (m) =>
-                !cachedSet.has(`${m.id}:${m.variant!.sourceArtifactId}`)
-                && !myFunding.wolfIds.includes(m.id),
-            )
-            .map((m) => m.id);
-          if (unfundedUncached.length > 0) {
+          if (notFundedByMe.length > 0) {
             const activeSiblings = await db
               .select({ id: jobs.id })
               .from(jobs)
@@ -352,8 +352,12 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
                 for (const id of parsed.wolfIds) siblingFundedSet.add(id);
               }
             }
-            const coveredByActiveSibling = unfundedUncached.every((id) => siblingFundedSet.has(id));
-            if (coveredByActiveSibling && job.owner) {
+            // Wait if ANY needed wolf form (even already cached during primary's retry cooldown)
+            // still has unsettled open funding on an active sibling job.
+            const waitingOnUnsettledSibling = notFundedByMe.some((m) =>
+              siblingFundedSet.has(m.id),
+            );
+            if (waitingOnUnsettledSibling && job.owner) {
               const requeued = await db.transaction(async (tx) => {
                 const [updated] = await tx
                   .update(jobs)
@@ -373,38 +377,57 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
                 return;
               }
             }
-            // Re-check our own funding and cached variants once in case a sibling just transferred
-            // funding or finished caching variants between our initial read and sibling lookup.
-            const [freshFundingRow, freshCached] = await Promise.all([
-              db
-                .select({ value: schema.appSettings.value })
-                .from(schema.appSettings)
-                .where(eq(schema.appSettings.key, visualWolfFundingKey(job.id)))
-                .limit(1),
-              db
-                .select({
-                  playerId: schema.visualCharacterVariants.playerId,
-                  sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
-                })
-                .from(schema.visualCharacterVariants)
-                .where(
-                  and(
-                    eq(schema.visualCharacterVariants.gameId, job.gameId),
-                    eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION),
-                  ),
-                ),
-            ]);
-            const freshFunding = parseVisualWolfFunding(freshFundingRow[0]?.value);
-            const freshCachedSet = new Set(
-              freshCached.map((v) => `${v.playerId}:${v.sourceArtifactId}`),
-            );
-            const stillUnfunded = unresolvedWolves.some(
+
+            // No active sibling holds unsettled funding for these wolves. Every wolf not funded by
+            // this job MUST already exist in the cache with the exact (playerId, sourceArtifactId,
+            // revision, generation) identity that `resolveCharacterVariants` will resolve.
+            const cachedSet = new Set(cachedVariants.map(variantKey));
+            const missingUncached = notFundedByMe.filter(
               (m) =>
-                !freshCachedSet.has(`${m.id}:${m.variant!.sourceArtifactId}`)
-                && !(freshFunding?.wolfIds.includes(m.id) ?? false),
+                !cachedSet.has(
+                  variantKey({
+                    playerId: m.id,
+                    sourceArtifactId: m.variant!.sourceArtifactId,
+                    revision: m.variant!.revision,
+                    generation: m.variant!.generation,
+                  }),
+                ),
             );
-            if (stillUnfunded) {
-              throw new Error("Wolf-form funding is unavailable");
+            if (missingUncached.length > 0) {
+              // Re-check our own funding and exact cache once against a concurrent transfer/finish race.
+              const [freshFundingRow, freshCached] = await Promise.all([
+                db
+                  .select({ value: schema.appSettings.value })
+                  .from(schema.appSettings)
+                  .where(eq(schema.appSettings.key, visualWolfFundingKey(job.id)))
+                  .limit(1),
+                db
+                  .select({
+                    playerId: schema.visualCharacterVariants.playerId,
+                    sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+                    revision: schema.visualCharacterVariants.revision,
+                    generation: schema.visualCharacterVariants.generation,
+                  })
+                  .from(schema.visualCharacterVariants)
+                  .where(eq(schema.visualCharacterVariants.gameId, job.gameId)),
+              ]);
+              const freshFunding = parseVisualWolfFunding(freshFundingRow[0]?.value);
+              const freshCachedSet = new Set(freshCached.map(variantKey));
+              const stillUnfunded = missingUncached.some(
+                (m) =>
+                  !freshCachedSet.has(
+                    variantKey({
+                      playerId: m.id,
+                      sourceArtifactId: m.variant!.sourceArtifactId,
+                      revision: m.variant!.revision,
+                      generation: m.variant!.generation,
+                    }),
+                  )
+                  && !(freshFunding?.wolfIds.includes(m.id) ?? false),
+              );
+              if (stillUnfunded) {
+                throw new Error("Wolf-form funding is unavailable");
+              }
             }
           }
         }

@@ -166,9 +166,15 @@ function describeUnifiedLedgerEntry(row: LedgerRowWithContext): string {
   }
   const titleSuffix = row.gameTitle?.trim() ? ` · ${row.gameTitle.trim()}` : "";
   const isTelemetry = row.entryType === "admin_telemetry";
-  const telemetrySuffix = isTelemetry
+  const isLegacyNullBucketDebit =
+    row.entryType === "debit"
+    && row.monthlyDeltaMillicredits === null
+    && row.purchasedDeltaMillicredits === null;
+  const amountSuffix = isTelemetry
     ? ` (Admin metered · ${formatWholeCreditEquiv(row.billedMillicredits)} equiv.)`
-    : "";
+    : isLegacyNullBucketDebit
+      ? ` (${formatWholeCreditEquiv(row.billedMillicredits)})`
+      : "";
 
   if (row.operationKind === "visual_scene") {
     const count = row.batchedCount ?? 1;
@@ -180,20 +186,20 @@ function describeUnifiedLedgerEntry(row: LedgerRowWithContext): string {
       : playerFunded
         ? "Visual scene"
         : "Studio · Visual scene";
-    return `${label}${titleSuffix}${telemetrySuffix}`;
+    return `${label}${titleSuffix}${amountSuffix}`;
   }
 
   if (row.operationKind === "audio_track") {
     const playerFunded = row.entryType === "debit" && isPlayerProductionRow(row);
     const label = playerFunded ? "Voice audio" : "Studio · Audio track";
-    return `${label}${titleSuffix}${telemetrySuffix}`;
+    return `${label}${titleSuffix}${amountSuffix}`;
   }
 
   const studioLabel = STUDIO_OPERATION_LABELS[row.operationKind];
   if (studioLabel) {
-    return `${studioLabel}${titleSuffix}${telemetrySuffix}`;
+    return `${studioLabel}${titleSuffix}${amountSuffix}`;
   }
-  return `${row.operationKind}${titleSuffix}`;
+  return `${row.operationKind}${titleSuffix}${amountSuffix}`;
 }
 
 function balanceAfterKey(row: LedgerRowWithContext): string | null {

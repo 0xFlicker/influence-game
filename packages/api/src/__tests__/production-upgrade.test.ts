@@ -4951,4 +4951,348 @@ describe("Post-game player-funded production upgrades", () => {
     expect(walletEnd.purchasedMillicredits).toBe(500_000 - w1WithWolvesHold);
     expect(walletEnd.heldMillicredits).toBe(0);
   }, 15_000);
+
+  test("Codex R4 regressions (F-015 cooldown cache, F-017 legacy null-bucket descriptions, F-018 generation-aware cache guard, F-019 conflicting sceneId replay)", async () => {
+    // 1. F-017: Historical pre-0220 Studio debits with null description + null monthly/purchased deltas
+    //    include the rounded billed amount (single and coalesced) in generated descriptions!
+    const histUser = `f017-hist-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: histUser, displayName: "Hist", handle: histUser });
+    await ensureCreditAccount(db, histUser, { isProducer: false });
+    const t0 = new Date(Date.UTC(2026, 11, 22, 19, 0, 0));
+    const [h1, h2, h3] = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(schema.creditHolds).values([
+      {
+        id: h1,
+        idempotencyKey: `visual-repair:${h1}`,
+        userId: histUser,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "leg-v1",
+        heldMillicredits: 27_000,
+        state: "captured",
+      },
+      {
+        id: h2,
+        idempotencyKey: `visual-repair:${h2}`,
+        userId: histUser,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "leg-v2",
+        heldMillicredits: 27_000,
+        state: "captured",
+      },
+      {
+        id: h3,
+        idempotencyKey: `audio-track:${h3}`,
+        userId: histUser,
+        gameId: fixture.werewolf.id,
+        operationKind: "audio_track",
+        targetId: "leg-a1",
+        heldMillicredits: 50_000,
+        state: "captured",
+      },
+    ]);
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        id: randomUUID(),
+        userId: histUser,
+        holdId: h3,
+        gameId: fixture.werewolf.id,
+        operationKind: "audio_track",
+        targetId: "leg-a1",
+        entryType: "debit",
+        billedMillicredits: 49_600,
+        unpriced: false,
+        pricingSource: "legacy-audio",
+        monthlyDeltaMillicredits: null,
+        purchasedDeltaMillicredits: null,
+        grantBalanceAfterMillicredits: null,
+        purchasedBalanceAfterMillicredits: null,
+        createdAt: t0,
+      },
+      {
+        id: randomUUID(),
+        userId: histUser,
+        holdId: h1,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "leg-v1",
+        entryType: "debit",
+        billedMillicredits: 19_000,
+        unpriced: false,
+        pricingSource: "legacy-visual",
+        monthlyDeltaMillicredits: null,
+        purchasedDeltaMillicredits: null,
+        grantBalanceAfterMillicredits: null,
+        purchasedBalanceAfterMillicredits: null,
+        createdAt: new Date(t0.getTime() + 1_000),
+      },
+      {
+        id: randomUUID(),
+        userId: histUser,
+        holdId: h2,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "leg-v2",
+        entryType: "debit",
+        billedMillicredits: 19_000,
+        unpriced: false,
+        pricingSource: "legacy-visual",
+        monthlyDeltaMillicredits: null,
+        purchasedDeltaMillicredits: null,
+        grantBalanceAfterMillicredits: null,
+        purchasedBalanceAfterMillicredits: null,
+        createdAt: new Date(t0.getTime() + 2_000),
+      },
+    ]);
+    const histWallet = await readHouseCreditWallet(db, histUser, { ledgerLimit: 10 });
+    expect(histWallet.recentEntries).toHaveLength(2);
+    expect(histWallet.recentEntries[0]!.description).toContain("Studio · Visual scenes (2 scenes)");
+    expect(histWallet.recentEntries[0]!.description).toContain("(38 cr)");
+    expect(histWallet.recentEntries[1]!.description).toContain("Studio · Audio track");
+    expect(histWallet.recentEntries[1]!.description).toContain("(50 cr)");
+
+    // 2. F-015 (reopened): Primary job caches wolf forms, fails scene render and enters retry cooldown ->
+    //    base-only sibling STILL defers while primary's wolf hold is open, then receives transferred hold
+    //    when primary exhausts retries and settles with exact 1 wolf-form charge!
+    const catalog = await readReplayVisualSceneCatalog(db, fixture.werewolf.id);
+    const wolfScenes = catalog.scenes.filter(
+      (s) => "wolfIds" in s && Array.isArray(s.wolfIds) && s.wolfIds.length > 0,
+    );
+    const [w0, w1] = [wolfScenes[0]!, wolfScenes[1]!];
+    const w0WolfIds = "wolfIds" in w0 && Array.isArray(w0.wolfIds) ? w0.wolfIds : [];
+    const w1WithWolvesHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w1.participants.length),
+      uncachedWolfForms: w0WolfIds.length,
+    });
+
+    await ensureCreditAccount(db, viewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    const batchReqId = `f015-cooldown-${randomUUID()}`;
+    const batch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: batchReqId,
+        scenes: [
+          { key: w0.key, previewHash: w0.previewHash },
+          { key: w1.key, previewHash: w1.previewHash },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(batch.queued).toHaveLength(2);
+    const w0JobId = batch.queued.find((q) => q.sceneKey === w0.key)!.jobId;
+    const w1JobId = batch.queued.find((q) => q.sceneKey === w1.key)!.jobId;
+
+    // F-019: Replaying the same requestId with a conflicting explicit sceneId MUST return request_conflict!
+    const replayConflict = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: batchReqId,
+        scenes: [
+          { key: w0.key, previewHash: w0.previewHash, sceneId: fixture.influence.sceneId },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(replayConflict.queued).toHaveLength(0);
+    expect(replayConflict.skipped).toEqual([
+      expect.objectContaining({ sceneKey: w0.key, code: "request_conflict" }),
+    ]);
+
+    // Simulate primary w0 caching wolf forms into visual_character_variants BEFORE entering retry cooldown!
+    const [w0Row] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w0JobId));
+    const tinyPng = await sharp({
+      create: { width: 32, height: 32, channels: 4, background: { r: 25, g: 25, b: 35, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const cachedArtId = await storeVisualArtifact(db, fixture.werewolf.id, tinyPng);
+    for (const m of w0Row!.plan.cast) {
+      if (!m.variant) continue;
+      await db.insert(schema.visualCharacterVariants).values({
+        id: randomUUID(),
+        gameId: fixture.werewolf.id,
+        playerId: m.id,
+        sourceArtifactId: m.variant.sourceArtifactId,
+        artifactId: cachedArtId,
+        revision: m.variant.revision,
+        generation: m.variant.generation,
+        head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+      });
+    }
+    // Primary w0 is still `queued` (in retry cooldown) with open wolf-form hold!
+    // Sibling w1 runs now -> MUST STILL WAIT (requeue) instead of settling before w0 resolves its hold!
+    const w1WaitOwner = `worker-w1-cool-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: w1WaitOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    const [w1Claimed] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    let renderRanDuringCooldown = false;
+    await executeVisualMediaJob(
+      db,
+      { ...w1Claimed!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async () => {
+        renderRanDuringCooldown = true;
+        throw new Error("should not render during primary cooldown");
+      },
+      async (_db, _gid, plan) => plan,
+    );
+    expect(renderRanDuringCooldown).toBe(false);
+    const [w1StatusDuringCooldown] = await db
+      .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    expect(w1StatusDuringCooldown?.status).toBe("queued");
+    expect(w1StatusDuringCooldown?.step).toBe("waiting for character forms");
+
+    // Primary w0 now exhausts retries and fails terminally -> transfers wolf-form funding to w1!
+    const w0FailOwner = `worker-w0-exhaust-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: w0FailOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, w0JobId));
+    const [w0FailClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w0JobId));
+    await executeVisualMediaJob(
+      db,
+      { ...w0FailClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+      new AbortController().signal,
+      async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+      async (_db, _gid, plan) => plan,
+    );
+    // w1 now owns the transferred wolf hold and settles with exact 1 wolf-form charge!
+    const w1OkOwner = `worker-w1-settle-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: w1OkOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    const [w1OkClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    await executeVisualMediaJob(
+      db,
+      { ...w1OkClaim!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async (_db, scene) => ({
+        imageArtifactId: cachedArtId,
+        localization: {
+          count: scene.plan.cast.length,
+          anchors: scene.plan.cast.map((m, idx) => ({
+            playerId: m.id,
+            label: idx + 1,
+            confidence: "clear" as const,
+            head: { x: 0.2 + idx * 0.2, y: 0.2, width: 0.1, height: 0.1 },
+          })),
+          verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+        },
+      }),
+      async (_db, _gid, plan) => plan,
+    );
+    const [w1SettledLedger] = await db
+      .select({ billedMillicredits: schema.creditLedgerEntries.billedMillicredits })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.targetId, w1JobId),
+          eq(schema.creditLedgerEntries.entryType, "debit"),
+        ),
+      );
+    expect(w1SettledLedger?.billedMillicredits).toBe(w1WithWolvesHold);
+
+    // 3. F-018: Cached variant from a DIFFERENT generation does NOT pass the funding guard!
+    //    Enqueue a base-only sibling pinned to "initial" BEFORE any variant exists, then populate
+    //    ONLY a producer-only generation ("req-different-producer-gen") while the sibling is queued ->
+    //    worker MUST fail closed with ZERO resolveVariants provider calls!
+    await db.delete(schema.visualCharacterVariants).where(eq(schema.visualCharacterVariants.gameId, fixture.werewolf.id));
+    await ensureCreditAccount(db, secondViewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, secondViewerId));
+    const f018Receipt = await controlVisualMedia(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: `f018-gen-guard-${randomUUID()}`,
+        sceneId: w1OkClaim!.sceneId!,
+        expectedVersion: 1,
+        action: "regenerate",
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+        fundedWolfPlayerIdsOverride: [],
+      },
+    );
+    expect(f018Receipt.accepted).toBe(true);
+    const f018JobId = f018Receipt.jobId!;
+
+    // Now a producer regeneration populates a DIFFERENT generation while the player job is queued!
+    for (const m of w0Row!.plan.cast) {
+      if (!m.variant) continue;
+      await db.insert(schema.visualCharacterVariants).values({
+        id: randomUUID(),
+        gameId: fixture.werewolf.id,
+        playerId: m.id,
+        sourceArtifactId: m.variant.sourceArtifactId,
+        artifactId: cachedArtId,
+        revision: m.variant.revision,
+        generation: "req-different-producer-gen",
+        head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+      });
+    }
+
+    const f018Owner = `worker-f018-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: f018Owner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, f018JobId));
+    const [f018Claim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, f018JobId));
+    let f018VariantCalls = 0;
+    await executeVisualMediaJob(
+      db,
+      {
+        ...f018Claim!,
+        renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" },
+      },
+      new AbortController().signal,
+      async () => { throw new Error("render must not run on mismatched cached generation"); },
+      async (_db, _gid, plan) => {
+        f018VariantCalls += 1;
+        return plan;
+      },
+    );
+    expect(f018VariantCalls).toBe(0);
+    const [f018Final] = await db
+      .select({ status: schema.visualRepairJobs.status, failure: schema.visualRepairJobs.failure })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, f018JobId));
+    expect(f018Final?.status).toBe("failed");
+    expect(f018Final?.failure).toContain("Wolf-form funding is unavailable");
+  }, 15_000);
 });

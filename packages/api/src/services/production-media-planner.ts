@@ -1180,10 +1180,15 @@ export async function enqueueBatchVisuals(
     // Check prior idempotent receipt first so retries after version increments remain idempotent.
     const priorRequest = priorByRequestId.get(sceneRequestId);
     if (priorRequest) {
+      const sameSceneId =
+        sceneInput.sceneId === undefined
+        || sceneInput.sceneId === null
+        || priorRequest.sceneId === sceneInput.sceneId;
       const samePreview =
         priorRequest.input.previewKey === sceneInput.key
         && priorRequest.input.previewHash === sceneInput.previewHash
-        && priorRequest.input.imageModel === request.imageModel;
+        && priorRequest.input.imageModel === request.imageModel
+        && sameSceneId;
       if (!samePreview) {
         skipped.push({
           sceneKey: sceneInput.key,
