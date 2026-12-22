@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import {
   computeRenderCostMicrousd,
   emptyStudioSessionSpendSummary,
@@ -23,6 +23,161 @@ import {
 } from "./audio-provider.js";
 
 export { STUDIO_SESSION_ID_HEADER };
+
+const HOLD_TRANSFER_TRANCHES_KEY_PREFIX = "credit-hold-transfer-tranches:v1:";
+
+interface CreditHoldTransferTranche {
+  createdAt: string;
+  millicredits: number;
+}
+
+function holdTransferTranchesKey(holdId: string): string {
+  return `${HOLD_TRANSFER_TRANCHES_KEY_PREFIX}${holdId}`;
+}
+
+function parseHoldTransferTranches(raw: unknown): CreditHoldTransferTranche[] {
+  let decoded: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      decoded = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(decoded)) return [];
+  const parsed: CreditHoldTransferTranche[] = [];
+  for (const item of decoded) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.createdAt === "string"
+      && Number.isFinite(Date.parse(rec.createdAt))
+      && typeof rec.millicredits === "number"
+      && Number.isSafeInteger(rec.millicredits)
+      && rec.millicredits > 0
+    ) {
+      parsed.push({ createdAt: rec.createdAt, millicredits: rec.millicredits });
+    }
+  }
+  parsed.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  return parsed;
+}
+
+function normalizeHoldTransferTranches(
+  tranches: readonly CreditHoldTransferTranche[],
+): CreditHoldTransferTranche[] {
+  const byTs = new Map<string, number>();
+  for (const tranche of tranches) {
+    if (!Number.isSafeInteger(tranche.millicredits) || tranche.millicredits <= 0) continue;
+    byTs.set(tranche.createdAt, (byTs.get(tranche.createdAt) ?? 0) + tranche.millicredits);
+  }
+  return Array.from(byTs.entries())
+    .map(([createdAt, millicredits]) => ({ createdAt, millicredits }))
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
+
+async function readHoldTransferTranchesMap(
+  tx: CreditMeteringTx,
+  holdIds: readonly string[],
+): Promise<Map<string, CreditHoldTransferTranche[]>> {
+  const result = new Map<string, CreditHoldTransferTranche[]>();
+  if (holdIds.length === 0) return result;
+  const keyToHoldId = new Map(holdIds.map((id) => [holdTransferTranchesKey(id), id]));
+  const rows = await tx
+    .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(inArray(schema.appSettings.key, Array.from(keyToHoldId.keys())));
+  for (const row of rows) {
+    const holdId = keyToHoldId.get(row.key);
+    if (!holdId) continue;
+    const tranches = parseHoldTransferTranches(row.value);
+    if (tranches.length > 0) result.set(holdId, tranches);
+  }
+  return result;
+}
+
+async function writeHoldTransferTranches(
+  tx: CreditMeteringTx,
+  holdId: string,
+  tranches: readonly CreditHoldTransferTranche[],
+): Promise<void> {
+  const key = holdTransferTranchesKey(holdId);
+  const normalized = normalizeHoldTransferTranches(tranches);
+  if (normalized.length === 0) {
+    await tx.delete(schema.appSettings).where(eq(schema.appSettings.key, key));
+    return;
+  }
+  const serialized = JSON.stringify(normalized);
+  const updatedAt = new Date().toISOString();
+  await tx
+    .insert(schema.appSettings)
+    .values({ key, value: serialized, updatedAt })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value: serialized, updatedAt },
+    });
+}
+
+function computeHoldPreCutoffHeldMillicredits(
+  hold: { heldMillicredits: number; createdAt: Date },
+  tranches: readonly CreditHoldTransferTranche[],
+  cutoff: Date | null,
+): number {
+  if (hold.heldMillicredits <= 0) return 0;
+  if (cutoff === null) return hold.heldMillicredits;
+  const cutoffMs = cutoff.getTime();
+  let remaining = hold.heldMillicredits;
+  let eligible = 0;
+  for (const tranche of tranches) {
+    if (remaining <= 0) break;
+    const take = Math.min(remaining, tranche.millicredits);
+    remaining -= take;
+    const ts = Date.parse(tranche.createdAt);
+    if (Number.isFinite(ts) && ts <= cutoffMs) {
+      eligible += take;
+    }
+  }
+  if (remaining > 0 && hold.createdAt.getTime() <= cutoffMs) {
+    eligible += remaining;
+  }
+  return eligible;
+}
+
+async function sumRemainingPreCutoffHeldMillicredits(
+  tx: CreditMeteringTx,
+  userId: string,
+  excludeHoldId: string,
+  cutoff: Date,
+): Promise<number> {
+  const otherOpenHolds = await tx
+    .select({
+      id: schema.creditHolds.id,
+      heldMillicredits: schema.creditHolds.heldMillicredits,
+      createdAt: schema.creditHolds.createdAt,
+    })
+    .from(schema.creditHolds)
+    .where(
+      and(
+        eq(schema.creditHolds.userId, userId),
+        ne(schema.creditHolds.id, excludeHoldId),
+        inArray(schema.creditHolds.state, ["held", "uncertain"]),
+      ),
+    );
+  if (otherOpenHolds.length === 0) return 0;
+  const tranchesByHoldId = await readHoldTransferTranchesMap(
+    tx,
+    otherOpenHolds.map((h) => h.id),
+  );
+  let total = 0;
+  for (const openHold of otherOpenHolds) {
+    total += computeHoldPreCutoffHeldMillicredits(
+      openHold,
+      tranchesByHoldId.get(openHold.id) ?? [],
+      cutoff,
+    );
+  }
+  return total;
+}
 
 export type CreditMeteringTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type CreditMeteringDb = DrizzleDB | CreditMeteringTx;
@@ -569,10 +724,32 @@ export async function settleCreditHold(
     );
     let remainingProtectedExpiredMc = initialProtectedExpiredMc;
 
-    const holdEligibleForProtectedExpired =
-      remainingProtectedExpiredMc > 0 &&
-      (account.protectedExpiredGrantCutoffAt === null ||
-        hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime());
+    const holdTranchesMap =
+      remainingProtectedExpiredMc > 0 && account.protectedExpiredGrantCutoffAt !== null
+        ? await readHoldTransferTranchesMap(tx, [hold.id])
+        : new Map<string, CreditHoldTransferTranche[]>();
+    const holdTranches = holdTranchesMap.get(hold.id) ?? [];
+    const holdOwnPreCutoff =
+      account.protectedExpiredGrantCutoffAt === null
+      || hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime();
+    const holdTransferredPreCutoffMc =
+      remainingProtectedExpiredMc > 0 && !holdOwnPreCutoff
+        ? computeHoldPreCutoffHeldMillicredits(
+            hold,
+            holdTranches,
+            account.protectedExpiredGrantCutoffAt,
+          )
+        : 0;
+    // Normal pre-cutoff holds retain full protected-expired eligibility (including metered
+    // overruns bounded by other active holds). Post-cutoff holds that received a transferred
+    // pre-cutoff portion can consume protected expired grant ONLY up to that transferred amount,
+    // keeping their own post-cutoff base strictly subject to the cutoff.
+    const maxProtectedForHoldMc =
+      remainingProtectedExpiredMc <= 0
+        ? 0
+        : holdOwnPreCutoff
+          ? remainingProtectedExpiredMc
+          : Math.min(remainingProtectedExpiredMc, holdTransferredPreCutoffMc);
 
     const operatorExemptHold = hold.idempotencyKey.startsWith("opexempt:");
     const fixedHold = hold.idempotencyKey.startsWith("fixed:");
@@ -600,27 +777,23 @@ export async function settleCreditHold(
         : minApplied;
 
       // Never raid funds backing sibling active holds (`otherHeldMc`), and never let a
-      // post-cancellation hold consume expired grant credits protected for pre-cancellation holds.
-      // Full `providerCostMicrousd` is still preserved on the ledger row for COGS accounting.
+      // post-cancellation hold consume expired grant credits beyond any transferred pre-cutoff
+      // tranche. Full `providerCostMicrousd` is still preserved on the ledger row for COGS accounting.
       const spendableActiveGrantMc = Math.max(0, nextGrant - remainingProtectedExpiredMc);
-      const rawMaxCollectibleMc = holdEligibleForProtectedExpired
-        ? Math.max(0, nextGrant + nextPurchased - otherHeldMc)
-        : Math.max(
-            0,
-            Math.min(
-              nextGrant + nextPurchased - otherHeldMc,
-              spendableActiveGrantMc + nextPurchased,
-            ),
-          );
+      const rawMaxCollectibleMc = Math.max(
+        0,
+        Math.min(
+          nextGrant + nextPurchased - otherHeldMc,
+          spendableActiveGrantMc + maxProtectedForHoldMc + nextPurchased,
+        ),
+      );
       const maxCollectibleMc =
         Math.floor(rawMaxCollectibleMc / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT;
       billedMillicredits = Math.min(requestedBilled, maxCollectibleMc);
 
-      // Consume protected expired grant first ONLY for pre-cancellation holds, then active
+      // Consume protected expired grant first ONLY up to `maxProtectedForHoldMc`, then active
       // monthly grant, then purchased credits.
-      const fromProtectedExpired = holdEligibleForProtectedExpired
-        ? Math.min(remainingProtectedExpiredMc, billedMillicredits)
-        : 0;
+      const fromProtectedExpired = Math.min(maxProtectedForHoldMc, billedMillicredits);
       remainingProtectedExpiredMc -= fromProtectedExpired;
       nextGrant -= fromProtectedExpired;
 
@@ -660,20 +833,12 @@ export async function settleCreditHold(
     if (remainingProtectedExpiredMc > 0) {
       let remainingPreCutoffHeldMc = nextHeld;
       if (account.protectedExpiredGrantCutoffAt !== null) {
-        const [preCutoffRow] = await tx
-          .select({
-            total: sql<number>`COALESCE(SUM(${schema.creditHolds.heldMillicredits}), 0)::bigint`,
-          })
-          .from(schema.creditHolds)
-          .where(
-            and(
-              eq(schema.creditHolds.userId, hold.userId),
-              ne(schema.creditHolds.id, hold.id),
-              inArray(schema.creditHolds.state, ["held", "uncertain"]),
-              lte(schema.creditHolds.createdAt, account.protectedExpiredGrantCutoffAt),
-            ),
-          );
-        remainingPreCutoffHeldMc = Number(preCutoffRow?.total ?? 0);
+        remainingPreCutoffHeldMc = await sumRemainingPreCutoffHeldMillicredits(
+          tx,
+          hold.userId,
+          hold.id,
+          account.protectedExpiredGrantCutoffAt,
+        );
       }
       nextProtectedExpiredMc = Math.min(
         remainingProtectedExpiredMc,
@@ -693,6 +858,7 @@ export async function settleCreditHold(
       })
       .where(eq(schema.creditHolds.id, hold.id))
       .returning();
+    await writeHoldTransferTranches(tx, hold.id, []);
 
     const [updatedAccount] = await tx
       .update(schema.creditAccounts)
@@ -822,20 +988,12 @@ export async function releaseCreditHold(
     if (initialProtectedExpiredMc > 0) {
       let remainingPreCutoffHeldMc = nextHeld;
       if (account.protectedExpiredGrantCutoffAt !== null) {
-        const [preCutoffRow] = await tx
-          .select({
-            total: sql<number>`COALESCE(SUM(${schema.creditHolds.heldMillicredits}), 0)::bigint`,
-          })
-          .from(schema.creditHolds)
-          .where(
-            and(
-              eq(schema.creditHolds.userId, hold.userId),
-              ne(schema.creditHolds.id, hold.id),
-              inArray(schema.creditHolds.state, ["held", "uncertain"]),
-              lte(schema.creditHolds.createdAt, account.protectedExpiredGrantCutoffAt),
-            ),
-          );
-        remainingPreCutoffHeldMc = Number(preCutoffRow?.total ?? 0);
+        remainingPreCutoffHeldMc = await sumRemainingPreCutoffHeldMillicredits(
+          tx,
+          hold.userId,
+          hold.id,
+          account.protectedExpiredGrantCutoffAt,
+        );
       }
       nextProtectedExpiredMc = Math.min(
         initialProtectedExpiredMc,
@@ -855,6 +1013,7 @@ export async function releaseCreditHold(
       })
       .where(eq(schema.creditHolds.id, hold.id))
       .returning();
+    await writeHoldTransferTranches(tx, hold.id, []);
 
     const [updatedAccount] = await tx
       .update(schema.creditAccounts)
@@ -1093,6 +1252,39 @@ export async function transferCreditHoldPortion(
     const transferMc = Math.min(requested, fromHold.heldMillicredits);
     if (transferMc <= 0) return { transferredMillicredits: 0 };
 
+    const existingTranches = await readHoldTransferTranchesMap(tx, [fromHold.id, toHold.id]);
+    const fromTranches = existingTranches.get(fromHold.id) ?? [];
+    const toTranches = existingTranches.get(toHold.id) ?? [];
+    const fromTrancheTotal = fromTranches.reduce((sum, t) => sum + t.millicredits, 0);
+    const fromOwnMc = Math.max(0, fromHold.heldMillicredits - fromTrancheTotal);
+    const fromBuckets: Array<{ createdAt: string; millicredits: number; isOwn: boolean }> = [
+      ...fromTranches.map((t) => ({ ...t, isOwn: false })),
+      ...(fromOwnMc > 0
+        ? [{ createdAt: fromHold.createdAt.toISOString(), millicredits: fromOwnMc, isOwn: true }]
+        : []),
+    ].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
+    let toTake = transferMc;
+    const transferredTranches: CreditHoldTransferTranche[] = [];
+    const remainingFromTranches: CreditHoldTransferTranche[] = [];
+    for (const bucket of fromBuckets) {
+      const taken = Math.min(toTake, bucket.millicredits);
+      const leftover = bucket.millicredits - taken;
+      if (taken > 0) {
+        transferredTranches.push({ createdAt: bucket.createdAt, millicredits: taken });
+        toTake -= taken;
+      }
+      if (leftover > 0 && !bucket.isOwn) {
+        remainingFromTranches.push({ createdAt: bucket.createdAt, millicredits: leftover });
+      }
+    }
+
+    const toCreatedAtIso = toHold.createdAt.toISOString();
+    const nextToTranches = [
+      ...toTranches,
+      ...transferredTranches.filter((t) => t.createdAt !== toCreatedAtIso),
+    ];
+
     await tx
       .update(schema.creditHolds)
       .set({ heldMillicredits: fromHold.heldMillicredits - transferMc })
@@ -1101,6 +1293,8 @@ export async function transferCreditHoldPortion(
       .update(schema.creditHolds)
       .set({ heldMillicredits: toHold.heldMillicredits + transferMc })
       .where(eq(schema.creditHolds.id, toHold.id));
+    await writeHoldTransferTranches(tx, fromHold.id, remainingFromTranches);
+    await writeHoldTransferTranches(tx, toHold.id, nextToTranches);
     return { transferredMillicredits: transferMc };
   });
 }

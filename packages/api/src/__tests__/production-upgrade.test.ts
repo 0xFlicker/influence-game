@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq, and } from "drizzle-orm";
+import { eq, and, sql } from "drizzle-orm";
 import sharp from "sharp";
 import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -18,7 +18,11 @@ import {
   settleCreditHold,
   visualScenePanelCount,
 } from "../services/credit-metering.js";
-import { grantPurchasedCredits, readHouseCreditWallet } from "../services/house-credits.js";
+import {
+  expireMonthlyAllowanceOnCancellation,
+  grantPurchasedCredits,
+  readHouseCreditWallet,
+} from "../services/house-credits.js";
 import { enqueueBatchVisuals, enqueueStudioMedia, planStudioMedia } from "../services/production-media-planner.js";
 import { readReplayVisualSceneCatalog, renderMissingReplayScene } from "../services/visual-replay-production.js";
 import { buildWerewolfProductionSourceSnapshot } from "../services/werewolf-production-source.js";
@@ -5475,5 +5479,385 @@ describe("Post-game player-funded production upgrades", () => {
         ),
       );
     expect(lateSettledLedger?.billedMillicredits).toBe(w1WithWolvesHold);
-  }, 20_000);
+
+    // 5. F-015 (Round 6): Overlapping uncommitted sibling admission vs primary terminal failure.
+    //    Sibling admission holds the per-game `visual-media` advisory lock while uncommitted;
+    //    primary terminal failure MUST block on that same lock until sibling commits, then scan
+    //    and transfer its wolf-form funding to the newly committed sibling instead of releasing it.
+    await db
+      .delete(schema.visualCharacterVariants)
+      .where(eq(schema.visualCharacterVariants.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: 0,
+        purchasedMillicredits: 500_000,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        protectedExpiredGrantCutoffAt: null,
+      })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    const r6Primary = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f015-r6-primary-${randomUUID()}`,
+        scenes: [{ key: w0.key, previewHash: w0.previewHash }],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(r6Primary.queued).toHaveLength(1);
+    const r6PrimaryJobId = r6Primary.queued[0]!.jobId;
+    const [r6PrimaryRow] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, r6PrimaryJobId));
+    for (const m of r6PrimaryRow!.plan.cast) {
+      if (!m.variant) continue;
+      await db.insert(schema.visualCharacterVariants).values({
+        id: randomUUID(),
+        gameId: fixture.werewolf.id,
+        playerId: m.id,
+        sourceArtifactId: m.variant.sourceArtifactId,
+        artifactId: cachedArtId,
+        revision: m.variant.revision,
+        generation: m.variant.generation,
+        head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+      });
+    }
+
+    const r6PrimaryFailOwner = `worker-r6-primary-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: r6PrimaryFailOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, r6PrimaryJobId));
+    const [r6PrimaryClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, r6PrimaryJobId));
+
+    // Start a concurrent late-sibling admission transaction that pauses right before commit
+    // while holding `pg_advisory_xact_lock('visual-media', gameId)`.
+    const w1BaseHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w1.participants.length),
+      uncachedWolfForms: 0,
+    });
+    const concurrentSiblingJobId = randomUUID();
+    let signalAdmissionPaused!: () => void;
+    const admissionPaused = new Promise<void>((resolve) => {
+      signalAdmissionPaused = resolve;
+    });
+    let allowAdmissionCommit!: () => void;
+    const admissionCanCommit = new Promise<void>((resolve) => {
+      allowAdmissionCommit = resolve;
+    });
+
+    const admissionTxPromise = db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('visual-media'), hashtext(${fixture.werewolf.id}))`,
+      );
+      await tx.insert(schema.visualRepairJobs).values(
+        await storeFields(
+          {
+            id: concurrentSiblingJobId,
+            gameId: fixture.werewolf.id,
+            sceneId: lateSiblingRow!.sceneId!,
+            version: lateSiblingRow!.version + 1,
+            operatorId: viewerId,
+            mode: "regenerate" as const,
+            plan: lateSiblingRow!.plan,
+            renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" },
+            sourceImageId: null,
+            sourceVersionId: null,
+            reusePrefix: null,
+            autoPublishVerified: true,
+            status: "queued" as const,
+            createdAt: new Date().toISOString(),
+          },
+          { renderContext: "json-gzip" },
+        ),
+      );
+      await reserveCreditHold(tx, {
+        idempotencyKey: `visual-repair:${concurrentSiblingJobId}`,
+        userId: viewerId,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: concurrentSiblingJobId,
+        holdMillicredits: w1BaseHold,
+        isProducer: false,
+        preserveExistingBillingMode: true,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+      });
+      const siblingFundingSerialized = JSON.stringify({
+        gameId: fixture.werewolf.id,
+        wolfIds: [],
+        perWolfMillicredits: computeFixedVisualSceneMillicredits({
+          panelCount: 1,
+          uncachedWolfForms: 1,
+          mode: "forms",
+        }),
+      });
+      const siblingUpdatedAt = new Date().toISOString();
+      await tx
+        .insert(schema.appSettings)
+        .values({
+          key: `visual-wolf-funding:v1:${concurrentSiblingJobId}`,
+          value: siblingFundingSerialized,
+          updatedAt: siblingUpdatedAt,
+        })
+        .onConflictDoUpdate({
+          target: schema.appSettings.key,
+          set: {
+            value: siblingFundingSerialized,
+            updatedAt: siblingUpdatedAt,
+          },
+        });
+      signalAdmissionPaused();
+      await admissionCanCommit;
+    });
+
+    await admissionPaused;
+    let primaryFailureFinished = false;
+    const primaryFailurePromise = executeVisualMediaJob(
+      db,
+      { ...r6PrimaryClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+      new AbortController().signal,
+      async () => {
+        throw new Error("Visual upgrade exhausted automatic retry allowance");
+      },
+      async (_db, _gid, plan) => plan,
+    ).then(() => {
+      primaryFailureFinished = true;
+    });
+
+    // Give primary failure a moment to hit the terminal-failure transaction lock;
+    // it MUST still be blocked behind the uncommitted sibling admission transaction.
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    expect(primaryFailureFinished).toBe(false);
+
+    allowAdmissionCommit();
+    await Promise.all([admissionTxPromise, primaryFailurePromise]);
+    expect(primaryFailureFinished).toBe(true);
+
+    const [r6TransferredHold] = await db
+      .select({ state: schema.creditHolds.state, heldMillicredits: schema.creditHolds.heldMillicredits })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.operationKind, "visual_scene"),
+          eq(schema.creditHolds.targetId, concurrentSiblingJobId),
+        ),
+      );
+    expect(r6TransferredHold?.state).toBe("held");
+    expect(r6TransferredHold?.heldMillicredits).toBe(w1WithWolvesHold);
+
+    // 6. F-020 (Round 6): Subscription expiry between pre-cutoff primary and post-cutoff late
+    //    sibling admission with purchased balance sufficient ONLY for sibling base.
+    //    Transferred wolf-form hold MUST preserve protected-expired-grant eligibility through
+    //    primary release and sibling settlement without over-sweeping or raiding extra purchased funds!
+    await db
+      .delete(schema.visualCharacterVariants)
+      .where(eq(schema.visualCharacterVariants.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(
+        and(
+          eq(schema.creditHolds.userId, viewerId),
+          eq(schema.creditHolds.state, "held"),
+        ),
+      );
+    const w0WithWolvesHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w0.participants.length),
+      uncachedWolfForms: w0WolfIds.length,
+    });
+    const wolfFormsMc = w1WithWolvesHold - w1BaseHold;
+    expect(wolfFormsMc).toBeGreaterThan(0);
+
+    // Start with active monthly grant ONLY (0 purchased credits).
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        tier: "pro_viewer",
+        billingMode: "credit_enforced",
+        grantMillicredits: 200_000,
+        monthlyAllowanceMillicredits: 200_000,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        protectedExpiredGrantCutoffAt: null,
+      })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    // Admit primary w0 BEFORE subscription expiry -> backed 100% by monthly grant.
+    const expPrimary = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f020-primary-${randomUUID()}`,
+        scenes: [{ key: w0.key, previewHash: w0.previewHash }],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(expPrimary.queued).toHaveLength(1);
+    const expPrimaryJobId = expPrimary.queued[0]!.jobId;
+    const [expPrimaryRow] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, expPrimaryJobId));
+    for (const m of expPrimaryRow!.plan.cast) {
+      if (!m.variant) continue;
+      await db.insert(schema.visualCharacterVariants).values({
+        id: randomUUID(),
+        gameId: fixture.werewolf.id,
+        playerId: m.id,
+        sourceArtifactId: m.variant.sourceArtifactId,
+        artifactId: cachedArtId,
+        revision: m.variant.revision,
+        generation: m.variant.generation,
+        head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+      });
+    }
+
+    // Subscription expires while primary w0 is open -> w0WithWolvesHold stays protected expired grant!
+    await db.transaction(async (tx) => {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        userId: viewerId,
+        ledgerId: `f020-expire-${randomUUID()}`,
+        description: "Subscription expired during visual upgrade",
+      });
+    });
+    const [acctAfterExpire] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    expect(acctAfterExpire?.grantMillicredits).toBe(w0WithWolvesHold);
+    expect(acctAfterExpire?.protectedExpiredGrantMillicredits).toBe(w0WithWolvesHold);
+    expect(acctAfterExpire?.protectedExpiredGrantCutoffAt).not.toBeNull();
+
+    // User now buys ONLY enough purchased credits to cover sibling w1's base price (0 extra!).
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: viewerId,
+        ledgerId: `f020-pack-${randomUUID()}`,
+        credits: Math.round(w1BaseHold / 1_000),
+        description: "Exact base credit pack",
+      });
+    });
+
+    // Admit late sibling w1 AFTER expiry (stamped post-cutoff, funded solely by purchased w1BaseHold).
+    const expSibling = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f020-sibling-${randomUUID()}`,
+        scenes: [{ key: w1.key, previewHash: w1.previewHash }],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(expSibling.queued).toHaveLength(1);
+    const expSiblingJobId = expSibling.queued[0]!.jobId;
+
+    // Primary w0 fails terminally -> transfers wolfFormsMc to post-cutoff sibling w1, releases w0 base.
+    const expPrimaryOwner = `worker-f020-primary-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: expPrimaryOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, expPrimaryJobId));
+    const [expPrimaryClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, expPrimaryJobId));
+    await executeVisualMediaJob(
+      db,
+      { ...expPrimaryClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+      new AbortController().signal,
+      async () => {
+        throw new Error("Visual upgrade exhausted automatic retry allowance");
+      },
+      async (_db, _gid, plan) => plan,
+    );
+
+    // Primary's base was swept, while transferred wolfFormsMc MUST remain protected expired grant!
+    const [acctAfterTransfer] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    expect(acctAfterTransfer?.grantMillicredits).toBe(wolfFormsMc);
+    expect(acctAfterTransfer?.protectedExpiredGrantMillicredits).toBe(wolfFormsMc);
+    expect(acctAfterTransfer?.purchasedMillicredits).toBe(w1BaseHold);
+    expect(acctAfterTransfer?.heldMillicredits).toBe(w1WithWolvesHold);
+
+    // Late sibling w1 settles: charges wolfFormsMc from preserved protected expired grant AND
+    // w1BaseHold from purchased credits — full w1WithWolvesHold collected!
+    const expSiblingOwner = `worker-f020-sibling-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: expSiblingOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, expSiblingJobId));
+    const [expSiblingClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, expSiblingJobId));
+    await executeVisualMediaJob(
+      db,
+      { ...expSiblingClaim!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async (_db, scene) => ({
+        imageArtifactId: cachedArtId,
+        localization: {
+          count: scene.plan.cast.length,
+          anchors: scene.plan.cast.map((m, idx) => ({
+            playerId: m.id,
+            label: idx + 1,
+            confidence: "clear" as const,
+            head: { x: 0.2 + idx * 0.2, y: 0.2, width: 0.1, height: 0.1 },
+          })),
+          verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+        },
+      }),
+      async (_db, _gid, plan) => plan,
+    );
+
+    const [expSiblingLedger] = await db
+      .select({
+        billedMillicredits: schema.creditLedgerEntries.billedMillicredits,
+        monthlyDeltaMillicredits: schema.creditLedgerEntries.monthlyDeltaMillicredits,
+        purchasedDeltaMillicredits: schema.creditLedgerEntries.purchasedDeltaMillicredits,
+      })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.targetId, expSiblingJobId),
+          eq(schema.creditLedgerEntries.entryType, "debit"),
+        ),
+      );
+    expect(expSiblingLedger?.billedMillicredits).toBe(w1WithWolvesHold);
+    expect(expSiblingLedger?.monthlyDeltaMillicredits).toBe(-wolfFormsMc);
+    expect(expSiblingLedger?.purchasedDeltaMillicredits).toBe(-w1BaseHold);
+
+    const [acctAfterSettle] = await db
+      .select()
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    expect(acctAfterSettle?.grantMillicredits).toBe(0);
+    expect(acctAfterSettle?.purchasedMillicredits).toBe(0);
+    expect(acctAfterSettle?.heldMillicredits).toBe(0);
+    expect(acctAfterSettle?.protectedExpiredGrantMillicredits).toBe(0);
+    expect(acctAfterSettle?.protectedExpiredGrantCutoffAt).toBeNull();
+  }, 30_000);
 });

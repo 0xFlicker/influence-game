@@ -147,6 +147,7 @@ async function finalizeVisualRepairJobMetering(
   tx: CreditMeteringTx,
   jobId: string,
   outcome: "ready" | "failed" | "needs_reconciliation",
+  options?: { preDispatchAbort?: boolean },
 ): Promise<void> {
   const rollup = await rollupVisualRepairJobCost(tx, jobId);
   if (outcome === "needs_reconciliation") {
@@ -158,7 +159,8 @@ async function finalizeVisualRepairJobMetering(
     const isFixedPlayerHold = Boolean(activeHold?.idempotencyKey.startsWith("fixed:"));
     const hasUnpricedAttempts = rollup.pricedCount < rollup.attemptCount;
     if (
-      isFixedPlayerHold
+      options?.preDispatchAbort
+      || isFixedPlayerHold
       || rollup.attemptCount === 0
       || (rollup.pricedCount === rollup.attemptCount && (rollup.costMicrousd ?? 0) === 0)
     ) {
@@ -169,7 +171,7 @@ async function finalizeVisualRepairJobMetering(
         await transferFundedWolfHoldToActiveSiblings(tx, jobId, activeHold);
       }
       const cogsRecord =
-        isFixedPlayerHold && rollup.attemptCount > 0
+        !options?.preDispatchAbort && isFixedPlayerHold && rollup.attemptCount > 0
           ? {
               providerCostMicrousd: rollup.costMicrousd,
               unpriced: hasUnpricedAttempts,
@@ -609,8 +611,12 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       }
     }
     // Losing ownership never allows an old worker to overwrite its successor.
+    // Acquire the per-game `visual-media` advisory lock so terminal wolf-form funding transfer
+    // and release are strictly serialized against concurrent late-sibling admission in
+    // `controlVisualMedia`.
     const nextStatus = uncertain && !autoRecoverable ? "needs_reconciliation" : "failed";
     await db.transaction(async tx => {
+      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('visual-media'), hashtext(${job.gameId}))`);
       const [updated] = await tx.update(jobs).set({
         status: nextStatus,
         failure: error instanceof Error ? error.message : preDispatchAbort ? "Visual repair aborted before dispatch" : "Repair failed",
@@ -621,11 +627,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
         .returning({ id: jobs.id });
       if (updated) {
-        if (preDispatchAbort) {
-          await releaseActiveCreditHoldForTarget(tx, "visual_scene", job.id);
-        } else {
-          await finalizeVisualRepairJobMetering(tx, job.id, nextStatus);
-        }
+        await finalizeVisualRepairJobMetering(tx, job.id, nextStatus, { preDispatchAbort });
       }
     });
   }

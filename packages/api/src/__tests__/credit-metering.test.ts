@@ -39,6 +39,7 @@ import {
   reserveCreditHold,
   roundMillicreditsToWholeCredit,
   settleCreditHold,
+  transferCreditHoldPortion,
   visualScenePanelCount,
 } from "../services/credit-metering.js";
 import { setPayloadObjectStoreForTests, storeBinary, storeJson } from "../services/payload-storage.js";
@@ -1373,5 +1374,112 @@ describe("render_jobs and visual_repair_jobs SQL cost rollups & metering integra
     });
     expect(adminSettled.ledgerEntry.entryType).toBe("admin_telemetry");
     expect(adminSettled.ledgerEntry.billedMillicredits).toBe(73_512);
+  });
+
+  test("F-020: transferred pre-cutoff hold tranche preserves protected expired grant without letting post-cutoff base raid sibling protected funds", async () => {
+    const userId = "f020-tranche-isolation-user";
+    await ensureCreditAccount(db, userId, { isProducer: false });
+    const cutoff = new Date(Date.now() - 5_000);
+    const preCutoffAt = new Date(cutoff.getTime() - 2_000);
+
+    // Account has 121 cr protected expired grant backing two pre-cutoff holds (H1=71cr, H3=50cr)
+    // and 0 purchased/active grant.
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: 121_000,
+        purchasedMillicredits: 27_000,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        protectedExpiredGrantCutoffAt: null,
+      })
+      .where(eq(schema.creditAccounts.userId, userId));
+
+    const h1 = await reserveCreditHold(db, {
+      idempotencyKey: "f020-h1",
+      userId,
+      operationKind: "visual_scene",
+      targetId: "scene-h1",
+      holdMillicredits: 71_000,
+      fixedPrice: true,
+    });
+    const h3 = await reserveCreditHold(db, {
+      idempotencyKey: "f020-h3",
+      userId,
+      operationKind: "visual_scene",
+      targetId: "scene-h3",
+      holdMillicredits: 50_000,
+      fixedPrice: true,
+    });
+    await db
+      .update(schema.creditHolds)
+      .set({ createdAt: preCutoffAt })
+      .where(eq(schema.creditHolds.id, h1.hold.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ createdAt: preCutoffAt })
+      .where(eq(schema.creditHolds.id, h3.hold.id));
+
+    // Mark the 121 cr monthly grant as protected expired with cutoff after H1/H3.
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        protectedExpiredGrantMillicredits: 121_000,
+        protectedExpiredGrantCutoffAt: cutoff,
+      })
+      .where(eq(schema.creditAccounts.userId, userId));
+
+    // Post-cutoff sibling H2 reserves 27 cr base from purchased balance (createdAt > cutoff).
+    const h2 = await reserveCreditHold(db, {
+      idempotencyKey: "f020-h2",
+      userId,
+      operationKind: "visual_scene",
+      targetId: "scene-h2",
+      holdMillicredits: 27_000,
+      fixedPrice: true,
+    });
+    expect(h2.hold.createdAt.getTime()).toBeGreaterThan(cutoff.getTime());
+
+    // Transfer 44 cr wolf-form tranche from pre-cutoff H1 -> post-cutoff H2, then release H1's 27 cr base.
+    const xfer = await transferCreditHoldPortion(db, {
+      fromHoldId: h1.hold.id,
+      toHoldId: h2.hold.id,
+      transferMillicredits: 44_000,
+    });
+    expect(xfer.transferredMillicredits).toBe(44_000);
+    const releasedH1 = await releaseCreditHold(db, { holdId: h1.hold.id });
+    // H1's 27 cr base is swept; H2's 44 cr transferred tranche + H3's 50 cr = 94 cr remain protected!
+    expect(releasedH1?.account.protectedExpiredGrantMillicredits).toBe(94_000);
+    expect(releasedH1?.account.grantMillicredits).toBe(94_000);
+
+    // Simulate purchased balance dropping to 0 before H2 settles: H2's post-cutoff 27 cr base MUST NOT
+    // consume H3's 50 cr protected expired grant — H2 can collect at most its 44 cr transferred tranche!
+    await db
+      .update(schema.creditAccounts)
+      .set({ purchasedMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, userId));
+
+    const settledH2 = await settleCreditHold(db, {
+      holdId: h2.hold.id,
+      providerCostMicrousd: 100_000,
+      pricingSource: "visual-render-journal",
+    });
+    expect(settledH2.ledgerEntry.billedMillicredits).toBe(44_000);
+    expect(settledH2.ledgerEntry.monthlyDeltaMillicredits).toBe(-44_000);
+    expect(settledH2.ledgerEntry.purchasedDeltaMillicredits).toBe(0);
+    expect(settledH2.account.grantMillicredits).toBe(50_000);
+    expect(settledH2.account.protectedExpiredGrantMillicredits).toBe(50_000);
+
+    // H3's 50 cr protected expired grant remains completely intact and settles in full!
+    const settledH3 = await settleCreditHold(db, {
+      holdId: h3.hold.id,
+      providerCostMicrousd: 100_000,
+      pricingSource: "visual-render-journal",
+    });
+    expect(settledH3.ledgerEntry.billedMillicredits).toBe(50_000);
+    expect(settledH3.account.grantMillicredits).toBe(0);
+    expect(settledH3.account.protectedExpiredGrantMillicredits).toBe(0);
+    expect(settledH3.account.protectedExpiredGrantCutoffAt).toBeNull();
   });
 });
