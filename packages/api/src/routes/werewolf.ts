@@ -1,4 +1,4 @@
-import { fileURLToPath } from "node:url";
+import { resolveTrustedBundledPersonaFile, type TrustedBundledPersonaAssetResult } from "../services/visual-game-assets.js";
 import { GameModelRoutingError } from "../services/game-model-routing.js";
 import { refundFrontierSeatsOnGameCancelled } from "../services/frontier-seat-billing.js";
 import { loadPayloads, PORTRAIT_URL_TTL_SECONDS, readImageDelivery, readPayload } from "../services/payload-storage.js";
@@ -298,30 +298,66 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       if (player) {
         const imageKind = c.req.query("image") === "body" ? "body" : "portrait";
         const gameKey = c.req.param("id")!;
-        const resolveBundledFile = (rawFile: string | URL): string | URL | null => {
-          if (typeof rawFile === "string" && rawFile.startsWith("file://")) {
-            try {
-              return fileURLToPath(rawFile);
-            } catch {
-              return null;
+        const parseCachedWerewolfCharacterRef = (
+          raw: unknown,
+        ): { status: "negative" } | { status: "valid"; ref: CachedWerewolfCharacterRef } | { status: "malformed" } => {
+          if (raw === null) return { status: "negative" };
+          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "malformed" };
+          const candidate = raw as Record<string, unknown>;
+          if ("kind" in candidate) {
+            if (candidate.kind === "bundled") {
+              if (typeof candidate.file !== "string" || typeof candidate.contentType !== "string") {
+                return { status: "malformed" };
+              }
+              return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
             }
+            if (candidate.kind === "local") {
+              if (typeof candidate.key !== "string" || !candidate.key) return { status: "malformed" };
+              return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+            }
+            if (candidate.kind === "public") {
+              if (typeof candidate.url !== "string" || !candidate.url) return { status: "malformed" };
+              return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+            }
+            return { status: "malformed" };
           }
-          return rawFile;
+          if (
+            typeof candidate.key === "string"
+            && candidate.key.length > 0
+            && typeof candidate.byteLength === "number"
+            && Number.isFinite(candidate.byteLength)
+          ) {
+            return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+          }
+          return { status: "malformed" };
         };
+
         const deliverWerewolfCharacter = async (
           image: CachedWerewolfCharacterRef,
           source: "hit" | "miss",
           dbState: "bypassed" | "warm" | "woken",
+          preResolvedBundled?: TrustedBundledPersonaAssetResult,
         ) => {
           c.header(PROJECTION_HEADER, source);
           c.header(DATABASE_STATE_HEADER, dbState);
           if ("kind" in image) {
             if (image.kind === "bundled") {
-              const resolvedPath = resolveBundledFile(image.file);
-              if (!resolvedPath) return c.json({ error: "Frozen character reference unavailable" }, 404);
-              const file = Bun.file(resolvedPath);
+              const trusted = preResolvedBundled ?? await resolveTrustedBundledPersonaFile(image.file, imageKind);
+              if (trusted.status === "missing_canonical") {
+                console.warn("[werewolf] Bundled character asset missing at canonical path", {
+                  gameKey,
+                  player,
+                  imageKind,
+                  path: trusted.path,
+                });
+                return c.json({ error: "Frozen character reference unavailable" }, 404);
+              }
+              if (trusted.status !== "ready") {
+                return c.json({ error: "Frozen character reference unavailable" }, 404);
+              }
+              const file = Bun.file(trusted.path);
               if (!await file.exists()) return c.json({ error: "Frozen character reference unavailable" }, 404);
-              c.header("Content-Type", image.contentType);
+              c.header("Content-Type", trusted.contentType);
               c.header("Content-Length", String(file.size));
               if (c.req.raw.method === "HEAD") return c.body(null);
               return c.body(file.stream());
@@ -348,22 +384,26 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
         );
         if (cachedMap && cachedMap.gameKind === "werewolf" && Object.hasOwn(cachedMap.payload, player)) {
           const entry = cachedMap.payload[player];
-          if (entry && Object.hasOwn(entry, imageKind)) {
-            const cachedRef = entry[imageKind];
-            if (!cachedRef) {
+          if (entry && typeof entry === "object" && !Array.isArray(entry) && Object.hasOwn(entry, imageKind)) {
+            const parsed = parseCachedWerewolfCharacterRef(entry[imageKind]);
+            if (parsed.status === "negative") {
               c.header(PROJECTION_HEADER, "hit");
               c.header(DATABASE_STATE_HEADER, "bypassed");
               return c.json({ error: "Frozen character reference unavailable" }, 404);
             }
-            if ("kind" in cachedRef && cachedRef.kind === "bundled") {
-              const resolvedPath = resolveBundledFile(cachedRef.file);
-              if (resolvedPath && await Bun.file(resolvedPath).exists()) {
+            if (parsed.status === "valid") {
+              const cachedRef = parsed.ref;
+              if ("kind" in cachedRef && cachedRef.kind === "bundled") {
+                const trusted = await resolveTrustedBundledPersonaFile(cachedRef.file, imageKind);
+                if (trusted.status === "ready" || trusted.status === "missing_canonical") {
+                  return deliverWerewolfCharacter(cachedRef, "hit", "bypassed", trusted);
+                }
+                // Untrusted, symlink-escaped, or stale foreign bundled path: fall through to canonical DB resolution and heal cache.
+              } else {
                 return deliverWerewolfCharacter(cachedRef, "hit", "bypassed");
               }
-              // Stale host/worktree bundled path in cached projection: fall through to re-resolve and heal cache.
-            } else {
-              return deliverWerewolfCharacter(cachedRef, "hit", "bypassed");
             }
+            // Malformed cached entry: fall through to canonical DB resolution and heal cache.
           }
         }
 

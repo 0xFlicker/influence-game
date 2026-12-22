@@ -830,16 +830,29 @@ export async function warmCompletedGameProjections(
                 const value = nextEntry[imageKind];
                 if (Object.hasOwn(current, imageKind)) {
                   const existingEntry = current[imageKind];
-                  const needsBundledHeal =
+                  const isMalformedExisting =
                     existingEntry !== null
-                    && typeof existingEntry === "object"
-                    && "kind" in existingEntry
-                    && (existingEntry as { kind?: unknown }).kind === "bundled"
-                    && "file" in existingEntry
-                    && typeof (existingEntry as { file?: unknown }).file === "string"
-                    && ((existingEntry as { file: string }).file.startsWith("file://")
-                      || (value !== null && typeof value === "object" && "file" in value && (existingEntry as { file: string }).file !== (value as { file?: unknown }).file));
-                  if (!needsBundledHeal && (current[imageKind] !== null || value === null)) continue;
+                    && (typeof existingEntry !== "object" || Array.isArray(existingEntry));
+                  const existingRecord =
+                    existingEntry !== null && typeof existingEntry === "object" && !Array.isArray(existingEntry)
+                      ? (existingEntry as Record<string, unknown>)
+                      : null;
+                  const needsBundledHeal =
+                    existingRecord !== null
+                    && existingRecord.kind === "bundled"
+                    && (
+                      typeof existingRecord.file !== "string"
+                      || existingRecord.file.startsWith("file://")
+                      || (
+                        value !== null
+                        && typeof value === "object"
+                        && "kind" in value
+                        && (value as { kind?: unknown }).kind === "bundled"
+                        && "file" in value
+                        && existingRecord.file !== (value as { file?: unknown }).file
+                      )
+                    );
+                  if (!isMalformedExisting && !needsBundledHeal && (current[imageKind] !== null || value === null)) continue;
                 }
                 if (value === null) {
                   try {

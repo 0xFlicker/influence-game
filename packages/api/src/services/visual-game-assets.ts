@@ -4,16 +4,16 @@ import { loadPayloads, storeFields } from "./payload-storage.js";
 import { createHash } from "node:crypto";
 import { validHeadRectangle } from "@influence/engine/character-portrait";
 import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-boundary.js";
-import { join } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { readFile } from "node:fs/promises";
+import { readFile, realpath } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
 import { resolveVisualFallbackConfig, resolveVisualRoomBackground, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, visualRoomBackgroundKey, visualRoomDefinition, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
 import { readGameVisualImageConfig } from "./visual-policy.js";
 import { savedVisualImageModel } from "./visual-image-provider.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getHousePortraitKey, HOUSE_PORTRAIT_KEYS } from "@influence/engine";
-import { bundledHouseBody } from "@influence/engine/house-character-art";
+import { HOUSE_BODY_ART, bundledHouseBody } from "@influence/engine/house-character-art";
 import { readLocalUpload, ownedPublicAvatarStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { renderVisualAssetBestEffort } from "./visual-render-journal.js";
 import { readVisualArtifact, storeVisualArtifact } from "./visual-scene-store.js";
@@ -50,19 +50,100 @@ export async function readVisualProfileImage(url: string | null, profile: Visual
   return image;
 }
 
-export function visualProfileImageSource(url: string | null, profile: VisualProfile) {
+export function bundledPersonaAssetRoot(): string {
   const directory = process.env.INFLUENCE_PERSONA_ASSET_DIR;
+  return directory
+    ? resolve(directory)
+    : fileURLToPath(new URL("../../../web/public/avatars/personas", import.meta.url));
+}
+
+export type TrustedBundledPersonaAssetResult =
+  | { status: "ready"; path: string; canonicalPath: string; contentType: "image/png" | "image/webp"; sha256?: string }
+  | { status: "missing_canonical"; path: string; contentType: "image/png" | "image/webp"; sha256?: string }
+  | { status: "untrusted" };
+
+/**
+ * Validates a cached or resolved bundled persona path against the exact allowlist
+ * under the current trusted persona root and enforces symlink confinement.
+ */
+export async function resolveTrustedBundledPersonaFile(
+  rawFile: unknown,
+  imageKind: "portrait" | "body",
+): Promise<TrustedBundledPersonaAssetResult> {
+  if (typeof rawFile !== "string" || !rawFile) return { status: "untrusted" };
+  let decodedPath = rawFile;
+  if (rawFile.startsWith("file://")) {
+    try {
+      decodedPath = fileURLToPath(rawFile);
+    } catch {
+      return { status: "untrusted" };
+    }
+  }
+  const root = bundledPersonaAssetRoot();
+  const normalizedCandidate = resolve(decodedPath);
+  const allowed =
+    imageKind === "body"
+      ? Object.values(HOUSE_BODY_ART).map((art) => ({
+          canonicalPath: resolve(root, art.url.slice("/avatars/personas/".length)),
+          contentType: "image/webp" as const,
+          sha256: art.sha256,
+        }))
+      : HOUSE_PORTRAIT_KEYS.map((key) => ({
+          canonicalPath: resolve(root, `${key}.png`),
+          contentType: "image/png" as const,
+          sha256: undefined,
+        }));
+  const matched = allowed.find((entry) => entry.canonicalPath === normalizedCandidate);
+  if (!matched) return { status: "untrusted" };
+
+  let resolvedRoot: string;
+  try {
+    resolvedRoot = await realpath(root);
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { status: "missing_canonical", path: matched.canonicalPath, contentType: matched.contentType, sha256: matched.sha256 };
+    }
+    return { status: "untrusted" };
+  }
+
+  let resolvedFile: string;
+  try {
+    resolvedFile = await realpath(matched.canonicalPath);
+  } catch (error) {
+    const code = error && typeof error === "object" && "code" in error ? String((error as { code?: unknown }).code) : "";
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      return { status: "missing_canonical", path: matched.canonicalPath, contentType: matched.contentType, sha256: matched.sha256 };
+    }
+    return { status: "untrusted" };
+  }
+
+  const rootPrefix = resolvedRoot.endsWith(sep) ? resolvedRoot : `${resolvedRoot}${sep}`;
+  if (resolvedFile !== resolvedRoot && !resolvedFile.startsWith(rootPrefix)) {
+    return { status: "untrusted" };
+  }
+  return {
+    status: "ready",
+    path: resolvedFile,
+    canonicalPath: matched.canonicalPath,
+    contentType: matched.contentType,
+    sha256: matched.sha256,
+  };
+}
+
+export function visualProfileImageSource(url: string | null, profile: VisualProfile) {
+  const root = bundledPersonaAssetRoot();
   const bundled = bundledHouseBody(url);
   if (bundled) {
     const relative = bundled.url.slice("/avatars/personas/".length);
-    const file = directory ? join(directory, relative) : fileURLToPath(new URL(`../../../web/public/avatars/personas/${relative}`, import.meta.url));
+    const file = join(root, relative);
     return { kind: "bundled", file, contentType: "image/webp", sha256: bundled.sha256 } as const;
   }
   // Match the exact bundled allowlist for explicit URLs.
   const portraitKey = HOUSE_PORTRAIT_KEYS.find(key => url === `/avatars/personas/${key}.png`);
   if (!url || portraitKey) {
     const key = portraitKey ?? getHousePortraitKey(profile.name, profile.personaKey);
-    const file = directory ? join(directory, `${key}.png`) : fileURLToPath(new URL(`../../../web/public/avatars/personas/${key}.png`, import.meta.url));
+    const file = join(root, `${key}.png`);
     return { kind: "bundled", file, contentType: "image/png", sha256: undefined } as const;
   }
   const parsed = new URL(url, "http://visual.invalid");
