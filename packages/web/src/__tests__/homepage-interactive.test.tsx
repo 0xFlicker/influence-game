@@ -1516,29 +1516,19 @@ describe("HomepageBroadcastStage", () => {
     );
   });
 
-  test("omits previous backdrop crossfade layer under prefers-reduced-motion to avoid ghosted overlap (F-004)", () => {
-    const prevMatchMedia = window.matchMedia;
-    window.matchMedia = ((query: string) => ({
-      matches: query.includes("prefers-reduced-motion"),
-      media: query,
-      onchange: null,
-      addEventListener: () => {},
-      removeEventListener: () => {},
-      addListener: () => {},
-      removeListener: () => {},
-      dispatchEvent: () => false,
-    })) as unknown as typeof window.matchMedia;
+  test("keeps a single steady backdrop img node across scene transitions with no cross-dissolve layer", () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    const initialImgs = view.container.querySelectorAll("img[alt='']");
+    expect(initialImgs).toHaveLength(1);
+    const persistentBackdropNode = initialImgs[0]!;
+    expect(persistentBackdropNode.getAttribute("src")).toBe("/home/influence-home-background.png");
 
-    try {
-      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
-      // Switch to Werewolf (distinct backdrop URL) under reduced motion.
-      fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
-      const backdropImgs = view.container.querySelectorAll("img[alt='']");
-      expect(backdropImgs).toHaveLength(1);
-      expect(backdropImgs[0]?.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/village-hall.webp");
-    } finally {
-      window.matchMedia = prevMatchMedia;
-    }
+    // Switching to Werewolf swaps src on the exact same persistent <img> node without adding a second dissolve layer.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    const nextImgs = view.container.querySelectorAll("img[alt='']");
+    expect(nextImgs).toHaveLength(1);
+    expect(nextImgs[0]).toBe(persistentBackdropNode);
+    expect(nextImgs[0]?.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/village-hall.webp");
   });
 
   test("does not replay a completed audio clip on visibility restoration while resuming an uncached transition (F-008)", async () => {
@@ -1619,53 +1609,6 @@ describe("HomepageBroadcastStage", () => {
       expect(view.getByText("Resumed next scene.")).toBeTruthy();
     });
     expect(playCalls).toBe(1);
-  });
-
-  test("clears outgoing backdrop immediately when reduced motion toggles on mid-crossfade (F-009)", () => {
-    const prevMatchMedia = window.matchMedia;
-    let reduced = false;
-    const motionListeners = new Set<() => void>();
-    window.matchMedia = ((query: string) => ({
-      get matches() {
-        return query.includes("prefers-reduced-motion") ? reduced : false;
-      },
-      media: query,
-      onchange: null,
-      addEventListener: (_event: string, listener: () => void) => {
-        if (query.includes("prefers-reduced-motion")) motionListeners.add(listener);
-      },
-      removeEventListener: (_event: string, listener: () => void) => {
-        motionListeners.delete(listener);
-      },
-      addListener: () => {},
-      removeListener: () => {},
-      dispatchEvent: () => false,
-    })) as unknown as typeof window.matchMedia;
-
-    try {
-      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
-      // Normal crossfade creates 2 backdrop imgs (outgoing + incoming with data-entering="true").
-      fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
-      expect(view.container.querySelectorAll("img[alt='']")).toHaveLength(2);
-
-      // Enable reduced motion mid-crossfade -> outgoing layer clears immediately.
-      act(() => {
-        reduced = true;
-        for (const fn of motionListeners) fn();
-      });
-      expect(view.container.querySelectorAll("img[alt='']")).toHaveLength(1);
-
-      // Disabling reduced motion again must NOT replay the stale outgoing layer or data-entering.
-      act(() => {
-        reduced = false;
-        for (const fn of motionListeners) fn();
-      });
-      const imgs = view.container.querySelectorAll("img[alt='']");
-      expect(imgs).toHaveLength(1);
-      expect(imgs[0]?.getAttribute("data-entering")).toBeNull();
-    } finally {
-      window.matchMedia = prevMatchMedia;
-    }
   });
 });
 

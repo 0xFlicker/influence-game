@@ -35,7 +35,6 @@ const SCENE_PRELOAD_TIMEOUT_MS = 1800;
 const SPECULATIVE_PRELOAD_TIMEOUT_MS = 2000;
 const LOADING_HINT_DELAY_MS = 180;
 const INITIAL_PREFETCH_FALLBACK_MS = 1400;
-const BACKDROP_CROSSFADE_MS = 460;
 
 function readingDurationMs(subPhase: BeatSubPhase, text: string): number {
   const length = text.trim().length;
@@ -1144,25 +1143,6 @@ export function HomepageBroadcastStage({
       ? "/visual/werewolf/rooms-v1/village-hall.webp"
       : "/home/influence-home-background.png");
 
-  const [previousBackdropUrl, setPreviousBackdropUrl] = useState<string | null>(null);
-  const lastBackdropUrlRef = useRef<string>(backdropUrl);
-
-  useEffect(() => {
-    if (reducedMotion) {
-      lastBackdropUrlRef.current = backdropUrl;
-      setPreviousBackdropUrl(null);
-      return;
-    }
-    if (backdropUrl === lastBackdropUrlRef.current) return;
-    const outgoing = lastBackdropUrlRef.current;
-    lastBackdropUrlRef.current = backdropUrl;
-    setPreviousBackdropUrl(outgoing);
-    const timer = window.setTimeout(() => {
-      setPreviousBackdropUrl((current) => (current === outgoing ? null : current));
-    }, BACKDROP_CROSSFADE_MS);
-    return () => window.clearTimeout(timer);
-  }, [backdropUrl, reducedMotion]);
-
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
     const isThinking = effectiveSubPhase === "thinking" && Boolean(activeBeat.thinking);
@@ -1290,24 +1270,14 @@ export function HomepageBroadcastStage({
         }
       }}
     >
-      {/* Layer 0: Seamless cross-dissolving room plate (no initial opacity:0 LCP delay) */}
+      {/* Layer 0: Single steady room plate (swaps preloaded src in place without unmount or cross-dissolve flash) */}
       <div
         className={styles.stageBackdropLayer}
         style={{ ["--spot-x" as string]: `${spotX}%` }}
         aria-hidden="true"
       >
-        {previousBackdropUrl && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={previousBackdropUrl}
-            alt=""
-            decoding="async"
-            className={styles.stageBackdropPrevImg}
-          />
-        )}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          key={backdropUrl}
           ref={(img) => {
             if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
               recordLoadedImageUrl(backdropUrl, img.naturalWidth, img.naturalHeight);
@@ -1319,7 +1289,6 @@ export function HomepageBroadcastStage({
           loading="eager"
           decoding="async"
           fetchPriority="high"
-          data-entering={previousBackdropUrl ? "true" : undefined}
           className={styles.stageBackdropImg}
           onLoad={(event) => {
             const { naturalWidth, naturalHeight } = event.currentTarget;
