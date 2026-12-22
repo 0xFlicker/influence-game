@@ -7,7 +7,7 @@ import { useAuthenticatedPublicIdentity } from "@/app/providers";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import { getAuthToken, listAgents, listGames, type GameSummary, type SavedAgent } from "@/lib/api";
-import { getUserBillingWallet } from "@/lib/billing-api";
+import { getUserBillingWallet, resolveWalletDisplayBalances } from "@/lib/billing-api";
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { HOUSE_VENUE } from "@/lib/product-identity";
 import { DashboardAgentBench } from "./dashboard-agent-bench";
@@ -117,7 +117,7 @@ export function DashboardContent() {
         if (request === dataRequest.current) {
           setWalletSummary({
             ownerId: accountId,
-            totalCredits: summary.wallet.totalCredits,
+            totalCredits: resolveWalletDisplayBalances(summary.wallet).totalCredits,
             gameMasterActive: Boolean(summary.entitlements?.gameMasterActive),
           });
         }

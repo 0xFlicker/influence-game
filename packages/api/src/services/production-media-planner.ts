@@ -1086,16 +1086,9 @@ export async function enqueueBatchVisuals(
     const sceneInput = request.scenes[i]!;
     const sceneRequestId = sceneRequestIds[i]!;
     const catalogScene = catalogByKey.get(sceneInput.key);
-    const priorRequest = priorByRequestId.get(sceneRequestId);
-    if (priorRequest) {
-      const samePreview =
-        priorRequest.input.previewKey === sceneInput.key
-        && priorRequest.input.previewHash === sceneInput.previewHash
-        && priorRequest.input.imageModel === request.imageModel;
-      // Only a matching accepted prior receipt actually funded its wolf forms.
-      if (samePreview && priorRequest.receipt.accepted && priorRequest.receipt.jobId && catalogScene) {
-        for (const id of catalogSceneWolfIds(catalogScene)) headroomWolfIds.add(id);
-      }
+    if (priorByRequestId.has(sceneRequestId)) {
+      // Active/cached coverage is already established by `cachedWolfIds` + `activeWolfIds`;
+      // terminal prior receipts whose jobs failed and released holds must NOT suppress wolf charges.
       continue;
     }
     if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
@@ -1129,24 +1122,14 @@ export async function enqueueBatchVisuals(
     await assertOperatorCreditHeadroom(db, operatorId, requiredBatchMillicredits, options);
   }
 
-  // Track wolf forms actually funded during dispatch: if a scene is skipped/rejected before
-  // reserving a hold, its uncached wolf forms transfer automatically to the next eligible scene.
+  // Track wolf forms actually funded by cached variants, currently active jobs, or newly
+  // accepted dispatches in this loop (never trusting terminal prior receipts whose holds released).
   const dispatchedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
     const sceneRequestId = sceneRequestIds[i]!;
+    if (priorByRequestId.has(sceneRequestId)) continue;
     const catalogScene = catalogByKey.get(sceneInput.key);
-    const priorRequest = priorByRequestId.get(sceneRequestId);
-    if (priorRequest) {
-      const samePreview =
-        priorRequest.input.previewKey === sceneInput.key
-        && priorRequest.input.previewHash === sceneInput.previewHash
-        && priorRequest.input.imageModel === request.imageModel;
-      if (samePreview && priorRequest.receipt.accepted && priorRequest.receipt.jobId && catalogScene) {
-        for (const id of catalogSceneWolfIds(catalogScene)) dispatchedWolfIds.add(id);
-      }
-      continue;
-    }
     if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
     const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
     if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
@@ -1447,8 +1430,8 @@ export async function enqueueStudioMedia(
           : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
       }
     } else {
-      // Partial retry: re-allocate uncached wolf forms across only non-existing scenes, counting
-      // only matching accepted prior receipts as having funded their wolf forms.
+      // Partial retry: re-allocate uncached wolf forms across only non-existing scenes using live
+      // cached variants + active funded jobs (never crediting terminal failed receipts whose holds released).
       const priorByReqId = new Map(existingVisualRequests.map(row => [row.requestId, row]));
       const catalog = await readReplayVisualSceneCatalog(db, game.id);
       const catalogByKey = new Map(catalog.scenes.map(scene => [scene.key, scene]));
@@ -1462,18 +1445,8 @@ export async function enqueueStudioMedia(
       for (let i = 0; i < targetScenes.length; i++) {
         const scene = targetScenes[i]!;
         const reqId = sceneRequestIds[i]!;
+        if (priorByReqId.has(reqId)) continue;
         const catalogScene = catalogByKey.get(scene.key);
-        const prior = priorByReqId.get(reqId);
-        if (prior) {
-          const samePreview =
-            prior.input.previewKey === scene.key
-            && prior.input.previewHash === scene.previewHash
-            && prior.input.imageModel === request.imageModel;
-          if (samePreview && prior.receipt.accepted && prior.receipt.jobId && catalogScene) {
-            for (const id of catalogSceneWolfIds(catalogScene)) billedWolfIds.add(id);
-          }
-          continue;
-        }
         const panelCount = catalogScene ? visualScenePanelCount(catalogScene.participants.length) : 1;
         const newWolfIds = catalogScene
           ? catalogSceneWolfIds(catalogScene).filter(id => !billedWolfIds.has(id))

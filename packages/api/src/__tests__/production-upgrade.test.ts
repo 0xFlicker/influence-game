@@ -4355,4 +4355,398 @@ describe("Post-game player-funded production upgrades", () => {
     expect(visWallet.recentEntries[1]!.description).not.toContain("secret-hidden-slug");
     expect(visWallet.recentEntries[1]!.monthlyDeltaMillicredits).toBe(-27_000);
   }, 15_000);
+
+  test("Codex R2 regressions (F-006 reopened, F-010, F-011, F-012): zero-cost sweep & post-sweep release ordering, continue verify/harmonize pricing, failed-job wolf-form recovery, and 25-row same-ms linear chain", async () => {
+    // 1. F-006 (reopened): (a) zero-cost settlement debit (pre-sweep bal 1,000) + hold-expire sweep (bal 0) at same ms
+    //    -> ledgerLimit: 1 returns the expiration (bal 0), NOT the stale pre-sweep debit!
+    const zeroSweepUser = `zero-sweep-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: zeroSweepUser, displayName: "ZeroSweep", handle: zeroSweepUser });
+    await ensureCreditAccount(db, zeroSweepUser, { isProducer: false });
+    const zTs = new Date(Date.UTC(2026, 11, 22, 17, 0, 0));
+    const zHoldId = randomUUID();
+    await db.insert(schema.creditHolds).values({
+      id: zHoldId,
+      idempotencyKey: `fixed:z-sweep-${randomUUID()}`,
+      userId: zeroSweepUser,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene",
+      targetId: "z-target",
+      heldMillicredits: 1_000,
+      state: "captured",
+    });
+    await db.insert(schema.creditLedgerEntries).values([
+      // Zero-cost debit with lexicographically LARGER id, pre-sweep balance = 1,000
+      {
+        id: "ffffffff-0000-4000-8000-000000000010",
+        userId: zeroSweepUser,
+        holdId: zHoldId,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "z-target",
+        entryType: "debit",
+        billedMillicredits: 0,
+        unpriced: true,
+        pricingSource: "unpriced-zero",
+        monthlyDeltaMillicredits: 0,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 1_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: zTs,
+      },
+      // Expiration sweep written right after at same timestamp, final balance = 0
+      {
+        id: "00000000-0000-4000-8000-000000000011",
+        userId: zeroSweepUser,
+        operationKind: "subscription_expiration",
+        targetId: zHoldId,
+        entryType: "adjustment",
+        billedMillicredits: -1_000,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        idempotencyKey: `hold-expire:${zHoldId}`,
+        description: "Expired remaining monthly allowance after Studio hold settled",
+        monthlyDeltaMillicredits: -1_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 0,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: zTs,
+      },
+    ]);
+    const zLim1 = await readHouseCreditWallet(db, zeroSweepUser, { ledgerLimit: 1 });
+    expect(zLim1.recentEntries).toHaveLength(1);
+    expect(zLim1.recentEntries[0]!.operationKind).toBe("subscription_expiration");
+    expect(zLim1.recentEntries[0]!.grantBalanceAfterMillicredits).toBe(0);
+    const zAll = await readHouseCreditWallet(db, zeroSweepUser, { ledgerLimit: 5 });
+    expect(zAll.recentEntries.map((e) => e.operationKind)).toEqual([
+      "subscription_expiration",
+      "visual_scene",
+    ]);
+
+    // (b) Post-sweep release telemetry (`hold-release-expire:<H>` written BEFORE `hold-release-cogs:<H>` at same ms)
+    //     -> release COGS stays NEWER than expiration!
+    const relSweepUser = `rel-sweep-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: relSweepUser, displayName: "RelSweep", handle: relSweepUser });
+    await ensureCreditAccount(db, relSweepUser, { isProducer: false });
+    const rHoldId = randomUUID();
+    await db.insert(schema.creditHolds).values({
+      id: rHoldId,
+      idempotencyKey: `fixed:r-sweep-${randomUUID()}`,
+      userId: relSweepUser,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene",
+      targetId: "r-target",
+      heldMillicredits: 1_000,
+      state: "released",
+    });
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        id: "ffffffff-0000-4000-8000-000000000020",
+        userId: relSweepUser,
+        operationKind: "subscription_expiration",
+        targetId: rHoldId,
+        entryType: "adjustment",
+        billedMillicredits: -1_000,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        idempotencyKey: `hold-release-expire:${rHoldId}`,
+        description: "Expired remaining monthly allowance after Studio hold released",
+        monthlyDeltaMillicredits: -1_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 0,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: zTs,
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000021",
+        userId: relSweepUser,
+        holdId: rHoldId,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "r-target",
+        entryType: "admin_telemetry",
+        providerCostMicrousd: 15_000,
+        billedMillicredits: 0,
+        unpriced: false,
+        pricingSource: "release-cogs",
+        idempotencyKey: `hold-release-cogs:${rHoldId}`,
+        description: "Refunded failed fixed-price upgrade (provider COGS recorded)",
+        monthlyDeltaMillicredits: 0,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 0,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: zTs,
+      },
+    ]);
+    const rLim1 = await readHouseCreditWallet(db, relSweepUser, { ledgerLimit: 1 });
+    expect(rLim1.recentEntries).toHaveLength(1);
+    expect(rLim1.recentEntries[0]!.entryType).toBe("admin_telemetry");
+    const rAll = await readHouseCreditWallet(db, relSweepUser, { ledgerLimit: 5 });
+    expect(rAll.recentEntries.map((e) => e.entryType)).toEqual([
+      "admin_telemetry",
+      "subscription_expired",
+    ]);
+
+    // 2. F-012: 25-row deterministic same-millisecond linear balance chain with adversarial UUIDs
+    //    resolves in O(n) and coalesces into 1 full 25-scene batch even for ledgerLimit: 1!
+    const chainUser = `chain25-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: chainUser, displayName: "Chain25", handle: chainUser });
+    await ensureCreditAccount(db, chainUser, { isProducer: false });
+    const chainTs = new Date(Date.UTC(2026, 11, 22, 18, 0, 0));
+    const chainHolds = Array.from({ length: 25 }, (_, i) => ({
+      id: randomUUID(),
+      idempotencyKey: `fixed:chain25-${i}-${randomUUID()}`,
+      userId: chainUser,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene" as const,
+      targetId: `c25-${i}`,
+      heldMillicredits: 2_000,
+      state: "captured" as const,
+    }));
+    await db.insert(schema.creditHolds).values(chainHolds);
+    // Assign adversarial UUIDs in reverse chronological order (oldest row gets largest UUID!)
+    const chainEntries = chainHolds.map((hold, i) => ({
+      id: `${String(99 - i).padStart(8, "0")}-0000-4000-8000-000000000000`,
+      userId: chainUser,
+      holdId: hold.id,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene" as const,
+      targetId: `c25-${i}`,
+      entryType: "debit" as const,
+      billedMillicredits: 2_000,
+      unpriced: false,
+      pricingSource: "chain25-test",
+      monthlyDeltaMillicredits: -2_000,
+      purchasedDeltaMillicredits: 0,
+      grantBalanceAfterMillicredits: 100_000 - (i + 1) * 2_000,
+      purchasedBalanceAfterMillicredits: 0,
+      createdAt: chainTs,
+    }));
+    await db.insert(schema.creditLedgerEntries).values(chainEntries);
+    const chainLim1 = await readHouseCreditWallet(db, chainUser, { ledgerLimit: 1 });
+    expect(chainLim1.recentEntries).toHaveLength(1);
+    expect(chainLim1.recentEntries[0]!.description).toContain("Visual scenes (25 scenes)");
+    expect(chainLim1.recentEntries[0]!.monthlyDeltaMillicredits).toBe(-50_000);
+    expect(chainLim1.recentEntries[0]!.grantBalanceAfterMillicredits).toBe(50_000);
+
+    // 3. F-010: Continuing a failed saved-image verification or saved-panel harmonization
+    //    reserves verify / harmonize holds (NOT full regeneration holds).
+    const dummyImg = await sharp({
+      create: { width: 64, height: 64, channels: 4, background: { r: 30, g: 30, b: 40, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const candidateArtifactId = await storeVisualArtifact(db, fixture.influence.id, dummyImg);
+    const [existingInfScene] = await db
+      .select()
+      .from(schema.visualScenes)
+      .where(eq(schema.visualScenes.id, fixture.influence.sceneId));
+    expect(existingInfScene).toBeTruthy();
+
+    // Build a 9-person plan (panelCount = 3) so verify (24,000 mCr) and harmonize (52,800 mCr)
+    // are drastically cheaper than full 3-panel regeneration (211,200 mCr).
+    const ninePersonCast = Array.from({ length: 9 }, (_, i) => ({
+      id: `p${i + 1}`,
+      name: `Player ${i + 1}`,
+      referenceArtifactId: candidateArtifactId,
+      performanceInstructions: "",
+    }));
+    const ninePersonPlan = {
+      ...existingInfScene!.plan,
+      cast: ninePersonCast,
+      placements: ninePersonCast.map((member, i) => ({
+        playerId: member.id,
+        role: "participant" as const,
+        sectionId: `section-${Math.floor(i / 3)}`,
+        position: `seat ${i + 1}`,
+      })),
+    };
+    const failedVerifyJobId = randomUUID();
+    const failedHarmonizeJobId = randomUUID();
+    const fakeSourceVersionId = randomUUID();
+    await db.insert(schema.visualMediaVersions).values({
+      id: fakeSourceVersionId,
+      gameId: fixture.influence.id,
+      sceneId: existingInfScene!.id,
+      jobId: null,
+      version: 89,
+      plan: ninePersonPlan,
+      imageArtifactId: candidateArtifactId,
+      annotatedArtifactId: candidateArtifactId,
+      localization: { count: 9, anchors: [], verifiedParticipantIds: ninePersonCast.map((c) => c.id) },
+      verificationVersion: "test-v1",
+      createdAt: new Date().toISOString(),
+    });
+    await db.insert(schema.visualRepairJobs).values(
+      await storeFields(
+        {
+          id: failedVerifyJobId,
+          gameId: fixture.influence.id,
+          sceneId: existingInfScene!.id,
+          version: 90,
+          operatorId: viewerId,
+          mode: "verify" as const,
+          plan: ninePersonPlan,
+          renderContext: { style: "house", roomName: "Lobby", roomDirection: "wide" },
+          sourceImageId: candidateArtifactId,
+          sourceVersionId: null,
+          status: "failed" as const,
+          createdAt: new Date().toISOString(),
+        },
+        { renderContext: "json-gzip" },
+      ),
+    );
+    await db.insert(schema.visualRepairJobs).values(
+      await storeFields(
+        {
+          id: failedHarmonizeJobId,
+          gameId: fixture.influence.id,
+          sceneId: existingInfScene!.id,
+          version: 91,
+          operatorId: viewerId,
+          mode: "harmonize" as const,
+          plan: ninePersonPlan,
+          renderContext: { style: "house", roomName: "Lobby", roomDirection: "wide" },
+          sourceImageId: null,
+          sourceVersionId: fakeSourceVersionId,
+          status: "failed" as const,
+          createdAt: new Date().toISOString(),
+        },
+        { renderContext: "json-gzip" },
+      ),
+    );
+
+    const expectedVerifyHold = estimateVisualSceneQuote({ mode: "verify", panelCount: 3 }).maxHoldMillicredits;
+    const expectedHarmonizeHold = estimateVisualSceneQuote({ mode: "harmonize", panelCount: 3 }).maxHoldMillicredits;
+    expect(expectedVerifyHold).toBe(24_000);
+    expect(expectedHarmonizeHold).toBe(52_800);
+
+    // Fund viewerId with EXACTLY expectedVerifyHold (well below 211,200 mCr full regen!) -> verify continuation succeeds!
+    await ensureCreditAccount(db, viewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: expectedVerifyHold,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+      })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    const verifyContReceipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      viewerId,
+      {
+        requestId: `f010-cont-verify-${randomUUID()}`,
+        sceneId: existingInfScene!.id,
+        expectedVersion: 91,
+        action: "continue",
+        sourceJobId: failedVerifyJobId,
+      },
+      { isProducer: false, forceCreditEnforcement: true },
+    );
+    expect(verifyContReceipt.accepted).toBe(true);
+    const verifyContHold = await findActiveCreditHoldForTarget(db, "visual_scene", verifyContReceipt.jobId!);
+    expect(verifyContHold?.heldMillicredits).toBe(expectedVerifyHold);
+
+    // Mark the verify continuation failed so we can test harmonize continuation at exact harmonize hold
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed" })
+      .where(eq(schema.visualRepairJobs.id, verifyContReceipt.jobId!));
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        grantMillicredits: expectedHarmonizeHold,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+      })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    const harmContReceipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      viewerId,
+      {
+        requestId: `f010-cont-harmonize-${randomUUID()}`,
+        sceneId: existingInfScene!.id,
+        expectedVersion: 92,
+        action: "continue",
+        sourceJobId: failedHarmonizeJobId,
+      },
+      { isProducer: false, forceCreditEnforcement: true },
+    );
+    expect(harmContReceipt.accepted).toBe(true);
+    const harmContHold = await findActiveCreditHoldForTarget(db, "visual_scene", harmContReceipt.jobId!);
+    expect(harmContHold?.heldMillicredits).toBe(expectedHarmonizeHold);
+
+    // 4. F-011: Partial retry after scene 0's accepted job failed pre-dispatch and released its hold
+    //    must NOT suppress wolf-form charges on sibling scene 1!
+    const catalog = await readReplayVisualSceneCatalog(db, fixture.werewolf.id);
+    const wolfScenes = catalog.scenes.filter(
+      (s) => "wolfIds" in s && Array.isArray(s.wolfIds) && s.wolfIds.length > 0,
+    );
+    const [w0, w1] = [wolfScenes[0]!, wolfScenes[1]!];
+    const w1WolfCount = "wolfIds" in w1 && Array.isArray(w1.wolfIds) ? w1.wolfIds.length : 0;
+    expect(w1WolfCount).toBeGreaterThan(0);
+
+    const f011ReqId = `f011-retry-${randomUUID()}`;
+    await ensureCreditAccount(db, secondViewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, secondViewerId));
+
+    // Step A: Enqueue w0 alone under f011ReqId -> accepted job created with wolf hold.
+    const firstBatch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: f011ReqId,
+        scenes: [{ key: w0.key, previewHash: w0.previewHash }],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(firstBatch.queued).toHaveLength(1);
+    const failedW0JobId = firstBatch.queued[0]!.jobId;
+
+    // Step B: Simulate w0 failing pre-dispatch and releasing its credit hold (no variants cached!)
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed" })
+      .where(eq(schema.visualRepairJobs.id, failedW0JobId));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released" })
+      .where(eq(schema.creditHolds.targetId, failedW0JobId));
+    await db
+      .update(schema.creditAccounts)
+      .set({ heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, secondViewerId));
+
+    // Step C: Partial retry with same f011ReqId now submitting [w0, w1].
+    // w0 replays its accepted prior receipt, but because w0 failed & released its hold (neither active nor cached),
+    // w1 MUST receive the full uncached wolf-form charge!
+    const retryBatch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: f011ReqId,
+        scenes: [
+          { key: w0.key, previewHash: w0.previewHash },
+          { key: w1.key, previewHash: w1.previewHash },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    const w1Queued = retryBatch.queued.find((q) => q.sceneKey === w1.key);
+    expect(w1Queued).toBeTruthy();
+    const w1Hold = await findActiveCreditHoldForTarget(db, "visual_scene", w1Queued!.jobId);
+    expect(w1Hold?.heldMillicredits).toBe(
+      computeFixedVisualSceneMillicredits({
+        panelCount: visualScenePanelCount(w1.participants.length),
+        uncachedWolfForms: w1WolfCount,
+      }),
+    );
+  }, 15_000);
 });

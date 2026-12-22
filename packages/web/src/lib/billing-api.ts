@@ -109,6 +109,67 @@ export interface UserBillingSummary {
   recentCheckouts: BillingCheckoutSummary[];
 }
 
+/**
+ * Computes nearest-whole-credit display balances for customer-facing wallet UI surfaces
+ * (Billing, Dashboard, Pricing) from exact millicredit fields while preserving conservative
+ * spendable integers on the API payload for admission and eligibility checks.
+ */
+export function resolveWalletDisplayBalances(wallet: UserBillingSummary["wallet"]): {
+  totalCredits: number;
+  monthlyBalance: number;
+  purchasedGrant: number;
+  heldCredits: number;
+} {
+  const heldMc = wallet.heldMillicredits;
+  const heldCredits = typeof heldMc === "number"
+    ? (heldMc > 0 ? Math.max(1, Math.round(heldMc / 1_000)) : 0)
+    : (wallet.heldCredits ?? 0);
+
+  if (
+    typeof wallet.availableMillicredits === "number"
+    && typeof wallet.grantMillicredits === "number"
+    && typeof wallet.purchasedMillicredits === "number"
+  ) {
+    const protectedExpiredMc = Math.min(
+      wallet.grantMillicredits,
+      Math.max(0, wallet.protectedExpiredGrantMillicredits ?? 0),
+    );
+    const spendableGrantMc = Math.max(0, wallet.grantMillicredits - protectedExpiredMc);
+    const totalCredits = Math.round(wallet.availableMillicredits / 1_000);
+    if ((heldMc ?? 0) === 0) {
+      if (totalCredits === 0) {
+        return {
+          totalCredits: 0,
+          monthlyBalance: 0,
+          purchasedGrant: 0,
+          heldCredits,
+        };
+      }
+      const monthlyBalance = Math.min(totalCredits, Math.round(spendableGrantMc / 1_000));
+      const purchasedGrant = totalCredits - monthlyBalance;
+      return {
+        totalCredits,
+        monthlyBalance,
+        purchasedGrant,
+        heldCredits,
+      };
+    }
+    return {
+      totalCredits,
+      monthlyBalance: Math.round(spendableGrantMc / 1_000),
+      purchasedGrant: Math.round(wallet.purchasedMillicredits / 1_000),
+      heldCredits,
+    };
+  }
+
+  return {
+    totalCredits: wallet.totalCredits,
+    monthlyBalance: wallet.monthlyBalance,
+    purchasedGrant: wallet.purchasedGrant,
+    heldCredits,
+  };
+}
+
 export interface BillingCheckoutRedirect {
   operationId: string;
   sessionId: string;

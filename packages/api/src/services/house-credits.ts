@@ -231,7 +231,8 @@ function isBalanceMutatingRow(row: LedgerRowWithContext): boolean {
 /**
  * Reconstructs exact chronological order (oldest -> newest) for rows sharing an identical
  * `createdAt` timestamp using balance continuity (`after(e_i) === before(e_{i+1})`).
- * Returns `null` if no unique Hamiltonian balance chain exists (ambiguous tie).
+ * Resolves arbitrarily large unambiguous linear chains in O(n), and uses bounded search
+ * only for branching cases (treating exhausted searches as ambiguous `null`).
  */
 function findUniqueChronologicalBalanceChain(
   mutating: readonly LedgerRowWithContext[],
@@ -239,7 +240,6 @@ function findUniqueChronologicalBalanceChain(
 ): LedgerRowWithContext[] | null {
   const n = mutating.length;
   if (n <= 1) return [...mutating];
-  if (n > 24) return null;
 
   const beforeKeys = mutating.map((row) => balanceBeforeKey(row)!);
   const afterKeys = mutating.map((row) => balanceAfterKey(row)!);
@@ -267,6 +267,35 @@ function findUniqueChronologicalBalanceChain(
   if (startCandidates.length === 0) {
     startCandidates = Array.from({ length: n }, (_, i) => i);
   }
+
+  // O(n) linear fast path for arbitrarily large unambiguous chains (e.g. 25+ same-ms scenes):
+  // when there is a single start node and every step has exactly one unvisited successor,
+  // the resulting Hamiltonian path is guaranteed unique without needing DFS.
+  if (startCandidates.length === 1) {
+    const seen = new Array<boolean>(n).fill(false);
+    const linear: number[] = [startCandidates[0]!];
+    seen[startCandidates[0]!] = true;
+    let linearUnambiguous = true;
+    while (linear.length < n) {
+      const currentIdx = linear[linear.length - 1]!;
+      const nextUnvisited = (byBeforeKey.get(afterKeys[currentIdx]!) ?? []).filter(
+        (idx) => !seen[idx],
+      );
+      if (nextUnvisited.length !== 1) {
+        linearUnambiguous = false;
+        break;
+      }
+      const nextIdx = nextUnvisited[0]!;
+      seen[nextIdx] = true;
+      linear.push(nextIdx);
+    }
+    if (linearUnambiguous && linear.length === n) {
+      return linear.map((idx) => mutating[idx]!);
+    }
+  }
+
+  // Branching case: bounded DFS to prove uniqueness. Exhausted search is treated as ambiguous (`null`).
+  if (n > 24) return null;
 
   const visited = new Array<boolean>(n).fill(false);
   const path: number[] = [];
@@ -304,15 +333,15 @@ function findUniqueChronologicalBalanceChain(
     if (pathCount >= 2 || dfsSteps >= MAX_DFS_STEPS) break;
   }
 
-  if (pathCount !== 1 || !foundPath) return null;
+  if (dfsSteps >= MAX_DFS_STEPS || pathCount !== 1 || !foundPath) return null;
   return (foundPath as number[]).map((idx) => mutating[idx]!);
 }
 
 /**
  * Re-orders same-millisecond ledger ties by exact balance continuity (resolving
- * debit + subscription_expiration pairs written with the same `now` timestamp as well
- * as interleaved same-millisecond game debits). Marks genuinely ambiguous ties so
- * visual coalescing never merges across them.
+ * debit + subscription_expiration pairs — including zero-cost settlements and post-sweep
+ * release telemetry — as well as interleaved same-millisecond game debits). Marks genuinely
+ * ambiguous ties so visual coalescing never merges across them.
  */
 function orderLedgerRowsByAccountingContinuity(
   rowsDesc: readonly LedgerRowWithContext[],
@@ -373,13 +402,91 @@ function orderLedgerRowsByAccountingContinuity(
         .map((row) => ({ ...row, ambiguousTie: true }));
     }
 
-    const nonMutatingAsc = [...nonMutating]
-      .sort((a, bRow) => a.id.localeCompare(bRow.id))
-      .map((row) =>
-        hasMixedGamesOrKinds || nonMutating.length > 1 ? { ...row, ambiguousTie: true } : row,
+    // Position zero-delta entries along the mutation timeline using explicit hold/expiration
+    // pairing first (`hold-expire:<holdId>` places settlement BEFORE sweep; `hold-release-expire:<holdId>`
+    // places release COGS telemetry AFTER sweep), then unique balance-slot matching.
+    if (nonMutating.length === 0) {
+      orderedAsc.push(...mutatingAsc);
+    } else if (mutatingAsc.length === 0) {
+      const sortedNonMutating = [...nonMutating]
+        .sort((a, bRow) => a.id.localeCompare(bRow.id))
+        .map((row) =>
+          hasMixedGamesOrKinds || nonMutating.length > 1 ? { ...row, ambiguousTie: true } : row,
+        );
+      orderedAsc.push(...sortedNonMutating);
+    } else {
+      // `mutatingAsc` has `k` rows -> `k + 1` timeline slots:
+      // slot 0 = balance before mutatingAsc[0], slot (i + 1) = balance after mutatingAsc[i].
+      const slotBalances: (string | null)[] = [
+        balanceBeforeKey(mutatingAsc[0]!),
+        ...mutatingAsc.map((row) => balanceAfterKey(row)),
+      ];
+      const slots: LedgerRowWithContext[][] = Array.from(
+        { length: mutatingAsc.length + 1 },
+        () => [],
       );
 
-    orderedAsc.push(...mutatingAsc, ...nonMutatingAsc);
+      for (const row of [...nonMutating].sort((a, bRow) => a.id.localeCompare(bRow.id))) {
+        let targetSlot: number | null = null;
+        if (row.holdId) {
+          const settleExpireIdx = mutatingAsc.findIndex(
+            (m) =>
+              m.operationKind === "subscription_expiration"
+              && (m.idempotencyKey === `hold-expire:${row.holdId}`
+                || (m.targetId === row.holdId
+                  && m.idempotencyKey !== `hold-release-expire:${row.holdId}`
+                  && row.entryType === "debit")),
+          );
+          if (settleExpireIdx >= 0) {
+            targetSlot = settleExpireIdx; // Immediately BEFORE the settlement expiration sweep
+          } else {
+            const releaseExpireIdx = mutatingAsc.findIndex(
+              (m) =>
+                m.operationKind === "subscription_expiration"
+                && m.idempotencyKey === `hold-release-expire:${row.holdId}`,
+            );
+            if (releaseExpireIdx >= 0) {
+              targetSlot = releaseExpireIdx + 1; // Immediately AFTER the release expiration sweep
+            }
+          }
+        }
+        if (targetSlot === null) {
+          const rowBal = balanceAfterKey(row);
+          if (rowBal !== null) {
+            const matchingSlots: number[] = [];
+            for (let s = 0; s < slotBalances.length; s++) {
+              if (slotBalances[s] === rowBal) matchingSlots.push(s);
+            }
+            if (matchingSlots.length === 1) {
+              targetSlot = matchingSlots[0]!;
+            }
+          }
+        }
+        if (targetSlot !== null) {
+          slots[targetSlot]!.push(row);
+        } else {
+          // Ambiguous zero-delta placement: mark ambiguous so visual coalescing never merges across it.
+          slots[mutatingAsc.length]!.push({ ...row, ambiguousTie: true });
+        }
+      }
+
+      for (let i = 0; i < mutatingAsc.length; i++) {
+        const slotRows = slots[i]!;
+        if (slotRows.length > 1) {
+          orderedAsc.push(...slotRows.map((r) => ({ ...r, ambiguousTie: true })));
+        } else {
+          orderedAsc.push(...slotRows);
+        }
+        orderedAsc.push(mutatingAsc[i]!);
+      }
+      const tailRows = slots[mutatingAsc.length]!;
+      if (tailRows.length > 1) {
+        orderedAsc.push(...tailRows.map((r) => ({ ...r, ambiguousTie: true })));
+      } else {
+        orderedAsc.push(...tailRows);
+      }
+    }
+
     const newestMutating = mutatingAsc[mutatingAsc.length - 1];
     if (newestMutating) {
       const after = balanceAfterKey(newestMutating);

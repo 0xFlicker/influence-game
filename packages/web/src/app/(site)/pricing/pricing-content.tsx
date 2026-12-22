@@ -7,6 +7,7 @@ import {
   getPublicBillingCatalog,
   getUserBillingWallet,
   openBillingPortal,
+  resolveWalletDisplayBalances,
   startCreditPackCheckout,
   startSubscriptionCheckout,
   type BillingCatalogItem,
@@ -333,7 +334,7 @@ export function PricingContent() {
             <span className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-text-secondary">
               Your balance:{" "}
               <strong className="font-mono tabular-nums text-text-primary">
-                {activeWalletSummary.wallet.totalCredits.toLocaleString()} credits
+                {resolveWalletDisplayBalances(activeWalletSummary.wallet).totalCredits.toLocaleString()} credits
               </strong>
               {isGameMaster && (
                 <span className="ml-2 text-emerald-300">

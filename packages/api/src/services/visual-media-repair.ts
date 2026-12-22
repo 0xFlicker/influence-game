@@ -225,9 +225,17 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
         }
         const id = randomUUID(), version = input.expectedVersion + 1;
         await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+        // Derive effective pricing mode from retained source fields so continuing a failed
+        // saved-image verification or saved-panel harmonization prices the actual worker operation.
+        const effectivePricingMode: "regenerate" | "harmonize" | "verify" =
+          input.action === "harmonize" || (input.action === "continue" && sourceVersionId !== null)
+            ? "harmonize"
+            : input.action === "verify" || (input.action === "continue" && sourceImageId !== null)
+              ? "verify"
+              : "regenerate";
         const panelCount = visualScenePanelCount(plan.cast.length);
         const uncachedWolfForms =
-          input.action === "verify" || input.action === "harmonize"
+          effectivePricingMode === "verify" || effectivePricingMode === "harmonize"
             ? 0
             : options.uncachedWolfFormsOverride !== undefined
               ? options.uncachedWolfFormsOverride
@@ -237,14 +245,14 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           sceneCount: 1,
           panelCount,
           uncachedWolfForms,
-          mode: input.action,
+          mode: effectivePricingMode,
         });
         const holdMillicredits = options.fixedPrice
           ? computeFixedVisualSceneMillicredits({
               imageModel: renderContext.imageModel,
               panelCount,
               uncachedWolfForms,
-              mode: input.action,
+              mode: effectivePricingMode,
             })
           : quote.maxHoldMillicredits;
         await reserveCreditHold(tx, {
