@@ -1113,6 +1113,89 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
+  test("retains a manually selected page across Play resume before audio metadata loads and seeks once duration becomes finite (F-010)", () => {
+    const prevMatchMedia = window.matchMedia;
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longSpeech =
+        "Metadata pending paragraph one explains the opening vote count across every seat in the room. "
+        + "Metadata pending paragraph two details the quiet deal struck before the doors closed tonight. "
+        + "Metadata pending paragraph three pushes the remaining text cleanly onto page two on mobile. "
+        + "Metadata pending paragraph four holds the closing argument that must remain visible on resume. "
+        + "Metadata pending paragraph five reinforces the alliance count before ballots lock in.";
+
+      const snap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: longSpeech,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/meta-late?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={snap} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let durationVal = Number.NaN;
+      let currentTimeVal = 0;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => durationVal });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => Promise.resolve();
+      audioEl.pause = () => {};
+
+      // Unmute while duration is still NaN, step manually to page 2, then press Play while duration is still NaN.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      const totalPages = Number(view.container.querySelector("[data-bubble-page-indicator]")!.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      clickStageSide(view.container, "right");
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+
+      // Early timeupdate at currentTime=0 before metadata loads must NOT snap back to page 1.
+      currentTimeVal = 0;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Once duration becomes finite (loadedmetadata), audio seeks to page 2's start offset and stays on page 2.
+      durationVal = 20;
+      fireEvent.loadedMetadata(audioEl);
+      expect(currentTimeVal).toBeGreaterThan(0);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Subsequent timeupdate at the sought position keeps page 2 active cleanly.
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
   test("preserves unread reading position across viewport repagination and measures real DOM probes including wrapped headers and font settlement (F-003, F-004, F-006)", async () => {
     const prevMatchMedia = window.matchMedia;
     const prevGetRect = Element.prototype.getBoundingClientRect;

@@ -79,6 +79,13 @@ const DESKTOP_TOP_BUBBLE_MAX_WIDTH = 720;
 const MOBILE_BUBBLE_MAX_HEIGHT = 220;
 const BUBBLE_MIN_HEIGHT = 180;
 
+function seekTimeForPageFraction(fraction: number, duration: number): number {
+  if (fraction <= 0) return 0;
+  // Add a 10ms nudge past the exact boundary so IEEE-754 division and browser audio sample
+  // quantization never land 1 ULP below starts[page] and snap back to the preceding page.
+  return Math.min(duration, fraction * duration + 0.01);
+}
+
 function pageStartOffsets(pages: readonly string[]): number[] {
   const offsets: number[] = [];
   let offset = 0;
@@ -475,6 +482,7 @@ export function HomepageBroadcastStage({
   const gestureStartedKeyRef = useRef<string | null>(null);
   const audioUnlockedRef = useRef(false);
   const unlockingSilentAudioRef = useRef(false);
+  const pendingAudioPageSeekRef = useRef<{ key: string; fraction: number } | null>(null);
   const lastTouchAtRef = useRef(0);
   const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
@@ -908,6 +916,7 @@ export function HomepageBroadcastStage({
         setAudioEndedKey(null);
         setAudioFailedKey(null);
         setAudioHoldPageKey(null);
+        pendingAudioPageSeekRef.current = null;
         setPageCharOffset(0);
       }
       setCursor(next);
@@ -1103,17 +1112,20 @@ export function HomepageBroadcastStage({
         setPageCharOffset(activePageStarts[nextPage] ?? 0);
         if (audioEnabled && activeSubPhaseAudioKey) {
           setAudioHoldPageKey(activeSubPhaseAudioKey);
+          const fraction = speechPageStarts(activePages)[nextPage] ?? 0;
           const audio = audioRef.current;
           if (audio) {
             audioPlayTokenRef.current += 1;
             audio.pause();
             if (Number.isFinite(audio.duration) && audio.duration > 0) {
-              const starts = speechPageStarts(activePages);
+              pendingAudioPageSeekRef.current = null;
               try {
-                audio.currentTime = (starts[nextPage] ?? 0) * audio.duration;
+                audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
               } catch {
                 // Synthetic test elements may not support seeking before metadata.
               }
+            } else {
+              pendingAudioPageSeekRef.current = { key: activeSubPhaseAudioKey, fraction };
             }
           }
         }
@@ -1157,17 +1169,20 @@ export function HomepageBroadcastStage({
         setPageCharOffset(activePageStarts[nextPage] ?? 0);
         if (audioEnabled && activeSubPhaseAudioKey) {
           setAudioHoldPageKey(activeSubPhaseAudioKey);
+          const fraction = speechPageStarts(activePages)[nextPage] ?? 0;
           const audio = audioRef.current;
           if (audio) {
             audioPlayTokenRef.current += 1;
             audio.pause();
             if (Number.isFinite(audio.duration) && audio.duration > 0) {
-              const starts = speechPageStarts(activePages);
+              pendingAudioPageSeekRef.current = null;
               try {
-                audio.currentTime = (starts[nextPage] ?? 0) * audio.duration;
+                audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
               } catch {
                 // Synthetic test elements may not support seeking before metadata.
               }
+            } else {
+              pendingAudioPageSeekRef.current = { key: activeSubPhaseAudioKey, fraction };
             }
           }
         }
@@ -1220,7 +1235,35 @@ export function HomepageBroadcastStage({
     setAudioEndedKey(null);
     setAudioFailedKey(null);
     setAudioHoldPageKey(null);
+    pendingAudioPageSeekRef.current = null;
   }, [activeBeatKey, audioEnabled, effectiveSubPhase]);
+
+  const applyPendingAudioPageSeek = useCallback(
+    (audio: HTMLAudioElement): boolean => {
+      const pending = pendingAudioPageSeekRef.current;
+      if (!pending || !activeSubPhaseAudioKey || pending.key !== activeSubPhaseAudioKey) {
+        return false;
+      }
+      if (activeAudioUrl) {
+        const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+        if (audio.src && audio.src !== resolvedHref) {
+          return true;
+        }
+      }
+      if (Number.isFinite(audio.duration) && audio.duration > 0) {
+        pendingAudioPageSeekRef.current = null;
+        try {
+          audio.currentTime = seekTimeForPageFraction(pending.fraction, audio.duration);
+        } catch {
+          // Synthetic test elements may not support seeking before metadata.
+        }
+        return true;
+      }
+      // Still awaiting usable duration metadata: preserve the selected page instead of snapping back to page 1.
+      return true;
+    },
+    [activeAudioUrl, activeSubPhaseAudioKey],
+  );
 
   // Reset bubble pagination when moving to a new beat or sub-phase (preserving reading position on mute toggle or resize).
   useEffect(() => {
@@ -1238,6 +1281,7 @@ export function HomepageBroadcastStage({
     if (lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
     const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
     if (audio.src !== resolvedHref) return;
+    if (applyPendingAudioPageSeek(audio)) return;
     const durationSec =
       Number.isFinite(audio.duration) && audio.duration > 0
         ? audio.duration
@@ -1253,6 +1297,7 @@ export function HomepageBroadcastStage({
     activePageStarts,
     activePages,
     activeSubPhaseAudioKey,
+    applyPendingAudioPageSeek,
     audioHoldPageKey,
     effectiveSubPhase,
     paused,
@@ -2148,12 +2193,17 @@ export function HomepageBroadcastStage({
                       setAudioHoldPageKey(null);
                       setAudioEndedKey(null);
                       const audio = audioRef.current;
-                      if (audio && activePages.length > 1 && Number.isFinite(audio.duration) && audio.duration > 0) {
-                        const starts = speechPageStarts(activePages);
-                        try {
-                          audio.currentTime = (starts[safePageIndex] ?? 0) * audio.duration;
-                        } catch {
-                          // Synthetic test elements may not support seeking before metadata.
+                      if (audio && activePages.length > 1 && activeSubPhaseAudioKey) {
+                        const fraction = speechPageStarts(activePages)[safePageIndex] ?? 0;
+                        if (Number.isFinite(audio.duration) && audio.duration > 0) {
+                          pendingAudioPageSeekRef.current = null;
+                          try {
+                            audio.currentTime = fraction * audio.duration;
+                          } catch {
+                            // Synthetic test elements may not support seeking before metadata.
+                          }
+                        } else {
+                          pendingAudioPageSeekRef.current = { key: activeSubPhaseAudioKey, fraction };
                         }
                       }
                     }
@@ -2249,6 +2299,10 @@ export function HomepageBroadcastStage({
       <audio
         ref={audioRef}
         preload="none"
+        onLoadedMetadata={(event) => {
+          if (unlockingSilentAudioRef.current) return;
+          applyPendingAudioPageSeek(event.currentTarget);
+        }}
         onTimeUpdate={(event) => {
           if (unlockingSilentAudioRef.current) return;
           if (paused || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
@@ -2257,6 +2311,7 @@ export function HomepageBroadcastStage({
           if (audio.ended || lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
           const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
           if (audio.src !== resolvedHref) return;
+          if (applyPendingAudioPageSeek(audio)) return;
           const durationSec =
             Number.isFinite(audio.duration) && audio.duration > 0
               ? audio.duration
