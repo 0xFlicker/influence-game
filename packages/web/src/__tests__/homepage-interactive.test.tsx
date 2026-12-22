@@ -1540,6 +1540,133 @@ describe("HomepageBroadcastStage", () => {
       window.matchMedia = prevMatchMedia;
     }
   });
+
+  test("does not replay a completed audio clip on visibility restoration while resuming an uncached transition (F-008)", async () => {
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+    const resolveAll = async () => {
+      await act(async () => {
+        for (const list of pendingByUrl.values()) {
+          for (const fn of list) fn({ status: "ready", width: 800, height: 1200 });
+        }
+        pendingByUrl.clear();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const audioSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "vis-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [
+            {
+              id: "vis0:b0",
+              speakerId: "p1",
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Completed audio clip.",
+              audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "vis-s1",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [{ playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" }],
+          beats: [{ id: "vis1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Resumed next scene.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={audioSnapshot} />);
+    const audioEl = view.container.querySelector("audio")!;
+    let playCalls = 0;
+    audioEl.play = () => {
+      playCalls += 1;
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Unmute -> plays clip once (playCalls === 1), then clip ends and starts uncached Scene 1 transition.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(playCalls).toBe(1);
+    fireEvent.ended(audioEl);
+    await waitFor(() => {
+      expect(pendingByUrl.has("/visual/influence/rooms-v1/council.jpg")).toBe(true);
+    });
+
+    // Hide tab (cancels auto transition while preserving audioEndedKey) and restore tab.
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    fireEvent(document, new Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    fireEvent(document, new Event("visibilitychange"));
+
+    // Completed clip must NOT call play() again; resolving Scene 1 commits cleanly.
+    expect(playCalls).toBe(1);
+    await resolveAll();
+    await waitFor(() => {
+      expect(view.getByText("Resumed next scene.")).toBeTruthy();
+    });
+    expect(playCalls).toBe(1);
+  });
+
+  test("clears outgoing backdrop immediately when reduced motion toggles on mid-crossfade (F-009)", () => {
+    const prevMatchMedia = window.matchMedia;
+    let reduced = false;
+    const motionListeners = new Set<() => void>();
+    window.matchMedia = ((query: string) => ({
+      get matches() {
+        return query.includes("prefers-reduced-motion") ? reduced : false;
+      },
+      media: query,
+      onchange: null,
+      addEventListener: (_event: string, listener: () => void) => {
+        if (query.includes("prefers-reduced-motion")) motionListeners.add(listener);
+      },
+      removeEventListener: (_event: string, listener: () => void) => {
+        motionListeners.delete(listener);
+      },
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+      // Normal crossfade creates 2 backdrop imgs (outgoing + incoming with data-entering="true").
+      fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+      expect(view.container.querySelectorAll("img[alt='']")).toHaveLength(2);
+
+      // Enable reduced motion mid-crossfade -> outgoing layer clears immediately.
+      act(() => {
+        reduced = true;
+        for (const fn of motionListeners) fn();
+      });
+      expect(view.container.querySelectorAll("img[alt='']")).toHaveLength(1);
+
+      // Disabling reduced motion again must NOT replay the stale outgoing layer or data-entering.
+      act(() => {
+        reduced = false;
+        for (const fn of motionListeners) fn();
+      });
+      const imgs = view.container.querySelectorAll("img[alt='']");
+      expect(imgs).toHaveLength(1);
+      expect(imgs[0]?.getAttribute("data-entering")).toBeNull();
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
 });
 
 describe("HomepageAiBar", () => {

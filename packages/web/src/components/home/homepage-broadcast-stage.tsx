@@ -813,7 +813,7 @@ export function HomepageBroadcastStage({
       }
     }
 
-    if (!audioEnabled || docHidden) {
+    if (!audioEnabled || docHidden || (activeBeatKey !== null && audioEndedKey === activeBeatKey)) {
       audio.pause();
       return;
     }
@@ -837,7 +837,7 @@ export function HomepageBroadcastStage({
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, docHidden, effectiveSubPhase]);
+  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, audioEndedKey, docHidden, effectiveSubPhase]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
     const activeKind = pendingTargetRef.current?.cursor.kind ?? cursorRef.current.kind;
@@ -1148,13 +1148,14 @@ export function HomepageBroadcastStage({
   const lastBackdropUrlRef = useRef<string>(backdropUrl);
 
   useEffect(() => {
-    if (backdropUrl === lastBackdropUrlRef.current) return;
-    const outgoing = lastBackdropUrlRef.current;
-    lastBackdropUrlRef.current = backdropUrl;
     if (reducedMotion) {
+      lastBackdropUrlRef.current = backdropUrl;
       setPreviousBackdropUrl(null);
       return;
     }
+    if (backdropUrl === lastBackdropUrlRef.current) return;
+    const outgoing = lastBackdropUrlRef.current;
+    lastBackdropUrlRef.current = backdropUrl;
     setPreviousBackdropUrl(outgoing);
     const timer = window.setTimeout(() => {
       setPreviousBackdropUrl((current) => (current === outgoing ? null : current));
