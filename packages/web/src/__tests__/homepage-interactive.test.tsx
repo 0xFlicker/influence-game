@@ -845,9 +845,15 @@ describe("HomepageBroadcastStage", () => {
         `1/${totalPages}`,
       );
 
+      // Verify compact speech frame renders matching 12px 16px padding (F-003).
+      const compactSpeechFrame = mobileView.container.querySelector("[data-speech-bubble]") as HTMLElement;
+      expect(compactSpeechFrame.style.padding).toBe("12px 16px");
+
       // Audio-synced pagination updates page index as audio.currentTime advances across audio.duration.
       const audioEl = mobileView.container.querySelector("audio")!;
       let currentTimeVal = 0;
+      let playCount = 0;
+      let pauseCount = 0;
       Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
       Object.defineProperty(audioEl, "currentTime", {
         configurable: true,
@@ -856,24 +862,292 @@ describe("HomepageBroadcastStage", () => {
           currentTimeVal = v;
         },
       });
-      audioEl.play = () => Promise.resolve();
-      audioEl.pause = () => {};
+      audioEl.play = () => {
+        playCount += 1;
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pauseCount += 1;
+      };
       fireEvent.click(mobileView.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playCount).toBe(1);
       currentTimeVal = 19;
       fireEvent.timeUpdate(audioEl);
       expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
         `${totalPages}/${totalPages}`,
       );
 
-      // Manual left-side click steps backward a page and seeks audio cleanly.
+      // Single-beat paginated audio completion wraps cleanly back to page 1, rewinds, and replays (F-001).
+      fireEvent.ended(audioEl);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `1/${totalPages}`,
+      );
+      expect(currentTimeVal).toBe(0);
+      expect(playCount).toBe(2);
+
+      // Move to last page, then manually step backward -> pauses audio at selected page boundary, ignores stale ended,
+      // and pressing Play resumes cleanly from that selected page (F-001, F-002).
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      const pausesBeforeStep = pauseCount;
       clickStageSide(mobileView.container, "left");
       expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
         `${totalPages - 1}/${totalPages}`,
       );
       expect(currentTimeVal).toBeLessThan(19);
+      expect(pauseCount).toBeGreaterThan(pausesBeforeStep);
+
+      // Stale timeupdate/ended while held on manual page cannot advance or strand playback.
+      const soughtTime = currentTimeVal;
+      fireEvent.timeUpdate(audioEl);
+      fireEvent.ended(audioEl);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages - 1}/${totalPages}`,
+      );
+
+      fireEvent.click(mobileView.getByRole("button", { name: "Play scenes" }));
+      expect(playCount).toBe(3);
+      expect(currentTimeVal).toBeCloseTo(soughtTime, 2);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages - 1}/${totalPages}`,
+      );
     } finally {
       timers.restore();
       window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("keeps multi-beat paginated audio synchronized across manual seek and Play resume without skipping unread pages (F-002)", () => {
+    const prevMatchMedia = window.matchMedia;
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longBeat1 =
+        "Beat one first paragraph explains the vote math across every alliance in the house tonight. "
+        + "Beat one second paragraph details the quiet hallway promise that could flip the whole round. "
+        + "Beat one third paragraph warns that hesitation hands control straight to the dominant pair. "
+        + "Beat one fourth paragraph closes with a pointed question for every remaining voter in earshot. "
+        + "Beat one fifth paragraph reinforces the exact count before anyone can walk away from the deal.";
+
+      const multiBeatSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: longBeat1,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/mb-1?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: "Beat two short reply.",
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/mb-2?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={multiBeatSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      const playedSrcs: string[] = [];
+      let pauseCount = 0;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pauseCount += 1;
+      };
+
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      const indicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      const totalPages = Number(indicator.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      // Advance audio to final page, then step backward manually.
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages}/${totalPages}`);
+
+      const pausesBefore = pauseCount;
+      clickStageSide(view.container, "left");
+      expect(pauseCount).toBeGreaterThan(pausesBefore);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages - 1}/${totalPages}`);
+
+      // Simulated background timeupdate + ended while paused/held must NOT skip to beat 2 on Play.
+      currentTimeVal = 19.5;
+      fireEvent.timeUpdate(audioEl);
+      fireEvent.ended(audioEl);
+      expect(view.queryByText("Beat two short reply.")).toBeNull();
+
+      // Pressing Play resumes Beat 1 from the selected page instead of consuming stale completion and skipping to Beat 2.
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      expect(view.queryByText("Beat two short reply.")).toBeNull();
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`${totalPages - 1}/${totalPages}`);
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/mb-1?audience=public&thinking=on");
+      expect(currentTimeVal).toBeLessThan(19);
+
+      // Only once Beat 1 finishes after resuming does it advance cleanly into Beat 2.
+      fireEvent.ended(audioEl);
+      expect(view.getByText("Beat two short reply.")).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/mb-2?audience=public&thinking=on");
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("preserves unread reading position across viewport repagination and measures real DOM probes including wrapped headers and font settlement (F-003, F-004, F-006)", async () => {
+    const prevMatchMedia = window.matchMedia;
+    const prevGetRect = Element.prototype.getBoundingClientRect;
+    const prevFonts = Object.getOwnPropertyDescriptor(document, "fonts");
+    let compact = true;
+    const compactListeners: Array<() => void> = [];
+    let fontScale = 1;
+    let resolveFonts!: () => void;
+    const fontsReadyPromise = new Promise<void>((resolve) => {
+      resolveFonts = resolve;
+    });
+
+    try {
+      window.matchMedia = ((query: string) => ({
+        get matches() {
+          return query.includes("max-width: 720px") ? compact : false;
+        },
+        media: query,
+        onchange: null,
+        addEventListener: (_event: string, cb: () => void) => {
+          if (query.includes("max-width: 720px")) compactListeners.push(cb);
+        },
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      // Simulate realistic browser layout geometry on the offscreen measurement probe (header + body).
+      Element.prototype.getBoundingClientRect = function mockProbeRect(): DOMRect {
+        if (this instanceof HTMLElement && this.parentElement?.dataset.homepageMeasureProbe === "true") {
+          const width = Number.parseFloat(this.style.width) || 300;
+          if (this.dataset.probeRole === "header") {
+            const titleText = this.firstElementChild?.textContent ?? "";
+            const counterEl = this.children[1] as HTMLElement | undefined;
+            const counterReserve = counterEl && counterEl.style.display !== "none" ? 50 : 0;
+            const avail = Math.max(80, width - counterReserve);
+            const charsPerLine = Math.max(10, Math.floor(avail / (8 * fontScale)));
+            const lines = Math.max(1, Math.ceil(titleText.length / charsPerLine));
+            const h = lines * 18;
+            return { left: 0, top: 0, width, height: h, right: width, bottom: h, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+          }
+          if (this.dataset.probeRole === "body") {
+            const text = this.textContent ?? "";
+            const fontSize = Number.parseFloat(this.style.fontSize) || 13;
+            const lineHeight = Number.parseFloat(this.style.lineHeight) || 1.4;
+            const charsPerLine = Math.max(12, Math.floor(width / (fontSize * 0.62 * fontScale)));
+            const lines = Math.max(1, Math.ceil(text.length / charsPerLine));
+            const h = lines * fontSize * lineHeight;
+            return { left: 0, top: 0, width, height: h, right: width, bottom: h, x: 0, y: 0, toJSON: () => ({}) } as DOMRect;
+          }
+        }
+        return prevGetRect.call(this);
+      };
+
+      Object.defineProperty(document, "fonts", {
+        configurable: true,
+        value: { ready: fontsReadyPromise },
+      });
+
+      const longSpeaker = "Archduchess Seraphina-Katarina of the Northern Observatory";
+      const page1Lead = "Opening premise lays out the exact four-vote ledger across the room.";
+      const midAnchor = "CRITICAL_UNREAD_MARKER_AT_MIDPOINT explains the hidden tiebreaker.";
+      const longCopy =
+        `${page1Lead} Additional context fills the upper lines of the mobile bubble cleanly so a page split happens right before the midpoint. `
+        + `More background detail about yesterday's huddle pushes the marker cleanly onto page two on compact mobile screens. `
+        + `${midAnchor} Final sentences close out the pitch with unmistakable clarity for every remaining player in the house.`;
+
+      const snapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                speakerName: longSpeaker,
+                thinking: null,
+                speech: longCopy,
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={snapshot} />);
+      const initialIndicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      expect(initialIndicator).toBeTruthy();
+      const compactTotal = Number(initialIndicator.textContent!.split("/")[1]);
+      expect(compactTotal).toBeGreaterThanOrEqual(2);
+
+      // Step forward until the midpoint marker is on screen on compact mobile.
+      while (!(view.container.querySelector("blockquote p")?.textContent ?? "").includes("CRITICAL_UNREAD_MARKER_AT_MIDPOINT")) {
+        clickStageSide(view.container, "right");
+      }
+      const mobilePageText = view.container.querySelector("blockquote p")!.textContent!;
+      expect(mobilePageText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
+
+      // Widen viewport to desktop -> repagination preserves reading position without skipping unread marker (F-004).
+      compact = false;
+      act(() => {
+        for (const cb of compactListeners) cb();
+      });
+      const widenedText = view.container.querySelector("blockquote p")!.textContent!;
+      expect(widenedText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
+
+      // Simulate webfont settlement increasing glyph width slightly -> probe re-measures cleanly on document.fonts.ready (F-006).
+      compact = true;
+      fontScale = 1.25;
+      act(() => {
+        for (const cb of compactListeners) cb();
+      });
+      await act(async () => {
+        resolveFonts();
+        await fontsReadyPromise;
+      });
+      const postFontIndicator = view.container.querySelector("[data-bubble-page-indicator]");
+      expect(postFontIndicator).toBeTruthy();
+      const postFontTotal = Number(postFontIndicator!.textContent!.split("/")[1]);
+      expect(postFontTotal).toBeGreaterThanOrEqual(compactTotal);
+    } finally {
+      Element.prototype.getBoundingClientRect = prevGetRect;
+      window.matchMedia = prevMatchMedia;
+      if (prevFonts) Object.defineProperty(document, "fonts", prevFonts);
+      else Reflect.deleteProperty(document, "fonts");
     }
   });
 
@@ -2185,11 +2459,22 @@ describe("HomepageBroadcastStage", () => {
         "/api/games/inf-1/audio/v1-speech-ok?audience=public&thinking=on",
       ]);
 
-      // A normally playing clip whose currentTime advances past baseline is NOT falsely tripped by the 6s watchdog.
-      currentTimeState = 1.5;
+      // Normal continuous playback (advancing currentTime periodically) NEVER falsely trips the watchdog,
+      // while a subsequent mid-clip stall (stops advancing with paused=false) DOES recover after 6000ms (F-005).
+      currentTimeState = 0.5;
       fireEvent.timeUpdate(audioEl);
-      timers.advanceBy(10000);
+      timers.advanceBy(4000);
+      currentTimeState = 4.5;
+      fireEvent.timeUpdate(audioEl);
+      timers.advanceBy(4000);
       expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+      // Now stall mid-clip at currentTime=4.5 with paused=false: after 6000ms without further progress,
+      // watchdog marks the stalled clip failed and resumes timed fallback cleanly.
+      timers.advanceBy(6000);
+      expect(pauseCalls).toBeGreaterThanOrEqual(2);
+      timers.advanceBy(8000);
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
     } finally {
       timers.restore();
     }
