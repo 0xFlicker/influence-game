@@ -21,6 +21,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { readWerewolfEvents, readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { werewolfReferenceMetadata, WEREWOLF_AUTO_PUBLISHER } from "./werewolf-production.js";
 import { readVisualProfileImage, visualProfileImageSource } from "./visual-game-assets.js";
+import { ownedPublicAvatarStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { draftImageHash, readAgentDraftImageReference } from "./agent-draft-images.js";
 import { gamePlayerModelPreference } from "./game-player-model-preference.js";
 
@@ -97,14 +98,34 @@ export function parseCachedWerewolfCharacterRef(raw: unknown): ParsedCachedWerew
       return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
     }
     if (candidate.kind === "public") {
-      if (typeof candidate.url !== "string" || !candidate.url) return { status: "malformed" };
+      if (typeof candidate.key !== "string" || !candidate.key || typeof candidate.url !== "string" || !candidate.url) {
+        return { status: "malformed" };
+      }
+      try {
+        const parsedUrl = new URL(candidate.url);
+        if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
+          return { status: "malformed" };
+        }
+        const ownedKey = ownedPublicAvatarStorageKey(candidate.url);
+        if (!ownedKey || ownedKey !== candidate.key || resolvePublicObjectDeliveryUrl(candidate.url) !== candidate.url) {
+          return { status: "malformed" };
+        }
+      } catch {
+        return { status: "malformed" };
+      }
       return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
     }
     return { status: "malformed" };
   }
   try {
     assertStoredPayload(raw);
-    if (raw.codec !== "binary") return { status: "malformed" };
+    if (
+      raw.codec !== "binary"
+      || raw.byteLength !== raw.storedByteLength
+      || raw.sha256 !== raw.storedSha256
+    ) {
+      return { status: "malformed" };
+    }
     return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
   } catch {
     return { status: "malformed" };

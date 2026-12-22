@@ -273,7 +273,7 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
     expect(cached?.payload[player.id]?.body?.file).toBe(canonicalBodyPath);
   }
 
-  // 3. Malformed cached refs (primitives, falsy non-null, non-string file, invalid file:// URL, incomplete or non-binary stored payload) recover without 500 or false 404.
+  // 3. Malformed cached refs (primitives, falsy non-null, non-string file, invalid file:// URL, incomplete/non-binary/inconsistent stored payload, malformed public refs) recover without 500 or false 404.
   for (const badValue of [
     "oops",
     123,
@@ -282,6 +282,8 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
     0,
     { kind: "bundled", file: 123, contentType: "image/webp" },
     { kind: "bundled", file: "file://%zz", contentType: "image/webp" },
+    { kind: "public", url: "/relative/unowned.png" },
+    { kind: "public", key: "pfp/avatar.png", url: "https://untrusted.example/pfp/avatar.png" },
     { key: "payloads/v1/binary/abc", byteLength: 100 },
     {
       storage: "private-payload-v1",
@@ -291,6 +293,24 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
       byteLength: 100,
       storedSha256: "b".repeat(64),
       storedByteLength: 80,
+    },
+    {
+      storage: "private-payload-v1",
+      key: `payloads/v1/binary/${"c".repeat(64)}`,
+      codec: "binary",
+      sha256: "c".repeat(64),
+      byteLength: 100,
+      storedSha256: "c".repeat(64),
+      storedByteLength: 99,
+    },
+    {
+      storage: "private-payload-v1",
+      key: `payloads/v1/binary/${"d".repeat(64)}`,
+      codec: "binary",
+      sha256: "d".repeat(64),
+      byteLength: 100,
+      storedSha256: "e".repeat(64),
+      storedByteLength: 100,
     },
   ]) {
     for (const method of ["GET", "HEAD"] as const) {

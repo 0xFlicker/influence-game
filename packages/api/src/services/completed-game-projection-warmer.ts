@@ -34,6 +34,7 @@ import {
 } from "./public-watch-intelligence.js";
 import { readWerewolfLiveView } from "./werewolf-games.js";
 import { readWerewolfLobby } from "./werewolf-lobbies.js";
+import { resolveTrustedBundledPersonaFile } from "./visual-game-assets.js";
 import {
   buildCompletedWerewolfMediaProjection,
   buildCompletedWerewolfPresentationProjection,
@@ -831,19 +832,27 @@ export async function warmCompletedGameProjections(
                 const value = nextEntry[imageKind];
                 if (Object.hasOwn(current, imageKind)) {
                   const parsedExisting = parseCachedWerewolfCharacterRef(current[imageKind]);
-                  const needsBundledHeal =
+                  const existingBundled =
                     parsedExisting.status === "valid"
                     && "kind" in parsedExisting.ref
                     && parsedExisting.ref.kind === "bundled"
+                      ? parsedExisting.ref
+                      : null;
+                  const existingBundledTrusted = existingBundled
+                    ? await resolveTrustedBundledPersonaFile(existingBundled.file, imageKind)
+                    : null;
+                  const needsBundledHeal =
+                    existingBundled !== null
                     && (
-                      parsedExisting.ref.file.startsWith("file://")
+                      existingBundled.file.startsWith("file://")
+                      || existingBundledTrusted?.status === "untrusted"
                       || (
                         value !== null
                         && typeof value === "object"
                         && "kind" in value
                         && (value as { kind?: unknown }).kind === "bundled"
                         && "file" in value
-                        && parsedExisting.ref.file !== (value as { file?: unknown }).file
+                        && existingBundled.file !== (value as { file?: unknown }).file
                       )
                     );
                   if (parsedExisting.status !== "malformed" && !needsBundledHeal && (parsedExisting.status !== "negative" || value === null)) continue;
