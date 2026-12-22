@@ -1495,6 +1495,8 @@ export async function runAudioTrack(
             and(
               eq(schema.gameAudioAttempts.clipId, entry.clip.id),
               eq(schema.gameAudioAttempts.status, "dispatched"),
+              ...(activeTrackHold ? [gte(schema.gameAudioAttempts.createdAt, activeTrackHold.createdAt)] : []),
+              sql`NOT EXISTS (SELECT 1 FROM audio_clip_retake_jobs rj WHERE rj.id = ${schema.gameAudioAttempts.leaseId})`,
             ),
           )
           .orderBy(desc(schema.gameAudioAttempts.createdAt), desc(schema.gameAudioAttempts.id));
@@ -1513,10 +1515,21 @@ export async function runAudioTrack(
                     : clipProvider === "google"
                       ? "gemini"
                       : "xai";
+                const storedEvidenceObj = latestWithAudio.evidence
+                  ? await readJson(latestWithAudio.evidence)
+                  : null;
+                const evidenceServiceTier =
+                  storedEvidenceObj?.effectiveServiceTier === "flex"
+                  || storedEvidenceObj?.effectiveServiceTier === "standard"
+                    ? storedEvidenceObj.effectiveServiceTier
+                    : null;
                 const effectiveServiceTier: "flex" | "standard" =
-                  latestWithAudio.serviceTier === "flex" || latestWithAudio.serviceTier === "standard"
-                    ? latestWithAudio.serviceTier
-                    : attemptTier;
+                  clipProvider === "google"
+                    ? (evidenceServiceTier
+                      ?? (latestWithAudio.serviceTier === "flex" || latestWithAudio.serviceTier === "standard"
+                        ? latestWithAudio.serviceTier
+                        : attemptTier))
+                    : "standard";
                 const directionMeta: AudioClipTakeDirectionMeta = {
                   voiceId: entry.recipe.voice.voiceId,
                   provider: effectiveProvider,
@@ -1542,9 +1555,11 @@ export async function runAudioTrack(
                     activeVersionId: version!.id,
                     error: null,
                   }).where(and(eq(clips.id, entry.clip.id), sql`${clips.activeVersionId} IS NULL`));
-                  // Preserve existing provider evidence & responseAudio untouched!
+                  // Preserve existing provider evidence & responseAudio untouched, and persist delivered tier/cost!
                   await tx.update(schema.gameAudioAttempts).set({
                     status: "succeeded",
+                    provider: effectiveProvider,
+                    serviceTier: effectiveServiceTier,
                     costMicrousd: acceptedCost,
                   }).where(eq(schema.gameAudioAttempts.id, latestWithAudio.id));
                   for (const other of dispatchedAttempts) {
@@ -1961,10 +1976,16 @@ export async function runAudioTrack(
         const audio = await storeBinary(result.bytes);
         await readPayload(audio);
         const evidence = await storeJson(result.evidence);
-        // Preserve every delivered provider body before probing or accepting playback.
+        // Preserve every delivered provider body, evidence, effective tier, and cost atomically before probing.
         await db.transaction(async tx => {
           await fence(tx, true);
-          await tx.update(schema.gameAudioAttempts).set({ responseAudio: audio, evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+          await tx.update(schema.gameAudioAttempts).set({
+            responseAudio: audio,
+            evidence,
+            provider: attemptProvider,
+            serviceTier: effectiveServiceTier,
+            costMicrousd: attemptCostMicrousd,
+          }).where(eq(schema.gameAudioAttempts.id, attemptId));
         });
         let durationMs: number;
         try {

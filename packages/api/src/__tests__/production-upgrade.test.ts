@@ -12,6 +12,8 @@ import { ensureCreditAccount, findActiveCreditHoldForTarget, settleCreditHold } 
 import { grantPurchasedCredits } from "../services/house-credits.js";
 import { setPayloadObjectStoreForTests, storeBinary, storeJson, readJson } from "../services/payload-storage.js";
 import { AudioTrackConflict, queueSparseAudioGenerate, runAudioTrack } from "../services/audio-tracks.js";
+import { GOOGLE_TTS_MODEL, VOICE_ASSIGNMENT_VERSION } from "@influence/engine/voice-catalog";
+import type { AudioClipRecipe } from "../services/audio-source.js";
 import { AudioProviderFailure, transcodeAudioToMp3, type AudioProvider } from "../services/audio-provider.js";
 import { controlVisualMedia, VisualLeaseLostError } from "../services/visual-media-repair.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "../services/visual-media-worker.js";
@@ -3112,7 +3114,7 @@ describe("Post-game player-funded production upgrades", () => {
     const originalProviderEvidence = await storeJson({
       status: 200,
       providerRequestId: "orig-req-f020",
-      effectiveServiceTier: "flex",
+      effectiveServiceTier: "standard",
     });
 
     // Retry the failed Werewolf audio track to get a fresh fixed-price hold, then normalize to 1 clip
@@ -3136,15 +3138,114 @@ describe("Post-game player-funded production upgrades", () => {
     );
     expect(enqF020Res.status).toBe(202);
     const { audioTrackId: f020TrackId } = (await enqF020Res.json()) as { audioTrackId: string };
+    const f020ActiveHold = await findActiveCreditHoldForTarget(db, "audio_track", f020TrackId);
+    expect(f020ActiveHold).toBeTruthy();
     const f020Clips = await db
       .select()
       .from(schema.gameAudioClips)
       .where(eq(schema.gameAudioClips.trackId, f020TrackId));
     const targetClip = f020Clips[0]!;
+    // Ensure targetClip uses google provider so flex vs standard tier pricing differs
+    const targetRecipe = await readJson(targetClip.recipe);
+    const googleRecipe: AudioClipRecipe = {
+      ...targetRecipe,
+      voice:
+        targetRecipe.voice.provider === "google"
+          ? targetRecipe.voice
+          : {
+              provider: "google",
+              model: GOOGLE_TTS_MODEL,
+              voiceId: "google-achernar",
+              providerVoiceId: "Achernar",
+              catalogVersion: targetRecipe.voice.catalogVersion,
+              assignmentVersion: VOICE_ASSIGNMENT_VERSION,
+              seedIdentity: targetRecipe.voice.seedIdentity,
+              origin: targetRecipe.voice.origin,
+            },
+    };
+    const googleRecipeStored = await storeJson(googleRecipe);
+    await db
+      .update(schema.gameAudioClips)
+      .set({ recipe: googleRecipeStored, recipeHash: sha256StableJson(googleRecipe) })
+      .where(eq(schema.gameAudioClips.id, targetClip.id));
     // Delete all other clips on this track so ONLY targetClip needs recovery
     for (const c of f020Clips.slice(1)) {
       await db.delete(schema.gameAudioClips).where(eq(schema.gameAudioClips.id, c.id));
     }
+
+    // F-021: Seed a historical dispatched attempt with audio PREDATING the current active hold,
+    // plus a current-hold dispatched attempt WITHOUT audio -> recovery MUST ignore the historical hold's
+    // audio and dispatch fresh for the current hold!
+    const historicalAttemptId = randomUUID();
+    const currentNoAudioAttemptId = randomUUID();
+    await db
+      .update(schema.gameAudioClips)
+      .set({ status: "generating", attempts: 1 })
+      .where(eq(schema.gameAudioClips.id, targetClip.id));
+    await db.insert(schema.gameAudioAttempts).values([
+      {
+        id: historicalAttemptId,
+        clipId: targetClip.id,
+        leaseId: randomUUID(),
+        status: "dispatched",
+        provider: "gemini",
+        serviceTier: "flex",
+        billableCharacters: 40,
+        costMicrousd: 800,
+        responseAudio: storedWav,
+        evidence: originalProviderEvidence,
+        createdAt: new Date(f020ActiveHold!.createdAt.getTime() - 60_000),
+      },
+      {
+        id: currentNoAudioAttemptId,
+        clipId: targetClip.id,
+        leaseId: randomUUID(),
+        status: "dispatched",
+        provider: "gemini",
+        serviceTier: "flex",
+        billableCharacters: 40,
+        costMicrousd: null,
+        responseAudio: null,
+        evidence: null,
+        createdAt: new Date(f020ActiveHold!.createdAt.getTime() + 1_000),
+      },
+    ]);
+    await db
+      .update(schema.gameAudioTracks)
+      .set({
+        status: "running",
+        leaseId: randomUUID(),
+        leaseExpiresAt: new Date(Date.now() - 60_000),
+      })
+      .where(eq(schema.gameAudioTracks.id, f020TrackId));
+
+    // Abort on provider dispatch after proving it did NOT accept the historical hold's audio
+    let f021ProviderCalls = 0;
+    const f021AbortController = new AbortController();
+    const f021Provider: AudioProvider = async () => {
+      f021ProviderCalls += 1;
+      f021AbortController.abort(new Error("Stop after verifying historical hold ignored"));
+      throw new Error("Aborted");
+    };
+    await runAudioTrack(db, f021Provider, f021AbortController.signal, f020TrackId);
+    expect(f021ProviderCalls).toBe(1);
+    const [histAfter] = await db
+      .select({ status: schema.gameAudioAttempts.status })
+      .from(schema.gameAudioAttempts)
+      .where(eq(schema.gameAudioAttempts.id, historicalAttemptId))
+      .limit(1);
+    // Historical hold attempt was NOT marked succeeded!
+    expect(histAfter?.status).toBe("dispatched");
+    const [curFailedAfter] = await db
+      .select({ status: schema.gameAudioAttempts.status })
+      .from(schema.gameAudioAttempts)
+      .where(eq(schema.gameAudioAttempts.id, currentNoAudioAttemptId))
+      .limit(1);
+    expect(curFailedAfter?.status).toBe("failed");
+
+    // F-020 & F-022: Now seed a current-hold dispatched attempt with stored MP3, null initial cost,
+    // requested serviceTier="flex", and evidence.effectiveServiceTier="standard" -> recovers with
+    // 0 provider calls, preserves original evidence, and commits "standard" tier & standard cost!
     const f020AttemptId = randomUUID();
     await db
       .update(schema.gameAudioClips)
@@ -3157,10 +3258,11 @@ describe("Post-game player-funded production upgrades", () => {
       status: "dispatched",
       provider: "gemini",
       serviceTier: "flex",
-      billableCharacters: 40,
-      costMicrousd: 1_200,
+      billableCharacters: Array.from(googleRecipe.synthesisText).length,
+      costMicrousd: null,
       responseAudio: storedWav,
       evidence: originalProviderEvidence,
+      createdAt: new Date(f020ActiveHold!.createdAt.getTime() + 5_000),
     });
     await db
       .update(schema.gameAudioTracks)
@@ -3189,16 +3291,148 @@ describe("Post-game player-funded production upgrades", () => {
     const [f020AttemptAfter] = await db
       .select({
         status: schema.gameAudioAttempts.status,
+        serviceTier: schema.gameAudioAttempts.serviceTier,
+        costMicrousd: schema.gameAudioAttempts.costMicrousd,
         evidence: schema.gameAudioAttempts.evidence,
       })
       .from(schema.gameAudioAttempts)
       .where(eq(schema.gameAudioAttempts.id, f020AttemptId))
       .limit(1);
     expect(f020AttemptAfter?.status).toBe("succeeded");
+    expect(f020AttemptAfter?.serviceTier).toBe("standard");
+    const expectedStandardCost = Math.round(
+      (Array.from(googleRecipe.synthesisText).length * 40) / 1,
+    );
+    expect(f020AttemptAfter?.costMicrousd).toBe(expectedStandardCost);
     expect(f020AttemptAfter?.evidence).not.toBeNull();
     const preservedEvidence = await readJson(f020AttemptAfter!.evidence!);
     expect((preservedEvidence as { providerRequestId?: string }).providerRequestId).toBe(
       "orig-req-f020",
     );
+
+    const [f020Version] = await db
+      .select({ directionMeta: schema.gameAudioVersions.directionMeta })
+      .from(schema.gameAudioVersions)
+      .where(eq(schema.gameAudioVersions.clipId, targetClip.id))
+      .limit(1);
+    expect(f020Version?.directionMeta?.serviceTier).toBe("standard");
+
+    // 6. F-023: Failed operator-exempt visual settlement with mixed 0-cost + null-cost attempts records unpriced=true
+    const f023Receipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      fixture.producer.userId,
+      {
+        requestId: `r4-f023-${randomUUID()}`,
+        sceneId: fixture.influence.sceneId,
+        expectedVersion: 5,
+        action: "regenerate",
+      },
+      { isProducer: true, bypassCreditEnforcement: true, autoPublishVerified: true },
+    );
+    expect(f023Receipt.accepted).toBe(true);
+    const f023JobId = f023Receipt.jobId!;
+    const f023Hold = await findActiveCreditHoldForTarget(db, "visual_scene", f023JobId);
+    expect(f023Hold?.idempotencyKey.startsWith("opexempt:")).toBe(true);
+    const f023Claim = await claimVisualMediaJob(db, "worker-f023");
+    const f023Op = await reserveVisualRender(
+      db,
+      fixture.influence.id,
+      `media:${f023JobId}:scene`,
+      {
+        operation: "create",
+        background: "opaque",
+        imageModel: "google:gemini-nano-banana-3",
+        prompt: "F023 opexempt mixed",
+        width: 1024,
+        height: 1024,
+        references: [],
+      },
+      fixture.influence.sceneId,
+      f023JobId,
+    );
+    await db.insert(schema.visualRenderAttempts).values([
+      {
+        id: randomUUID(),
+        operationId: f023Op.id,
+        generation: 1,
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: "hash-f023-zero",
+        costMicrousd: 0,
+        receipt: {
+          provider: "google",
+          model: "gemini-nano-banana-3",
+          requestHash: "hash-f023-zero",
+          requestId: "req-f023-zero",
+          status: 500,
+          elapsedMs: 100,
+          usage: null,
+          chargeUncertain: false,
+          failure: { kind: "http", name: "VisualImageFailure", message: "HTTP 500" },
+        },
+        createdAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      },
+      {
+        id: randomUUID(),
+        operationId: f023Op.id,
+        generation: 2,
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: "hash-f023-null",
+        costMicrousd: null,
+        receipt: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: null,
+      },
+      {
+        id: randomUUID(),
+        operationId: f023Op.id,
+        generation: 3,
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: "hash-f023-priced",
+        costMicrousd: 61_500,
+        receipt: {
+          provider: "google",
+          model: "gemini-nano-banana-3",
+          requestHash: "hash-f023-priced",
+          requestId: "req-f023-priced",
+          status: 200,
+          elapsedMs: 100,
+          usage: {
+            total_input_tokens: 1000,
+            output_tokens_by_modality: [{ modality: "image", tokens: 2000 }],
+          },
+          chargeUncertain: false,
+          failure: { kind: "response", name: "VisualImageFailure", message: "Contract rejected" },
+        },
+        createdAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      },
+    ]);
+    await executeVisualMediaJob(
+      db,
+      f023Claim!,
+      new AbortController().signal,
+      unreachableRender,
+      noOpResolveVariants,
+    );
+    const [f023Ledger] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.holdId, f023Hold!.id),
+          eq(schema.creditLedgerEntries.entryType, "admin_telemetry"),
+        ),
+      )
+      .limit(1);
+    expect(f023Ledger).toBeTruthy();
+    expect(f023Ledger!.monthlyDeltaMillicredits).toBe(0);
+    expect(f023Ledger!.purchasedDeltaMillicredits).toBe(0);
+    expect(f023Ledger!.providerCostMicrousd).toBe(61_500);
+    expect(f023Ledger!.unpriced).toBe(true);
   }, 15_000);
 });

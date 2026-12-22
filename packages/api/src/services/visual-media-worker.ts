@@ -71,6 +71,7 @@ async function finalizeVisualRepairJobMetering(
       operationKind: "visual_scene",
       targetId: jobId,
       providerCostMicrousd: rollup.costMicrousd,
+      unpriced: hasUnpricedAttempts,
       pricingSource: "visual-render-journal",
     });
     return;
