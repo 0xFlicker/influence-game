@@ -790,7 +790,7 @@ export function HomepageBroadcastStage({
 
   // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
   useEffect(() => {
-    if (!autoAdvanceAllowed) {
+    if (!autoAdvanceAllowed || !activeBeatKey) {
       return;
     }
     if (activeAudioPlayable && activeSubPhaseAudioKey) {
@@ -848,6 +848,7 @@ export function HomepageBroadcastStage({
     activeAudioUrl,
     activeBeat?.speech,
     activeBeat?.thinking,
+    activeBeatKey,
     activeSubPhaseAudioKey,
     advanceStep,
     audioEndedKey,

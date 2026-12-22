@@ -2086,6 +2086,65 @@ describe("HomepageBroadcastStage", () => {
       timers.restore();
     }
   });
+
+  test("continues advancing across consecutive text-only beats with identical speech (F-004)", () => {
+    const timers = installFakeWindowTimers();
+    try {
+      const identicalTextSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                id: "same-1",
+                speakerId: "p1",
+                speakerName: "Claudia",
+                thinking: null,
+                speech: "I agree.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+              {
+                id: "same-2",
+                speakerId: "p2",
+                speakerName: "Milo",
+                thinking: null,
+                speech: "I agree.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+              {
+                id: "distinct-3",
+                speakerId: "p1",
+                speakerName: "Claudia",
+                thinking: null,
+                speech: "Then we lock the vote now.",
+                thinkingAudioUrl: null,
+                audioUrl: null,
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={identicalTextSnapshot} />);
+      expect(view.container.querySelector("[data-speaker-name]")?.textContent).toBe("Claudia");
+      expect(view.getByText("I agree.")).toBeTruthy();
+
+      // Advance from beat 1 ("Claudia": "I agree.") -> beat 2 ("Milo": "I agree.").
+      timers.advanceBy(6000);
+      expect(view.container.querySelector("[data-speaker-name]")?.textContent).toBe("Milo");
+      expect(view.getByText("I agree.")).toBeTruthy();
+
+      // Advance from beat 2 ("Milo": "I agree.") -> beat 3 ("Claudia": "Then we lock the vote now.").
+      timers.advanceBy(6000);
+      expect(view.container.querySelector("[data-speaker-name]")?.textContent).toBe("Claudia");
+      expect(view.getByText("Then we lock the vote now.")).toBeTruthy();
+    } finally {
+      timers.restore();
+    }
+  });
 });
 
 describe("HomepageAiBar", () => {
