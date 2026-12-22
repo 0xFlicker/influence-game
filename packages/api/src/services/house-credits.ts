@@ -1,6 +1,5 @@
 import { and, desc, eq, inArray, sql } from "drizzle-orm";
 import {
-  formatCredits,
   MILLICREDITS_PER_CREDIT,
   type CreditBillingMode,
   type CreditLedgerOperationKind,
@@ -128,34 +127,155 @@ function extractOptionalGameId(metadata?: Record<string, unknown>): string | nul
 }
 
 const STUDIO_OPERATION_LABELS: Record<string, string> = {
-  visual_scene: "Studio · Visual Scene",
-  audio_track: "Studio · Audio Track",
-  audio_clip_retake: "Studio · Audio Retake",
-  render_export: "Studio · Video Export",
-  render_trailer: "Studio · Trailer Render",
-  house_cut: "Studio · House Cut",
-  episode_name: "Studio · Episode Copy",
+  visual_scene: "Studio · Visual scene",
+  audio_track: "Studio · Audio track",
+  audio_clip_retake: "Studio · Audio retake",
+  render_export: "Studio · Video export",
+  render_trailer: "Studio · Trailer render",
+  house_cut: "Studio · House cut",
+  episode_name: "Studio · Episode copy",
   studio_copilot: "Studio · Copilot",
 };
 
-function describeUnifiedLedgerEntry(
-  row: typeof schema.creditLedgerEntries.$inferSelect,
-): string {
+const VISUAL_HISTORY_BATCH_MAX_GAP_MS = 2 * 60 * 60 * 1_000;
+
+type LedgerRowWithContext = typeof schema.creditLedgerEntries.$inferSelect & {
+  holdIdempotencyKey?: string | null;
+  gameTitle?: string | null;
+  batchedCount?: number;
+};
+
+function isPlayerProductionRow(row: LedgerRowWithContext): boolean {
+  const key = row.holdIdempotencyKey ?? "";
+  return key.startsWith("fixed:") || key.startsWith("enforced:");
+}
+
+function roundSignedMillicreditsToWholeCredits(millicredits: number | null): number {
+  if (millicredits === null || millicredits === 0) return 0;
+  const sign = millicredits < 0 ? -1 : 1;
+  return sign * Math.max(1, Math.round(Math.abs(millicredits) / MILLICREDITS_PER_CREDIT));
+}
+
+function formatWholeCreditEquiv(millicredits: number): string {
+  const abs = Math.abs(millicredits);
+  const whole = abs === 0 ? 0 : Math.max(1, Math.round(abs / MILLICREDITS_PER_CREDIT));
+  return `${whole.toLocaleString()} cr`;
+}
+
+function describeUnifiedLedgerEntry(row: LedgerRowWithContext): string {
   if (row.description && row.description.trim().length > 0) {
     return row.description;
   }
+  const titleSuffix = row.gameTitle?.trim() ? ` · ${row.gameTitle.trim()}` : "";
+  const isTelemetry = row.entryType === "admin_telemetry";
+  const telemetrySuffix = isTelemetry
+    ? ` (Admin metered · ${formatWholeCreditEquiv(row.billedMillicredits)} equiv.)`
+    : "";
+
+  if (row.operationKind === "visual_scene") {
+    const count = row.batchedCount ?? 1;
+    const playerFunded = row.entryType === "debit" && isPlayerProductionRow(row);
+    const label = count > 1
+      ? playerFunded
+        ? `Visual scenes (${count} scenes)`
+        : `Studio · Visual scenes (${count} scenes)`
+      : playerFunded
+        ? "Visual scene"
+        : "Studio · Visual scene";
+    return `${label}${titleSuffix}${telemetrySuffix}`;
+  }
+
+  if (row.operationKind === "audio_track") {
+    const playerFunded = row.entryType === "debit" && isPlayerProductionRow(row);
+    const label = playerFunded ? "Voice audio" : "Studio · Audio track";
+    return `${label}${titleSuffix}${telemetrySuffix}`;
+  }
+
   const studioLabel = STUDIO_OPERATION_LABELS[row.operationKind];
   if (studioLabel) {
-    return row.entryType === "admin_telemetry"
-      ? `${studioLabel} (Admin metered · ${formatCredits(row.billedMillicredits)} equiv.)`
-      : `${studioLabel} (${formatCredits(row.billedMillicredits)})`;
+    return `${studioLabel}${titleSuffix}${telemetrySuffix}`;
   }
-  return `${row.operationKind} (${formatCredits(row.billedMillicredits)})`;
+  return `${row.operationKind}${titleSuffix}`;
 }
 
-function mapLedgerRowForWallet(
-  row: typeof schema.creditLedgerEntries.$inferSelect,
-) {
+function coalesceVisualLedgerRows(rows: readonly LedgerRowWithContext[]): LedgerRowWithContext[] {
+  const result: LedgerRowWithContext[] = [];
+  let current: LedgerRowWithContext | null = null;
+  let currentOldestCreatedAtMs = 0;
+
+  const canCoalesce = (
+    group: LedgerRowWithContext,
+    next: LedgerRowWithContext,
+    oldestCreatedAtMs: number,
+  ): boolean => {
+    if (group.operationKind !== "visual_scene" || next.operationKind !== "visual_scene") {
+      return false;
+    }
+    if (
+      (group.entryType !== "debit" && group.entryType !== "admin_telemetry")
+      || group.entryType !== next.entryType
+    ) {
+      return false;
+    }
+    if (!group.gameId || group.gameId !== next.gameId) return false;
+    if (isPlayerProductionRow(group) !== isPlayerProductionRow(next)) return false;
+    if (group.description?.trim() || next.description?.trim()) return false;
+    if (
+      (group.monthlyDeltaMillicredits === null) !== (next.monthlyDeltaMillicredits === null)
+      || (group.purchasedDeltaMillicredits === null) !== (next.purchasedDeltaMillicredits === null)
+    ) {
+      return false;
+    }
+    if (Math.abs(oldestCreatedAtMs - next.createdAt.getTime()) > VISUAL_HISTORY_BATCH_MAX_GAP_MS) {
+      return false;
+    }
+    return true;
+  };
+
+  for (const row of rows) {
+    if (current && canCoalesce(current, row, currentOldestCreatedAtMs)) {
+      const group: LedgerRowWithContext = current;
+      const sameTimestamp = group.createdAt.getTime() === row.createdAt.getTime();
+      const rowHasLowerPostBalance =
+        sameTimestamp
+        && group.entryType === "debit"
+        && group.grantBalanceAfterMillicredits !== null
+        && group.purchasedBalanceAfterMillicredits !== null
+        && row.grantBalanceAfterMillicredits !== null
+        && row.purchasedBalanceAfterMillicredits !== null
+        && row.grantBalanceAfterMillicredits + row.purchasedBalanceAfterMillicredits <
+          group.grantBalanceAfterMillicredits + group.purchasedBalanceAfterMillicredits;
+      current = {
+        ...group,
+        ...(rowHasLowerPostBalance
+          ? {
+              grantBalanceAfterMillicredits: row.grantBalanceAfterMillicredits,
+              purchasedBalanceAfterMillicredits: row.purchasedBalanceAfterMillicredits,
+            }
+          : {}),
+        billedMillicredits: group.billedMillicredits + row.billedMillicredits,
+        monthlyDeltaMillicredits:
+          group.monthlyDeltaMillicredits !== null && row.monthlyDeltaMillicredits !== null
+            ? group.monthlyDeltaMillicredits + row.monthlyDeltaMillicredits
+            : null,
+        purchasedDeltaMillicredits:
+          group.purchasedDeltaMillicredits !== null && row.purchasedDeltaMillicredits !== null
+            ? group.purchasedDeltaMillicredits + row.purchasedDeltaMillicredits
+            : null,
+        batchedCount: (group.batchedCount ?? 1) + 1,
+      };
+      currentOldestCreatedAtMs = Math.min(currentOldestCreatedAtMs, row.createdAt.getTime());
+    } else {
+      if (current) result.push(current);
+      current = { ...row, batchedCount: 1 };
+      currentOldestCreatedAtMs = row.createdAt.getTime();
+    }
+  }
+  if (current) result.push(current);
+  return result;
+}
+
+function mapLedgerRowForWallet(row: LedgerRowWithContext) {
   const monthlyDeltaMillicredits = row.monthlyDeltaMillicredits ?? null;
   const purchasedDeltaMillicredits = row.purchasedDeltaMillicredits ?? null;
   const grantBalanceAfterMillicredits = row.grantBalanceAfterMillicredits ?? null;
@@ -179,24 +299,18 @@ function mapLedgerRowForWallet(
                   ? "reservation_refund"
                   : row.entryType,
     operationKind: row.operationKind as CreditLedgerOperationKind,
-    monthlyDelta:
-      monthlyDeltaMillicredits !== null
-        ? Math.trunc(monthlyDeltaMillicredits / MILLICREDITS_PER_CREDIT)
-        : 0,
-    purchasedDelta:
-      purchasedDeltaMillicredits !== null
-        ? Math.trunc(purchasedDeltaMillicredits / MILLICREDITS_PER_CREDIT)
-        : 0,
+    monthlyDelta: roundSignedMillicreditsToWholeCredits(monthlyDeltaMillicredits),
+    purchasedDelta: roundSignedMillicreditsToWholeCredits(purchasedDeltaMillicredits),
     monthlyDeltaMillicredits,
     purchasedDeltaMillicredits,
     billedMillicredits: row.billedMillicredits,
     monthlyBalanceAfter:
       grantBalanceAfterMillicredits !== null
-        ? Math.floor(grantBalanceAfterMillicredits / MILLICREDITS_PER_CREDIT)
+        ? Math.round(grantBalanceAfterMillicredits / MILLICREDITS_PER_CREDIT)
         : 0,
     purchasedGrantAfter:
       purchasedBalanceAfterMillicredits !== null
-        ? Math.floor(purchasedBalanceAfterMillicredits / MILLICREDITS_PER_CREDIT)
+        ? Math.round(purchasedBalanceAfterMillicredits / MILLICREDITS_PER_CREDIT)
         : 0,
     grantBalanceAfterMillicredits,
     purchasedBalanceAfterMillicredits,
@@ -902,15 +1016,41 @@ export async function readHouseCreditWallet(
     .select()
     .from(schema.creditAccounts)
     .where(eq(schema.creditAccounts.userId, userId));
-  const rawEntries =
-    requestedLimit <= 0
+  const maxReturnCount = Math.min(100, Math.max(0, requestedLimit));
+  const rawFetchLimit = maxReturnCount <= 0 ? 0 : Math.min(250, Math.max(maxReturnCount * 10, 50));
+  const rawJoinedEntries =
+    rawFetchLimit <= 0
       ? []
       : await db
-          .select()
+          .select({
+            entry: schema.creditLedgerEntries,
+            holdIdempotencyKey: schema.creditHolds.idempotencyKey,
+            episodeTitle: schema.gameEpisodePresentations.title,
+            gameSlug: schema.games.slug,
+          })
           .from(schema.creditLedgerEntries)
+          .leftJoin(
+            schema.creditHolds,
+            eq(schema.creditLedgerEntries.holdId, schema.creditHolds.id),
+          )
+          .leftJoin(
+            schema.games,
+            eq(schema.creditLedgerEntries.gameId, schema.games.id),
+          )
+          .leftJoin(
+            schema.gameEpisodePresentations,
+            eq(schema.creditLedgerEntries.gameId, schema.gameEpisodePresentations.gameId),
+          )
           .where(eq(schema.creditLedgerEntries.userId, userId))
-          .orderBy(desc(schema.creditLedgerEntries.createdAt))
-          .limit(Math.min(100, requestedLimit));
+          .orderBy(desc(schema.creditLedgerEntries.createdAt), desc(schema.creditLedgerEntries.id))
+          .limit(rawFetchLimit);
+  const rawEntries: LedgerRowWithContext[] = coalesceVisualLedgerRows(
+    rawJoinedEntries.map((row) => ({
+      ...row.entry,
+      holdIdempotencyKey: row.holdIdempotencyKey ?? null,
+      gameTitle: row.episodeTitle?.trim() || row.gameSlug?.trim() || null,
+    })),
+  ).slice(0, maxReturnCount);
 
   const grantMillicredits = account?.grantMillicredits ?? 0;
   const purchasedMillicredits = account?.purchasedMillicredits ?? 0;

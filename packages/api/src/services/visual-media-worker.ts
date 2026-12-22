@@ -20,6 +20,7 @@ import {
   markActiveCreditHoldUncertainForTarget,
   releaseActiveCreditHoldForTarget,
   settleActiveCreditHoldForTarget,
+  visualScenePanelCount,
   type CreditMeteringTx,
 } from "./credit-metering.js";
 
@@ -118,9 +119,13 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     // crashed generation BEFORE resolving character variants or dispatching any further work,
     // and enforce ownership + retry eligibility up front.
     const autoRecoverableBeforeRender = await isPlayerAutoRecoverableVisualJob(db, job.id);
+    const jobPanelCount = visualScenePanelCount(job.plan.cast.length);
+    const jobUncachedWolfForms = job.plan.cast.filter(member => Boolean(member.variant && !member.variant.resolved)).length;
     const conservativeSceneCostMicrousd = estimateVisualSceneQuote({
       imageModel,
       sceneCount: 1,
+      panelCount: jobPanelCount,
+      uncachedWolfForms: jobUncachedWolfForms,
       mode: "regenerate",
     }).estimatedProviderCostMicrousd;
     if (autoRecoverableBeforeRender && job.owner) {
@@ -271,6 +276,8 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       const conservativeCostMicrousd = estimateVisualSceneQuote({
         imageModel: job.renderContext.imageModel,
         sceneCount: 1,
+        panelCount: visualScenePanelCount(job.plan.cast.length),
+        uncachedWolfForms: job.plan.cast.filter(member => Boolean(member.variant && !member.variant.resolved)).length,
         mode: "regenerate",
       }).estimatedProviderCostMicrousd;
       // Inspect journal under strict job -> operation locks first: a clean SIGTERM abort with

@@ -277,7 +277,7 @@ export async function renderMissingReplayScene(
   gameId: string,
   operatorId: string,
   input: { key: string; previewHash: string; requestId: string; imageModel?: import("@influence/engine/visual-mode").VisualImageModelId },
-  options: { studioSessionId?: string; autoPublishVerified?: boolean; isProducer?: boolean; bypassCreditEnforcement?: boolean; forceCreditEnforcement?: boolean; fixedPrice?: boolean; leaseFence?: { key: string; token: string } } = {},
+  options: { studioSessionId?: string; autoPublishVerified?: boolean; isProducer?: boolean; bypassCreditEnforcement?: boolean; forceCreditEnforcement?: boolean; fixedPrice?: boolean; uncachedWolfFormsOverride?: number; leaseFence?: { key: string; token: string } } = {},
 ) {
   const [prior] = await loadPayloads(db.select().from(schema.visualMediaRequests).where(and(eq(schema.visualMediaRequests.gameId, gameId), eq(schema.visualMediaRequests.operatorId, operatorId), eq(schema.visualMediaRequests.requestId, input.requestId))));
   if (prior) {

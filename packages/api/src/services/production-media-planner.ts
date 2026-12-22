@@ -1,6 +1,6 @@
 import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { GameState, Phase, selectActiveJury } from "@influence/engine";
-import { PRO_VIEWER_MIN_BILLABLE_MILLICREDITS } from "@influence/engine/credit-metering";
+import { MILLICREDITS_PER_CREDIT, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS } from "@influence/engine/credit-metering";
 import {
   resolveProductionMomentIds,
   type ProductionCatalog,
@@ -35,12 +35,14 @@ import { previewGameVoices } from "./audio-voices.js";
 import {
   combineCreditQuotes,
   computeFixedAudioUpgradeMillicredits,
+  computeFixedPlayerUpgradeCredits,
   computeFixedVisualSceneMillicredits,
   CreditAccountPausedError,
   estimateAudioClipsQuote,
   estimateVisualSceneQuote,
   InsufficientCreditsError,
   readStudioSessionSpend,
+  visualScenePanelCount,
 } from "./credit-metering.js";
 import { readLatestDiaryHighlightPublication } from "./diary-highlight-publications.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
@@ -59,6 +61,7 @@ import {
 } from "./visual-replay-production.js";
 import { readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
+import { WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 
 export class StudioMediaPlanConflictError extends Error {
   readonly status = 409 as const;
@@ -71,6 +74,47 @@ export class StudioMediaPlanConflictError extends Error {
 
 type SceneCatalog = Awaited<ReturnType<typeof readReplayVisualSceneCatalog>>;
 type CatalogScene = SceneCatalog["scenes"][number];
+
+function catalogSceneWolfIds(scene: CatalogScene): readonly string[] {
+  return "wolfIds" in scene && Array.isArray(scene.wolfIds) ? scene.wolfIds : [];
+}
+
+async function readCachedWolfFormPlayerIds(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<Set<string>> {
+  const [variantRows, assetRows] = await Promise.all([
+    db
+      .select({
+        playerId: schema.visualCharacterVariants.playerId,
+        sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+      })
+      .from(schema.visualCharacterVariants)
+      .where(
+        and(
+          eq(schema.visualCharacterVariants.gameId, gameId),
+          eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION),
+        ),
+      ),
+    db
+      .select({ cast: schema.visualGameAssets.cast })
+      .from(schema.visualGameAssets)
+      .where(eq(schema.visualGameAssets.gameId, gameId))
+      .limit(1),
+  ]);
+  if (variantRows.length === 0) return new Set();
+  const frozenRefByPlayer = new Map(
+    (assetRows[0]?.cast ?? []).map((member) => [member.id, member.referenceArtifactId]),
+  );
+  const cached = new Set<string>();
+  for (const row of variantRows) {
+    const frozenRef = frozenRefByPlayer.get(row.playerId);
+    if (!frozenRef || frozenRef === row.sourceArtifactId) {
+      cached.add(row.playerId);
+    }
+  }
+  return cached;
+}
 
 async function resolveProductionGame(db: Pick<DrizzleDB, "select">, idOrSlug: string) {
   const [game] = await db
@@ -553,7 +597,6 @@ export async function planStudioMedia(
   const readyScenes: StudioMediaPlanSceneItem[] = [];
   let nonSceneMomentCount = resolvedMoments.length;
 
-  const perSceneQuote = estimateVisualSceneQuote({ imageModel: effectiveImageModel, sceneCount: 1 });
   const zeroVisualQuote = estimateVisualSceneQuote({ imageModel: effectiveImageModel, sceneCount: 0 });
 
   // 1. Visual scene resolution & deduplication (Influence & Werewolf only; Puzzler rooms belong to the competition package)
@@ -591,10 +634,37 @@ export async function planStudioMedia(
     const referencedSceneIds = referencedScenes.flatMap(scene => (scene.sceneId ? [scene.sceneId] : []));
     const summaries = await readSceneSummariesChunked(db, game.id, referencedSceneIds);
 
+    const missingRaw: CatalogScene[] = [];
+    const staleRaw: CatalogScene[] = [];
+    const activeRaw: CatalogScene[] = [];
+    const readyRaw: CatalogScene[] = [];
     for (const scene of referencedScenes) {
       const summary = scene.sceneId ? summaries.get(scene.sceneId) : undefined;
       const status = classifySceneStatus(scene, game.gameKind, summary, preparingSceneIds);
-      const item: StudioMediaPlanSceneItem = {
+      if (status === "missing") missingRaw.push(scene);
+      else if (status === "stale") staleRaw.push(scene);
+      else if (status === "active") activeRaw.push(scene);
+      else readyRaw.push(scene);
+    }
+
+    const cachedWolfIds =
+      game.gameKind === "werewolf" && (missingRaw.length > 0 || staleRaw.length > 0)
+        ? await readCachedWolfFormPlayerIds(db, game.id)
+        : new Set<string>();
+    const billedWolfIds = new Set(cachedWolfIds);
+    // Wolf forms already queued/rendering on active scenes are already accounted for.
+    for (const scene of activeRaw) {
+      for (const id of catalogSceneWolfIds(scene)) billedWolfIds.add(id);
+    }
+
+    const buildBillableSceneItem = (
+      scene: CatalogScene,
+      status: "missing" | "stale",
+    ): StudioMediaPlanSceneItem => {
+      const panelCount = visualScenePanelCount(scene.participants.length);
+      const newWolfIds = catalogSceneWolfIds(scene).filter(id => !billedWolfIds.has(id));
+      for (const id of newWolfIds) billedWolfIds.add(id);
+      return {
         key: scene.key,
         previewHash: scene.previewHash,
         sceneId: scene.sceneId,
@@ -603,17 +673,47 @@ export async function planStudioMedia(
         round: scene.round,
         status,
         momentIds: mapped.momentIdsBySceneKey.get(scene.key)!,
-        quote: status === "missing" || status === "stale" ? perSceneQuote : zeroVisualQuote,
+        quote: estimateVisualSceneQuote({
+          imageModel: effectiveImageModel,
+          sceneCount: 1,
+          panelCount,
+          uncachedWolfForms: newWolfIds.length,
+        }),
       };
-      if (status === "missing") missingScenes.push(item);
-      else if (status === "stale") staleScenes.push(item);
-      else if (status === "active") activeScenes.push(item);
-      else readyScenes.push(item);
+    };
+
+    for (const scene of missingRaw) missingScenes.push(buildBillableSceneItem(scene, "missing"));
+    for (const scene of staleRaw) staleScenes.push(buildBillableSceneItem(scene, "stale"));
+    for (const scene of activeRaw) {
+      activeScenes.push({
+        key: scene.key,
+        previewHash: scene.previewHash,
+        sceneId: scene.sceneId,
+        roomId: scene.roomId,
+        roomName: scene.roomName,
+        round: scene.round,
+        status: "active",
+        momentIds: mapped.momentIdsBySceneKey.get(scene.key)!,
+        quote: zeroVisualQuote,
+      });
+    }
+    for (const scene of readyRaw) {
+      readyScenes.push({
+        key: scene.key,
+        previewHash: scene.previewHash,
+        sceneId: scene.sceneId,
+        roomId: scene.roomId,
+        roomName: scene.roomName,
+        round: scene.round,
+        status: "ready",
+        momentIds: mapped.momentIdsBySceneKey.get(scene.key)!,
+        quote: zeroVisualQuote,
+      });
     }
   }
 
-  const visualsQuote = request.visuals
-    ? estimateVisualSceneQuote({ imageModel: effectiveImageModel, sceneCount: missingScenes.length })
+  const visualsQuote = request.visuals && missingScenes.length > 0
+    ? combineCreditQuotes(missingScenes.map(scene => scene.quote))
     : zeroVisualQuote;
 
   // 2. Speakable audio line resolution
@@ -733,11 +833,13 @@ export async function planStudioMedia(
       key: scene.key,
       previewHash: scene.previewHash,
       sceneId: scene.sceneId,
+      quoteMinMillicredits: scene.quote.minMillicredits,
     })),
     staleScenes: staleScenes.map(scene => ({
       key: scene.key,
       previewHash: scene.previewHash,
       sceneId: scene.sceneId,
+      quoteMinMillicredits: scene.quote.minMillicredits,
     })),
     activeScenes: activeScenes.map(scene => ({ key: scene.key, sceneId: scene.sceneId })),
     readyScenes: readyScenes.map(scene => ({ key: scene.key, sceneId: scene.sceneId })),
@@ -916,28 +1018,48 @@ export async function enqueueBatchVisuals(
     for (const row of preparingScenes) pendingSceneIds.add(row.id);
   }
 
-  let newBillableSceneCount = 0;
+  const cachedWolfIds = game.gameKind === "werewolf"
+    ? await readCachedWolfFormPlayerIds(db, game.id)
+    : new Set<string>();
+  const billedWolfIds = new Set(cachedWolfIds);
+  const scenePricingByIndex = new Map<number, { panelCount: number; uncachedWolfForms: number }>();
+  let requiredBatchMillicredits = 0;
+
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
     const sceneRequestId = sceneRequestIds[i]!;
-    if (priorByRequestId.has(sceneRequestId)) continue;
     const catalogScene = catalogByKey.get(sceneInput.key);
     if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
     const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
-    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) continue;
-    newBillableSceneCount++;
-  }
-  if (newBillableSceneCount > 0) {
-    const perSceneHold = options.fixedPrice
-      ? computeFixedVisualSceneMillicredits(request.imageModel)
+    if (priorByRequestId.has(sceneRequestId) || (effectiveSceneId && pendingSceneIds.has(effectiveSceneId))) {
+      // Earlier accepted/pending wolf scenes in the same batch already account for these wolf forms.
+      for (const id of catalogSceneWolfIds(catalogScene)) billedWolfIds.add(id);
+      continue;
+    }
+
+    const panelCount = visualScenePanelCount(catalogScene.participants.length);
+    const newWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !billedWolfIds.has(id));
+    for (const id of newWolfIds) billedWolfIds.add(id);
+    const uncachedWolfForms = newWolfIds.length;
+    scenePricingByIndex.set(i, { panelCount, uncachedWolfForms });
+    requiredBatchMillicredits += options.fixedPrice
+      ? computeFixedVisualSceneMillicredits({
+          imageModel: request.imageModel,
+          panelCount,
+          uncachedWolfForms,
+        })
       : effectiveEnforcedHoldMillicredits(
           estimateVisualSceneQuote({
             imageModel: request.imageModel,
             sceneCount: 1,
+            panelCount,
+            uncachedWolfForms,
             mode: "regenerate",
           }).maxHoldMillicredits,
         );
-    await assertOperatorCreditHeadroom(db, operatorId, perSceneHold * newBillableSceneCount, options);
+  }
+  if (requiredBatchMillicredits > 0) {
+    await assertOperatorCreditHeadroom(db, operatorId, requiredBatchMillicredits, options);
   }
 
   for (let i = 0; i < request.scenes.length; i++) {
@@ -1010,6 +1132,7 @@ export async function enqueueBatchVisuals(
             bypassCreditEnforcement: options.bypassCreditEnforcement,
             forceCreditEnforcement: options.forceCreditEnforcement,
             fixedPrice: options.fixedPrice,
+            uncachedWolfFormsOverride: scenePricingByIndex.get(i)?.uncachedWolfForms,
             leaseFence: options.leaseFence,
           },
         );
@@ -1089,6 +1212,7 @@ export async function enqueueBatchVisuals(
           bypassCreditEnforcement: options.bypassCreditEnforcement,
           forceCreditEnforcement: options.forceCreditEnforcement,
           fixedPrice: options.fixedPrice,
+          uncachedWolfFormsOverride: scenePricingByIndex.get(i)?.uncachedWolfForms,
           leaseFence: options.leaseFence,
         },
       );
@@ -1220,18 +1344,12 @@ export async function enqueueStudioMedia(
         ),
       );
     const existingSet = new Set(existingVisualRequests.map(row => row.requestId));
-    const newSceneCount = sceneRequestIds.filter(reqId => !existingSet.has(reqId)).length;
-    if (newSceneCount > 0) {
-      const perSceneHold = options.fixedPrice
-        ? computeFixedVisualSceneMillicredits(request.imageModel)
-        : effectiveEnforcedHoldMillicredits(
-            estimateVisualSceneQuote({
-              imageModel: request.imageModel,
-              sceneCount: 1,
-              mode: "regenerate",
-            }).maxHoldMillicredits,
-          );
-      requiredVisualMillicredits = perSceneHold * newSceneCount;
+    for (let i = 0; i < targetScenes.length; i++) {
+      if (existingSet.has(sceneRequestIds[i]!)) continue;
+      const scene = targetScenes[i]!;
+      requiredVisualMillicredits += options.fixedPrice
+        ? computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) * MILLICREDITS_PER_CREDIT
+        : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
     }
   }
 

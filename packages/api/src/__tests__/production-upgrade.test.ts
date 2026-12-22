@@ -8,8 +8,17 @@ import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
 import { createGameRoutes } from "../routes/games.js";
 import { createProductionUpgradeRoutes } from "../routes/production-upgrade.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
-import { ensureCreditAccount, findActiveCreditHoldForTarget, settleCreditHold } from "../services/credit-metering.js";
-import { grantPurchasedCredits } from "../services/house-credits.js";
+import {
+  computeFixedVisualSceneMillicredits,
+  ensureCreditAccount,
+  findActiveCreditHoldForTarget,
+  reserveCreditHold,
+  settleCreditHold,
+  visualScenePanelCount,
+} from "../services/credit-metering.js";
+import { grantPurchasedCredits, readHouseCreditWallet } from "../services/house-credits.js";
+import { readReplayVisualSceneCatalog } from "../services/visual-replay-production.js";
+import { WEREWOLF_FORM_REVISION } from "../services/werewolf-scene-plan.js";
 import { setPayloadObjectStoreForTests, storeBinary, storeJson, readJson } from "../services/payload-storage.js";
 import { AudioTrackConflict, queueSparseAudioGenerate, runAudioTrack } from "../services/audio-tracks.js";
 import { GOOGLE_TTS_MODEL, VOICE_ASSIGNMENT_VERSION } from "@influence/engine/voice-catalog";
@@ -3434,5 +3443,269 @@ describe("Post-game player-funded production upgrades", () => {
     expect(f023Ledger!.purchasedDeltaMillicredits).toBe(0);
     expect(f023Ledger!.providerCostMicrousd).toBe(61_500);
     expect(f023Ledger!.unpriced).toBe(true);
+  }, 15_000);
+
+  test("panel- and wolf-form-aware visual pricing matches exact quote, batch headroom, per-scene holds, and cached wolf-form discount", async () => {
+    const catalog = await readReplayVisualSceneCatalog(db, fixture.werewolf.id);
+    expect(catalog.scenes.length).toBeGreaterThan(0);
+
+    // Independently compute expected fixed credits from canonical catalog scenes (panel count + distinct uncached wolfIds)
+    const seenWolves = new Set<string>();
+    let expectedTotalCredits = 0;
+    let firstWolfId: string | null = null;
+    for (const scene of catalog.scenes) {
+      const panelCount = visualScenePanelCount(scene.participants.length);
+      const wolfIds = "wolfIds" in scene && Array.isArray(scene.wolfIds) ? scene.wolfIds : [];
+      const newWolves = wolfIds.filter((id) => !seenWolves.has(id));
+      for (const id of newWolves) {
+        seenWolves.add(id);
+        if (!firstWolfId) firstWolfId = id;
+      }
+      expectedTotalCredits +=
+        computeFixedVisualSceneMillicredits({
+          panelCount,
+          uncachedWolfForms: newWolves.length,
+        }) / 1_000;
+    }
+    expect(firstWolfId).toBeTruthy();
+
+    // 1. Quote matches exact panel + wolf-form sum
+    const quoteRes = await app.request(
+      `/api/games/${fixture.werewolf.slug}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    expect(quoteRes.status).toBe(200);
+    const quote = await quoteRes.json() as {
+      planHash: string;
+      visuals: { missingScenes: number; credits: number; maxHoldMillicredits: number };
+    };
+    expect(quote.visuals.missingScenes).toBe(catalog.scenes.length);
+    expect(quote.visuals.credits).toBe(expectedTotalCredits);
+    expect(quote.visuals.maxHoldMillicredits).toBe(expectedTotalCredits * 1_000);
+
+    // 2. One credit short rejects with 402
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `exact-visual-short-${randomUUID()}`,
+        userId: viewerId,
+        credits: expectedTotalCredits - 1,
+        description: "Short by 1 cr",
+      });
+    });
+    const shortRes = await app.request(
+      `/api/games/${fixture.werewolf.slug}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          requestId: `short-${randomUUID()}`,
+          planHash: quote.planHash,
+          includeVisuals: true,
+          includeAudio: false,
+        }),
+      },
+    );
+    expect(shortRes.status).toBe(402);
+
+    // 3. Adding the final 1 cr admits ALL scenes cleanly with 0 cr available remaining
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `exact-visual-topup-${randomUUID()}`,
+        userId: viewerId,
+        credits: 1,
+        description: "Final 1 cr",
+      });
+    });
+    const okRes = await app.request(
+      `/api/games/${fixture.werewolf.slug}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          requestId: `exact-${randomUUID()}`,
+          planHash: quote.planHash,
+          includeVisuals: true,
+          includeAudio: false,
+        }),
+      },
+    );
+    expect(okRes.status).toBe(202);
+    const okBody = await okRes.json() as {
+      queuedVisualCount: number;
+      wallet: { totalCredits: number };
+    };
+    expect(okBody.queuedVisualCount).toBe(catalog.scenes.length);
+    expect(okBody.wallet.totalCredits).toBe(0);
+
+    // Verify sum of per-scene credit holds equals exact quoted millicredits (no double-charging of wolves!)
+    const holds = await db
+      .select({ heldMillicredits: schema.creditHolds.heldMillicredits })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.userId, viewerId),
+          eq(schema.creditHolds.gameId, fixture.werewolf.id),
+          eq(schema.creditHolds.operationKind, "visual_scene"),
+        ),
+      );
+    expect(holds).toHaveLength(catalog.scenes.length);
+    const totalHeldMc = holds.reduce((sum, h) => sum + h.heldMillicredits, 0);
+    expect(totalHeldMc).toBe(expectedTotalCredits * 1_000);
+
+    // 4. Caching a wolf form in visual_character_variants reduces a fresh quote by exactly 22 cr
+    // Clear the queued visual jobs so scenes are billable again, then cache one wolf form.
+    await db
+      .delete(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    const [assets] = await db
+      .select({ cast: schema.visualGameAssets.cast })
+      .from(schema.visualGameAssets)
+      .where(eq(schema.visualGameAssets.gameId, fixture.werewolf.id));
+    const wolfAsset = assets?.cast.find((c) => c.id === firstWolfId);
+    expect(wolfAsset).toBeTruthy();
+    const dummyArtifactId = await storeVisualArtifact(
+      db,
+      fixture.werewolf.id,
+      await sharp({ create: { width: 32, height: 32, channels: 4, background: { r: 20, g: 20, b: 30, alpha: 1 } } }).png().toBuffer(),
+    );
+    await db.insert(schema.visualCharacterVariants).values({
+      id: randomUUID(),
+      gameId: fixture.werewolf.id,
+      playerId: firstWolfId!,
+      sourceArtifactId: wolfAsset!.referenceArtifactId,
+      artifactId: dummyArtifactId,
+      revision: WEREWOLF_FORM_REVISION,
+      generation: "initial",
+      head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+    });
+
+    const cachedQuoteRes = await app.request(
+      `/api/games/${fixture.werewolf.slug}/production-upgrade/quote`,
+      { headers: authHeaders(secondViewerToken) },
+    );
+    expect(cachedQuoteRes.status).toBe(200);
+    const cachedQuote = await cachedQuoteRes.json() as {
+      planHash: string;
+      visuals: { credits: number };
+    };
+    expect(cachedQuote.visuals.credits).toBe(expectedTotalCredits - 22);
+    expect(cachedQuote.planHash).not.toBe(quote.planHash);
+  }, 15_000);
+
+  test("readHouseCreditWallet batches contiguous visual_scene debits per game with clean episode titles and exact Balance After continuity", async () => {
+    await db
+      .insert(schema.gameEpisodePresentations)
+      .values({
+        gameId: fixture.werewolf.id,
+        title: "Whispers, Wrenches, and Warnings",
+        description: "A moonlit village showdown.",
+        status: "ready",
+      })
+      .onConflictDoUpdate({
+        target: schema.gameEpisodePresentations.gameId,
+        set: { title: "Whispers, Wrenches, and Warnings", status: "ready" },
+      });
+
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `batch-hist-grant-${randomUUID()}`,
+        userId: viewerId,
+        credits: 500,
+        description: "Initial test credits",
+      });
+    });
+
+    const settleScene = async (
+      idx: number,
+      options: {
+        gameId: string;
+        fixedPrice: boolean;
+        credits: number;
+        operationKind?: "visual_scene" | "audio_track";
+      },
+    ) => {
+      const kind = options.operationKind ?? "visual_scene";
+      const hold = await reserveCreditHold(db, {
+        idempotencyKey: `hist-scene-${idx}-${randomUUID()}`,
+        userId: viewerId,
+        gameId: options.gameId,
+        operationKind: kind,
+        targetId: `target-${idx}`,
+        holdMillicredits: options.credits * 1_000,
+        fixedPrice: options.fixedPrice,
+      });
+      return settleCreditHold(db, {
+        holdId: hold.hold.id,
+        providerCostMicrousd: options.credits * 5_000,
+        pricingSource: "test-history",
+      });
+    };
+
+    // 1. Player-funded audio track on Werewolf (100 cr -> balance 400 cr)
+    await settleScene(0, {
+      gameId: fixture.werewolf.id,
+      fixedPrice: true,
+      credits: 100,
+      operationKind: "audio_track",
+    });
+
+    // 2. First contiguous batch: 3 player visual scenes on Werewolf (99 + 27 + 27 = 153 cr -> balance 247 cr)
+    await settleScene(1, { gameId: fixture.werewolf.id, fixedPrice: true, credits: 99 });
+    await settleScene(2, { gameId: fixture.werewolf.id, fixedPrice: true, credits: 27 });
+    await settleScene(3, { gameId: fixture.werewolf.id, fixedPrice: true, credits: 27 });
+
+    // 3. Intervening charge on a DIFFERENT game (Influence, 1 visual scene = 27 cr -> balance 220 cr)
+    await settleScene(4, { gameId: fixture.influence.id, fixedPrice: true, credits: 27 });
+
+    // 4. Second contiguous batch: 2 player visual scenes on Werewolf (71 + 27 = 98 cr -> balance 122 cr)
+    await settleScene(5, { gameId: fixture.werewolf.id, fixedPrice: true, credits: 71 });
+    await settleScene(6, { gameId: fixture.werewolf.id, fixedPrice: true, credits: 27 });
+
+    // 5. Studio-direct visual scene on Werewolf (not prefixed with fixed:/enforced:) stays separate from player batch (27 cr -> balance 95 cr)
+    await settleScene(7, { gameId: fixture.werewolf.id, fixedPrice: false, credits: 27 });
+
+    const wallet = await readHouseCreditWallet(db, viewerId, { ledgerLimit: 10 });
+    expect(wallet.totalCredits).toBe(95);
+
+    // Expected coalesced entries (newest -> oldest):
+    // [0] Studio · Visual scene · Whispers, Wrenches, and Warnings     | -27 cr  | Balance After: 95 cr
+    // [1] Visual scenes (2 scenes) · Whispers, Wrenches, and Warnings  | -98 cr  | Balance After: 122 cr
+    // [2] Visual scene · <influence slug>                              | -27 cr  | Balance After: 220 cr
+    // [3] Visual scenes (3 scenes) · Whispers, Wrenches, and Warnings  | -153 cr | Balance After: 247 cr
+    // [4] Voice audio · Whispers, Wrenches, and Warnings               | -100 cr | Balance After: 400 cr
+    // [5] Initial test credits                                         | +500 cr | Balance After: 500 cr
+    expect(wallet.recentEntries).toHaveLength(6);
+
+    expect(wallet.recentEntries[0]!.description).toBe(
+      "Studio · Visual scene · Whispers, Wrenches, and Warnings",
+    );
+    expect(wallet.recentEntries[0]!.purchasedDeltaMillicredits).toBe(-27_000);
+    expect(wallet.recentEntries[0]!.purchasedBalanceAfterMillicredits).toBe(95_000);
+
+    expect(wallet.recentEntries[1]!.description).toBe(
+      "Visual scenes (2 scenes) · Whispers, Wrenches, and Warnings",
+    );
+    expect(wallet.recentEntries[1]!.purchasedDeltaMillicredits).toBe(-98_000);
+    expect(wallet.recentEntries[1]!.purchasedBalanceAfterMillicredits).toBe(122_000);
+
+    expect(wallet.recentEntries[2]!.description).toContain("Visual scene · ");
+    expect(wallet.recentEntries[2]!.purchasedDeltaMillicredits).toBe(-27_000);
+    expect(wallet.recentEntries[2]!.purchasedBalanceAfterMillicredits).toBe(220_000);
+
+    expect(wallet.recentEntries[3]!.description).toBe(
+      "Visual scenes (3 scenes) · Whispers, Wrenches, and Warnings",
+    );
+    expect(wallet.recentEntries[3]!.purchasedDeltaMillicredits).toBe(-153_000);
+    expect(wallet.recentEntries[3]!.purchasedBalanceAfterMillicredits).toBe(247_000);
+
+    expect(wallet.recentEntries[4]!.description).toBe(
+      "Voice audio · Whispers, Wrenches, and Warnings",
+    );
+    expect(wallet.recentEntries[4]!.purchasedDeltaMillicredits).toBe(-100_000);
+    expect(wallet.recentEntries[4]!.purchasedBalanceAfterMillicredits).toBe(400_000);
+
+    expect(wallet.recentEntries[5]!.description).toBe("Initial test credits");
+    expect(wallet.recentEntries[5]!.purchasedDeltaMillicredits).toBe(500_000);
+    expect(wallet.recentEntries[5]!.purchasedBalanceAfterMillicredits).toBe(500_000);
   }, 15_000);
 });

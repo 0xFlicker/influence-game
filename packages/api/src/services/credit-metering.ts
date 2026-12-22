@@ -584,19 +584,26 @@ export async function settleCreditHold(
     ) {
       entryType = "debit";
       const minApplied = fixedHold
-        ? hold.heldMillicredits
-        : rawBilled > 0 && input.enforceMinBillable !== false
-          ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
-          : rawBilled;
-      const requestedBilled = maxBilledMillicredits !== undefined
-        ? Math.min(minApplied, maxBilledMillicredits)
+        ? roundMillicreditsToWholeCredit(hold.heldMillicredits, {
+            enforceMinOne: hold.heldMillicredits > 0,
+          })
+        : rawBilled > 0
+          ? roundMillicreditsToWholeCredit(rawBilled, {
+              enforceMinOne: input.enforceMinBillable !== false,
+            })
+          : 0;
+      const wholeMaxBilled = maxBilledMillicredits !== undefined
+        ? Math.floor(maxBilledMillicredits / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT
+        : undefined;
+      const requestedBilled = wholeMaxBilled !== undefined
+        ? Math.min(minApplied, wholeMaxBilled)
         : minApplied;
 
       // Never raid funds backing sibling active holds (`otherHeldMc`), and never let a
       // post-cancellation hold consume expired grant credits protected for pre-cancellation holds.
       // Full `providerCostMicrousd` is still preserved on the ledger row for COGS accounting.
       const spendableActiveGrantMc = Math.max(0, nextGrant - remainingProtectedExpiredMc);
-      const maxCollectibleMc = holdEligibleForProtectedExpired
+      const rawMaxCollectibleMc = holdEligibleForProtectedExpired
         ? Math.max(0, nextGrant + nextPurchased - otherHeldMc)
         : Math.max(
             0,
@@ -605,6 +612,8 @@ export async function settleCreditHold(
               spendableActiveGrantMc + nextPurchased,
             ),
           );
+      const maxCollectibleMc =
+        Math.floor(rawMaxCollectibleMc / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT;
       billedMillicredits = Math.min(requestedBilled, maxCollectibleMc);
 
       // Consume protected expired grant first ONLY for pre-cancellation holds, then active
@@ -1308,20 +1317,61 @@ export async function readStudioSessionSpend(
 // Shared Pricing & Quote Estimation Helpers (Wave 2 + Wave 3 Single Pricing Table)
 // ---------------------------------------------------------------------------
 
-/** Conservative per-scene base image generation cost in micro-USD (aligned with `visual-pricing.ts`). */
+/**
+ * Rounds a non-negative millicredit amount to the nearest whole credit (`1,000 mCr`).
+ * When `enforceMinOne` is true (default), any positive non-zero amount rounds to at
+ * least `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` (`1,000 mCr` = `1 cr`).
+ */
+export function roundMillicreditsToWholeCredit(
+  millicredits: number,
+  options: { enforceMinOne?: boolean } = {},
+): number {
+  const value = assertNonNegativeSafeInt(millicredits, "millicredits");
+  if (value === 0) return 0;
+  const rounded = Math.round(value / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT;
+  if (options.enforceMinOne === false) return rounded;
+  return Math.max(PRO_VIEWER_MIN_BILLABLE_MILLICREDITS, rounded);
+}
+
+/** Matches `visualRoomCropGroups(plan)` in `@influence/engine/visual-scene-plan`: up to 4 characters per panel. */
+export function visualScenePanelCount(castSize: number): number {
+  const normalized = Number.isFinite(castSize) ? Math.max(0, Math.floor(castSize)) : 0;
+  return Math.max(1, Math.ceil(normalized / 4));
+}
+
+/**
+ * Realistic 1-panel base image generation cost in micro-USD (calibrated from live receipts).
+ * Multi-panel scenes (`panelCount >= 2`) render `panelCount` room crops plus 1 harmonized overview.
+ */
 const VISUAL_MODEL_BASE_SCENE_MICROUSD: Readonly<Record<VisualImageModelId, number>> = {
-  "google:gemini-nano-banana-3": 60_000,
-  "google:gemini-nano-banana-2.1": 60_000,
+  "google:gemini-nano-banana-3": 68_000,
+  "google:gemini-nano-banana-2.1": 68_000,
   "google:gemini-3-pro-image": 180_000,
   "openai:gpt-image-2.6": 120_000,
 };
 
-const VISUAL_VERIFICATION_MICROUSD = 15_000;
+const VISUAL_MODEL_MULTIPANEL_IMAGE_MICROUSD: Readonly<Record<VisualImageModelId, number>> = {
+  "google:gemini-nano-banana-3": 72_000,
+  "google:gemini-nano-banana-2.1": 72_000,
+  "google:gemini-3-pro-image": 180_000,
+  "openai:gpt-image-2.6": 120_000,
+};
+
+/** 2-pass head + identity localization (`gpt-6.2-sol`) per single-panel scene. */
+const VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD = 40_000;
+/** 2-pass head + identity localization per panel crop / harmonized overview on multi-panel scenes. */
+const VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD = 60_000;
+/** Uncached Werewolf character variant (`edit` + 2 verification passes). */
+const VISUAL_WOLF_FORM_VARIANT_MICROUSD = 88_000;
 const VISUAL_FALLBACK_UNPRICED_MICROUSD = 100_000;
 
 export interface VisualSceneQuoteInput {
   imageModel?: VisualImageModelId | string | null;
   sceneCount?: number;
+  /** Number of room crop panels (`visualScenePanelCount(cast.length)`). Defaults to 1. */
+  panelCount?: number;
+  /** Number of distinct uncached wolf-form variants required for this quote. Defaults to 0. */
+  uncachedWolfForms?: number;
   /** Default true: includes head+identity localization verification pass. */
   includeVerification?: boolean;
   /** Repair mode (`verify` skips primary image synthesis; `review` is zero provider cost). */
@@ -1330,7 +1380,10 @@ export interface VisualSceneQuoteInput {
 
 export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): CreditQuote {
   const itemCount = assertNonNegativeSafeInt(input.sceneCount ?? 1, "sceneCount");
-  if (itemCount === 0 || input.mode === "review") {
+  const panelCount = Math.max(1, assertNonNegativeSafeInt(input.panelCount ?? 1, "panelCount"));
+  const uncachedWolfForms = assertNonNegativeSafeInt(input.uncachedWolfForms ?? 0, "uncachedWolfForms");
+
+  if (input.mode === "review" || (itemCount === 0 && uncachedWolfForms === 0)) {
     return {
       minMillicredits: 0,
       maxHoldMillicredits: 0,
@@ -1342,7 +1395,10 @@ export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): Cre
   }
 
   if (input.mode === "verify") {
-    const estimatedProviderCostMicrousd = VISUAL_VERIFICATION_MICROUSD * itemCount;
+    const perSceneVerifyMicrousd = panelCount > 1
+      ? VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD * (panelCount + 1)
+      : VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD;
+    const estimatedProviderCostMicrousd = perSceneVerifyMicrousd * itemCount;
     const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
     return {
       minMillicredits,
@@ -1354,15 +1410,53 @@ export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): Cre
     };
   }
 
+  if (input.mode === "forms") {
+    const formCount = input.uncachedWolfForms !== undefined ? uncachedWolfForms : itemCount;
+    const estimatedProviderCostMicrousd = VISUAL_WOLF_FORM_VARIANT_MICROUSD * formCount;
+    const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+    return {
+      minMillicredits,
+      maxHoldMillicredits: Math.max(minMillicredits, microusdToMillicredits(estimatedProviderCostMicrousd * 2)),
+      estimatedProviderCostMicrousd,
+      unpriced: false,
+      pricingSource: "visual-catalog-2026-12",
+      itemCount: formCount,
+    };
+  }
+
   const modelKey = input.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
   const knownBase = modelKey in VISUAL_MODEL_BASE_SCENE_MICROUSD
     ? VISUAL_MODEL_BASE_SCENE_MICROUSD[modelKey as VisualImageModelId]
     : undefined;
+  const knownMultipanel = modelKey in VISUAL_MODEL_MULTIPANEL_IMAGE_MICROUSD
+    ? VISUAL_MODEL_MULTIPANEL_IMAGE_MICROUSD[modelKey as VisualImageModelId]
+    : undefined;
   const unpriced = knownBase === undefined;
   const baseImageMicrousd = knownBase ?? VISUAL_FALLBACK_UNPRICED_MICROUSD;
-  const verificationMicrousd = input.includeVerification === false ? 0 : VISUAL_VERIFICATION_MICROUSD;
-  const perSceneMicrousd = baseImageMicrousd + verificationMicrousd;
-  const estimatedProviderCostMicrousd = perSceneMicrousd * itemCount;
+  const multipanelImageMicrousd = knownMultipanel ?? VISUAL_FALLBACK_UNPRICED_MICROUSD;
+
+  let perSceneMicrousd: number;
+  if (input.mode === "harmonize") {
+    const verificationMicrousd = input.includeVerification === false
+      ? 0
+      : VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD;
+    perSceneMicrousd = multipanelImageMicrousd + verificationMicrousd;
+  } else if (panelCount >= 2) {
+    // Multi-panel scenes render `panelCount` room crops + 1 harmonized overview, each verified.
+    const imagePasses = panelCount + 1;
+    const verificationPerPass = input.includeVerification === false
+      ? 0
+      : VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD;
+    perSceneMicrousd = (multipanelImageMicrousd + verificationPerPass) * imagePasses;
+  } else {
+    const verificationMicrousd = input.includeVerification === false
+      ? 0
+      : VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD;
+    perSceneMicrousd = baseImageMicrousd + verificationMicrousd;
+  }
+
+  const wolfFormMicrousd = uncachedWolfForms * VISUAL_WOLF_FORM_VARIANT_MICROUSD;
+  const estimatedProviderCostMicrousd = perSceneMicrousd * itemCount + wolfFormMicrousd;
   const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
   // Reserve 2x ceiling to cover 1 primary + 1 fallback/retry provider attempt.
   const maxHoldMillicredits = Math.max(minMillicredits, microusdToMillicredits(estimatedProviderCostMicrousd * 2));
@@ -1458,11 +1552,25 @@ export function computeFixedAudioUpgradeMillicredits(minMillicredits: number): n
   return computeFixedPlayerUpgradeCredits(minMillicredits) * MILLICREDITS_PER_CREDIT;
 }
 
-export function computeFixedVisualSceneMillicredits(imageModel?: VisualImageModelId): number {
+export function computeFixedVisualSceneMillicredits(
+  input?:
+    | VisualImageModelId
+    | {
+        imageModel?: VisualImageModelId;
+        panelCount?: number;
+        uncachedWolfForms?: number;
+        mode?: VisualSceneQuoteInput["mode"];
+      },
+): number {
+  const normalized = typeof input === "string" || input === undefined
+    ? { imageModel: input }
+    : input;
   const perScene = estimateVisualSceneQuote({
-    imageModel,
+    imageModel: normalized.imageModel,
     sceneCount: 1,
-    mode: "regenerate",
+    panelCount: normalized.panelCount,
+    uncachedWolfForms: normalized.uncachedWolfForms,
+    mode: normalized.mode ?? "regenerate",
   });
   return computeFixedPlayerUpgradeCredits(perScene.minMillicredits) * MILLICREDITS_PER_CREDIT;
 }

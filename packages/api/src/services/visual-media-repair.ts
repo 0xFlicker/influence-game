@@ -16,6 +16,7 @@ import {
   estimateVisualSceneQuote,
   reserveCreditHold,
   visualRepairHoldKey,
+  visualScenePanelCount,
 } from "./credit-metering.js";
 
 const jobs = schema.visualRepairJobs, versions = schema.visualMediaVersions, publications = schema.visualMediaPublications;
@@ -66,6 +67,8 @@ export interface ControlVisualMediaOptions {
   bypassCreditEnforcement?: boolean;
   forceCreditEnforcement?: boolean;
   fixedPrice?: boolean;
+  /** Optional batch-allocated uncached wolf-form count so sibling wolf scenes in one batch do not double-charge. */
+  uncachedWolfFormsOverride?: number;
   leaseFence?: { key: string; token: string };
 }
 
@@ -222,13 +225,27 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
         }
         const id = randomUUID(), version = input.expectedVersion + 1;
         await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+        const panelCount = visualScenePanelCount(plan.cast.length);
+        const uncachedWolfForms =
+          input.action === "verify" || input.action === "harmonize"
+            ? 0
+            : options.uncachedWolfFormsOverride !== undefined
+              ? options.uncachedWolfFormsOverride
+              : plan.cast.filter(member => Boolean(member.variant && !member.variant.resolved)).length;
         const quote = estimateVisualSceneQuote({
           imageModel: renderContext.imageModel,
           sceneCount: 1,
+          panelCount,
+          uncachedWolfForms,
           mode: input.action,
         });
         const holdMillicredits = options.fixedPrice
-          ? computeFixedVisualSceneMillicredits(renderContext.imageModel)
+          ? computeFixedVisualSceneMillicredits({
+              imageModel: renderContext.imageModel,
+              panelCount,
+              uncachedWolfForms,
+              mode: input.action,
+            })
           : quote.maxHoldMillicredits;
         await reserveCreditHold(tx, {
           idempotencyKey: visualRepairHoldKey(id),

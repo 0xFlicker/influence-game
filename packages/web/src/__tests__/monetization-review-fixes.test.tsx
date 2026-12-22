@@ -111,15 +111,17 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     expect(loadingHtml).not.toContain("claude-opus-5-5");
   });
 
-  test("F-017 & F-020: ledger preserves exact 3-decimal millicredits (999/1,001/1,234 mCr) and anchor 41 quotes 35 cr for 8p Influence without double rounding", () => {
-    // 1 cr split debit: -500 mCr monthly / -500 mCr purchased
-    expect(formatLedgerSignedDelta(-500, 0)).toBe("-0.5 cr");
-    // Exact 3-decimal millicredit precision (F-017 reopened)
-    expect(formatLedgerSignedDelta(-999, 0)).toBe("-0.999 cr");
-    expect(formatLedgerSignedDelta(-1_001, 0)).toBe("-1.001 cr");
-    expect(formatExactMillicredits(1_234)).toBe("1.234 cr");
-    // Sub-credit Studio debit: -250 mCr
-    expect(formatLedgerSignedDelta(-250, 0)).toBe("-0.25 cr");
+  test("F-017 & F-020: ledger formats balances and deltas to nearest whole credit (never showing 0 cr for non-zero debits) and anchor 41 quotes 35 cr for 8p Influence without double rounding", () => {
+    // Legacy sub-credit and fractional millicredit debits round to nearest whole credit (min 1 cr for non-zero deltas)
+    expect(formatLedgerSignedDelta(-500, 0)).toBe("-1 cr");
+    expect(formatLedgerSignedDelta(-999, 0)).toBe("-1 cr");
+    expect(formatLedgerSignedDelta(-1_001, 0)).toBe("-1 cr");
+    expect(formatLedgerSignedDelta(-73_512, -74)).toBe("-74 cr");
+    expect(formatLedgerSignedDelta(-69_240, -69)).toBe("-69 cr");
+    expect(formatExactMillicredits(1_234)).toBe("1 cr");
+    expect(formatExactMillicredits(1_534_248)).toBe("1,534 cr");
+    // Tiny legacy sub-credit debit never renders as "-0 cr"
+    expect(formatLedgerSignedDelta(-250, 0)).toBe("-1 cr");
     expect(formatLedgerSignedDelta(1_900_000, 1900)).toBe("+1,900 cr");
 
     // F-020: Exact unrounded anchor 41 produces 35 cr for 8p Influence (not 30 cr from rounded influence10p = 40)
@@ -166,7 +168,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     ).toBe("—");
     expect(formatLedgerBalanceAfter(pre0220Entry)).toBe("—");
 
-    // Exact millicredit balance after (1,500 mCr grant + 250 mCr purchased = 1.75 cr)
+    // Nearest whole-credit balance after (1,500 mCr grant + 250 mCr purchased = 1,750 mCr -> "2 cr")
     const modernEntry: CreditLedgerEntry = {
       ...pre0220Entry,
       id: "modern-studio-1",
@@ -175,7 +177,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
       grantBalanceAfterMillicredits: 1_500,
       purchasedBalanceAfterMillicredits: 250,
     };
-    expect(formatLedgerBalanceAfter(modernEntry)).toBe("1.75 cr");
+    expect(formatLedgerBalanceAfter(modernEntry)).toBe("2 cr");
 
     // Admin telemetry entry
     expect(

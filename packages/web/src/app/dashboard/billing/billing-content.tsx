@@ -13,19 +13,12 @@ import {
 } from "@/lib/billing-api";
 
 /**
- * Formats an exact non-negative millicredit magnitude for ledger rows with up to
- * three fractional digits (preserving exact 0.001 cr precision so 999 mCr and
- * 1,001 mCr never round to "1 cr").
+ * Formats a non-negative millicredit magnitude as the nearest whole credit
+ * (e.g. `1_534_248 -> "1,534 cr"`, `73_512 -> "74 cr"`).
  */
 export function formatExactMillicredits(millicredits: number): string {
-  const abs = Math.abs(Math.round(millicredits));
-  const whole = Math.floor(abs / 1_000);
-  const frac = abs % 1_000;
-  if (frac === 0) {
-    return `${whole.toLocaleString()} cr`;
-  }
-  const fracStr = String(frac).padStart(3, "0").replace(/0+$/, "");
-  return `${whole.toLocaleString()}.${fracStr} cr`;
+  const whole = Math.round(Math.abs(millicredits) / 1_000);
+  return `${whole.toLocaleString()} cr`;
 }
 
 export function formatLedgerSignedDelta(
@@ -36,7 +29,8 @@ export function formatLedgerSignedDelta(
   if (typeof millicredits === "number") {
     if (millicredits === 0) return "—";
     const sign = millicredits > 0 ? "+" : "-";
-    return `${sign}${formatExactMillicredits(Math.abs(millicredits))}`;
+    const whole = Math.max(1, Math.round(Math.abs(millicredits) / 1_000));
+    return `${sign}${whole.toLocaleString()} cr`;
   }
   if (fallbackWholeCredits === 0) return "—";
   return `${fallbackWholeCredits > 0 ? "+" : ""}${fallbackWholeCredits.toLocaleString()} cr`;

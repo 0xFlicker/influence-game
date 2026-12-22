@@ -6,8 +6,9 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { AudioTrackConflict, preflightSparseAudioGenerate } from "./audio-tracks.js";
 import {
+  combineCreditQuotes,
   computeFixedAudioUpgradeMillicredits,
-  computeFixedVisualSceneMillicredits,
+  computeFixedPlayerUpgradeCredits,
   CreditAccountPausedError,
   estimateVisualSceneQuote,
   InsufficientCreditsError,
@@ -878,13 +879,23 @@ export async function quoteGameProductionUpgrade(
 
   const visualsInProgress = activeScenesCount > 0;
   const visualsAlreadyComplete = !visualsInProgress && missingScenesCount === 0;
+  const billableVisualScenes = [
+    ...plan.visuals.missingScenes,
+    ...plan.visuals.staleScenes,
+  ];
   const effectiveVisualQuote =
-    plan.visuals.staleScenes.length > 0
-      ? estimateVisualSceneQuote({ sceneCount: missingScenesCount })
-      : plan.visuals.quote;
+    billableVisualScenes.length > 0
+      ? combineCreditQuotes(billableVisualScenes.map((scene) => scene.quote))
+      : estimateVisualSceneQuote({ sceneCount: 0 });
   const visualFixedMillicredits = visualsAlreadyComplete
     ? 0
-    : computeFixedVisualSceneMillicredits() * missingScenesCount;
+    : billableVisualScenes.reduce(
+        (sum, scene) =>
+          sum +
+          computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) *
+            MILLICREDITS_PER_CREDIT,
+        0,
+      );
   const visualCredits = millicreditsToWholeCreditsCeil(visualFixedMillicredits);
 
   const audioTrackStatus = normalizeAudioTrackStatus(
