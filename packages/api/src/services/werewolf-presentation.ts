@@ -21,7 +21,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { readWerewolfEvents, readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { werewolfReferenceMetadata, WEREWOLF_AUTO_PUBLISHER } from "./werewolf-production.js";
 import { readVisualProfileImage, visualProfileImageSource } from "./visual-game-assets.js";
-import { ownedPublicAvatarStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
+import { isValidLocalStorageKey, ownedPublicObjectStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { draftImageHash, readAgentDraftImageReference } from "./agent-draft-images.js";
 import { gamePlayerModelPreference } from "./game-player-model-preference.js";
 
@@ -94,7 +94,7 @@ export function parseCachedWerewolfCharacterRef(raw: unknown): ParsedCachedWerew
       return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
     }
     if (candidate.kind === "local") {
-      if (typeof candidate.key !== "string" || !candidate.key) return { status: "malformed" };
+      if (typeof candidate.key !== "string" || !isValidLocalStorageKey(candidate.key)) return { status: "malformed" };
       return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
     }
     if (candidate.kind === "public") {
@@ -102,11 +102,7 @@ export function parseCachedWerewolfCharacterRef(raw: unknown): ParsedCachedWerew
         return { status: "malformed" };
       }
       try {
-        const parsedUrl = new URL(candidate.url);
-        if (parsedUrl.protocol !== "https:" && parsedUrl.protocol !== "http:") {
-          return { status: "malformed" };
-        }
-        const ownedKey = ownedPublicAvatarStorageKey(candidate.url);
+        const ownedKey = ownedPublicObjectStorageKey(candidate.url);
         if (!ownedKey || ownedKey !== candidate.key || resolvePublicObjectDeliveryUrl(candidate.url) !== candidate.url) {
           return { status: "malformed" };
         }

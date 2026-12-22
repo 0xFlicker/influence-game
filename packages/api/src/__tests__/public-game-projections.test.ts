@@ -703,8 +703,10 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       expect(validBundledEntry).toBeDefined();
       const [wolfRow] = await db.select().from(schema.games).where(eq(schema.games.id, wolf.id)).limit(1);
       await mergeCompletedGameViewMapProjection(db, wolfRow!, "werewolf-characters", () => ({
+        // Exercise source-kind change: an allowlisted current bundled path (portrait) and inconsistent binary payload (body)
+        // on a player whose canonical resolution is now null must both be replaced with null.
         [nullArtPlayer.id]: {
-          portrait: { kind: "bundled", file: "/stale-worktree/packages/web/public/avatars/personas/honest.png", contentType: "image/png" },
+          portrait: validBundledEntry!.portrait,
           body: {
             storage: "private-payload-v1",
             key: `payloads/v1/binary/${"c".repeat(64)}`,
@@ -725,8 +727,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           body: { kind: "bundled", file: "/stale-worktree/packages/web/public/avatars/personas/full-body-v1/strategic.webp", contentType: "image/webp" },
         },
         [malformedPublicPlayer.id]: {
-          portrait: { kind: "public", url: "/relative/unowned.png" },
-          body: { kind: "public", key: "pfp/bad.webp", url: "https://untrusted.example/pfp/bad.webp" },
+          portrait: { kind: "public", key: "pfp/x.png", url: "https://evil.example/api/uploads/local?key=pfp/x.png" },
+          body: { kind: "public", key: "pfp/y.webp", url: "https://evil.example/api/upload/local?key=pfp/y.webp" },
         },
       }), { store });
 

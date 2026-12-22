@@ -14,7 +14,7 @@ import { savedVisualImageModel } from "./visual-image-provider.js";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { getHousePortraitKey, HOUSE_PORTRAIT_KEYS } from "@influence/engine";
 import { HOUSE_BODY_ART, bundledHouseBody } from "@influence/engine/house-character-art";
-import { readLocalUpload, ownedPublicAvatarStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
+import { isValidLocalStorageKey, readLocalUpload, ownedPublicObjectStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { renderVisualAssetBestEffort } from "./visual-render-journal.js";
 import { readVisualArtifact, storeVisualArtifact } from "./visual-scene-store.js";
 import { CUTOUT_RECIPE, cutoutMode } from "./character-cutouts.js";
@@ -149,10 +149,10 @@ export function visualProfileImageSource(url: string | null, profile: VisualProf
   const parsed = new URL(url, "http://visual.invalid");
   if (parsed.pathname === "/api/uploads/local") {
     const key = parsed.searchParams.get("key");
-    if (!key) throw new Error("Visual upload is missing its storage key");
+    if (!key || !isValidLocalStorageKey(key)) throw new Error("Visual upload is missing its storage key");
     return { kind: "local", key } as const;
   }
-  const key = ownedPublicAvatarStorageKey(url);
+  const key = ownedPublicObjectStorageKey(url);
   if (!key) throw new Error("Visual reference must use application image storage");
   return { kind: "public", key, url: resolvePublicObjectDeliveryUrl(url) } as const;
 }

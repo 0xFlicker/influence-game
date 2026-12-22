@@ -341,6 +341,22 @@ export function resolveOptionalPublicObjectDeliveryUrl(value: string | null): st
   }
 }
 
+/** Validates an application-owned public object-storage URL (strictly configured HTTPS buckets, never local-upload paths). */
+export function ownedPublicObjectStorageKey(avatarUrl: string): string | null {
+  const parsed = parseUrl(avatarUrl);
+  if (!parsed) return null;
+  return publicObjectKeyFromConfiguredS3(parsed);
+}
+
+export function isValidLocalStorageKey(key: string): boolean {
+  try {
+    validateLocalKey(key);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function ownedPublicAvatarStorageKey(
   avatarUrl: string,
   publicBaseUrl?: string,

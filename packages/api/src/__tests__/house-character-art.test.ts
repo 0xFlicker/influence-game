@@ -22,7 +22,7 @@ import { storeVisualArtifact } from "../services/visual-scene-store.js";
 import { pathToFileURL } from "node:url";
 
 let db: DrizzleDB, directory: string | undefined;
-const envKeys = ["INFLUENCE_PERSONA_ASSET_DIR", "CHARACTER_CUTOUT_MODE", "CUTOUT_API_URL", "INFLUENCE_DEPLOYMENT_ENVIRONMENT"] as const;
+const envKeys = ["INFLUENCE_PERSONA_ASSET_DIR", "CHARACTER_CUTOUT_MODE", "CUTOUT_API_URL", "INFLUENCE_DEPLOYMENT_ENVIRONMENT", "HOUSE_OBJECT_STORAGE_PROVIDER", "LINODE_OBJ_ENDPOINT", "LINODE_OBJ_BUCKET"] as const;
 let saved: Record<string, string | undefined>;
 beforeEach(async () => { saved = Object.fromEntries(envKeys.map(key => [key, process.env[key]])); db = await setupTestDB(); delete process.env.INFLUENCE_PERSONA_ASSET_DIR; });
 afterEach(async () => {
@@ -273,7 +273,7 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
     expect(cached?.payload[player.id]?.body?.file).toBe(canonicalBodyPath);
   }
 
-  // 3. Malformed cached refs (primitives, falsy non-null, non-string file, invalid file:// URL, incomplete/non-binary/inconsistent stored payload, malformed public refs) recover without 500 or false 404.
+  // 3. Malformed cached refs (primitives, falsy non-null, non-string file, invalid file:// URL, incomplete/non-binary/inconsistent stored payload, malformed local keys, malformed/foreign public refs) recover without 500 or false 404.
   for (const badValue of [
     "oops",
     123,
@@ -282,8 +282,12 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
     0,
     { kind: "bundled", file: 123, contentType: "image/webp" },
     { kind: "bundled", file: "file://%zz", contentType: "image/webp" },
+    { kind: "local", key: "../escape.png" },
+    { kind: "local", key: "/abs/escape.png" },
     { kind: "public", url: "/relative/unowned.png" },
     { kind: "public", key: "pfp/avatar.png", url: "https://untrusted.example/pfp/avatar.png" },
+    { kind: "public", key: "pfp/avatar.png", url: "https://evil.example/api/uploads/local?key=pfp/avatar.png" },
+    { kind: "public", key: "pfp/avatar.png", url: "https://evil.example/api/upload/local?key=pfp/avatar.png" },
     { key: "payloads/v1/binary/abc", byteLength: 100 },
     {
       storage: "private-payload-v1",
@@ -355,6 +359,22 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
     expect(afterNullMapHit.status).toBe(200);
     expect(afterNullMapHit.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(afterNullMapHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+  }
+
+  // Valid owned public-object reference control: passes validation and serves 307 redirect with zero DB hits on GET & HEAD.
+  delete process.env.HOUSE_OBJECT_STORAGE_PROVIDER;
+  process.env.LINODE_OBJ_ENDPOINT = "https://us-iad-1.linodeobjects.com";
+  process.env.LINODE_OBJ_BUCKET = "influence-public-test";
+  const ownedPublicUrl = "https://influence-public-test.us-iad-1.linodeobjects.com/pfp/owned-avatar.webp";
+  await mergeCompletedGameViewMapProjection(db, gameRow, "werewolf-characters", () => ({
+    [player.id]: { body: { kind: "public", key: "pfp/owned-avatar.webp", url: ownedPublicUrl } },
+  }), { store });
+  for (const method of ["GET", "HEAD"] as const) {
+    const publicHit = await zeroDbRoutes.request(bodyUrl, { method });
+    expect(publicHit.status).toBe(307);
+    expect(publicHit.headers.get("location")).toBe(ownedPublicUrl);
+    expect(publicHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(publicHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
   }
 
   // Explicit null remains an authoritative zero-DB 404 cache hit.

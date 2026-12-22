@@ -841,19 +841,20 @@ export async function warmCompletedGameProjections(
                   const existingBundledTrusted = existingBundled
                     ? await resolveTrustedBundledPersonaFile(existingBundled.file, imageKind)
                     : null;
+                  const valueIsBundled =
+                    value !== null
+                    && typeof value === "object"
+                    && "kind" in value
+                    && (value as { kind?: unknown }).kind === "bundled"
+                    && "file" in value
+                    && typeof (value as { file?: unknown }).file === "string";
                   const needsBundledHeal =
                     existingBundled !== null
                     && (
                       existingBundled.file.startsWith("file://")
                       || existingBundledTrusted?.status === "untrusted"
-                      || (
-                        value !== null
-                        && typeof value === "object"
-                        && "kind" in value
-                        && (value as { kind?: unknown }).kind === "bundled"
-                        && "file" in value
-                        && existingBundled.file !== (value as { file?: unknown }).file
-                      )
+                      || !valueIsBundled
+                      || existingBundled.file !== (value as { file: string }).file
                     );
                   if (parsedExisting.status !== "malformed" && !needsBundledHeal && (parsedExisting.status !== "negative" || value === null)) continue;
                 }
