@@ -240,6 +240,13 @@ function isActorSettled(actor: HomepageSceneActor): boolean {
   return true;
 }
 
+/** Synchronous check: true when a single image URL has settled (ready or error) or preloading is disabled. */
+export function isImageUrlSettled(url: string | null | undefined): boolean {
+  if (!url || !isHomepagePreloadingEnabled()) return true;
+  const entry = imageCache.get(url);
+  return Boolean(entry && entry.status !== "loading");
+}
+
 /** Synchronous check: true when every backdrop and cast image for this scene is decoded and ready. */
 export function isSceneAssetsReady(scene: HomepageCuratedScene | null | undefined): boolean {
   if (!scene || !isHomepagePreloadingEnabled()) return true;

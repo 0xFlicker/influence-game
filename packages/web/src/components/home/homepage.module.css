@@ -95,6 +95,10 @@
   animation: stageDrift 18s ease-out both;
 }
 
+.stageBackdropImg[data-pending-load="true"] {
+  visibility: hidden;
+}
+
 .stageLoadingBar {
   position: absolute;
   top: 0;

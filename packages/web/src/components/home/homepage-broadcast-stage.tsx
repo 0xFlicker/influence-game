@@ -18,6 +18,7 @@ import {
   getPreferredActorImageSrc,
   getPreloadedActorDimensions,
   isHomepagePreloadingEnabled,
+  isImageUrlSettled,
   isSceneAssetsReady,
   preloadSceneAssets,
   recordErroredImageUrl,
@@ -1143,6 +1144,14 @@ export function HomepageBroadcastStage({
       ? "/visual/werewolf/rooms-v1/village-hall.webp"
       : "/home/influence-home-background.png");
 
+  // Track the last backdrop settled on the persistent <img>. Initialized to the first SSR backdrop so
+  // initial paint is never hidden; only hides the stale room if a timeout commits an unresolved backdrop.
+  const [settledBackdropUrl, setSettledBackdropUrl] = useState<string>(backdropUrl);
+  const backdropPendingSwap =
+    isHomepagePreloadingEnabled()
+    && settledBackdropUrl !== backdropUrl
+    && !isImageUrlSettled(backdropUrl);
+
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
     const isThinking = effectiveSubPhase === "thinking" && Boolean(activeBeat.thinking);
@@ -1281,6 +1290,7 @@ export function HomepageBroadcastStage({
           ref={(img) => {
             if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
               recordLoadedImageUrl(backdropUrl, img.naturalWidth, img.naturalHeight);
+              setSettledBackdropUrl((current) => (current === backdropUrl ? current : backdropUrl));
               if (activeScene) markInitialAssetSettled(`${activeScene.id}:backdrop`);
             }
           }}
@@ -1289,16 +1299,19 @@ export function HomepageBroadcastStage({
           loading="eager"
           decoding="async"
           fetchPriority="high"
+          data-pending-load={backdropPendingSwap ? "true" : undefined}
           className={styles.stageBackdropImg}
           onLoad={(event) => {
             const { naturalWidth, naturalHeight } = event.currentTarget;
             if (naturalWidth > 0 && naturalHeight > 0) {
               recordLoadedImageUrl(backdropUrl, naturalWidth, naturalHeight);
             }
+            setSettledBackdropUrl(backdropUrl);
             if (activeScene) markInitialAssetSettled(`${activeScene.id}:backdrop`);
           }}
           onError={() => {
             recordErroredImageUrl(backdropUrl);
+            setSettledBackdropUrl(backdropUrl);
             if (activeScene) markInitialAssetSettled(`${activeScene.id}:backdrop`);
           }}
         />

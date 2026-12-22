@@ -1529,6 +1529,51 @@ describe("HomepageBroadcastStage", () => {
     expect(nextImgs).toHaveLength(1);
     expect(nextImgs[0]).toBe(persistentBackdropNode);
     expect(nextImgs[0]?.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/village-hall.webp");
+    expect(nextImgs[0]?.getAttribute("data-pending-load")).toBeNull();
+  });
+
+  test("hides stale previous room if a stalled destination backdrop commits after preload timeout, then reveals on load (F-001)", async () => {
+    setHomepageImageLoaderForTests((url) => {
+      if (url === "/visual/werewolf/rooms-v1/stalled-village.webp") {
+        return new Promise<PreloadedImageResult>(() => {});
+      }
+      return Promise.resolve({ status: "ready", width: 1672, height: 941 });
+    });
+
+    const stalledBackdropSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      werewolf: [
+        {
+          ...SAMPLE_SCENES.werewolf[0]!,
+          id: "wolf-stalled-bg",
+          backdropUrl: "/visual/werewolf/rooms-v1/stalled-village.webp",
+          beats: [{ id: "wsb:1", speakerId: "w1", speakerName: "Kaiya", thinking: null, speech: "Werewolf after stalled backdrop.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={stalledBackdropSnapshot} />);
+    const backdropImg = view.container.querySelector("img[alt='']") as HTMLImageElement;
+    // Initial SSR backdrop is immediately visible (never gated by data-pending-load).
+    expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
+
+    // Switch to Werewolf whose backdrop stalls past the 1800ms preload timeout.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    await waitFor(
+      () => {
+        expect(view.getByText("Werewolf after stalled backdrop.")).toBeTruthy();
+      },
+      { timeout: 2600 },
+    );
+
+    // Same persistent <img> node hides the stale Influence bitmap until the destination backdrop finishes loading.
+    expect(view.container.querySelectorAll("img[alt='']")).toHaveLength(1);
+    expect(backdropImg.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/stalled-village.webp");
+    expect(backdropImg.getAttribute("data-pending-load")).toBe("true");
+
+    // Once the destination backdrop loads, it becomes visible immediately.
+    fireEvent.load(backdropImg);
+    expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
   });
 
   test("does not replay a completed audio clip on visibility restoration while resuming an uncached transition (F-008)", async () => {
