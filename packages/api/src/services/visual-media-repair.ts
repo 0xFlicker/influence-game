@@ -69,6 +69,40 @@ export function visualWolfFundingKey(jobId: string): string {
   return `visual-wolf-funding:v1:${jobId}`;
 }
 
+export function wolfVariantIdentityKey(v: {
+  playerId: string;
+  sourceArtifactId: string;
+  revision: string;
+  generation: string;
+}): string {
+  return `${v.playerId}:${v.sourceArtifactId}:${v.revision}:${v.generation}`;
+}
+
+export function collectFundedWolfVariantKeys(
+  plan: {
+    cast?: readonly {
+      id: string;
+      variant?: { sourceArtifactId: string; revision: string; generation: string } | null;
+    }[];
+  } | null | undefined,
+  fundedWolfIds: readonly string[],
+): string[] {
+  const fundedSet = new Set(fundedWolfIds);
+  const keys: string[] = [];
+  for (const member of plan?.cast ?? []) {
+    if (!member.variant || !fundedSet.has(member.id)) continue;
+    keys.push(
+      wolfVariantIdentityKey({
+        playerId: member.id,
+        sourceArtifactId: member.variant.sourceArtifactId,
+        revision: member.variant.revision,
+        generation: member.variant.generation,
+      }),
+    );
+  }
+  return keys;
+}
+
 export function parseVisualWolfFunding(raw: string | null | undefined): VisualWolfFundingRecord | null {
   if (!raw) return null;
   try {
@@ -334,12 +368,6 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
             (m) => !fundedWolfPlayerIds.includes(m.id),
           );
           if (uncoveredCandidates.length > 0) {
-            const variantKey = (v: {
-              playerId: string;
-              sourceArtifactId: string;
-              revision: string;
-              generation: string;
-            }) => `${v.playerId}:${v.sourceArtifactId}:${v.revision}:${v.generation}`;
             const [cachedVariants, activeSiblings] = await Promise.all([
               tx
                 .select({
@@ -351,7 +379,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
                 .from(schema.visualCharacterVariants)
                 .where(eq(schema.visualCharacterVariants.gameId, gameId)),
               tx
-                .select({ id: jobs.id })
+                .select({ id: jobs.id, plan: jobs.plan })
                 .from(jobs)
                 .where(
                   and(
@@ -360,8 +388,9 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
                   ),
                 ),
             ]);
-            const cachedSet = new Set(cachedVariants.map(variantKey));
+            const cachedSet = new Set(cachedVariants.map(wolfVariantIdentityKey));
             const siblingIds = activeSiblings.map((s) => s.id);
+            const siblingById = new Map(activeSiblings.map((s) => [s.id, s]));
             const [siblingFundingRows, siblingOpenHolds] = siblingIds.length > 0
               ? await Promise.all([
                   tx
@@ -386,27 +415,27 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
                 ])
               : [[], []];
             const siblingOpenSet = new Set(siblingOpenHolds.map((h) => h.targetId));
-            const siblingFundedSet = new Set<string>();
+            const siblingFundedVariantKeys = new Set<string>();
             for (const row of siblingFundingRows) {
               const sibMatch = siblingIds.find((sibId) => visualWolfFundingKey(sibId) === row.key);
               if (!sibMatch || !siblingOpenSet.has(sibMatch)) continue;
               const parsed = parseVisualWolfFunding(row.value);
-              if (parsed) {
-                for (const wolfId of parsed.wolfIds) siblingFundedSet.add(wolfId);
+              const sibJob = siblingById.get(sibMatch);
+              if (parsed && sibJob) {
+                for (const key of collectFundedWolfVariantKeys(sibJob.plan, parsed.wolfIds)) {
+                  siblingFundedVariantKeys.add(key);
+                }
               }
             }
-            const missingCoverage = uncoveredCandidates.filter(
-              (m) =>
-                !siblingFundedSet.has(m.id)
-                && !cachedSet.has(
-                  variantKey({
-                    playerId: m.id,
-                    sourceArtifactId: m.variant!.sourceArtifactId,
-                    revision: m.variant!.revision,
-                    generation: m.variant!.generation,
-                  }),
-                ),
-            );
+            const missingCoverage = uncoveredCandidates.filter((m) => {
+              const key = wolfVariantIdentityKey({
+                playerId: m.id,
+                sourceArtifactId: m.variant!.sourceArtifactId,
+                revision: m.variant!.revision,
+                generation: m.variant!.generation,
+              });
+              return !siblingFundedVariantKeys.has(key) && !cachedSet.has(key);
+            });
             if (missingCoverage.length > 0) {
               const reallocatableSet = new Set(options.authorizedReallocatableWolfIds ?? []);
               if (missingCoverage.every((m) => reallocatableSet.has(m.id))) {

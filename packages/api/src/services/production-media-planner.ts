@@ -101,7 +101,7 @@ async function readActiveGameWolfFormPlayerIds(
   catalog: SceneCatalog,
 ): Promise<Set<string>> {
   if (game.gameKind !== "werewolf") return new Set();
-  const [activeJobs, preparingScenes] = await Promise.all([
+  const [activeJobs, preparingScenes, assetRows] = await Promise.all([
     db
       .select({
         id: schema.visualRepairJobs.id,
@@ -126,7 +126,27 @@ async function readActiveGameWolfFormPlayerIds(
             ),
           )
       : Promise.resolve([]),
+    db
+      .select({ cast: schema.visualGameAssets.cast })
+      .from(schema.visualGameAssets)
+      .where(eq(schema.visualGameAssets.gameId, game.id))
+      .limit(1),
   ]);
+  const frozenRefByPlayer = new Map(
+    (assetRows[0]?.cast ?? []).map((member) => [member.id, member.referenceArtifactId]),
+  );
+  const matchesInitialWolfVariant = (
+    member: {
+      id: string;
+      variant?: { sourceArtifactId: string; revision: string; generation: string } | null;
+    },
+  ): boolean => {
+    if (!member.variant) return false;
+    if (member.variant.revision !== WEREWOLF_FORM_REVISION) return false;
+    if (member.variant.generation !== "initial") return false;
+    const frozenRef = frozenRefByPlayer.get(member.id);
+    return !frozenRef || frozenRef === member.variant.sourceArtifactId;
+  };
 
   const activeWolfIds = new Set<string>();
   if (activeJobs.length > 0) {
@@ -156,16 +176,23 @@ async function readActiveGameWolfFormPlayerIds(
     for (const job of activeJobs) {
       const funding = fundingByKey.get(visualWolfFundingKey(job.id));
       if (funding) {
-        // Only count explicitly funded wolf IDs whose hold is still open; an unfunded sibling
-        // (`wolfIds: []`) or a job whose hold was released must NEVER suppress wolf charges.
+        // Only count explicitly funded wolf variants matching the standard initial generation
+        // and current frozen character artwork while the job's hold is still open; an unfunded
+        // sibling (`wolfIds: []`) or a request-specific producer regeneration (`generation != "initial"`)
+        // must NEVER suppress wolf charges for unresolved initial-generation scenes.
         if (openHoldTargets.has(job.id)) {
-          for (const wolfId of funding.wolfIds) activeWolfIds.add(wolfId);
+          const fundedSet = new Set(funding.wolfIds);
+          for (const member of job.plan?.cast ?? []) {
+            if (fundedSet.has(member.id) && matchesInitialWolfVariant(member)) {
+              activeWolfIds.add(member.id);
+            }
+          }
         }
         continue;
       }
-      // Legacy active jobs without a funding record fall back to unresolved cast variants.
+      // Legacy active jobs without a funding record fall back to unresolved initial-generation variants.
       for (const member of job.plan?.cast ?? []) {
-        if (member.variant && !member.variant.resolved) {
+        if (member.variant && !member.variant.resolved && matchesInitialWolfVariant(member)) {
           activeWolfIds.add(member.id);
         }
       }
@@ -987,6 +1014,13 @@ export interface BatchVisualEnqueueOptions {
   onBeforeUnitDispatch?: () => Promise<void>;
   /** Optional transactional lease row fence validated with FOR UPDATE inside each admission tx. */
   leaseFence?: { key: string; token: string };
+  /**
+   * Optional maximum visual reservation authorized by a validated `planStudioMedia` quote.
+   * Rejects the batch with `StudioMediaPlanConflictError` before reserving any credits if an
+   * external wolf-form sponsor disappeared after plan validation and drove the required batch
+   * price above what the caller confirmed.
+   */
+  maxAuthorizedVisualMillicredits?: number;
 }
 
 function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number {
@@ -1163,6 +1197,14 @@ export async function enqueueBatchVisuals(
             mode: "regenerate",
           }).maxHoldMillicredits,
         );
+  }
+  if (
+    options.maxAuthorizedVisualMillicredits !== undefined
+    && requiredBatchMillicredits > options.maxAuthorizedVisualMillicredits
+  ) {
+    throw new StudioMediaPlanConflictError(
+      "Media plan is stale because character form coverage changed before queueing. Re-plan before queueing.",
+    );
   }
   if (requiredBatchMillicredits > 0) {
     await assertOperatorCreditHeadroom(db, operatorId, requiredBatchMillicredits, options);
@@ -1408,6 +1450,8 @@ export async function enqueueStudioMedia(
     fixedPrice?: boolean;
     allowResetInterruptedClips?: boolean;
     onBeforeUnitDispatch?: () => Promise<void>;
+    /** Optional hook invoked immediately after `planHash` validation and before batch admission. */
+    onAfterPlanValidated?: () => Promise<void>;
     leaseFence?: { key: string; token: string };
   } = {},
 ): Promise<StudioMediaEnqueueResponse> {
@@ -1427,6 +1471,9 @@ export async function enqueueStudioMedia(
     throw new StudioMediaPlanConflictError(
       "Media plan is stale because scene or audio state changed. Re-plan before queueing.",
     );
+  }
+  if (options.onAfterPlanValidated) {
+    await options.onAfterPlanValidated();
   }
 
   const targetScenes = request.visuals
@@ -1463,7 +1510,13 @@ export async function enqueueStudioMedia(
   }
 
   let requiredVisualMillicredits = 0;
+  let validatedPlanVisualMillicredits = 0;
   if (targetScenes.length > 0) {
+    for (const scene of targetScenes) {
+      validatedPlanVisualMillicredits += options.fixedPrice
+        ? computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) * MILLICREDITS_PER_CREDIT
+        : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
+    }
     const sceneRequestIds = targetScenes.map(scene => `${request.requestId}:${scene.key.slice(0, 32)}`);
     const existingVisualRequests = await loadPayloads(
       db
@@ -1478,11 +1531,7 @@ export async function enqueueStudioMedia(
         ),
     );
     if (existingVisualRequests.length === 0) {
-      for (const scene of targetScenes) {
-        requiredVisualMillicredits += options.fixedPrice
-          ? computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) * MILLICREDITS_PER_CREDIT
-          : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
-      }
+      requiredVisualMillicredits = validatedPlanVisualMillicredits;
     } else {
       // Partial retry: re-allocate uncached wolf forms across only non-existing scenes using live
       // cached variants + active funded jobs (never crediting terminal failed receipts whose holds released).
@@ -1522,6 +1571,11 @@ export async function enqueueStudioMedia(
               }).maxHoldMillicredits,
             );
       }
+      if (requiredVisualMillicredits > validatedPlanVisualMillicredits) {
+        throw new StudioMediaPlanConflictError(
+          "Media plan is stale because character form coverage changed before queueing. Re-plan before queueing.",
+        );
+      }
     }
   }
 
@@ -1558,6 +1612,7 @@ export async function enqueueStudioMedia(
         fixedPrice: options.fixedPrice,
         onBeforeUnitDispatch: options.onBeforeUnitDispatch,
         leaseFence: options.leaseFence,
+        maxAuthorizedVisualMillicredits: validatedPlanVisualMillicredits,
       },
     );
     for (const item of batchResult.queued) {

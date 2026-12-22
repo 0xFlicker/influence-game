@@ -23,7 +23,12 @@ import {
   grantPurchasedCredits,
   readHouseCreditWallet,
 } from "../services/house-credits.js";
-import { enqueueBatchVisuals, enqueueStudioMedia, planStudioMedia } from "../services/production-media-planner.js";
+import {
+  enqueueBatchVisuals,
+  enqueueStudioMedia,
+  planStudioMedia,
+  StudioMediaPlanConflictError,
+} from "../services/production-media-planner.js";
 import { readReplayVisualSceneCatalog, renderMissingReplayScene } from "../services/visual-replay-production.js";
 import { buildWerewolfProductionSourceSnapshot } from "../services/werewolf-production-source.js";
 import { WEREWOLF_FORM_REVISION } from "../services/werewolf-scene-plan.js";
@@ -5688,9 +5693,14 @@ describe("Post-game player-funded production upgrades", () => {
     });
 
     let primaryFailureFinished = false;
-    let primaryFailurePromise!: Promise<void>;
+    let primaryFailurePromise: Promise<void> | null = null;
     try {
-      await admissionPaused;
+      await Promise.race([
+        admissionPaused,
+        admissionTxPromise.then(() => {
+          throw new Error("Admission transaction completed before signaling pause barrier");
+        }),
+      ]);
       primaryFailurePromise = executeVisualMediaJob(
         db,
         { ...r6PrimaryClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
@@ -5705,7 +5715,7 @@ describe("Post-game player-funded production upgrades", () => {
 
       // Positively observe PostgreSQL advisory-lock contention in `pg_locks` with a bounded
       // timeout so the test genuinely proves primary's terminal failure transaction blocked on
-      // the per-game `visual-media` advisory lock held by sibling admission (F-021).
+      // the per-game `visual-media` advisory lock held by sibling admission (F-021/F-025).
       const lockDeadline = Date.now() + 5_000;
       let observedContention = false;
       while (Date.now() < lockDeadline) {
@@ -5722,8 +5732,13 @@ describe("Post-game player-funded production upgrades", () => {
       expect(primaryFailureFinished).toBe(false);
     } finally {
       allowAdmissionCommit();
+      await Promise.allSettled([
+        admissionTxPromise,
+        ...(primaryFailurePromise ? [primaryFailurePromise] : []),
+      ]);
     }
-    await Promise.all([admissionTxPromise, primaryFailurePromise]);
+    await admissionTxPromise;
+    await primaryFailurePromise!;
     expect(primaryFailureFinished).toBe(true);
 
     const [r6TransferredHold] = await db
@@ -6082,4 +6097,247 @@ describe("Post-game player-funded production upgrades", () => {
     expect(acctAfterSettle?.protectedExpiredGrantMillicredits).toBe(0);
     expect(acctAfterSettle?.protectedExpiredGrantCutoffAt).toBeNull();
   }, 30_000);
+
+  test("Codex R8 regressions (F-023 generation-exact active coverage, F-024 validated-plan visual price cap)", async () => {
+    const catalog = await readReplayVisualSceneCatalog(db, fixture.werewolf.id);
+    const wolfScenes = catalog.scenes.filter(
+      (s) => "wolfIds" in s && Array.isArray(s.wolfIds) && s.wolfIds.length > 0,
+    );
+    const [w0, w1] = [wolfScenes[0]!, wolfScenes[1]!];
+    const w0WolfIds = "wolfIds" in w0 && Array.isArray(w0.wolfIds) ? w0.wolfIds : [];
+    expect(w0WolfIds.length).toBeGreaterThan(0);
+
+    await ensureCreditAccount(db, viewerId, { isProducer: false });
+    await ensureCreditAccount(db, secondViewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 0, purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 0, purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, secondViewerId));
+
+    // Seed w0's visualScenes row via renderMissingReplayScene then immediately fail it so w0
+    // exists cleanly without published versions or cached variants, while w1 remains a missing
+    // scene for planStudioMedia / enqueueStudioMedia.
+    const seedW0 = await renderMissingReplayScene(
+      db,
+      fixture.werewolf.id,
+      fixture.producer.userId,
+      { key: w0.key, previewHash: w0.previewHash, requestId: `f023-seed-w0-${randomUUID()}` },
+      { isProducer: true },
+    );
+    expect(seedW0.accepted).toBe(true);
+    const [seedW0Job] = await db
+      .select({ sceneId: schema.visualRepairJobs.sceneId, version: schema.visualRepairJobs.version })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, seedW0.jobId!));
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(eq(schema.creditHolds.state, "held"));
+
+    // 1. F-023: A producer regenerating wolf forms under a request-specific generation MUST NOT
+    //    sponsor an uncached initial-generation sibling at admission or suppress its quote.
+    const producerRegenReqId = `f023-prod-regen-${randomUUID()}`;
+    const producerRegenReceipt = await controlVisualMedia(
+      db,
+      fixture.werewolf.id,
+      fixture.producer.userId,
+      {
+        requestId: producerRegenReqId,
+        sceneId: seedW0Job!.sceneId!,
+        expectedVersion: seedW0Job!.version,
+        action: "regenerate",
+        regenerateForms: true,
+      },
+      { isProducer: true },
+    );
+    expect(producerRegenReceipt.accepted).toBe(true);
+    const [producerRegenJob] = await db
+      .select({ plan: schema.visualRepairJobs.plan })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, producerRegenReceipt.jobId!));
+    expect(
+      producerRegenJob?.plan.cast
+        .filter((m) => Boolean(m.variant))
+        .every((m) => m.variant?.generation === producerRegenReqId),
+    ).toBe(true);
+
+    // Verify planStudioMedia does NOT treat the incompatible producer regeneration as active
+    // initial-generation wolf coverage!
+    const f023Source = await buildWerewolfProductionSourceSnapshot(db, fixture.werewolf.id, {
+      audience: "omniscient",
+      thinking: true,
+    });
+    const f023AllMoments = f023Source.catalog.moments.map((m) => m.id);
+    const f023FullPlan = await planStudioMedia(db, fixture.werewolf.id, {
+      momentIds: f023AllMoments,
+      visuals: true,
+      audio: false,
+      audience: "omniscient",
+      thinking: true,
+    });
+    const f023W1Scene = f023FullPlan.visuals.missingScenes.find((s) => s.key === w1.key);
+    expect(f023W1Scene).toBeDefined();
+    const f023HuntOnlyPlan = await planStudioMedia(db, fixture.werewolf.id, {
+      momentIds: f023W1Scene!.momentIds,
+      visuals: true,
+      audio: false,
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(f023HuntOnlyPlan.visuals.missingScenes).toHaveLength(1);
+    expect(f023HuntOnlyPlan.visuals.missingScenes[0]!.quote.minMillicredits).toBe(
+      estimateVisualSceneQuote({
+        panelCount: visualScenePanelCount(w1.participants.length),
+        uncachedWolfForms: w0WolfIds.length,
+        mode: "regenerate",
+      }).minMillicredits,
+    );
+
+    // Initial-generation base-only admission MUST reject with stale_preview (cannot be sponsored
+    // by the incompatible request-specific generation!), leaving zero jobs/holds for viewerId!
+    const incompatibleSponsorReject = await renderMissingReplayScene(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        key: w1.key,
+        previewHash: w1.previewHash,
+        requestId: `f023-base-reject-${randomUUID()}`,
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+        fundedWolfPlayerIdsOverride: [],
+      },
+    );
+    expect(incompatibleSponsorReject.accepted).toBe(false);
+    expect(incompatibleSponsorReject.code).toBe("stale_preview");
+
+    // 2. F-024: External sponsor failing AFTER `planStudioMedia` validates `planHash` and BEFORE
+    //    `enqueueBatchVisuals` snapshots active funding MUST reject with `StudioMediaPlanConflictError`
+    //    instead of silently charging the higher wolf-inclusive price!
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(eq(schema.creditHolds.state, "held"));
+
+    // Delete w1's unreferenced visualScenes row (inserted before controlVisualMedia rejected)
+    // so w1 is back to missing for the F-024 planStudioMedia / enqueueStudioMedia flow.
+    await db
+      .delete(schema.visualScenes)
+      .where(
+        and(
+          eq(schema.visualScenes.gameId, fixture.werewolf.id),
+          sql`${schema.visualScenes.id} <> ${seedW0Job!.sceneId!}`,
+        ),
+      );
+
+    // External sponsor (secondViewerId) actively funds initial wolf forms on w0.
+    const extSponsor = await controlVisualMedia(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: `f024-ext-sponsor-${randomUUID()}`,
+        sceneId: seedW0Job!.sceneId!,
+        expectedVersion: seedW0Job!.version + 1,
+        action: "regenerate",
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(extSponsor.accepted).toBe(true);
+    const extSponsorJobId = extSponsor.jobId!;
+
+    // ViewerId plans ONLY w1 while external sponsor is active -> plan excludes wolf forms!
+    const f024Plan = await planStudioMedia(db, fixture.werewolf.id, {
+      momentIds: f023W1Scene!.momentIds,
+      visuals: true,
+      audio: false,
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(f024Plan.visuals.missingScenes).toHaveLength(1);
+    expect(f024Plan.visuals.missingScenes[0]!.key).toBe(w1.key);
+
+    // enqueueStudioMedia validates planHash, then external sponsor fails terminally right before
+    // enqueueBatchVisuals snapshots active funding. With 500 cr balance, affordability would pass —
+    // the validated-plan cap MUST reject with StudioMediaPlanConflictError!
+    let f024Thrown: unknown = null;
+    try {
+      await enqueueStudioMedia(
+        db,
+        fixture.werewolf.id,
+        viewerId,
+        {
+          requestId: `f024-enq-${randomUUID()}`,
+          planHash: f024Plan.planHash,
+          momentIds: f023W1Scene!.momentIds,
+          visuals: true,
+          audio: false,
+          audience: "omniscient",
+          thinking: true,
+        },
+        {
+          isProducer: false,
+          forceCreditEnforcement: true,
+          fixedPrice: true,
+          onAfterPlanValidated: async () => {
+            const extOwner = `worker-f024-ext-${randomUUID().slice(0, 6)}`;
+            await db
+              .update(schema.visualRepairJobs)
+              .set({ status: "rendering", owner: extOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+              .where(eq(schema.visualRepairJobs.id, extSponsorJobId));
+            const [extClaim] = await db
+              .select()
+              .from(schema.visualRepairJobs)
+              .where(eq(schema.visualRepairJobs.id, extSponsorJobId));
+            await executeVisualMediaJob(
+              db,
+              { ...extClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+              new AbortController().signal,
+              async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+              async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+            );
+          },
+        },
+      );
+    } catch (error) {
+      f024Thrown = error;
+    }
+    expect(f024Thrown).toBeInstanceOf(StudioMediaPlanConflictError);
+
+    // Confirm ZERO credit holds or debits were created for viewerId on the rejected upgrade!
+    const viewerOpenHoldsAfterF024 = await db
+      .select({ id: schema.creditHolds.id })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.userId, viewerId),
+          eq(schema.creditHolds.state, "held"),
+        ),
+      );
+    expect(viewerOpenHoldsAfterF024).toHaveLength(0);
+    const [viewerAcctAfterF024] = await db
+      .select({
+        purchasedMillicredits: schema.creditAccounts.purchasedMillicredits,
+        heldMillicredits: schema.creditAccounts.heldMillicredits,
+      })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    expect(viewerAcctAfterF024?.purchasedMillicredits).toBe(500_000);
+    expect(viewerAcctAfterF024?.heldMillicredits).toBe(0);
+  }, 20_000);
 });

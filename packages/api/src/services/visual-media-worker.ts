@@ -10,11 +10,13 @@ import { readVisualArtifact, storeVisualArtifact, type StoredVisualScene } from 
 import { readGameVisualImageModel } from "./visual-policy.js";
 import { renderVisualCandidate } from "./visual-scene-renderer.js";
 import {
+  collectFundedWolfVariantKeys,
   mediaAttempts,
   parseVisualWolfFunding,
   upsertVisualWolfFunding,
   VISUAL_LOCALIZATION_VERSION,
   visualWolfFundingKey,
+  wolfVariantIdentityKey,
 } from "./visual-media-repair.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { preparePlayerVisualJobRetry, rollupVisualRepairJobCost } from "./visual-render-journal.js";
@@ -59,6 +61,25 @@ async function transferFundedWolfHoldToActiveSiblings(
   const funding = parseVisualWolfFunding(fundingRow?.value);
   if (!funding || funding.wolfIds.length === 0 || funding.perWolfMillicredits <= 0) return;
 
+  const [failedJobRow] = await tx
+    .select({ plan: schema.visualRepairJobs.plan })
+    .from(schema.visualRepairJobs)
+    .where(eq(schema.visualRepairJobs.id, failedJobId))
+    .limit(1);
+  const failedVariantKeyByWolfId = new Map<string, string>();
+  for (const member of failedJobRow?.plan?.cast ?? []) {
+    if (!member.variant) continue;
+    failedVariantKeyByWolfId.set(
+      member.id,
+      wolfVariantIdentityKey({
+        playerId: member.id,
+        sourceArtifactId: member.variant.sourceArtifactId,
+        revision: member.variant.revision,
+        generation: member.variant.generation,
+      }),
+    );
+  }
+
   const activeSiblings = await tx
     .select({
       id: schema.visualRepairJobs.id,
@@ -90,7 +111,18 @@ async function transferFundedWolfHoldToActiveSiblings(
       continue;
     }
     const siblingNeededWolfIds = (sibling.plan?.cast ?? [])
-      .filter((member) => Boolean(member.variant))
+      .filter((member) => {
+        if (!member.variant) return false;
+        const failedKey = failedVariantKeyByWolfId.get(member.id);
+        if (!failedKey) return false;
+        const sibKey = wolfVariantIdentityKey({
+          playerId: member.id,
+          sourceArtifactId: member.variant.sourceArtifactId,
+          revision: member.variant.revision,
+          generation: member.variant.generation,
+        });
+        return sibKey === failedKey;
+      })
       .map((member) => member.id);
     if (siblingNeededWolfIds.length === 0) continue;
 
@@ -294,13 +326,6 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     if (!source && !job.sourceImageId && (job.mode === "regenerate" || job.mode === "continue")) {
       const variantWolves = job.plan.cast.filter((member) => Boolean(member.variant));
       if (variantWolves.length > 0) {
-        const variantKey = (v: {
-          playerId: string;
-          sourceArtifactId: string;
-          revision: string;
-          generation: string;
-        }) => `${v.playerId}:${v.sourceArtifactId}:${v.revision}:${v.generation}`;
-
         const [activeHold, fundingRow, cachedVariants] = await Promise.all([
           findActiveCreditHoldForTarget(db, "visual_scene", job.id),
           db
@@ -325,7 +350,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
           );
           if (notFundedByMe.length > 0) {
             const activeSiblings = await db
-              .select({ id: jobs.id })
+              .select({ id: jobs.id, plan: jobs.plan })
               .from(jobs)
               .where(
                 and(
@@ -335,6 +360,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
                 ),
               );
             const siblingIds = activeSiblings.map((s) => s.id);
+            const siblingById = new Map(activeSiblings.map((s) => [s.id, s]));
             const [siblingFundingRows, siblingOpenHolds] = siblingIds.length > 0
               ? await Promise.all([
                   db
@@ -354,19 +380,30 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
                 ])
               : [[], []];
             const siblingOpenSet = new Set(siblingOpenHolds.map((h) => h.targetId));
-            const siblingFundedSet = new Set<string>();
+            const siblingFundedVariantKeys = new Set<string>();
             for (const row of siblingFundingRows) {
               const jobIdMatch = siblingIds.find((id) => visualWolfFundingKey(id) === row.key);
               if (!jobIdMatch || !siblingOpenSet.has(jobIdMatch)) continue;
               const parsed = parseVisualWolfFunding(row.value);
-              if (parsed) {
-                for (const id of parsed.wolfIds) siblingFundedSet.add(id);
+              const sibJob = siblingById.get(jobIdMatch);
+              if (parsed && sibJob) {
+                for (const key of collectFundedWolfVariantKeys(sibJob.plan, parsed.wolfIds)) {
+                  siblingFundedVariantKeys.add(key);
+                }
               }
             }
-            // Wait if ANY needed wolf form (even already cached before or during planning)
-            // still has unsettled open funding on an active sibling job.
+            // Wait if ANY needed wolf form (matching exact player/source/revision/generation,
+            // even already cached before or during planning) still has unsettled open funding
+            // on an active sibling job.
             const waitingOnUnsettledSibling = notFundedByMe.some((m) =>
-              siblingFundedSet.has(m.id),
+              siblingFundedVariantKeys.has(
+                wolfVariantIdentityKey({
+                  playerId: m.id,
+                  sourceArtifactId: m.variant!.sourceArtifactId,
+                  revision: m.variant!.revision,
+                  generation: m.variant!.generation,
+                }),
+              ),
             );
             if (waitingOnUnsettledSibling && job.owner) {
               const requeued = await db.transaction(async (tx) => {
@@ -395,11 +432,11 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
             // `resolveCharacterVariants` will resolve.
             const unresolvedNotFundedByMe = notFundedByMe.filter((m) => !m.variant!.resolved);
             if (unresolvedNotFundedByMe.length > 0) {
-              const cachedSet = new Set(cachedVariants.map(variantKey));
+              const cachedSet = new Set(cachedVariants.map(wolfVariantIdentityKey));
               const missingUncached = unresolvedNotFundedByMe.filter(
                 (m) =>
                   !cachedSet.has(
-                    variantKey({
+                    wolfVariantIdentityKey({
                       playerId: m.id,
                       sourceArtifactId: m.variant!.sourceArtifactId,
                       revision: m.variant!.revision,
@@ -426,11 +463,11 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
                     .where(eq(schema.visualCharacterVariants.gameId, job.gameId)),
                 ]);
                 const freshFunding = parseVisualWolfFunding(freshFundingRow[0]?.value);
-                const freshCachedSet = new Set(freshCached.map(variantKey));
+                const freshCachedSet = new Set(freshCached.map(wolfVariantIdentityKey));
                 const stillUnfunded = missingUncached.some(
                   (m) =>
                     !freshCachedSet.has(
-                      variantKey({
+                      wolfVariantIdentityKey({
                         playerId: m.id,
                         sourceArtifactId: m.variant!.sourceArtifactId,
                         revision: m.variant!.revision,
