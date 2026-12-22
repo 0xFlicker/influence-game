@@ -39,6 +39,7 @@ import {
   buildCompletedWerewolfPresentationProjection,
   buildCompletedWerewolfWatchPositionsProjection,
   buildCompletedWerewolfWatchProjection,
+  parseCachedWerewolfCharacterRef,
   resolvePublicWerewolfCharacter,
 } from "./werewolf-presentation.js";
 import { buildCompletedWerewolfDecisionsProjection } from "./werewolf-decisions.js";
@@ -829,30 +830,23 @@ export async function warmCompletedGameProjections(
                 if (!Object.hasOwn(nextEntry, imageKind)) continue;
                 const value = nextEntry[imageKind];
                 if (Object.hasOwn(current, imageKind)) {
-                  const existingEntry = current[imageKind];
-                  const isMalformedExisting =
-                    existingEntry !== null
-                    && (typeof existingEntry !== "object" || Array.isArray(existingEntry));
-                  const existingRecord =
-                    existingEntry !== null && typeof existingEntry === "object" && !Array.isArray(existingEntry)
-                      ? (existingEntry as Record<string, unknown>)
-                      : null;
+                  const parsedExisting = parseCachedWerewolfCharacterRef(current[imageKind]);
                   const needsBundledHeal =
-                    existingRecord !== null
-                    && existingRecord.kind === "bundled"
+                    parsedExisting.status === "valid"
+                    && "kind" in parsedExisting.ref
+                    && parsedExisting.ref.kind === "bundled"
                     && (
-                      typeof existingRecord.file !== "string"
-                      || existingRecord.file.startsWith("file://")
+                      parsedExisting.ref.file.startsWith("file://")
                       || (
                         value !== null
                         && typeof value === "object"
                         && "kind" in value
                         && (value as { kind?: unknown }).kind === "bundled"
                         && "file" in value
-                        && existingRecord.file !== (value as { file?: unknown }).file
+                        && parsedExisting.ref.file !== (value as { file?: unknown }).file
                       )
                     );
-                  if (!isMalformedExisting && !needsBundledHeal && (current[imageKind] !== null || value === null)) continue;
+                  if (parsedExisting.status !== "malformed" && !needsBundledHeal && (parsedExisting.status !== "negative" || value === null)) continue;
                 }
                 if (value === null) {
                   try {

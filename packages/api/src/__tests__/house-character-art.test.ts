@@ -15,7 +15,7 @@ import { readWerewolfCharacter, readWerewolfWatch } from "../services/werewolf-p
 import { payloadHash, readPayload } from "../services/payload-storage.js";
 import { createVisualRoutes } from "../routes/visual.js";
 import { createWerewolfRoutes } from "../routes/werewolf.js";
-import { createMemoryPublicProjectionStore, mergeCompletedGameViewMapProjection, readCompletedGameViewProjection } from "../services/public-read-projections.js";
+import { createMemoryPublicProjectionStore, mergeCompletedGameViewMapProjection, PROJECTION_KEYS, readCompletedGameViewProjection } from "../services/public-read-projections.js";
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
 import { storeVisualArtifact } from "../services/visual-scene-store.js";
@@ -273,15 +273,68 @@ test("cached bundled character delivery blocks arbitrary files, foreign worktree
     expect(cached?.payload[player.id]?.body?.file).toBe(canonicalBodyPath);
   }
 
-  // 3. Malformed cached refs (primitives, falsy non-null, non-string file, invalid file:// URL) recover without 500 or false 404.
-  for (const badValue of ["oops", 123, "", false, 0, { kind: "bundled", file: 123, contentType: "image/webp" }, { kind: "bundled", file: "file://%zz", contentType: "image/webp" }]) {
-    await mergeCompletedGameViewMapProjection(db, gameRow, "werewolf-characters", () => ({
-      [player.id]: { body: badValue },
-    }), { store });
-    const recovered = await routes.request(bodyUrl);
-    expect(recovered.status).toBe(200);
-    expect(recovered.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(canonicalBodyBytes);
+  // 3. Malformed cached refs (primitives, falsy non-null, non-string file, invalid file:// URL, incomplete or non-binary stored payload) recover without 500 or false 404.
+  for (const badValue of [
+    "oops",
+    123,
+    "",
+    false,
+    0,
+    { kind: "bundled", file: 123, contentType: "image/webp" },
+    { kind: "bundled", file: "file://%zz", contentType: "image/webp" },
+    { key: "payloads/v1/binary/abc", byteLength: 100 },
+    {
+      storage: "private-payload-v1",
+      key: `payloads/v1/json-gzip/${"a".repeat(64)}`,
+      codec: "json-gzip",
+      sha256: "a".repeat(64),
+      byteLength: 100,
+      storedSha256: "b".repeat(64),
+      storedByteLength: 80,
+    },
+  ]) {
+    for (const method of ["GET", "HEAD"] as const) {
+      await mergeCompletedGameViewMapProjection(db, gameRow, "werewolf-characters", () => ({
+        [player.id]: { body: badValue },
+      }), { store });
+      const recovered = await routes.request(bodyUrl, { method });
+      expect(recovered.status).toBe(200);
+      expect(recovered.headers.get(PROJECTION_HEADER)).toBe("miss");
+      if (method === "GET") {
+        expect(new Uint8Array(await recovered.arrayBuffer())).toEqual(canonicalBodyBytes);
+      }
+      const afterHit = await zeroDbRoutes.request(bodyUrl, { method });
+      expect(afterHit.status).toBe(200);
+      expect(afterHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(afterHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    }
+  }
+
+  // A null map payload inside the cached envelope must recover cleanly on GET and HEAD without throwing.
+  for (const method of ["GET", "HEAD"] as const) {
+    await store.put(
+      PROJECTION_KEYS.completedGameView(gameId, "werewolf-characters"),
+      JSON.stringify({
+        schemaVersion: 1,
+        generatedAt: new Date().toISOString(),
+        gameId,
+        slug: gameId,
+        gameKind: "werewolf",
+        status: "completed",
+        visibility: "public",
+        payload: null,
+      }),
+    );
+    const recoveredNullMap = await routes.request(bodyUrl, { method });
+    expect(recoveredNullMap.status).toBe(200);
+    expect(recoveredNullMap.headers.get(PROJECTION_HEADER)).toBe("miss");
+    if (method === "GET") {
+      expect(new Uint8Array(await recoveredNullMap.arrayBuffer())).toEqual(canonicalBodyBytes);
+    }
+    const afterNullMapHit = await zeroDbRoutes.request(bodyUrl, { method });
+    expect(afterNullMapHit.status).toBe(200);
+    expect(afterNullMapHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(afterNullMapHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
   }
 
   // Explicit null remains an authoritative zero-DB 404 cache hit.

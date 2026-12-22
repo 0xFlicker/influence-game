@@ -695,14 +695,14 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       // - an already-valid canonical entry (must be preserved),
       // - an explicit negative null entry (must be preserved).
       const preWarmedRaw = await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-characters"));
-      const preWarmedMap = preWarmedRaw
-        ? (JSON.parse(preWarmedRaw.body) as { payload: Record<string, Record<string, unknown>> }).payload
-        : {};
+      expect(preWarmedRaw).not.toBeNull();
+      const preWarmedMap = (JSON.parse(preWarmedRaw!.body) as { payload: Record<string, Record<string, unknown>> }).payload;
       const validBundledEntry = preWarmedMap[bundledArtPlayer.id];
+      expect(validBundledEntry).toBeDefined();
       const [wolfRow] = await db.select().from(schema.games).where(eq(schema.games.id, wolf.id)).limit(1);
       await mergeCompletedGameViewMapProjection(db, wolfRow!, "werewolf-characters", () => ({
         [nullArtPlayer.id]: { portrait: null, body: null },
-        ...(validBundledEntry ? { [bundledArtPlayer.id]: validBundledEntry } : {}),
+        [bundledArtPlayer.id]: validBundledEntry!,
         [legacyFileUrlPlayer.id]: {
           portrait: { kind: "bundled", file: "file:///legacy-host/packages/web/public/avatars/personas/honest.png", contentType: "image/png" },
           body: { kind: "bundled", file: "file:///legacy-host/packages/web/public/avatars/personas/full-body-v1/honest.webp", contentType: "image/webp" },
@@ -828,6 +828,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       expect(repairedRaw).not.toBeNull();
       const repairedMap = (JSON.parse(repairedRaw!.body) as { payload: Record<string, { portrait?: { file?: string } | null; body?: { file?: string } | null }> }).payload;
       expect(repairedMap[nullArtPlayer.id]).toEqual({ portrait: null, body: null });
+      expect(repairedMap[bundledArtPlayer.id]).toEqual(validBundledEntry as { portrait?: { file?: string } | null; body?: { file?: string } | null });
       expect(repairedMap[legacyFileUrlPlayer.id]?.portrait?.file?.startsWith("file://")).toBe(false);
       expect(repairedMap[legacyFileUrlPlayer.id]?.portrait?.file).not.toContain("/legacy-host/");
       expect(repairedMap[stalePathPlayer.id]?.portrait?.file).not.toContain("/stale-worktree/");

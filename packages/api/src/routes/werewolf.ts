@@ -20,6 +20,7 @@ import {
   buildCompletedWerewolfWatchProjection,
   canServeCompletedWerewolfMediaProjection,
   canServeCompletedWerewolfWatchProjection,
+  parseCachedWerewolfCharacterRef,
   readWerewolfPresentation,
   resolveCompletedWerewolfMediaAsset,
   resolveCompletedWerewolfPresentation,
@@ -27,6 +28,7 @@ import {
   readWerewolfWatch,
   readWerewolfWatchPosition,
   sliceCompletedWerewolfWatchProjection,
+  type CachedWerewolfCharacterRef,
   type CompletedWerewolfMediaProjection,
   type CompletedWerewolfPresentationProjection,
   type CompletedWerewolfWatchProjection,
@@ -71,7 +73,6 @@ export interface WerewolfRoutesOptions {
   store?: PublicProjectionStore;
 }
 
-type CachedWerewolfCharacterRef = NonNullable<Awaited<ReturnType<typeof resolvePublicWerewolfCharacter>>>;
 type CachedWerewolfCharacterMap = Record<string, { portrait?: CachedWerewolfCharacterRef | null; body?: CachedWerewolfCharacterRef | null }>;
 
 export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptions = {}) {
@@ -298,40 +299,6 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       if (player) {
         const imageKind = c.req.query("image") === "body" ? "body" : "portrait";
         const gameKey = c.req.param("id")!;
-        const parseCachedWerewolfCharacterRef = (
-          raw: unknown,
-        ): { status: "negative" } | { status: "valid"; ref: CachedWerewolfCharacterRef } | { status: "malformed" } => {
-          if (raw === null) return { status: "negative" };
-          if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "malformed" };
-          const candidate = raw as Record<string, unknown>;
-          if ("kind" in candidate) {
-            if (candidate.kind === "bundled") {
-              if (typeof candidate.file !== "string" || typeof candidate.contentType !== "string") {
-                return { status: "malformed" };
-              }
-              return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
-            }
-            if (candidate.kind === "local") {
-              if (typeof candidate.key !== "string" || !candidate.key) return { status: "malformed" };
-              return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
-            }
-            if (candidate.kind === "public") {
-              if (typeof candidate.url !== "string" || !candidate.url) return { status: "malformed" };
-              return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
-            }
-            return { status: "malformed" };
-          }
-          if (
-            typeof candidate.key === "string"
-            && candidate.key.length > 0
-            && typeof candidate.byteLength === "number"
-            && Number.isFinite(candidate.byteLength)
-          ) {
-            return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
-          }
-          return { status: "malformed" };
-        };
-
         const deliverWerewolfCharacter = async (
           image: CachedWerewolfCharacterRef,
           source: "hit" | "miss",
@@ -382,7 +349,14 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
           "werewolf-characters",
           storeOptions,
         );
-        if (cachedMap && cachedMap.gameKind === "werewolf" && Object.hasOwn(cachedMap.payload, player)) {
+        if (
+          cachedMap
+          && cachedMap.gameKind === "werewolf"
+          && cachedMap.payload
+          && typeof cachedMap.payload === "object"
+          && !Array.isArray(cachedMap.payload)
+          && Object.hasOwn(cachedMap.payload, player)
+        ) {
           const entry = cachedMap.payload[player];
           if (entry && typeof entry === "object" && !Array.isArray(entry) && Object.hasOwn(entry, imageKind)) {
             const parsed = parseCachedWerewolfCharacterRef(entry[imageKind]);
