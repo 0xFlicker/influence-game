@@ -31,7 +31,7 @@ export const getWerewolfLobby = async (id: string, signal?: AbortSignal) => {
 export const joinWerewolfLobby = (
   id: string,
   agentProfileId: string,
-  options?: { acceptedMaxFrontierCredits?: number },
+  options?: { acceptedMaxFrontierCredits?: number; useDefaultModel?: boolean },
 ) =>
   apiFetch(`/api/werewolf/${encodeURIComponent(id)}/join`, {
     method: "POST",
@@ -39,6 +39,9 @@ export const joinWerewolfLobby = (
       agentProfileId,
       ...(options?.acceptedMaxFrontierCredits !== undefined
         ? { acceptedMaxFrontierCredits: options.acceptedMaxFrontierCredits }
+        : {}),
+      ...(options?.useDefaultModel !== undefined
+        ? { useDefaultModel: options.useDefaultModel }
         : {}),
     }),
   });

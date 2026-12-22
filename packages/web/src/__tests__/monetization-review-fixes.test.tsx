@@ -432,11 +432,48 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           assert.equal(submitBtn.disabled, true);
           await waitFor(() => assert.ok(resolveInventory));
           resolveInventory();
-          await waitFor(() => assert.ok(selectorView.queryByText(/up to 35 cr reserved/i)));
+          await waitFor(() => assert.ok(selectorView.queryByText(/35 cr reserved on join/i)));
           assert.equal(submitBtn.disabled, false);
           fireEvent.click(submitBtn);
           await waitFor(() => assert.equal(selections.length, 1));
           assert.equal(selections[0].opts.acceptedMaxFrontierCredits, 35);
+          cleanup();
+
+          // 3. AgentSelector: insufficient credits shows warning modal with Buy Credits + Join with room default (0 cr)
+          resolveInventory = null;
+          const fallbackSelections = [];
+          const { ApiError } = await import("@/lib/api");
+          const brokeView = render(
+            createElement(AgentSelector, {
+              description: "Pick an agent",
+              createHref: "/create",
+              onClose: () => {},
+              onSelect: async (agent, opts) => {
+                if (!opts?.useDefaultModel) {
+                  throw new ApiError(402, "Insufficient credits", {
+                    code: "insufficient_credits",
+                    payload: { requiredCredits: 35, availableCredits: 10 },
+                  });
+                }
+                fallbackSelections.push({ agentId: agent.id, opts });
+              },
+              gameKind: "influence",
+              playerCount: 8,
+              submitLabel: "Join",
+              pendingLabel: "Joining",
+              intent: { flow: "join_game", gameId: "g-2" },
+            }),
+          );
+          await waitFor(() => assert.ok(resolveInventory));
+          resolveInventory();
+          await waitFor(() => assert.ok(brokeView.queryByText(/35 cr reserved on join/i)));
+          fireEvent.click(brokeView.container.querySelector("button.agent-selector-submit"));
+          await waitFor(() => assert.ok(brokeView.queryByText(/Not enough credits for this Frontier model/i)));
+          assert.ok(brokeView.queryByRole("link", { name: /Buy Credits/i }));
+          fireEvent.click(brokeView.getByRole("button", { name: /Join with room default/i }));
+          await waitFor(() => assert.equal(fallbackSelections.length, 1));
+          assert.equal(fallbackSelections[0].opts.useDefaultModel, true);
+          assert.equal(fallbackSelections[0].opts.acceptedMaxFrontierCredits, 0);
           cleanup();
         `,
       ],

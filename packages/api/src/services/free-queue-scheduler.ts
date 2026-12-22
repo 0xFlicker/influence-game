@@ -274,6 +274,7 @@ export async function executeFreeGameDraw(
         gameId,
         userId: entry.userId,
         agentProfileId: entry.agentProfileId,
+        reserveFrontierOnJoin: false,
       });
     }
 

@@ -8,6 +8,11 @@ import { userHasAnyRole } from "../db/rbac.js";
 import { lifecycleDefaultManifest, MODEL_LIFECYCLE_KEY, readModelLifecycle, type ModelLifecycleSettings } from "./model-lifecycle-settings.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  frontierSeatReservationId,
+  prelockGameCreditWalletsInTransaction,
+  refundFrontierSeatOnLeaveInTransaction,
+} from "./frontier-seat-billing.js";
 
 export class ModelLifecycleError extends Error {
   constructor(message: string, readonly status: 400 | 403 | 409 = 400) { super(message); }
@@ -217,6 +222,25 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
         updatedAt: approvedAt,
       }).where(eq(schema.agentProfiles.id, profile.id));
     }
+    const migratedSeatReservationIds = plan.lobbies.flatMap((lobby) =>
+      lobby.seats.map((seat) => frontierSeatReservationId(lobby.id, seat.id)),
+    );
+    if (migratedSeatReservationIds.length > 0) {
+      const openSeatReservations = await tx
+        .select({ userId: schema.creditReservations.userId })
+        .from(schema.creditReservations)
+        .where(
+          and(
+            inArray(schema.creditReservations.id, migratedSeatReservationIds),
+            eq(schema.creditReservations.state, "reserved"),
+          ),
+        );
+      if (openSeatReservations.length > 0) {
+        await prelockGameCreditWalletsInTransaction(tx, {
+          userIds: openSeatReservations.map((r) => r.userId),
+        });
+      }
+    }
     const migratedLobbyIds: string[] = [];
     for (const lobby of plan.lobbies) {
       migratedLobbyIds.push(lobby.id);
@@ -230,6 +254,11 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
           modelPreference: seat.after,
           authorizedFrontierCredits: 0,
         }).where(and(eq(table.id, seat.id), eq(table.gameId, lobby.id)));
+        await refundFrontierSeatOnLeaveInTransaction(tx, {
+          gameId: lobby.id,
+          seatId: seat.id,
+          reason: "model_retired",
+        });
       }
     }
     for (const seasonRoute of plan.seasonRoutes) {

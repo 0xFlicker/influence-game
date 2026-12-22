@@ -42,6 +42,7 @@ import {
   sliceCompletedWerewolfThinking,
 } from "../services/werewolf-thinking.js";
 import {
+  FrontierSeatBillingError,
   isValidAuthorizedFrontierCredits,
   MAX_AUTHORIZED_FRONTIER_CREDITS,
 } from "../services/frontier-seat-billing.js";
@@ -83,6 +84,16 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
     }
     if (error instanceof GameModelRoutingError) return c.json({ error: error.message }, error.status);
     if (error instanceof WerewolfRulesVersionError) return c.json({ error: error.message }, 409);
+    if (error instanceof FrontierSeatBillingError) {
+      return c.json(
+        {
+          error: error.message,
+          ...(error.code ? { code: error.code } : {}),
+          ...(error.details ?? {}),
+        },
+        error.status,
+      );
+    }
     if (error instanceof WerewolfGameError) return c.json({ error: error.message }, error.status);
     console.error("[werewolf] Request failed", error);
     return c.json({ error: "Werewolf request failed. Try again." }, 500);
@@ -181,7 +192,11 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       return c.json({ error: "Choose an owned agent." }, 400);
     }
     const keys = Object.keys(input);
-    const allowedKeys = new Set(["agentProfileId", "acceptedMaxFrontierCredits"]);
+    const allowedKeys = new Set([
+      "agentProfileId",
+      "acceptedMaxFrontierCredits",
+      "useDefaultModel",
+    ]);
     if (
       keys.some((k) => !allowedKeys.has(k)) ||
       typeof input.agentProfileId !== "string" ||
@@ -201,12 +216,26 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       }
       acceptedMaxFrontierCredits = input.acceptedMaxFrontierCredits;
     }
+    let useDefaultModel: boolean | undefined;
+    if (input.useDefaultModel !== undefined) {
+      if (typeof input.useDefaultModel !== "boolean") {
+        return c.json({ error: "useDefaultModel must be a boolean." }, 400);
+      }
+      useDefaultModel = input.useDefaultModel;
+    }
+    const joinOptions =
+      acceptedMaxFrontierCredits !== undefined || useDefaultModel !== undefined
+        ? {
+            ...(acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : {}),
+            ...(useDefaultModel !== undefined ? { useDefaultModel } : {}),
+          }
+        : undefined;
     const joined = await joinWerewolfLobby(
       db,
       c.req.param("id"),
       c.get("user").id,
       input.agentProfileId,
-      acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : undefined,
+      joinOptions,
     );
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
     return c.json(joined);

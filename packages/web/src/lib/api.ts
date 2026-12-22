@@ -2760,6 +2760,7 @@ export async function adminRefillInviteCodes(minCodes: number, minAgeDays?: numb
 export type JoinGameConfig = {
   agentProfileId: string;
   acceptedMaxFrontierCredits?: number;
+  useDefaultModel?: boolean;
 };
 
 export type PlayerGameResult = HouseParticipation;

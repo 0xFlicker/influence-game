@@ -29,7 +29,9 @@ import {
   FrontierSeatBillingError,
   parseCustomHostBilling,
   prelockGameCreditWalletsInTransaction,
+  refundFrontierSeatOnLeaveInTransaction,
   reserveCustomGameHostCreditsInTransaction,
+  reserveFrontierSeatOnJoinInTransaction,
   resolveSeatAuthorizedFrontierCredits,
   type CustomHostBillingMetadata,
   type CustomModelRule,
@@ -85,7 +87,7 @@ export async function joinWerewolfLobby(
   id: string,
   userId: string,
   agentProfileId: string,
-  options?: { acceptedMaxFrontierCredits?: number },
+  options?: { acceptedMaxFrontierCredits?: number; useDefaultModel?: boolean },
 ) {
   return db.transaction(async tx => {
     const game = await lockLobby(tx, id);
@@ -103,20 +105,46 @@ export async function joinWerewolfLobby(
     if (seats.some(seat => seat.ownerPublicId === owner!.publicId) && !await userHasAnyRole(tx, userId, ["admin", "sysop", "producer"])) throw new WerewolfGameError("You already have an agent in this game.", 403);
     if (seats.some(seat => seat.available && seat.name.trim().toLowerCase() === character!.name.trim().toLowerCase())) throw new WerewolfGameError("An agent with that name is already in this village.");
     const playerId = randomUUID();
-    const modelPreference = await authorizedModelPreference(tx, userId, profile.modelPreference);
-    const authorizedFrontierCredits = await resolveSeatAuthorizedFrontierCredits(tx, {
-      modelPreference,
-      profileAuthorizedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+    const initialModelPreference = options?.useDefaultModel
+      ? ("default" as const)
+      : await authorizedModelPreference(tx, userId, profile.modelPreference);
+    const initialAuthorizedFrontierCredits = options?.useDefaultModel
+      ? 0
+      : await resolveSeatAuthorizedFrontierCredits(tx, {
+          modelPreference: initialModelPreference,
+          profileAuthorizedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+          gameKind: "werewolf",
+          maxPlayers: game.maxPlayers,
+          acceptedMaxFrontierCredits: options?.acceptedMaxFrontierCredits,
+        });
+    const parsedConfig = (() => {
+      try {
+        const parsed = JSON.parse(game.config);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      } catch {
+        return {};
+      }
+    })();
+    const joinReservation = await reserveFrontierSeatOnJoinInTransaction(tx, {
+      gameId: game.id,
+      seatId: playerId,
+      userId,
+      agentProfileId,
       gameKind: "werewolf",
       maxPlayers: game.maxPlayers,
-      acceptedMaxFrontierCredits: options?.acceptedMaxFrontierCredits,
+      config: parsedConfig,
+      modelPreference: initialModelPreference,
+      authorizedFrontierCredits: initialAuthorizedFrontierCredits,
+      useDefaultModel: options?.useDefaultModel,
     });
     await tx.insert(schema.werewolfLobbySeats).values({
       id: playerId,
       gameId: game.id,
       agentProfileId,
-      modelPreference,
-      authorizedFrontierCredits,
+      modelPreference: joinReservation.modelPreference,
+      authorizedFrontierCredits: joinReservation.authorizedFrontierCredits,
     });
     return { playerId };
   });
@@ -131,6 +159,11 @@ export async function leaveWerewolfLobby(db: DrizzleDB, id: string, userId: stri
     if (!seat) throw new WerewolfGameError("Cast member not found", 404);
     if (seat.ownerId !== userId && !await userHasAnyRole(tx, userId, ["admin", "sysop", "producer"])) throw new WerewolfGameError("You can only remove your own agent.", 403);
     await tx.delete(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.id, seat.id));
+    await refundFrontierSeatOnLeaveInTransaction(tx, {
+      gameId: game.id,
+      seatId: seat.id,
+      reason: "left_waiting_lobby",
+    });
   });
 }
 

@@ -21,6 +21,7 @@ import {
   admitOwnedSeatInTransaction,
   OwnedSeatProjectionError,
 } from "./owned-seat-projection.js";
+import { FrontierSeatBillingError } from "./frontier-seat-billing.js";
 
 export type QueueType = "daily-free" | "open-game";
 
@@ -50,7 +51,8 @@ export type QueueEnrollmentErrorCode =
   | "owner_seat_limit"
   | "game_not_joinable"
   | "full_body_required"
-  | "portrait_crop_required";
+  | "portrait_crop_required"
+  | "insufficient_credits";
 
 export class QueueEnrollmentError extends Error {
   constructor(
@@ -524,6 +526,14 @@ async function joinOpenGame(
       return admitted;
     });
   } catch (error) {
+    if (error instanceof FrontierSeatBillingError) {
+      throw new QueueEnrollmentError(
+        "insufficient_credits",
+        error.message,
+        error.status,
+        error.details,
+      );
+    }
     if (error instanceof OwnedSeatProjectionError) throw mapOpenGameProjectionError(error, agentId);
     throw error;
   }

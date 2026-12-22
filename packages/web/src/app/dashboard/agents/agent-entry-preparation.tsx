@@ -177,6 +177,10 @@ export function AgentEntryPreparation({
   const [missingLobby, setMissingLobby] = useState(false);
   const [loadError, setLoadError] = useAgentIssue("load");
   const [entryError, setEntryError] = useState<string | null>(null);
+  const [insufficientCredits, setInsufficientCredits] = useState<{
+    requiredCredits: number;
+    availableCredits: number;
+  } | null>(null);
   const [activity, setActivity] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const [submittedHere, setSubmittedHere] = useState(false);
@@ -352,27 +356,34 @@ export function AgentEntryPreparation({
   const requiresFrontierConfirmation =
     needsPricingCheck && frontierSeatCredits !== null && frontierSeatCredits > 0;
 
-  const enter = useCallback(async () => {
+  const enter = useCallback(async (options?: { useDefaultModel?: boolean }) => {
     if (!ready || pricingPending || joining.current || cancelling.current || intent.flow === "update") return;
     joining.current = true;
     tried.current = true;
     setActivity(new Date().toISOString());
     setEntryError(null);
+    setInsufficientCredits(null);
     try {
       let nextPath = destination;
       try {
         if (intent.flow === "join_game") {
           if (!lobby) throw new Error("Lobby details are unavailable.");
           if (!lobby.alreadySeated) {
-            const acceptedMaxFrontierCredits = hasCustomModel
-              ? (frontierSeatCredits ?? 0)
-              : undefined;
+            const useDefaultModel = options?.useDefaultModel === true;
+            const acceptedMaxFrontierCredits = useDefaultModel
+              ? 0
+              : hasCustomModel
+                ? (frontierSeatCredits ?? 0)
+                : undefined;
             if (lobby.gameKind === "werewolf") {
               await joinWerewolfLobby(
                 lobby.id,
                 agentId,
-                acceptedMaxFrontierCredits !== undefined
-                  ? { acceptedMaxFrontierCredits }
+                acceptedMaxFrontierCredits !== undefined || useDefaultModel
+                  ? {
+                      ...(acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : {}),
+                      ...(useDefaultModel ? { useDefaultModel: true } : {}),
+                    }
                   : undefined,
               );
             } else {
@@ -381,6 +392,7 @@ export function AgentEntryPreparation({
                 ...(acceptedMaxFrontierCredits !== undefined
                   ? { acceptedMaxFrontierCredits }
                   : {}),
+                ...(useDefaultModel ? { useDefaultModel: true } : {}),
               });
             }
           }
@@ -389,6 +401,21 @@ export function AgentEntryPreparation({
           window.dispatchEvent(new Event("free-queue:changed"));
         }
       } catch (cause) {
+        if (cause instanceof ApiError && (cause.status === 402 || cause.code === "insufficient_credits")) {
+          const payload =
+            cause.payload && typeof cause.payload === "object"
+              ? (cause.payload as Record<string, unknown>)
+              : null;
+          setInsufficientCredits({
+            requiredCredits:
+              typeof payload?.requiredCredits === "number"
+                ? payload.requiredCredits
+                : (frontierSeatCredits ?? 0),
+            availableCredits:
+              typeof payload?.availableCredits === "number" ? payload.availableCredits : 0,
+          });
+          return;
+        }
         const current = gameId ? await readLobby(gameId, agentId).catch(error => {
           if (error instanceof ApiError && error.status === 404) {
             setLobby(null);
@@ -573,18 +600,46 @@ export function AgentEntryPreparation({
                 Checking live model pricing before joining…
               </p>
             )}
-            {ready && requiresFrontierConfirmation && !activity && !lobbyUnavailable && (
+            {ready && requiresFrontierConfirmation && !activity && !lobbyUnavailable && !insufficientCredits && (
               <p role="status" className={styles.entryDetail}>
-                Frontier seat: up to {frontierSeatCredits} cr reserved at game start (50% early-exit rebate, 100% refund if incomplete).
+                Frontier seat: {frontierSeatCredits} cr reserved on join (100% refund if you leave or the game doesn’t finish · 50% early-exit rebate).
               </p>
             )}
-            {ready && !activity && !pricingPending && !lobbyUnavailable && intent.flow !== "update" && (!requested || entryError || requiresFrontierConfirmation) && (
+            {ready && insufficientCredits && !activity && !lobbyUnavailable && (
+              <div role="alertdialog" className="rounded-xl border border-amber-400/40 bg-amber-950/30 p-4 space-y-3">
+                <p className="text-sm font-semibold text-amber-100">
+                  Not enough credits for this Frontier model
+                </p>
+                <p className="text-xs text-amber-200/90 leading-relaxed">
+                  Reserving this Frontier seat requires{" "}
+                  <strong className="font-mono">{insufficientCredits.requiredCredits.toLocaleString()} cr</strong>{" "}
+                  and you currently have{" "}
+                  <strong className="font-mono">{insufficientCredits.availableCredits.toLocaleString()} cr</strong>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link
+                    href="/pricing#packs"
+                    className="influence-button-primary rounded-lg px-3.5 py-2 text-xs font-semibold inline-flex items-center"
+                  >
+                    Buy Credits
+                  </Link>
+                  <button
+                    type="button"
+                    className="influence-button-secondary rounded-lg px-3.5 py-2 text-xs font-medium"
+                    onClick={() => void enter({ useDefaultModel: true })}
+                  >
+                    Join with room default (0 cr)
+                  </button>
+                </div>
+              </div>
+            )}
+            {ready && !activity && !pricingPending && !lobbyUnavailable && !insufficientCredits && intent.flow !== "update" && (!requested || entryError || requiresFrontierConfirmation) && (
               <div className={styles.entryPanelActions}>
                 <button type="button" className={styles.primary} onClick={() => void enter()}>
                   {entryError
                     ? "Check entry again"
                     : requiresFrontierConfirmation
-                      ? `Accept up to ${frontierSeatCredits} cr & join with ${agent?.name}`
+                      ? `Reserve ${frontierSeatCredits} cr & join with ${agent?.name}`
                       : gameId
                         ? `Join with ${agent?.name}`
                         : `Enter with ${agent?.name}`}

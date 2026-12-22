@@ -2,6 +2,7 @@
 
 import { analyticsTelemetryActive, captureProductEvent, subscribeAnalyticsActivity } from "@/lib/product-analytics";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
   modelPricingTier,
@@ -16,7 +17,10 @@ interface AgentSelectorProps {
   description: string;
   createHref: string;
   onClose: () => void;
-  onSelect: (agent: SavedAgent, options?: { acceptedMaxFrontierCredits?: number }) => Promise<void> | void;
+  onSelect: (
+    agent: SavedAgent,
+    options?: { acceptedMaxFrontierCredits?: number; useDefaultModel?: boolean },
+  ) => Promise<void> | void;
   excludedIds?: string[];
   gameKind?: "influence" | "werewolf";
   playerCount?: number;
@@ -27,6 +31,7 @@ interface AgentSelectorProps {
 
 export function AgentSelector({ description, createHref, onClose, onSelect, excludedIds = [], gameKind = "influence", playerCount, submitLabel, pendingLabel, intent }: AgentSelectorProps) {
   const router = useRouter();
+  const [isOperatorExempt, setIsOperatorExempt] = useState(false);
   const analyticsEnabled = useSyncExternalStore(subscribeAnalyticsActivity, analyticsTelemetryActive, () => false);
   const capturedOpening = useRef<string | null>(null);
   useEffect(() => {
@@ -45,6 +50,12 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   const [error, setError] = useState<string | null>(null);
   const [modelInventory, setModelInventory] = useState<ProviderModelInventoryEntry[] | null>(null);
   const [inventoryStatus, setInventoryStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [walletCredits, setWalletCredits] = useState<number | null>(null);
+  const [insufficientCreditsPrompt, setInsufficientCreditsPrompt] = useState<{
+    agent: SavedAgent;
+    requiredCredits: number;
+    availableCredits: number;
+  } | null>(null);
   const availableAgents = agents.filter(agent => !excludedIds.includes(agent.id));
   const selectedAgent = availableAgents.find(agent => agent.id === selectedAgentId)
     ?? (availableAgents.length === 1 ? availableAgents[0] : undefined);
@@ -73,6 +84,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
         if (!active) return;
         if (res && Array.isArray(res.models)) {
           setModelInventory(res.models);
+          setIsOperatorExempt(Boolean(res.entitlements?.privileged));
           setInventoryStatus("ready");
         } else {
           setInventoryStatus("error");
@@ -80,6 +92,20 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       })
       .catch(() => {
         if (active) setInventoryStatus("error");
+      });
+    void import("@/lib/billing-api")
+      .then((billingModule) =>
+        typeof billingModule.getUserBillingWallet === "function"
+          ? billingModule.getUserBillingWallet()
+          : null,
+      )
+      .then((summary) => {
+        if (active && summary && typeof summary.wallet?.totalCredits === "number") {
+          setWalletCredits(summary.wallet.totalCredits);
+        }
+      })
+      .catch(() => {
+        // Wallet preflight is best-effort; server enforces balance atomically on join.
       });
     return () => {
       active = false;
@@ -149,6 +175,51 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
     if (!submitPending.current) onClose();
   }
 
+  async function executeJoin(
+    agent: SavedAgent,
+    options?: { acceptedMaxFrontierCredits?: number; useDefaultModel?: boolean },
+  ) {
+    if (submitPending.current) return;
+    submitPending.current = true;
+    joinStartedAt.current = new Date().toISOString();
+    setSubmitting(true);
+    setError(null);
+    setInsufficientCreditsPrompt(null);
+    try {
+      await onSelect(agent, options);
+    } catch (joinError) {
+      const apiErr =
+        joinError && typeof joinError === "object"
+          ? (joinError as { status?: unknown; code?: unknown; payload?: unknown })
+          : null;
+      if (apiErr && (apiErr.status === 402 || apiErr.code === "insufficient_credits")) {
+        const payload =
+          apiErr.payload && typeof apiErr.payload === "object"
+            ? (apiErr.payload as Record<string, unknown>)
+            : null;
+        const requiredCredits =
+          typeof payload?.requiredCredits === "number"
+            ? payload.requiredCredits
+            : (selectedFrontierCredits ?? 0);
+        const availableCredits =
+          typeof payload?.availableCredits === "number"
+            ? payload.availableCredits
+            : (walletCredits ?? 0);
+        setWalletCredits(availableCredits);
+        setInsufficientCreditsPrompt({
+          agent,
+          requiredCredits,
+          availableCredits,
+        });
+      } else {
+        setError(joinError instanceof Error ? joinError.message : "Could not select this agent.");
+      }
+    } finally {
+      submitPending.current = false;
+      setSubmitting(false);
+    }
+  }
+
   async function handleSubmit(event: React.FormEvent) {
     event.preventDefault();
     if (!selectedAgent || submitPending.current || checkingPricing) return;
@@ -157,26 +228,30 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       router.push(agentPreparationHref(selectedAgent.id, intent));
       return;
     }
-    submitPending.current = true;
-    joinStartedAt.current = new Date().toISOString();
-    setSubmitting(true);
-    setError(null);
-    try {
-      const acceptedMaxFrontierCredits = selectedHasCustomModel
-        ? (selectedFrontierCredits ?? 0)
-        : undefined;
-      await onSelect(
-        selectedAgent,
-        acceptedMaxFrontierCredits !== undefined
-          ? { acceptedMaxFrontierCredits }
-          : undefined,
-      );
-    } catch (joinError) {
-      setError(joinError instanceof Error ? joinError.message : "Could not select this agent.");
-    } finally {
-      submitPending.current = false;
-      setSubmitting(false);
+    if (
+      !isOperatorExempt &&
+      selectedFrontierCredits !== null &&
+      selectedFrontierCredits > 0 &&
+      walletCredits !== null &&
+      walletCredits < selectedFrontierCredits
+    ) {
+      setError(null);
+      setInsufficientCreditsPrompt({
+        agent: selectedAgent,
+        requiredCredits: selectedFrontierCredits,
+        availableCredits: walletCredits,
+      });
+      return;
     }
+    const acceptedMaxFrontierCredits = selectedHasCustomModel
+      ? (selectedFrontierCredits ?? 0)
+      : undefined;
+    await executeJoin(
+      selectedAgent,
+      acceptedMaxFrontierCredits !== undefined
+        ? { acceptedMaxFrontierCredits }
+        : undefined,
+    );
   }
 
   function record(agent: SavedAgent) {
@@ -199,7 +274,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       disabled={submitting}
       selectedIds={selectedAgent ? [selectedAgent.id] : []}
       excludedIds={excludedIds}
-      onChoose={id => { setSelectedAgentId(id); setError(null); }}
+      onChoose={id => { setSelectedAgentId(id); setError(null); setInsufficientCreditsPrompt(null); }}
       record={record}
       toolbar={<button type="button" disabled={submitting} onClick={() => router.push(createHref)} className="agent-selector-create"><span aria-hidden="true">＋</span> Create new agent <span aria-hidden="true">↗</span></button>}
       empty={fetchError
@@ -207,6 +282,55 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
         : <p className="agent-selector-message" role="status">Opening the agent creator…</p>}
     >
       {error && <p role="alert" className="agent-selector-error">{error}</p>}
+      {insufficientCreditsPrompt && (
+        <div
+          role="alertdialog"
+          aria-labelledby="insufficient-credits-title"
+          className="mb-4 rounded-xl border border-amber-400/40 bg-amber-950/30 p-4 space-y-3 text-left"
+        >
+          <div className="space-y-1">
+            <h3 id="insufficient-credits-title" className="text-sm font-semibold text-amber-100">
+              Not enough credits for this Frontier model
+            </h3>
+            <p className="text-xs text-amber-200/90 leading-relaxed">
+              Joining with <strong>{insufficientCreditsPrompt.agent.name}</strong>’s Frontier model reserves{" "}
+              <strong className="font-mono">{insufficientCreditsPrompt.requiredCredits.toLocaleString()} cr</strong>{" "}
+              now, and you currently have{" "}
+              <strong className="font-mono">{insufficientCreditsPrompt.availableCredits.toLocaleString()} cr</strong>.
+              You can top up credits or join right now using the room default model for 0 cr.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              href="/pricing#packs"
+              className="influence-button-primary rounded-lg px-3.5 py-2 text-xs font-semibold inline-flex items-center"
+            >
+              Buy Credits
+            </Link>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() =>
+                void executeJoin(insufficientCreditsPrompt.agent, {
+                  acceptedMaxFrontierCredits: 0,
+                  useDefaultModel: true,
+                })
+              }
+              className="influence-button-secondary rounded-lg px-3.5 py-2 text-xs font-medium disabled:opacity-50"
+            >
+              Join with room default (0 cr)
+            </button>
+            <button
+              type="button"
+              disabled={submitting}
+              onClick={() => setInsufficientCreditsPrompt(null)}
+              className="influence-button-quiet rounded-lg px-3 py-2 text-xs"
+            >
+              Cancel
+            </button>
+          </div>
+        </div>
+      )}
       <div className="agent-selector-submit-row">
         <p aria-live="polite">
           {submitting ? <AgentOperationActivity stage="join_game" startedAt={joinStartedAt.current} />
@@ -217,7 +341,9 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
                     : selectedHasCustomModel && inventoryStatus === "error"
                       ? "Live model pricing unavailable — joining will use the room default if a paid model is required."
                       : selectedFrontierCredits !== null && selectedFrontierCredits > 0
-                        ? `Frontier seat: up to ${selectedFrontierCredits} cr reserved at game start (50% early-exit rebate, 100% refund if incomplete).`
+                        ? !isOperatorExempt && walletCredits !== null && walletCredits < selectedFrontierCredits
+                          ? `Frontier seat requires ${selectedFrontierCredits} cr (you have ${walletCredits} cr).`
+                          : `Frontier seat: ${selectedFrontierCredits} cr reserved on join (100% refund if you leave or the game doesn’t finish · 50% early-exit rebate).`
                         : null}
         </p>
         <button type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent || checkingPricing}>

@@ -21,6 +21,9 @@ export function JoinGameModal({ game, onClose, onSuccess }: {
         ...(opts?.acceptedMaxFrontierCredits !== undefined
           ? { acceptedMaxFrontierCredits: opts.acceptedMaxFrontierCredits }
           : {}),
+        ...(opts?.useDefaultModel !== undefined
+          ? { useDefaultModel: opts.useDefaultModel }
+          : {}),
       });
       onSuccess(game.id);
     }}

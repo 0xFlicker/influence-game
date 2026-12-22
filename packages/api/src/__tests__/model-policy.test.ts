@@ -965,4 +965,286 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     );
     expect(postMigDowngrades).toEqual(["price_not_authorized", "price_not_authorized"]);
   });
+
+  test("Reserve-at-Join: reserves Frontier credits on join, rejects insufficient credits with 402, allows explicit default fallback, refunds 100% on leave/retirement, and honors locked-in seat at start without double-charge", async () => {
+    const admin = await createUser({ admin: true });
+    const host = await createUser({ credits: 600 });
+    const player = await createUser({ credits: 55 });
+    const bystander = await createUser();
+
+    const { readHouseCreditWallet } = await import("../services/house-credits.js");
+
+    // Save Frontier agents (google:gemini-4-neon -> anchor 50 -> 6p Influence = 30 cr, 6p Werewolf = 20 cr)
+    const { createOwnedAgentProfile } = await import("../services/agent-profile-management.js");
+    const { acceptTestAgent } = await import("./test-utils.js");
+    const { profile: frontierAgent } = await createOwnedAgentProfile(
+      db,
+      { userId: player.id, bypassRosterLimit: true },
+      {
+        name: "NeonJoiner",
+        backstory: "Calculated.",
+        personality: "Direct.",
+        strategyStyle: "Sharp.",
+        personaKey: "strategic",
+        gender: "female",
+        modelPreference: { catalogId: "google:gemini-4-neon" },
+        acceptedMaxFrontierAnchor: 120,
+      },
+    );
+    await acceptTestAgent(db, frontierAgent.id);
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        avatarUrl: "/avatars/neon-joiner-head.png",
+        fullBodyReferenceUrl: "/avatars/neon-joiner-full.png",
+      })
+      .where(eq(schema.agentProfiles.id, frontierAgent.id));
+
+    const { profile: secondFrontierAgent } = await createOwnedAgentProfile(
+      db,
+      { userId: player.id, bypassRosterLimit: true },
+      {
+        name: "NeonJoinerTwo",
+        backstory: "Second agent.",
+        personality: "Bold.",
+        strategyStyle: "Direct.",
+        personaKey: "strategic",
+        gender: "male",
+        modelPreference: { catalogId: "google:gemini-4-neon" },
+        acceptedMaxFrontierAnchor: 120,
+      },
+    );
+    await acceptTestAgent(db, secondFrontierAgent.id);
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        avatarUrl: "/avatars/neon-joiner-2-head.png",
+        fullBodyReferenceUrl: "/avatars/neon-joiner-2-full.png",
+      })
+      .where(eq(schema.agentProfiles.id, secondFrontierAgent.id));
+
+    const { createGameRoutes } = await import("../routes/games.js");
+    const { createWerewolfRoutes } = await import("../routes/werewolf.js");
+    const customApp = createCustomGameRoutes(db);
+    const gamesApp = createGameRoutes(db);
+    const wolfApp = createWerewolfRoutes(db);
+    const policyApp = createModelPolicyRoutes(db);
+
+    // Create two 6p Influence custom lobbies + one 6p Werewolf custom lobby
+    const inf1Res = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 6, visibility: "unlisted", modelRule: "all" }),
+    });
+    expect(inf1Res.status).toBe(201);
+    const inf1 = (await inf1Res.json()) as { id: string };
+
+    const inf2Res = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 6, visibility: "unlisted", modelRule: "all" }),
+    });
+    expect(inf2Res.status).toBe(201);
+    const inf2 = (await inf2Res.json()) as { id: string };
+
+    const wolfRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "werewolf", preset: "two_wolves", visibility: "unlisted", modelRule: "all" }),
+    });
+    expect(wolfRes.status).toBe(201);
+    const wolf = (await wolfRes.json()) as { id: string; playerCount: number };
+    expect(wolf.playerCount).toBe(8);
+
+    const { quoteFrontierSeatCredits } = await import("@influence/engine/game-model-routing");
+    const inf6Quote = quoteFrontierSeatCredits({
+      catalogId: "google:gemini-4-neon",
+      gameKind: "influence",
+      playerCount: 6,
+    });
+    const wolf8Quote = quoteFrontierSeatCredits({
+      catalogId: "google:gemini-4-neon",
+      gameKind: "werewolf",
+      playerCount: 8,
+    });
+    expect(inf6Quote).toBe(30);
+    expect(wolf8Quote).toBe(25);
+
+    // 1. Join Influence lobby #1 -> IMMEDIATELY reserves inf6Quote credits at join!
+    const join1Res = await gamesApp.request(`/api/games/${inf1.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentProfileId: frontierAgent.id,
+        acceptedMaxFrontierCredits: inf6Quote,
+      }),
+    });
+    expect(join1Res.status).toBe(201);
+    const { playerId: inf1SeatId } = (await join1Res.json()) as { playerId: string };
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - inf6Quote);
+
+    // 2. Trying to join Influence lobby #2 with second Frontier agent fails with 402 insufficient_credits (no seat created!)
+    const join2FailRes = await gamesApp.request(`/api/games/${inf2.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentProfileId: secondFrontierAgent.id,
+        acceptedMaxFrontierCredits: inf6Quote,
+      }),
+    });
+    expect(join2FailRes.status).toBe(402);
+    const failBody = (await join2FailRes.json()) as {
+      code: string;
+      requiredCredits: number;
+      availableCredits: number;
+    };
+    expect(failBody.code).toBe("insufficient_credits");
+    expect(failBody.requiredCredits).toBe(inf6Quote);
+    expect(failBody.availableCredits).toBe(55 - inf6Quote);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - inf6Quote);
+
+    // 3. Re-submitting lobby #2 join with explicit `useDefaultModel: true` succeeds for 0 cr!
+    const join2DefaultRes = await gamesApp.request(`/api/games/${inf2.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentProfileId: secondFrontierAgent.id,
+        acceptedMaxFrontierCredits: 0,
+        useDefaultModel: true,
+      }),
+    });
+    expect(join2DefaultRes.status).toBe(201);
+    const { playerId: inf2SeatId } = (await join2DefaultRes.json()) as { playerId: string };
+    const [inf2Seat] = await db
+      .select({ modelPreference: schema.gamePlayers.modelPreference })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.id, inf2SeatId));
+    expect(inf2Seat?.modelPreference).toBe("default");
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - inf6Quote);
+
+    // 4. Bystander CANNOT remove player's seat from Influence lobby #1 (403)
+    const forbiddenLeaveRes = await gamesApp.request(`/api/games/${inf1.id}/seats/${inf1SeatId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${bystander.token}` },
+    });
+    expect(forbiddenLeaveRes.status).toBe(403);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - inf6Quote);
+
+    // 5. Player leaves their own waiting Influence lobby #1 -> 100% instant refund!
+    const selfLeaveRes = await gamesApp.request(`/api/games/${inf1.id}/seats/${inf1SeatId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${player.token}` },
+    });
+    expect(selfLeaveRes.status).toBe(200);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55);
+
+    // 6. Join Werewolf lobby -> reserves wolf8Quote at join; leaving refunds 100%; rejoining & sealing honors locked-in seat even after a price hike!
+    const joinWolfRes = await wolfApp.request(`/api/werewolf/${wolf.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentProfileId: frontierAgent.id,
+        acceptedMaxFrontierCredits: wolf8Quote,
+      }),
+    });
+    expect(joinWolfRes.status).toBe(200);
+    const { playerId: wolfSeatId } = (await joinWolfRes.json()) as { playerId: string };
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - wolf8Quote);
+
+    // Leave Werewolf lobby -> 100% refund
+    const leaveWolfRes = await wolfApp.request(`/api/werewolf/${wolf.id}/seats/${wolfSeatId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${player.token}` },
+    });
+    expect(leaveWolfRes.status).toBe(200);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55);
+
+    // Rejoin Werewolf lobby -> reserves wolf8Quote; then admin raises price before start -> seal STILL honors locked-in seat without downgrade or extra charge!
+    const rejoinWolfRes = await wolfApp.request(`/api/werewolf/${wolf.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentProfileId: frontierAgent.id,
+        acceptedMaxFrontierCredits: wolf8Quote,
+      }),
+    });
+    expect(rejoinWolfRes.status).toBe(200);
+    const { playerId: wolfSeatId2 } = (await rejoinWolfRes.json()) as { playerId: string };
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - wolf8Quote);
+
+    // Admin raises google:gemini-4-neon anchor from 50 -> 200 between join and start
+    const hikeRes = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${admin.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tierOverrides: {
+          "google:gemini-4-neon": { tier: "frontier", frontierAnchorCredits: 200 },
+        },
+      }),
+    });
+    expect(hikeRes.status).toBe(200);
+
+    const { sealRosterModelRouting } = await import("../services/game-model-routing.js");
+    const { gameModelPolicy } = await import("@influence/engine/game-model-routing");
+    const sealedDowngrades: string[] = [];
+    const sealed = await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: wolfSeatId2,
+            agentProfileId: frontierAgent.id,
+            modelPreference: { catalogId: "google:gemini-4-neon" },
+            authorizedFrontierCredits: wolf8Quote,
+          },
+        ],
+        false,
+        {
+          gameId: wolf.id,
+          gameKind: "werewolf",
+          playerCount: 8,
+          fallbackUnfundedSeats: true,
+          onSeatDowngraded: async (items) => {
+            sealedDowngrades.push(...items.map((i) => i.reason));
+          },
+        },
+      ),
+    );
+    expect(sealedDowngrades).toEqual([]);
+    expect(sealed.modelRouting.contestants?.[wolfSeatId2]?.[0]?.catalogId).toBe("google:gemini-4-neon");
+    // Balance MUST STILL BE 55 - wolf8Quote (zero double charge, price locked in at join!)
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - wolf8Quote);
+
+    // 7. Model retirement migration off a waiting seat with a join-time reservation refunds 100%
+    // Reset tier override back to default first, then join inf1 with neon, then retire neon -> luna
+    await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${admin.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ tierOverrides: {} }),
+    });
+    const joinForRetireRes = await gamesApp.request(`/api/games/${inf1.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        agentProfileId: frontierAgent.id,
+        acceptedMaxFrontierCredits: inf6Quote,
+      }),
+    });
+    expect(joinForRetireRes.status).toBe(201);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55 - wolf8Quote - inf6Quote);
+
+    const { previewModelMigration, applyModelMigration } = await import("../services/model-lifecycle.js");
+    const retireChange = {
+      sourceCatalogId: "google:gemini-4-neon",
+      cutoffDate: "2020-01-01",
+      replacementCatalogId: "openai:gpt-6-luna",
+    };
+    const retirePreview = await previewModelMigration(db, admin.id, retireChange);
+    expect(retirePreview.blocked).toEqual([]);
+    await applyModelMigration(db, admin.id, retireChange, retirePreview.previewId);
+
+    // Waiting Influence + Werewolf seats were migrated off neon AND their join-time reservations were refunded 100%!
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55);
+  });
 });
