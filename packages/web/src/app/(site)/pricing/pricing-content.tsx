@@ -176,12 +176,14 @@ function makeClientIdempotencyKey(prefix: string): string {
 }
 
 export function PricingContent() {
-  const { authenticated, openSignIn } = useAuth();
+  const { authenticated, account, openSignIn } = useAuth();
+  const accountId = account?.id ?? null;
   const [catalogResponse, setCatalogResponse] =
     useState<PublicBillingCatalogResponse | null>(null);
-  const [walletSummary, setWalletSummary] = useState<UserBillingSummary | null>(
-    null,
-  );
+  const [walletState, setWalletState] = useState<{
+    accountId: string;
+    summary: UserBillingSummary;
+  } | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
 
@@ -200,11 +202,11 @@ export function PricingContent() {
   }, []);
 
   useEffect(() => {
-    if (!authenticated) return;
+    if (!authenticated || !accountId) return;
     let active = true;
     void getUserBillingWallet()
       .then((data) => {
-        if (active) setWalletSummary(data);
+        if (active) setWalletState({ accountId, summary: data });
       })
       .catch(() => {
         // Signed-in wallet enrichment is best-effort on the public pricing page.
@@ -212,9 +214,12 @@ export function PricingContent() {
     return () => {
       active = false;
     };
-  }, [authenticated]);
+  }, [authenticated, accountId]);
 
-  const activeWalletSummary = authenticated ? walletSummary : null;
+  const activeWalletSummary =
+    authenticated && accountId && walletState?.accountId === accountId
+      ? walletState.summary
+      : null;
 
   const items = useMemo(() => {
     if (catalogResponse && catalogResponse.items.length > 0) {

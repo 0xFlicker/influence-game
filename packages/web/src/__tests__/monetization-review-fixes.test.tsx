@@ -663,6 +663,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
             Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
           }
 
+          let walletCalls = 0;
           const realBillingApi = await import("@/lib/billing-api");
           mock.module("@/lib/billing-api", () => ({
             ...realBillingApi,
@@ -671,14 +672,49 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
               stripeMode: "test",
               items: [],
             }),
+            getUserBillingWallet: async () => {
+              walletCalls += 1;
+              if (walletCalls === 1) {
+                return {
+                  stripeConfigured: true,
+                  stripeMode: "test",
+                  hasBillingCustomer: true,
+                  entitlements: { gameMasterActive: true, planId: "game_master" },
+                  rosterQuota: {
+                    activeCount: 1,
+                    limit: 10,
+                    remaining: 9,
+                    canCreate: true,
+                    unlimited: false,
+                    planId: "game_master",
+                    grandfatheredOverLimit: false,
+                  },
+                  subscription: null,
+                  wallet: {
+                    monthlyBalance: 1900,
+                    purchasedGrant: 10445,
+                    totalCredits: 12345,
+                    monthlyAllowanceCap: 3800,
+                    updatedAt: null,
+                    recentEntries: [],
+                  },
+                  catalog: [],
+                  recentCheckouts: [],
+                };
+              }
+              throw new Error("wallet fetch failed for account B");
+            },
           }));
 
           const { createElement } = await import("react");
-          const { render, fireEvent, cleanup } = await import("@testing-library/react");
+          const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
           const { InfluenceAuthContext } = await import("@/hooks/use-auth");
           const { PricingContent } = await import("./src/app/(site)/pricing/pricing-content");
 
           let openSignInCalls = 0;
+          const openSignIn = () => {
+            openSignInCalls += 1;
+          };
           const view = render(
             createElement(
               InfluenceAuthContext.Provider,
@@ -687,9 +723,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
                   ready: true,
                   authenticated: false,
                   account: null,
-                  openSignIn: () => {
-                    openSignInCalls += 1;
-                  },
+                  openSignIn,
                 },
               },
               createElement(PricingContent),
@@ -701,6 +735,60 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
 
           fireEvent.click(view.getAllByRole("button", { name: /Sign in to buy/i })[0]);
           assert.equal(openSignInCalls, 2);
+
+          // Sign in as Account A -> loads 12,345 credits & Game Master Active
+          view.rerender(
+            createElement(
+              InfluenceAuthContext.Provider,
+              {
+                value: {
+                  ready: true,
+                  authenticated: true,
+                  account: { id: "acct-a", roles: ["user"] },
+                  openSignIn,
+                },
+              },
+              createElement(PricingContent),
+            ),
+          );
+          await waitFor(() => assert.ok(view.queryByText(/12,345 credits/i)));
+          assert.ok(view.queryByText(/Game Master Active/i));
+
+          // Sign out -> hides Account A balance
+          view.rerender(
+            createElement(
+              InfluenceAuthContext.Provider,
+              {
+                value: {
+                  ready: true,
+                  authenticated: false,
+                  account: null,
+                  openSignIn,
+                },
+              },
+              createElement(PricingContent),
+            ),
+          );
+          assert.equal(view.queryByText(/12,345 credits/i), null);
+
+          // Sign in as Account B whose wallet request fails -> MUST NOT leak Account A's 12,345 cr or Game Master badge!
+          view.rerender(
+            createElement(
+              InfluenceAuthContext.Provider,
+              {
+                value: {
+                  ready: true,
+                  authenticated: true,
+                  account: { id: "acct-b", roles: ["user"] },
+                  openSignIn,
+                },
+              },
+              createElement(PricingContent),
+            ),
+          );
+          await waitFor(() => assert.equal(walletCalls, 2));
+          assert.equal(view.queryByText(/12,345 credits/i), null);
+          assert.equal(view.queryByText(/Game Master Active/i), null);
 
           cleanup();
         `,

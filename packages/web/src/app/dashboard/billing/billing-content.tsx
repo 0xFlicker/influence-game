@@ -412,7 +412,6 @@ export function BillingContent() {
                       {formatDate(subscription?.currentPeriodEnd)}
                     </span>
                     . Includes Pro models and Cross-Game Memory.
-                    {rosterSummary ? ` ${rosterSummary}` : ""}
                   </>
                 )
               ) : subscription ? (
@@ -422,14 +421,11 @@ export function BillingContent() {
                     {subscription.status}
                   </span>
                   . Purchased credits remain spendable with no subscription required.
-                  {rosterSummary ? ` ${rosterSummary}` : ""}
                 </>
               ) : (
-                <>
-                  Daily Free games and standalone Credit Packs anytime.
-                  {rosterSummary ? ` ${rosterSummary}` : ""}
-                </>
+                "Daily Free games and standalone Credit Packs anytime."
               )}
+              {rosterSummary ? ` ${rosterSummary}` : ""}
             </p>
           </div>
 
