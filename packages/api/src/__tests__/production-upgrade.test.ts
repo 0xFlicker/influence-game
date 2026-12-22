@@ -6339,5 +6339,162 @@ describe("Post-game player-funded production upgrades", () => {
       .where(eq(schema.creditAccounts.userId, viewerId));
     expect(viewerAcctAfterF024?.purchasedMillicredits).toBe(500_000);
     expect(viewerAcctAfterF024?.heldMillicredits).toBe(0);
+
+    // 3. F-024 (Round 9 pendingSceneIds bypass): Even if a competing request-specific regeneration
+    //    is pending on target scene w1 when enqueueBatchVisuals runs preflight (so preflight counts 0)
+    //    and then fails right before dispatch, dispatch MUST exclude the same `pendingSceneIds`
+    //    excluded from preflight — never creating an excess reservation above the discounted quote!
+    //    First ensure w1 has an existing failed visualScenes row (non-null sceneId) so a competing
+    //    regeneration can be started on w1, and external sponsor funds initial wolf forms on w0.
+    const seedW1ForBypass = await renderMissingReplayScene(
+      db,
+      fixture.werewolf.id,
+      fixture.producer.userId,
+      { key: w1.key, previewHash: w1.previewHash, requestId: `f024-r9-seed-w1-${randomUUID()}` },
+      { isProducer: true },
+    );
+    expect(seedW1ForBypass.accepted).toBe(true);
+    const [seedW1BypassJob] = await db
+      .select({ sceneId: schema.visualRepairJobs.sceneId, version: schema.visualRepairJobs.version })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, seedW1ForBypass.jobId!));
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.visualScenes)
+      .set({ status: "failed" })
+      .where(eq(schema.visualScenes.id, seedW1BypassJob!.sceneId!));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(eq(schema.creditHolds.state, "held"));
+
+    // External sponsor actively funds initial wolf forms on w0.
+    const extSponsorR9 = await controlVisualMedia(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: `f024-r9-ext-${randomUUID()}`,
+        sceneId: seedW0Job!.sceneId!,
+        expectedVersion: seedW0Job!.version + 2,
+        action: "regenerate",
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(extSponsorR9.accepted).toBe(true);
+    const extSponsorR9JobId = extSponsorR9.jobId!;
+
+    // ViewerId plans w1 while external sponsor is active -> verify the quote is DISCOUNTED (base-only)!
+    const f024R9Plan = await planStudioMedia(db, fixture.werewolf.id, {
+      momentIds: f023W1Scene!.momentIds,
+      visuals: true,
+      audio: false,
+      audience: "omniscient",
+      thinking: true,
+    });
+    expect(f024R9Plan.visuals.staleScenes).toHaveLength(1);
+    const expectedDiscountedBaseMinMc = estimateVisualSceneQuote({
+      panelCount: visualScenePanelCount(w1.participants.length),
+      uncachedWolfForms: 0,
+      mode: "regenerate",
+    }).minMillicredits;
+    expect(f024R9Plan.visuals.staleScenes[0]!.quote.minMillicredits).toBe(
+      expectedDiscountedBaseMinMc,
+    );
+
+    let afterValidatedRan = false;
+    let competingRegenJobId: string | null = null;
+    const f024R9Result = await enqueueStudioMedia(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f024-r9-enq-${randomUUID()}`,
+        planHash: f024R9Plan.planHash,
+        momentIds: f023W1Scene!.momentIds,
+        visuals: true,
+        includeStaleVisuals: true,
+        audio: false,
+        audience: "omniscient",
+        thinking: true,
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+        onAfterPlanValidated: async () => {
+          afterValidatedRan = true;
+          // 1. Remove external sponsorship by failing extSponsorR9 terminally.
+          const extOwner = `worker-f024-r9-ext-${randomUUID().slice(0, 6)}`;
+          await db
+            .update(schema.visualRepairJobs)
+            .set({ status: "rendering", owner: extOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+            .where(eq(schema.visualRepairJobs.id, extSponsorR9JobId));
+          const [extClaim] = await db
+            .select()
+            .from(schema.visualRepairJobs)
+            .where(eq(schema.visualRepairJobs.id, extSponsorR9JobId));
+          await executeVisualMediaJob(
+            db,
+            { ...extClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+            new AbortController().signal,
+            async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+            async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+          );
+          // 2. Start a competing request-specific regeneration on w1 so preflight puts w1 in pendingSceneIds.
+          const competing = await controlVisualMedia(
+            db,
+            fixture.werewolf.id,
+            fixture.producer.userId,
+            {
+              requestId: `f024-r9-competing-${randomUUID()}`,
+              sceneId: seedW1BypassJob!.sceneId!,
+              expectedVersion: seedW1BypassJob!.version,
+              action: "regenerate",
+              regenerateForms: true,
+            },
+            { isProducer: true },
+          );
+          expect(competing.accepted).toBe(true);
+          competingRegenJobId = competing.jobId!;
+        },
+        onBeforeUnitDispatch: async () => {
+          if (competingRegenJobId) {
+            await db
+              .update(schema.visualRepairJobs)
+              .set({ status: "failed", finishedAt: new Date().toISOString() })
+              .where(eq(schema.visualRepairJobs.id, competingRegenJobId));
+          }
+        },
+      },
+    );
+    expect(afterValidatedRan).toBe(true);
+    expect(f024R9Result.queuedVisualJobs).toHaveLength(0);
+    expect(f024R9Result.skippedVisualScenes).toEqual([
+      { sceneKey: w1.key, reason: "A repair is already active for this scene" },
+    ]);
+
+    const viewerHoldsAfterR9 = await db
+      .select({ id: schema.creditHolds.id })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.userId, viewerId),
+          eq(schema.creditHolds.state, "held"),
+        ),
+      );
+    expect(viewerHoldsAfterR9).toHaveLength(0);
+    const [viewerAcctAfterR9] = await db
+      .select({
+        purchasedMillicredits: schema.creditAccounts.purchasedMillicredits,
+        heldMillicredits: schema.creditAccounts.heldMillicredits,
+      })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    expect(viewerAcctAfterR9?.purchasedMillicredits).toBe(500_000);
+    expect(viewerAcctAfterR9?.heldMillicredits).toBe(0);
   }, 20_000);
 });

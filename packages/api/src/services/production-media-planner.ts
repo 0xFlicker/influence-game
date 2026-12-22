@@ -1217,6 +1217,7 @@ export async function enqueueBatchVisuals(
   // this batch fails terminally and releases its hold before a later scene acquires the
   // per-game `visual-media` lock, these IDs may be reallocated within the authorized batch price.
   const batchAuthorizedWolfIds = new Set<string>();
+  let remainingAuthorizedVisualMc = options.maxAuthorizedVisualMillicredits;
 
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
@@ -1271,7 +1272,39 @@ export async function enqueueBatchVisuals(
     }
 
     const effectiveSceneId = catalogScene.sceneId;
+    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
+      skipped.push({
+        sceneKey: sceneInput.key,
+        code: "already_pending",
+        message: "A repair is already active for this scene",
+      });
+      continue;
+    }
     const sceneNewWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !dispatchedWolfIds.has(id));
+    const scenePanelCount = visualScenePanelCount(catalogScene.participants.length);
+    const sceneExpectedReservationMc = options.fixedPrice
+      ? computeFixedVisualSceneMillicredits({
+          imageModel: request.imageModel,
+          panelCount: scenePanelCount,
+          uncachedWolfForms: sceneNewWolfIds.length,
+        })
+      : effectiveEnforcedHoldMillicredits(
+          estimateVisualSceneQuote({
+            imageModel: request.imageModel,
+            sceneCount: 1,
+            panelCount: scenePanelCount,
+            uncachedWolfForms: sceneNewWolfIds.length,
+            mode: "regenerate",
+          }).maxHoldMillicredits,
+        );
+    if (
+      remainingAuthorizedVisualMc !== undefined
+      && sceneExpectedReservationMc > remainingAuthorizedVisualMc
+    ) {
+      throw new StudioMediaPlanConflictError(
+        "Media plan is stale because character form coverage changed before queueing. Re-plan before queueing.",
+      );
+    }
     if (options.onBeforeUnitDispatch) {
       await options.onBeforeUnitDispatch();
     }
@@ -1304,6 +1337,12 @@ export async function enqueueBatchVisuals(
           for (const id of sceneNewWolfIds) {
             dispatchedWolfIds.add(id);
             batchAuthorizedWolfIds.add(id);
+          }
+          if (remainingAuthorizedVisualMc !== undefined) {
+            remainingAuthorizedVisualMc = Math.max(
+              0,
+              remainingAuthorizedVisualMc - sceneExpectedReservationMc,
+            );
           }
           const [jobRow] = await db
             .select({ sceneId: schema.visualRepairJobs.sceneId })
@@ -1390,6 +1429,12 @@ export async function enqueueBatchVisuals(
         for (const id of sceneNewWolfIds) {
           dispatchedWolfIds.add(id);
           batchAuthorizedWolfIds.add(id);
+        }
+        if (remainingAuthorizedVisualMc !== undefined) {
+          remainingAuthorizedVisualMc = Math.max(
+            0,
+            remainingAuthorizedVisualMc - sceneExpectedReservationMc,
+          );
         }
         queued.push({
           sceneKey: sceneInput.key,
