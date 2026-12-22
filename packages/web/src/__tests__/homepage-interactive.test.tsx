@@ -195,6 +195,56 @@ function clickStageSide(container: HTMLElement, side: "left" | "right") {
   fireEvent.click(stage, { clientX: side === "right" ? 960 : 240, clientY: 320 });
 }
 
+function installFakeWindowTimers() {
+  const origSetTimeout = window.setTimeout;
+  const origClearTimeout = window.clearTimeout;
+  let nextId = 1;
+  let now = 0;
+  const scheduled = new Map<number, { fireAt: number; fn: () => void }>();
+
+  window.setTimeout = ((fn: TimerHandler, delay?: number) => {
+    const id = nextId++;
+    const ms = Math.max(0, Number(delay ?? 0));
+    scheduled.set(id, {
+      fireAt: now + ms,
+      fn: typeof fn === "function" ? (fn as () => void) : () => {},
+    });
+    return id;
+  }) as unknown as typeof window.setTimeout;
+
+  window.clearTimeout = ((id?: number) => {
+    if (typeof id === "number") scheduled.delete(id);
+  }) as unknown as typeof window.clearTimeout;
+
+  const advanceBy = (ms: number) => {
+    const target = now + ms;
+    while (true) {
+      let nextEntry: [number, { fireAt: number; fn: () => void }] | null = null;
+      for (const entry of scheduled.entries()) {
+        if (entry[1].fireAt <= target && (!nextEntry || entry[1].fireAt < nextEntry[1].fireAt)) {
+          nextEntry = entry;
+        }
+      }
+      if (!nextEntry) break;
+      const [id, entry] = nextEntry;
+      scheduled.delete(id);
+      now = entry.fireAt;
+      act(() => {
+        entry.fn();
+      });
+    }
+    now = target;
+  };
+
+  return {
+    advanceBy,
+    restore: () => {
+      window.setTimeout = origSetTimeout;
+      window.clearTimeout = origClearTimeout;
+    },
+  };
+}
+
 describe("HomepageBroadcastStage", () => {
   test("renders minimal Watch/Pause/Mute controls, supports left/right stage click, mobile swipe, keyboard arrows, and switches cleanly to Werewolf", () => {
     const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
@@ -1693,7 +1743,7 @@ describe("HomepageBroadcastStage", () => {
     expect(playCalls).toBe(1);
   });
 
-  test("activates thinking audio synchronously on Unmute click, keeps playback running while hovered/focused on Unmute, and advances through thinking -> speaking clips", () => {
+  test("activates thinking audio synchronously during Unmute click dispatch, keeps playback running while hovered/focused on Unmute, and advances through thinking -> speaking clips", () => {
     const thinkingAudioSnapshot: PublicHomepageScenesSnapshot = {
       ...SAMPLE_SCENES,
       influence: [
@@ -1718,27 +1768,49 @@ describe("HomepageBroadcastStage", () => {
     const view = render(<HomepageBroadcastStage initialScenes={thinkingAudioSnapshot} />);
     const stage = view.container.querySelector("section")!;
     const audioEl = view.container.querySelector("audio")!;
-    const playedSrcs: string[] = [];
+    const unmuteBtn = view.getByRole("button", { name: "Unmute scene audio" });
+    const playedEvents: Array<{ src: string; pressedBeforeCommit: string | null }> = [];
     audioEl.play = () => {
-      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+      playedEvents.push({
+        src: audioEl.getAttribute("src") ?? audioEl.src,
+        pressedBeforeCommit: unmuteBtn.getAttribute("aria-pressed"),
+      });
       return Promise.resolve();
     };
     audioEl.pause = () => {};
 
     // Simulate desktop visitor moving cursor onto stage, focusing Unmute, and clicking Unmute on thinking sub-phase.
     fireEvent.mouseEnter(stage);
-    const unmuteBtn = view.getByRole("button", { name: "Unmute scene audio" });
     fireEvent.focus(unmuteBtn);
-    fireEvent.click(unmuteBtn);
 
-    // Thinking audio starts immediately (single synchronous gesture play, no duplicate play in effect).
-    expect(playedSrcs).toEqual(["/api/games/inf-1/audio/v1-think?audience=public&thinking=on"]);
+    let playedDuringClickDispatch: string[] = [];
+    const onWindowClick = () => {
+      playedDuringClickDispatch = playedEvents.map((e) => e.src);
+    };
+    window.addEventListener("click", onWindowClick);
+    try {
+      fireEvent.click(unmuteBtn);
+    } finally {
+      window.removeEventListener("click", onWindowClick);
+    }
+
+    // Play MUST happen synchronously during click dispatch (before React commits state / flushes useEffect),
+    // and must NOT trigger a duplicate play in the post-commit useEffect.
+    expect(playedDuringClickDispatch).toEqual([
+      "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+    ]);
+    expect(playedEvents).toEqual([
+      {
+        src: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+        pressedBeforeCommit: "false",
+      },
+    ]);
     expect(view.getByText("Claudia thinks")).toBeTruthy();
 
     // Ending thinking audio must advance immediately to speaking even though pointer/focus stayed on Unmute.
     fireEvent.ended(audioEl);
     expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
-    expect(playedSrcs).toEqual([
+    expect(playedEvents.map((e) => e.src)).toEqual([
       "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
       "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
     ]);
@@ -1746,7 +1818,7 @@ describe("HomepageBroadcastStage", () => {
     // Ending speaking audio advances into Milo's thinking clip automatically.
     fireEvent.ended(audioEl);
     expect(view.getByText("Milo thinks")).toBeTruthy();
-    expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v2-think?audience=public&thinking=on");
+    expect(playedEvents.at(-1)?.src).toBe("/api/games/inf-1/audio/v2-think?audience=public&thinking=on");
 
     // Leaving and re-entering the stage restores normal hover-pause behavior.
     fireEvent.mouseLeave(stage);
@@ -1757,60 +1829,262 @@ describe("HomepageBroadcastStage", () => {
     expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
   });
 
-  test("ignores touch-simulated mouseEnter after tapping Unmute and handles NotAllowedError vs per-clip audio errors cleanly", async () => {
-    const twoPartSnapshot: PublicHomepageScenesSnapshot = {
-      ...SAMPLE_SCENES,
-      influence: [
-        {
-          ...SAMPLE_SCENES.influence[0]!,
-          beats: [
-            {
-              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
-              thinkingAudioUrl: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
-              audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
-            },
-          ],
-        },
-      ],
-    };
+  test("unlocks audio synchronously with a muted silent clip when unmuted on a text-only thinking beat and hands off audibly to speaking", async () => {
+    setHomepageImageLoaderForTests(async () => ({ status: "ready", width: 800, height: 1200 }));
+    const timers = installFakeWindowTimers();
+    try {
+      const textOnlyThinkingSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
 
-    const view = render(<HomepageBroadcastStage initialScenes={twoPartSnapshot} />);
-    const stage = view.container.querySelector("section")!;
-    const audioEl = view.container.querySelector("audio")!;
-    let nextRejectNotAllowed = true;
-    const playedSrcs: string[] = [];
-    audioEl.play = () => {
-      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
-      if (nextRejectNotAllowed) {
-        const err = new Error("Autoplay blocked");
-        err.name = "NotAllowedError";
-        return Promise.reject(err);
+      const view = render(<HomepageBroadcastStage initialScenes={textOnlyThinkingSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      const unmuteBtn = view.getByRole("button", { name: "Unmute scene audio" });
+      const playCalls: Array<{ src: string; muted: boolean; pressed: string | null }> = [];
+      let pauseCount = 0;
+      audioEl.play = () => {
+        playCalls.push({
+          src: audioEl.getAttribute("src") ?? audioEl.src,
+          muted: audioEl.muted,
+          pressed: unmuteBtn.getAttribute("aria-pressed"),
+        });
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pauseCount += 1;
+      };
+
+      let callsDuringClickDispatch = 0;
+      const onWindowClick = () => {
+        callsDuringClickDispatch = playCalls.length;
+      };
+      window.addEventListener("click", onWindowClick);
+      try {
+        fireEvent.click(unmuteBtn);
+      } finally {
+        window.removeEventListener("click", onWindowClick);
       }
-      return Promise.resolve();
-    };
-    audioEl.pause = () => {};
 
-    // 1. NotAllowedError cleanly re-mutes so the visitor sees Unmute and timed playback isn't stranded.
-    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
-    await waitFor(() => {
-      expect(view.getByRole("button", { name: "Unmute scene audio" }).getAttribute("aria-pressed")).toBe("false");
-    });
+      // Silent unlock runs synchronously during the click gesture with muted=true.
+      expect(callsDuringClickDispatch).toBe(1);
+      expect(playCalls).toHaveLength(1);
+      expect(playCalls[0]!.src.startsWith("data:audio/wav;base64,")).toBe(true);
+      expect(playCalls[0]!.muted).toBe(true);
+      expect(playCalls[0]!.pressed).toBe("false");
 
-    // 2. Touch tap followed by synthetic mouseEnter must NOT sticky-pause playback.
-    nextRejectNotAllowed = false;
-    fireEvent.pointerDown(stage, { pointerId: 9, pointerType: "touch", clientX: 300, clientY: 600, button: 0 });
-    fireEvent.mouseEnter(stage);
-    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
-    expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      // Flush unlock Promise resolution -> element pauses and unmutes for subsequent clips.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(pauseCount).toBeGreaterThanOrEqual(1);
+      expect(audioEl.muted).toBe(false);
 
-    // 3. Per-clip media error on thinking audio keeps audioEnabled=true for the next speaking clip.
-    fireEvent.error(audioEl);
-    expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      // Reading timer advances from text-only thinking to audible speaking clip.
+      timers.advanceBy(8000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+      expect(playCalls).toHaveLength(2);
+      expect(playCalls[1]).toEqual({
+        src: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+        muted: false,
+        pressed: "true",
+      });
+    } finally {
+      timers.restore();
+    }
+  });
 
-    // Advancing to speaking plays the speaking clip cleanly.
-    clickStageSide(view.container, "right");
-    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
-    expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v1-speech?audience=public&thinking=on");
+  test("ignores touch-simulated mouseEnter after tapping Unmute and automatically recovers from NotAllowedError, media errors, and non-NotAllowedError rejections", async () => {
+    const timers = installFakeWindowTimers();
+    try {
+      const twoBeatSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinkingAudioUrl: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+                audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinkingAudioUrl: "/api/games/inf-1/audio/v2-think?audience=public&thinking=on",
+                audioUrl: "/api/games/inf-1/audio/v2-speech?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={twoBeatSnapshot} />);
+      const stage = view.container.querySelector("section")!;
+      const audioEl = view.container.querySelector("audio")!;
+      let nextPlayBehavior: "not-allowed" | "not-supported" | "ok" = "not-allowed";
+      const playedSrcs: string[] = [];
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        if (nextPlayBehavior === "not-allowed") {
+          const err = new Error("Autoplay blocked");
+          err.name = "NotAllowedError";
+          return Promise.reject(err);
+        }
+        if (nextPlayBehavior === "not-supported") {
+          const err = new Error("Unsupported media source");
+          err.name = "NotSupportedError";
+          return Promise.reject(err);
+        }
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // 1. NotAllowedError cleanly re-mutes so timed playback resumes instead of stranding the stage.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Unmute scene audio" }).getAttribute("aria-pressed")).toBe("false");
+      });
+
+      // 2. Touch tap followed by synthetic mouseEnter AFTER the click must NOT cancel hoverOverridePlay or freeze playback.
+      nextPlayBehavior = "ok";
+      fireEvent.pointerDown(stage, { pointerId: 9, pointerType: "touch", clientX: 300, clientY: 600, button: 0 });
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      fireEvent.mouseEnter(stage);
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+
+      // 3. Per-clip media error on Beat 1 thinking keeps audioEnabled=true and advances AUTOMATICALLY via reading timer (no manual click).
+      nextPlayBehavior = "not-supported";
+      fireEvent.error(audioEl);
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      timers.advanceBy(8000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v1-speech?audience=public&thinking=on");
+
+      // 4. Non-NotAllowedError play() rejection on Beat 1 speaking keeps audioEnabled=true and advances AUTOMATICALLY via reading timer into Beat 2 thinking.
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      nextPlayBehavior = "ok";
+      timers.advanceBy(8000);
+      expect(view.getByText("Milo thinks")).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v2-think?audience=public&thinking=on");
+
+      // 5. And Beat 2 thinking audio completion still advances automatically (confirming post-click touch mouseEnter did not set hovered=true).
+      fireEvent.ended(audioEl);
+      expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+      expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v2-speech?audience=public&thinking=on");
+    } finally {
+      timers.restore();
+    }
+  });
+
+  test("recovers automatically when buffering audio stalls with paused=false and an unresolved play() promise, then plays the next clip", () => {
+    setHomepageImageLoaderForTests(async () => ({ status: "ready", width: 800, height: 1200 }));
+    const timers = installFakeWindowTimers();
+    try {
+      const stalledSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinkingAudioUrl: "/api/games/inf-1/audio/v1-think-stall?audience=public&thinking=on",
+                audioUrl: "/api/games/inf-1/audio/v1-speech-ok?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={stalledSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let pausedState = true;
+      let currentTimeState = 0;
+      Object.defineProperty(audioEl, "paused", {
+        configurable: true,
+        get: () => pausedState,
+      });
+      Object.defineProperty(audioEl, "ended", {
+        configurable: true,
+        get: () => false,
+      });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeState,
+        set: (value: number) => {
+          currentTimeState = value;
+        },
+      });
+
+      const playedSrcs: string[] = [];
+      let pauseCalls = 0;
+      audioEl.play = () => {
+        const src = audioEl.getAttribute("src") ?? audioEl.src;
+        playedSrcs.push(src);
+        pausedState = false;
+        if (src.includes("v1-think-stall")) {
+          // Simulate browser buffering forever: paused=false, ended=false, currentTime=0, unresolved play() promise.
+          return new Promise<void>(() => {});
+        }
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {
+        pausedState = true;
+        pauseCalls += 1;
+      };
+
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playedSrcs).toEqual(["/api/games/inf-1/audio/v1-think-stall?audience=public&thinking=on"]);
+      expect(audioEl.paused).toBe(false);
+      expect(audioEl.currentTime).toBe(0);
+
+      // Pausing before 6s cancels the stall watchdog so paused clips never spuriously fail.
+      timers.advanceBy(4000);
+      fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+      timers.advanceBy(10000);
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+      // Resuming starts a fresh 6s watchdog window; still waiting just before 6s expires.
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      timers.advanceBy(5999);
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+      // At 6000ms, stall guard marks only the stalled thinking clip failed, pauses it, and starts reading timer.
+      timers.advanceBy(1);
+      expect(pauseCalls).toBeGreaterThanOrEqual(1);
+      expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+      expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+      // After the reading interval, stage automatically advances to speaking and plays the next clip cleanly.
+      timers.advanceBy(8000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+      expect(playedSrcs).toEqual([
+        "/api/games/inf-1/audio/v1-think-stall?audience=public&thinking=on",
+        "/api/games/inf-1/audio/v1-speech-ok?audience=public&thinking=on",
+      ]);
+
+      // A normally playing clip whose currentTime advances past baseline is NOT falsely tripped by the 6s watchdog.
+      currentTimeState = 1.5;
+      fireEvent.timeUpdate(audioEl);
+      timers.advanceBy(10000);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    } finally {
+      timers.restore();
+    }
   });
 });
 

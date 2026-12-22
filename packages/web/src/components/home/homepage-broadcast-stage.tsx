@@ -798,19 +798,41 @@ export function HomepageBroadcastStage({
         advanceStep();
         return;
       }
-      // Safety net in real browsers: if an audio stream stalls before starting playback,
-      // fall back to timed progression instead of freezing the stage indefinitely.
+      // Safety net in real browsers: if an audio stream stalls before starting playback
+      // (whether paused or buffering with paused === false) or fails to advance
+      // currentTime, fall back to timed progression instead of freezing the stage indefinitely.
       if (!isHomepagePreloadingEnabled()) {
         return;
       }
+      const audio = audioRef.current;
+      const resolvedHref =
+        audio && activeAudioUrl ? new URL(activeAudioUrl, window.location.origin).href : null;
+      const baselineTime =
+        audio && resolvedHref && audio.src === resolvedHref && !audio.ended
+          ? audio.currentTime
+          : 0;
+      let observedProgress = false;
+      const handleTimeUpdate = () => {
+        if (audio && audio.currentTime > baselineTime) {
+          observedProgress = true;
+        }
+      };
+      audio?.addEventListener("timeupdate", handleTimeUpdate);
       const stallTimer = window.setTimeout(() => {
-        const audio = audioRef.current;
-        if (!audio) return;
-        if (!audio.ended && audio.paused && audio.currentTime === 0) {
+        const currentAudio = audioRef.current;
+        if (!currentAudio) return;
+        if (
+          !currentAudio.ended
+          && !observedProgress
+          && currentAudio.currentTime <= baselineTime
+        ) {
           setAudioFailedKey(activeSubPhaseAudioKey);
         }
       }, AUDIO_START_STALL_TIMEOUT_MS);
-      return () => window.clearTimeout(stallTimer);
+      return () => {
+        audio?.removeEventListener("timeupdate", handleTimeUpdate);
+        window.clearTimeout(stallTimer);
+      };
     }
     const activeText =
       effectiveSubPhase === "thinking" && activeBeat?.thinking
@@ -823,6 +845,7 @@ export function HomepageBroadcastStage({
     return () => window.clearTimeout(timer);
   }, [
     activeAudioPlayable,
+    activeAudioUrl,
     activeBeat?.speech,
     activeBeat?.thinking,
     activeSubPhaseAudioKey,
@@ -889,6 +912,7 @@ export function HomepageBroadcastStage({
     ) {
       gestureStartedKeyRef.current = null;
       if (!unlockingSilentAudioRef.current) {
+        audioPlayTokenRef.current += 1;
         audio.pause();
       }
       return;
