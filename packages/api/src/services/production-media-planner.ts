@@ -776,6 +776,8 @@ export interface BatchVisualEnqueueOptions {
   bypassCreditEnforcement?: boolean;
   /** Optional lease-ownership fencing check invoked right before each scene admission. */
   onBeforeUnitDispatch?: () => Promise<void>;
+  /** Optional transactional lease row fence validated with FOR UPDATE inside each admission tx. */
+  leaseFence?: { key: string; token: string };
 }
 
 function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number {
@@ -997,6 +999,7 @@ export async function enqueueBatchVisuals(
             autoPublishVerified,
             isProducer: options.isProducer,
             bypassCreditEnforcement: options.bypassCreditEnforcement,
+            leaseFence: options.leaseFence,
           },
         );
         if (receipt.accepted && receipt.jobId) {
@@ -1073,6 +1076,7 @@ export async function enqueueBatchVisuals(
           autoPublishVerified,
           isProducer: options.isProducer,
           bypassCreditEnforcement: options.bypassCreditEnforcement,
+          leaseFence: options.leaseFence,
         },
       );
       if (receipt.accepted && receipt.jobId) {
@@ -1132,6 +1136,7 @@ export async function enqueueStudioMedia(
     isProducer?: boolean;
     bypassCreditEnforcement?: boolean;
     onBeforeUnitDispatch?: () => Promise<void>;
+    leaseFence?: { key: string; token: string };
   } = {},
 ): Promise<StudioMediaEnqueueResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
@@ -1237,6 +1242,7 @@ export async function enqueueStudioMedia(
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
         onBeforeUnitDispatch: options.onBeforeUnitDispatch,
+        leaseFence: options.leaseFence,
       },
     );
     for (const item of batchResult.queued) {
@@ -1275,6 +1281,7 @@ export async function enqueueStudioMedia(
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        leaseFence: options.leaseFence,
       });
       audioTrackId = audioResult.trackId;
       audioCoverage = audioResult.coverage;

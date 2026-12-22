@@ -22,6 +22,7 @@ import {
 } from "./production-media-planner.js";
 import { StudioInputError } from "./production-export-selection.js";
 import { sha256StableJson } from "./stable-hash.js";
+import { VisualLeaseLostError } from "./visual-media-repair.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
 
 const PRODUCTION_UPGRADE_LOCK_TTL_MS = 120_000;
@@ -162,6 +163,10 @@ type StoredUpgradeReceipt =
       fingerprint: string;
       includeVisuals: boolean;
       includeAudio: boolean;
+      willQueueVisuals: boolean;
+      willQueueAudio: boolean;
+      totalCatalogScenes: number;
+      expectedAudioClipCount: number;
       targetSceneRequestIds: string[];
       createdAt: string;
     }
@@ -317,27 +322,18 @@ async function tryRecoverPendingReceipt(
   ]);
 
   const matchedAudioHold = audioHolds.find((hold) => audioReqPattern.test(hold.idempotencyKey));
-  if (visualReqs.length === 0 && !matchedAudioHold) {
+  const acceptedVisualReqs = visualReqs.filter((row) => row.receipt.accepted && row.receipt.jobId);
+  // Only recover when at least one durable visual job or audio hold was actually admitted;
+  // rejected-only rows must not be promoted into an accepted receipt.
+  if (acceptedVisualReqs.length === 0 && !matchedAudioHold) {
     return null;
   }
 
-  const queuedVisualCount = visualReqs.filter((row) => row.receipt.accepted && row.receipt.jobId).length;
+  const queuedVisualCount = acceptedVisualReqs.length;
   const skippedVisualCount = visualReqs.length - queuedVisualCount;
-  let queuedAudioClipCount = 0;
   const audioTrackId = matchedAudioHold?.targetId ?? null;
-  if (audioTrackId) {
-    const [clipStats] = await db
-      .select({
-        pendingCount: sql<number>`count(*) FILTER (WHERE ${schema.gameAudioClips.activeVersionId} IS NULL)::int`,
-        totalCount: sql<number>`count(*)::int`,
-      })
-      .from(schema.gameAudioClips)
-      .where(eq(schema.gameAudioClips.trackId, audioTrackId));
-    queuedAudioClipCount =
-      (clipStats?.pendingCount ?? 0) > 0
-        ? (clipStats?.pendingCount ?? 0)
-        : (clipStats?.totalCount ?? 0);
-  }
+  const queuedAudioClipCount =
+    audioTrackId !== null ? Math.max(0, pending.expectedAudioClipCount ?? 0) : 0;
 
   const recovered: Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet"> = {
     gameId: pending.gameId,
@@ -348,16 +344,34 @@ async function tryRecoverPendingReceipt(
     audioTrackId,
   };
 
-  await upsertAppSetting(db, receiptKey(pending.gameId, pending.userId, pending.requestId), {
-    status: "accepted",
-    gameId: pending.gameId,
-    gameSlug: pending.gameSlug,
-    userId: pending.userId,
-    requestId: pending.requestId,
-    fingerprint: pending.fingerprint,
-    response: recovered,
-    createdAt: pending.createdAt,
-  } satisfies StoredUpgradeReceipt);
+  // Atomically finalize the recovered accepted receipt and completion markers together.
+  const nowIso = new Date().toISOString();
+  await db.transaction(async (tx) => {
+    await upsertAppSetting(tx, receiptKey(pending.gameId, pending.userId, pending.requestId), {
+      status: "accepted",
+      gameId: pending.gameId,
+      gameSlug: pending.gameSlug,
+      userId: pending.userId,
+      requestId: pending.requestId,
+      fingerprint: pending.fingerprint,
+      response: recovered,
+      createdAt: pending.createdAt,
+    } satisfies StoredUpgradeReceipt);
+
+    if (pending.willQueueVisuals && queuedVisualCount > 0 && (pending.totalCatalogScenes ?? 0) > 0) {
+      await upsertAppSetting(tx, visualTargetKey(pending.gameId), {
+        expectedScenes: pending.totalCatalogScenes,
+        updatedAt: nowIso,
+      } satisfies StoredVisualTargetMarker);
+    }
+
+    if (pending.willQueueAudio && audioTrackId) {
+      await upsertAppSetting(tx, fullAudioKey(pending.gameId), {
+        trackId: audioTrackId,
+        updatedAt: nowIso,
+      } satisfies StoredFullAudioMarker);
+    }
+  });
 
   return recovered;
 }
@@ -686,9 +700,12 @@ export async function readGamesMediaProductionFlags(
       } else if (row.gameKind === "werewolf") {
         sceneReady = row.publicPubVersion !== null && latestVersion <= row.publicPubVersion;
       } else {
+        // Match classifySceneStatus for Influence: if no public publication exists yet,
+        // an available original scene (`status === 'ready'`) counts as ready even if an
+        // unpublished replacement version exists; once published, latestVersion <= pubVersion.
         sceneReady =
           (row.publicPubVersion !== null && latestVersion <= row.publicPubVersion) ||
-          (row.publicPubVersion === null && row.originalStatus === "ready" && latestVersion === 0);
+          (row.publicPubVersion === null && row.originalStatus === "ready");
       }
     }
     if (sceneReady) entry.effectiveReadyScenes += 1;
@@ -956,11 +973,29 @@ export async function enqueueGameProductionUpgrade(
     return null;
   };
 
-  // Fast-path exact idempotent replay check before taking the per-game lock.
+  // Fast-path replay BEFORE acquiring the lock is strictly limited to already-accepted
+  // receipts; pending receipts are only recovered under exclusive per-game lock ownership.
   const preLockReceipt = await readUpgradeReceipt(db, game.id, userId, requestId);
   if (preLockReceipt) {
-    const replayed = await handleExistingReceipt(preLockReceipt);
-    if (replayed) return replayed;
+    if (preLockReceipt.fingerprint !== fingerprint) {
+      throw new ProductionUpgradeError(
+        "Request ID was already used with different upgrade options.",
+        409,
+        "request_conflict",
+      );
+    }
+    if (preLockReceipt.status === "accepted") {
+      const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
+      return {
+        ok: true,
+        ...preLockReceipt.response,
+        wallet: {
+          totalCredits: wallet.totalCredits,
+          monthlyBalance: wallet.monthlyBalance,
+          purchasedGrant: wallet.purchasedGrant,
+        },
+      };
+    }
   }
 
   const lockToken = await acquireGameProductionLock(db, game.id);
@@ -1075,6 +1110,15 @@ export async function enqueueGameProductionUpgrade(
 
     // Fencing check + persist durable pending receipt BEFORE any paid job admission so
     // an interruption mid-dispatch or before receipt finalization still replays cleanly.
+    const totalCatalogScenes =
+      freshFullPlan.visuals.missingScenes.length +
+      freshFullPlan.visuals.staleScenes.length +
+      freshFullPlan.visuals.activeScenes.length +
+      freshFullPlan.visuals.readyScenes.length;
+    const expectedAudioClipCount = willQueueAudio
+      ? freshFullPlan.audio.unvoicedMomentIds.length
+      : 0;
+
     await assertLeaseOwned();
     const pendingCreatedAt = new Date().toISOString();
     await upsertAppSetting(db, receiptKey(game.id, userId, requestId), {
@@ -1086,12 +1130,17 @@ export async function enqueueGameProductionUpgrade(
       fingerprint,
       includeVisuals: input.includeVisuals,
       includeAudio: input.includeAudio,
+      willQueueVisuals,
+      willQueueAudio,
+      totalCatalogScenes,
+      expectedAudioClipCount,
       targetSceneRequestIds: targetVisualScenes.map(
         (scene) => `${requestId}:${scene.key.slice(0, 32)}`,
       ),
       createdAt: pendingCreatedAt,
     } satisfies StoredUpgradeReceipt);
 
+    const leaseFence = { key: lockKeyForGame(game.id), token: lockToken };
     let enqueued;
     try {
       enqueued = await enqueueStudioMedia(
@@ -1113,11 +1162,15 @@ export async function enqueueGameProductionUpgrade(
           isProducer,
           bypassCreditEnforcement: isProducer,
           onBeforeUnitDispatch: assertLeaseOwned,
+          leaseFence,
         },
       );
     } catch (error) {
       if (error instanceof ProductionUpgradeError) {
         throw error;
+      }
+      if (error instanceof VisualLeaseLostError) {
+        throw new ProductionUpgradeError(error.message, 409, "already_in_progress");
       }
       if (error instanceof InsufficientCreditsError) {
         throw new ProductionUpgradeError(
@@ -1147,12 +1200,6 @@ export async function enqueueGameProductionUpgrade(
       throw error;
     }
 
-    const totalCatalogScenes =
-      freshFullPlan.visuals.missingScenes.length +
-      freshFullPlan.visuals.staleScenes.length +
-      freshFullPlan.visuals.activeScenes.length +
-      freshFullPlan.visuals.readyScenes.length;
-
     const responseBody: Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet"> = {
       gameId: game.id,
       gameSlug: game.slug,
@@ -1170,8 +1217,10 @@ export async function enqueueGameProductionUpgrade(
         : {}),
     };
 
-    const metadataWrites: Promise<void>[] = [
-      upsertAppSetting(db, receiptKey(game.id, userId, requestId), {
+    // Atomically finalize accepted receipt and completion markers together inside a transaction.
+    const finalizedAtIso = new Date().toISOString();
+    await db.transaction(async (tx) => {
+      await upsertAppSetting(tx, receiptKey(game.id, userId, requestId), {
         status: "accepted",
         gameId: game.id,
         gameSlug: game.slug,
@@ -1180,29 +1229,22 @@ export async function enqueueGameProductionUpgrade(
         fingerprint,
         response: responseBody,
         createdAt: pendingCreatedAt,
-      } satisfies StoredUpgradeReceipt),
-    ];
+      } satisfies StoredUpgradeReceipt);
 
-    if (willQueueVisuals && totalCatalogScenes > 0) {
-      metadataWrites.push(
-        upsertAppSetting(db, visualTargetKey(game.id), {
+      if (willQueueVisuals && totalCatalogScenes > 0) {
+        await upsertAppSetting(tx, visualTargetKey(game.id), {
           expectedScenes: totalCatalogScenes,
-          updatedAt: new Date().toISOString(),
-        } satisfies StoredVisualTargetMarker),
-      );
-    }
+          updatedAt: finalizedAtIso,
+        } satisfies StoredVisualTargetMarker);
+      }
 
-    // Only mark full-audio completion marker when this request actually admitted audio work.
-    if (willQueueAudio && enqueued.audioTrackId && !enqueued.audioError) {
-      metadataWrites.push(
-        upsertAppSetting(db, fullAudioKey(game.id), {
+      if (willQueueAudio && enqueued.audioTrackId && !enqueued.audioError) {
+        await upsertAppSetting(tx, fullAudioKey(game.id), {
           trackId: enqueued.audioTrackId,
-          updatedAt: new Date().toISOString(),
-        } satisfies StoredFullAudioMarker),
-      );
-    }
-
-    await Promise.all(metadataWrites);
+          updatedAt: finalizedAtIso,
+        } satisfies StoredFullAudioMarker);
+      }
+    });
 
     const updatedWallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
     return {

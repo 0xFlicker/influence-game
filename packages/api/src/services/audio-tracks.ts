@@ -274,6 +274,7 @@ export interface QueueSparseAudioOptions {
   studioSessionId?: string;
   isProducer?: boolean;
   bypassCreditEnforcement?: boolean;
+  leaseFence?: { key: string; token: string };
 }
 
 export function selectSparseAudioSourceLines(
@@ -621,6 +622,22 @@ export async function queueSparseAudioGenerate(
   const sparseHoldKeyForTrack = holdIdentity.keysForTrack;
 
   const outcome = await db.transaction(async tx => {
+    if (options.leaseFence) {
+      const [leaseRow] = await tx
+        .select({ key: schema.appSettings.key })
+        .from(schema.appSettings)
+        .where(
+          and(
+            eq(schema.appSettings.key, options.leaseFence.key),
+            sql`((${schema.appSettings.value})::jsonb->>'token') = ${options.leaseFence.token}`,
+            sql`((${schema.appSettings.value})::jsonb->>'expiresAt')::timestamptz >= now()`,
+          ),
+        )
+        .for("update");
+      if (!leaseRow) {
+        throw new AudioTrackConflict("Production lock expired or was superseded before audio admission.");
+      }
+    }
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.status !== "completed") {
       throw new AudioTrackConflict("Selective audio generation requires a completed game");

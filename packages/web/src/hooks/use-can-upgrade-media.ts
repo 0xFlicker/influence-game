@@ -5,6 +5,7 @@ import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { getAuthToken } from "@/lib/api";
 import { getUserBillingWallet } from "@/lib/billing-api";
 import { HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT } from "@/lib/production-upgrade-api";
+import { readSessionTokenClaims } from "@/lib/session-token";
 
 interface CachedWalletEntry {
   ownerId: string;
@@ -14,7 +15,8 @@ interface CachedWalletEntry {
 
 const CACHE_TTL_MS = 15_000;
 let cachedWallet: CachedWalletEntry | null = null;
-let inflightRequest: { ownerId: string; promise: Promise<number | null> } | null = null;
+let inflightRequest: { ownerId: string; generation: number; promise: Promise<number | null> } | null = null;
+let requestGeneration = 0;
 let globalListenersAttached = false;
 const subscribers = new Set<(entry: { ownerId: string; totalCredits: number } | null) => void>();
 let activeOwnerId: string | null = null;
@@ -25,7 +27,24 @@ function notifySubscribers(entry: { ownerId: string; totalCredits: number } | nu
   }
 }
 
+function tokenMatchesOwner(ownerId: string): boolean {
+  const token = getAuthToken();
+  if (!token) return false;
+  const claims = readSessionTokenClaims(token);
+  // If JWT claims are decodable, enforce exact owner match (prevents cross-tab bleed);
+  // opaque non-JWT tokens used in isolated tests fall through to API verification.
+  if (claims && claims.userId !== ownerId) return false;
+  return true;
+}
+
 function readSharedWalletCredits(ownerId: string, force = false): Promise<number | null> {
+  if (!tokenMatchesOwner(ownerId)) {
+    if (cachedWallet?.ownerId === ownerId) {
+      cachedWallet = null;
+    }
+    notifySubscribers(null);
+    return Promise.resolve(null);
+  }
   if (
     !force &&
     cachedWallet &&
@@ -34,18 +53,24 @@ function readSharedWalletCredits(ownerId: string, force = false): Promise<number
   ) {
     return Promise.resolve(cachedWallet.totalCredits);
   }
-  if (inflightRequest && inflightRequest.ownerId === ownerId) {
+  if (!force && inflightRequest && inflightRequest.ownerId === ownerId) {
     return inflightRequest.promise;
   }
+  const gen = ++requestGeneration;
   const promise = getUserBillingWallet()
     .then((summary) => {
+      if (gen !== requestGeneration || activeOwnerId !== ownerId || !tokenMatchesOwner(ownerId)) {
+        return null;
+      }
       const total = summary.wallet.totalCredits;
       cachedWallet = { ownerId, totalCredits: total, fetchedAt: Date.now() };
       notifySubscribers({ ownerId, totalCredits: total });
       return total;
     })
     .catch(() => {
-      notifySubscribers(null);
+      if (gen === requestGeneration && activeOwnerId === ownerId) {
+        notifySubscribers(null);
+      }
       return null;
     })
     .finally(() => {
@@ -53,16 +78,19 @@ function readSharedWalletCredits(ownerId: string, force = false): Promise<number
         inflightRequest = null;
       }
     });
-  inflightRequest = { ownerId, promise };
+  inflightRequest = { ownerId, generation: gen, promise };
   return promise;
 }
 
 function handleGlobalRefresh(): void {
   const ownerId = activeOwnerId;
+  requestGeneration += 1;
   cachedWallet = null;
   inflightRequest = null;
-  if (ownerId && getAuthToken()) {
+  if (ownerId && tokenMatchesOwner(ownerId)) {
     void readSharedWalletCredits(ownerId, true);
+  } else {
+    notifySubscribers(null);
   }
 }
 
@@ -70,11 +98,13 @@ function ensureGlobalListeners(): void {
   if (globalListenersAttached || typeof window === "undefined") return;
   globalListenersAttached = true;
   window.addEventListener("auth:session-ready", handleGlobalRefresh);
+  window.addEventListener("storage", handleGlobalRefresh);
   window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, handleGlobalRefresh);
 }
 
 /** Reset module cache in tests between isolated cases. */
 export function resetCanUpgradeMediaCacheForTests(): void {
+  requestGeneration += 1;
   cachedWallet = null;
   inflightRequest = null;
   activeOwnerId = null;
@@ -83,9 +113,8 @@ export function resetCanUpgradeMediaCacheForTests(): void {
 /**
  * Shared, deduplicated hook that reports whether the signed-in account should see
  * the `✨` post-game upgrade trigger (credits > 0, or admin/sysop/producer role).
- * Works on passive public auth routes like `/games` (using decoded `tokenClaims`
- * when full `account` hydration is deferred), makes zero calls for signed-out
- * visitors or operators, and coalesces wallet lookups across all mounted game cards.
+ * Verifies browser token ownership before caching/broadcasting so cross-tab account
+ * switches can never attribute another account's balance to the previous owner.
  */
 export function useCanUpgradeMedia(): {
   canUpgrade: boolean;
@@ -105,7 +134,7 @@ export function useCanUpgradeMedia(): {
   );
 
   const [state, setState] = useState<{ ownerId: string; totalCredits: number } | null>(() =>
-    accountId && cachedWallet?.ownerId === accountId
+    accountId && cachedWallet?.ownerId === accountId && tokenMatchesOwner(accountId)
       ? { ownerId: accountId, totalCredits: cachedWallet.totalCredits }
       : null,
   );
@@ -114,10 +143,15 @@ export function useCanUpgradeMedia(): {
     if (!authenticated || !accountId || isOperator) {
       if (activeOwnerId === accountId) {
         activeOwnerId = null;
+        requestGeneration += 1;
       }
       return;
     }
     ensureGlobalListeners();
+    if (activeOwnerId !== accountId) {
+      requestGeneration += 1;
+      inflightRequest = null;
+    }
     activeOwnerId = accountId;
     let active = true;
     const onUpdate = (entry: { ownerId: string; totalCredits: number } | null) => {
@@ -129,7 +163,7 @@ export function useCanUpgradeMedia(): {
       }
     };
     subscribers.add(onUpdate);
-    if (getAuthToken()) {
+    if (tokenMatchesOwner(accountId)) {
       void readSharedWalletCredits(accountId, false).then((total) => {
         if (!active) return;
         if (total !== null) {

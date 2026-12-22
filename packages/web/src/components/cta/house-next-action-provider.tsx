@@ -56,6 +56,7 @@ export { useHouseNextAction, type HouseNextActionContextValue };
 
 const DISMISSED_PROD_TASKS_STORAGE_PREFIX = "house:dismissed-prod-tasks:";
 const MAX_PERSISTED_DISMISSED_PROD_KEYS = 30;
+const MAX_POST_UPGRADE_SYNC_RETRIES = 3;
 
 function readPersistedDismissedProductionKeys(ownerId: string | null): Set<string> {
   if (!ownerId || typeof window === "undefined") return new Set();
@@ -112,6 +113,8 @@ export function HouseNextActionProvider({
   const [summaryState, setSummaryState] = useState<{ ownerId: string; data: AccountNextActionSummary } | null>(null);
   const [eligibleReviewState, setEligibleReviewState] = useState<{ ownerId: string; data: OwnerLearningEligibleInputs } | null>(null);
   const [productionTasksState, setProductionTasksState] = useState<{ ownerId: string; data: UserProductionTasksResponse } | null>(null);
+  const [pendingPostUpgradeSyncOwnerId, setPendingPostUpgradeSyncOwnerId] = useState<string | null>(null);
+  const postUpgradeSyncFailuresRef = useRef(0);
   const [dismissedProdState, setDismissedProdState] = useState<{ ownerId: string | null; keys: Set<string> }>(() => ({
     ownerId: accountId,
     keys: readPersistedDismissedProductionKeys(accountId),
@@ -136,6 +139,9 @@ export function HouseNextActionProvider({
   const eligibleReview = accountId && eligibleReviewState?.ownerId === accountId ? eligibleReviewState.data : null;
   const productionTasks =
     accountId && productionTasksState?.ownerId === accountId ? productionTasksState.data : null;
+  const pendingPostUpgradeSync = Boolean(
+    authenticated && accountId && pendingPostUpgradeSyncOwnerId === accountId,
+  );
   const dismissedProductionKeys = useMemo(
     () =>
       dismissedProdState.ownerId === accountId
@@ -165,6 +171,7 @@ export function HouseNextActionProvider({
     activeAccountIdRef.current = accountId;
     productionTasksEpoch.current += 1;
     productionPollInFlight.current = false;
+    postUpgradeSyncFailuresRef.current = 0;
   }, [accountId, authenticated]);
 
   // Capture ?notif_src=<category> click-through on landing without adding extra DB traffic.
@@ -204,8 +211,21 @@ export function HouseNextActionProvider({
           return;
         }
         setProductionTasksState({ ownerId: targetOwnerId, data: nextProductionTasks });
+        postUpgradeSyncFailuresRef.current = 0;
+        setPendingPostUpgradeSyncOwnerId((prev) => (prev === targetOwnerId ? null : prev));
       })
-      .catch(() => {})
+      .catch(() => {
+        if (
+          tasksEpoch !== productionTasksEpoch.current ||
+          activeAccountIdRef.current !== targetOwnerId
+        ) {
+          return;
+        }
+        postUpgradeSyncFailuresRef.current += 1;
+        if (postUpgradeSyncFailuresRef.current >= MAX_POST_UPGRADE_SYNC_RETRIES) {
+          setPendingPostUpgradeSyncOwnerId((prev) => (prev === targetOwnerId ? null : prev));
+        }
+      })
       .finally(() => {
         if (tasksEpoch === productionTasksEpoch.current) {
           productionPollInFlight.current = false;
@@ -266,6 +286,10 @@ export function HouseNextActionProvider({
       refreshAccountSignals();
     };
     const onProductionUpgradeChanged = () => {
+      if (accountId) {
+        postUpgradeSyncFailuresRef.current = 0;
+        setPendingPostUpgradeSyncOwnerId(accountId);
+      }
       refreshProductionTasksOnly();
     };
     window.addEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
@@ -283,10 +307,12 @@ export function HouseNextActionProvider({
   }, [accountId, refreshAccountSignals, refreshBrowserPushState, refreshProductionTasksOnly]);
 
   // Bounded 5s visibility-gated polling ONLY while the user has active production tasks
-  // (zero idle polling once activeCount === 0 or while the tab is hidden).
+  // OR is retrying an initial post-enqueue task sync after a transient failure.
   const activeProductionCount = productionTasks?.activeCount ?? 0;
   useEffect(() => {
-    if (!authenticated || !accountId || activeProductionCount <= 0) return;
+    if (!authenticated || !accountId || (activeProductionCount <= 0 && !pendingPostUpgradeSync)) {
+      return;
+    }
     if (isCtaSuppressedRoute(pathname) && !tasksModalOpen) return;
     const poll = () => {
       if (document.hidden || productionPollInFlight.current) return;
@@ -298,7 +324,15 @@ export function HouseNextActionProvider({
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [accountId, activeProductionCount, authenticated, pathname, refreshProductionTasksOnly, tasksModalOpen]);
+  }, [
+    accountId,
+    activeProductionCount,
+    authenticated,
+    pathname,
+    pendingPostUpgradeSync,
+    refreshProductionTasksOnly,
+    tasksModalOpen,
+  ]);
 
   const enablePush = useCallback(async (): Promise<SubscribeBrowserPushResult> => {
     const result = await subscribeCurrentBrowserForPush(vapidPublicKey);

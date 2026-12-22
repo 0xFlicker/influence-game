@@ -11,6 +11,7 @@ import { ensureCreditAccount, findActiveCreditHoldForTarget, settleCreditHold } 
 import { grantPurchasedCredits } from "../services/house-credits.js";
 import { setPayloadObjectStoreForTests, storeJson } from "../services/payload-storage.js";
 import { queueSparseAudioGenerate } from "../services/audio-tracks.js";
+import { controlVisualMedia, VisualLeaseLostError } from "../services/visual-media-repair.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import {
   readGamesMediaProductionFlags,
@@ -1004,5 +1005,195 @@ describe("Post-game player-funded production upgrades", () => {
       },
     ]);
     expect(staleV2Flags.get(fixture.influence.id)?.visualsReady).toBe(false);
+  });
+
+  test("F-002 transactional lease fence, F-005 existing scene exemption, F-008 unpublished v1 on ready original, F-018 demoted operator fails paid admission, and F-022 advancing clip progress", async () => {
+    // 1. F-018: Provision a brand-new operator (no prior credit_accounts row) via upgrade,
+    //    then revoke their role, obtain a fresh quote, and assert 402 insufficient_credits!
+    const freshOpId = `fresh-op-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({
+      id: freshOpId,
+      displayName: "Fresh Operator",
+      handle: freshOpId,
+    });
+    const [producerRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "producer"))
+      .limit(1);
+    await db.insert(schema.userRoles).values({
+      userId: freshOpId,
+      roleId: producerRole!.id,
+    });
+    const freshOpToken = await createSessionToken(freshOpId, {
+      roles: ["producer"],
+      permissions: [],
+    });
+
+    const opQuote1Res = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
+      { headers: authHeaders(freshOpToken) },
+    );
+    const opQuote1 = await opQuote1Res.json() as { planHash: string; operatorExempt: boolean };
+    expect(opQuote1.operatorExempt).toBe(true);
+
+    const opEnqueue1 = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(freshOpToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: opQuote1.planHash,
+          requestId: `op-provision-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(opEnqueue1.status).toBe(202);
+    const opEnqueuedBody = await opEnqueue1.json() as { audioTrackId: string };
+
+    // F-022: Verify advancing clip readiness updates BOTH quote and tasks consistently
+    const [firstClip] = await db
+      .select({ id: schema.gameAudioClips.id })
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.trackId, opEnqueuedBody.audioTrackId))
+      .limit(1);
+    await db
+      .update(schema.gameAudioClips)
+      .set({ status: "ready" })
+      .where(eq(schema.gameAudioClips.id, firstClip!.id));
+
+    const [progressQuoteRes, progressTasks] = await Promise.all([
+      app.request(`/api/games/${fixture.werewolf.id}/production-upgrade/quote`, {
+        headers: authHeaders(freshOpToken),
+      }),
+      readUserProductionTasks(db, freshOpId),
+    ]);
+    const progressQuote = await progressQuoteRes.json() as {
+      audio: { readyClips: number; totalClips: number };
+    };
+    expect(progressQuote.audio.readyClips).toBe(1);
+    expect(progressQuote.audio.totalClips).toBeGreaterThan(1);
+    expect(progressTasks.tasks[0]?.audio?.readyClips).toBe(1);
+    expect(progressTasks.tasks[0]?.audio?.totalClips).toBe(progressQuote.audio.totalClips);
+
+    // Revoke operator role -> get FRESH quote on Influence -> submit with 0 credits -> 402!
+    await db.delete(schema.userRoles).where(eq(schema.userRoles.userId, freshOpId));
+    const demotedQuoteRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade/quote`,
+      { headers: authHeaders(freshOpToken) },
+    );
+    const demotedQuote = await demotedQuoteRes.json() as {
+      planHash: string;
+      operatorExempt: boolean;
+    };
+    expect(demotedQuote.operatorExempt).toBe(false);
+
+    const demotedPaidRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(freshOpToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: demotedQuote.planHash,
+          requestId: `demoted-paid-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(demotedPaidRes.status).toBe(402);
+    expect(((await demotedPaidRes.json()) as { code: string }).code).toBe("insufficient_credits");
+
+    // 2. F-002: Transactional leaseFence aborts visual and audio admissions when lock token is superseded
+    const fenceKey = `production_upgrade_lock:${fixture.influence.id}`;
+    await db.insert(schema.appSettings).values({
+      key: fenceKey,
+      value: JSON.stringify({
+        token: "new-owner-token",
+        expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      }),
+      updatedAt: new Date().toISOString(),
+    });
+    await expect(
+      controlVisualMedia(
+        db,
+        fixture.influence.id,
+        fixture.producer.userId,
+        {
+          requestId: `stale-lease-vis-${randomUUID()}`,
+          sceneId: fixture.influence.sceneId,
+          expectedVersion: 0,
+          action: "regenerate",
+        },
+        {
+          isProducer: true,
+          bypassCreditEnforcement: true,
+          leaseFence: { key: fenceKey, token: "superseded-old-token" },
+        },
+      ),
+    ).rejects.toBeInstanceOf(VisualLeaseLostError);
+
+    // 3. F-005: Existing scene regeneration with bypassCreditEnforcement succeeds on paused 0-balance credit_enforced operator
+    await ensureCreditAccount(db, fixture.producer.userId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        purchasedMillicredits: 0,
+        grantMillicredits: 0,
+        paused: true,
+      })
+      .where(eq(schema.creditAccounts.userId, fixture.producer.userId));
+    const existingSceneReceipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      fixture.producer.userId,
+      {
+        requestId: `op-existing-scene-${randomUUID()}`,
+        sceneId: fixture.influence.sceneId,
+        expectedVersion: 0,
+        action: "regenerate",
+      },
+      {
+        isProducer: true,
+        bypassCreditEnforcement: true,
+        leaseFence: { key: fenceKey, token: "new-owner-token" },
+      },
+    );
+    expect(existingSceneReceipt.accepted).toBe(true);
+    expect(existingSceneReceipt.jobId).toBeTruthy();
+
+    // 4. F-008: Ready Influence original with NO public publication and an unpublished v1 stays visualsReady=true (matching classifySceneStatus)
+    await db
+      .delete(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.sceneId, fixture.influence.sceneId));
+    const [scene] = await db
+      .select()
+      .from(schema.visualScenes)
+      .where(eq(schema.visualScenes.id, fixture.influence.sceneId))
+      .limit(1);
+    await db.insert(schema.visualMediaVersions).values({
+      id: `unpub-v1-${randomUUID().slice(0, 8)}`,
+      gameId: fixture.influence.id,
+      sceneId: fixture.influence.sceneId,
+      version: 1,
+      plan: scene!.plan,
+      imageArtifactId: scene!.imageArtifactId!,
+      annotatedArtifactId: scene!.imageArtifactId!,
+      localization: { count: 0, anchors: [] },
+      verificationVersion: "1",
+      createdAt: new Date().toISOString(),
+    });
+    const unpubV1Flags = await readGamesMediaProductionFlags(db, [
+      {
+        id: fixture.influence.id,
+        status: "completed",
+        gameKind: "influence",
+        config: JSON.stringify({ visualMode: true }),
+      },
+    ]);
+    expect(unpubV1Flags.get(fixture.influence.id)?.visualsReady).toBe(true);
   });
 });

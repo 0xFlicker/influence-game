@@ -52,8 +52,16 @@ export function ProductionUpgradeModal({
     : null;
   const initialOwnerIdRef = useRef<string | null>(currentOwnerId);
   const currentOwnerIdRef = useRef<string | null>(currentOwnerId);
-  currentOwnerIdRef.current = currentOwnerId;
+  const onCloseRef = useRef(onClose);
   const mountedRef = useRef(true);
+
+  useEffect(() => {
+    currentOwnerIdRef.current = currentOwnerId;
+  }, [currentOwnerId]);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
@@ -102,14 +110,14 @@ export function ProductionUpgradeModal({
     if (hasOwnerDrift()) {
       loadEpochRef.current += 1;
       setQuote(null);
-      onClose();
+      onCloseRef.current();
       return;
     }
     const onStorageOrAuthChange = () => {
       if (hasOwnerDrift()) {
         loadEpochRef.current += 1;
         setQuote(null);
-        onClose();
+        onCloseRef.current();
       }
     };
     window.addEventListener("storage", onStorageOrAuthChange);
@@ -118,7 +126,7 @@ export function ProductionUpgradeModal({
       window.removeEventListener("storage", onStorageOrAuthChange);
       window.removeEventListener("auth:session-ready", onStorageOrAuthChange);
     };
-  }, [currentOwnerId, hasOwnerDrift, onClose]);
+  }, [currentOwnerId, hasOwnerDrift]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -143,7 +151,7 @@ export function ProductionUpgradeModal({
       if (hasOwnerDrift()) {
         if (mountedRef.current) {
           setQuote(null);
-          onClose();
+          onCloseRef.current();
         }
         return false;
       }
@@ -208,7 +216,7 @@ export function ProductionUpgradeModal({
         }
       }
     },
-    [gameId, hasOwnerDrift, onClose],
+    [gameId, hasOwnerDrift],
   );
 
   useEffect(() => {
@@ -314,7 +322,11 @@ export function ProductionUpgradeModal({
         gameSlug: response.gameSlug,
       });
       onSubmitted?.();
-      void loadQuote({ silent: true, isPostSubmit: true });
+      // Serialize the immediate post-submit refresh with subsequent 5s polls.
+      pollInFlightRef.current = true;
+      void loadQuote({ silent: true, isPostSubmit: true }).finally(() => {
+        pollInFlightRef.current = false;
+      });
     } catch (err) {
       if (!mountedRef.current || currentOwnerIdRef.current !== ownerAtSubmit || hasOwnerDrift()) {
         return;

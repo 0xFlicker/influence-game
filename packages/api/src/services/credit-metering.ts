@@ -337,8 +337,11 @@ export async function reserveCreditHold(
   }
 
   return dbOrTx.transaction(async (tx) => {
+    // When `bypassCreditEnforcement` is used for a role-authorized post-game upgrade,
+    // keep the exemption scoped strictly to this `opexempt:` hold and never auto-provision
+    // `admin_metered` on `credit_accounts` (so a demoted operator does not retain free billing).
     const account = await ensureCreditAccount(tx, userId, {
-      isProducer: input.isProducer,
+      isProducer: bypassCreditEnforcement ? false : input.isProducer,
       lockForUpdate: true,
       preserveExistingBillingMode: bypassCreditEnforcement || input.preserveExistingBillingMode,
     });

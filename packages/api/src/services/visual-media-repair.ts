@@ -50,12 +50,20 @@ export function readVisualSceneStaging(db: DrizzleDB, gameId: string) {
   }).from(scenes).where(eq(scenes.gameId, gameId)).orderBy(asc(scenes.boundarySequence), asc(scenes.id));
 }
 
+export class VisualLeaseLostError extends Error {
+  constructor(message = "Production lock expired or was superseded before commit") {
+    super(message);
+    this.name = "VisualLeaseLostError";
+  }
+}
+
 export interface ControlVisualMediaOptions {
   oneAtATime?: boolean;
   studioSessionId?: string;
   isProducer?: boolean;
   autoPublishVerified?: boolean;
   bypassCreditEnforcement?: boolean;
+  leaseFence?: { key: string; token: string };
 }
 
 /** A receipt survives retries and all authorized rejections, without touching game execution. */
@@ -193,6 +201,22 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
         }
         if (plan.direction) renderContext = { ...plan.direction, ...(renderContext.imageModel ? { imageModel: renderContext.imageModel } : {}) };
         if ("imageModel" in input && input.imageModel) renderContext = { ...renderContext, imageModel: input.imageModel };
+        if (options.leaseFence) {
+          const [leaseRow] = await tx
+            .select({ key: schema.appSettings.key })
+            .from(schema.appSettings)
+            .where(
+              and(
+                eq(schema.appSettings.key, options.leaseFence.key),
+                sql`((${schema.appSettings.value})::jsonb->>'token') = ${options.leaseFence.token}`,
+                sql`((${schema.appSettings.value})::jsonb->>'expiresAt')::timestamptz >= now()`,
+              ),
+            )
+            .for("update");
+          if (!leaseRow) {
+            throw new VisualLeaseLostError();
+          }
+        }
         const id = randomUUID(), version = input.expectedVersion + 1;
         await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
         const quote = estimateVisualSceneQuote({
