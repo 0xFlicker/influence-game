@@ -79,6 +79,58 @@ function catalogSceneWolfIds(scene: CatalogScene): readonly string[] {
   return "wolfIds" in scene && Array.isArray(scene.wolfIds) ? scene.wolfIds : [];
 }
 
+async function readActiveGameWolfFormPlayerIds(
+  db: Pick<DrizzleDB, "select">,
+  game: { id: string; gameKind: string; status: string },
+  catalog: SceneCatalog,
+): Promise<Set<string>> {
+  if (game.gameKind !== "werewolf") return new Set();
+  const [activeJobs, preparingScenes] = await Promise.all([
+    db
+      .select({
+        sceneId: schema.visualRepairJobs.sceneId,
+        plan: schema.visualRepairJobs.plan,
+      })
+      .from(schema.visualRepairJobs)
+      .where(
+        and(
+          eq(schema.visualRepairJobs.gameId, game.id),
+          inArray(schema.visualRepairJobs.status, ["queued", "rendering", "verifying"]),
+        ),
+      ),
+    game.status === "in_progress"
+      ? db
+          .select({ id: schema.visualScenes.id })
+          .from(schema.visualScenes)
+          .where(
+            and(
+              eq(schema.visualScenes.gameId, game.id),
+              eq(schema.visualScenes.status, "preparing"),
+            ),
+          )
+      : Promise.resolve([]),
+  ]);
+  const activeSceneIds = new Set<string>();
+  const activeWolfIds = new Set<string>();
+  for (const job of activeJobs) {
+    if (job.sceneId) activeSceneIds.add(job.sceneId);
+    for (const member of job.plan?.cast ?? []) {
+      if (member.variant && !member.variant.resolved) {
+        activeWolfIds.add(member.id);
+      }
+    }
+  }
+  for (const row of preparingScenes) activeSceneIds.add(row.id);
+  if (activeSceneIds.size > 0) {
+    for (const scene of catalog.scenes) {
+      if (scene.sceneId && activeSceneIds.has(scene.sceneId)) {
+        for (const wolfId of catalogSceneWolfIds(scene)) activeWolfIds.add(wolfId);
+      }
+    }
+  }
+  return activeWolfIds;
+}
+
 async function readCachedWolfFormPlayerIds(
   db: Pick<DrizzleDB, "select">,
   gameId: string,
@@ -647,12 +699,15 @@ export async function planStudioMedia(
       else readyRaw.push(scene);
     }
 
-    const cachedWolfIds =
+    const [cachedWolfIds, activeWolfIds] =
       game.gameKind === "werewolf" && (missingRaw.length > 0 || staleRaw.length > 0)
-        ? await readCachedWolfFormPlayerIds(db, game.id)
-        : new Set<string>();
-    const billedWolfIds = new Set(cachedWolfIds);
-    // Wolf forms already queued/rendering on active scenes are already accounted for.
+        ? await Promise.all([
+            readCachedWolfFormPlayerIds(db, game.id),
+            readActiveGameWolfFormPlayerIds(db, game, sceneCatalog),
+          ])
+        : [new Set<string>(), new Set<string>()];
+    const billedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+    // Also include any active scenes classified above (e.g. pending original scenes).
     for (const scene of activeRaw) {
       for (const id of catalogSceneWolfIds(scene)) billedWolfIds.add(id);
     }
@@ -1018,30 +1073,42 @@ export async function enqueueBatchVisuals(
     for (const row of preparingScenes) pendingSceneIds.add(row.id);
   }
 
-  const cachedWolfIds = game.gameKind === "werewolf"
-    ? await readCachedWolfFormPlayerIds(db, game.id)
-    : new Set<string>();
-  const billedWolfIds = new Set(cachedWolfIds);
-  const scenePricingByIndex = new Map<number, { panelCount: number; uncachedWolfForms: number }>();
+  const [cachedWolfIds, activeWolfIds] = game.gameKind === "werewolf"
+    ? await Promise.all([
+        readCachedWolfFormPlayerIds(db, game.id),
+        readActiveGameWolfFormPlayerIds(db, game, catalog),
+      ])
+    : [new Set<string>(), new Set<string>()];
+  const headroomWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
   let requiredBatchMillicredits = 0;
 
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
     const sceneRequestId = sceneRequestIds[i]!;
     const catalogScene = catalogByKey.get(sceneInput.key);
+    const priorRequest = priorByRequestId.get(sceneRequestId);
+    if (priorRequest) {
+      const samePreview =
+        priorRequest.input.previewKey === sceneInput.key
+        && priorRequest.input.previewHash === sceneInput.previewHash
+        && priorRequest.input.imageModel === request.imageModel;
+      // Only a matching accepted prior receipt actually funded its wolf forms.
+      if (samePreview && priorRequest.receipt.accepted && priorRequest.receipt.jobId && catalogScene) {
+        for (const id of catalogSceneWolfIds(catalogScene)) headroomWolfIds.add(id);
+      }
+      continue;
+    }
     if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
     const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
-    if (priorByRequestId.has(sceneRequestId) || (effectiveSceneId && pendingSceneIds.has(effectiveSceneId))) {
-      // Earlier accepted/pending wolf scenes in the same batch already account for these wolf forms.
-      for (const id of catalogSceneWolfIds(catalogScene)) billedWolfIds.add(id);
+    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
+      for (const id of catalogSceneWolfIds(catalogScene)) headroomWolfIds.add(id);
       continue;
     }
 
     const panelCount = visualScenePanelCount(catalogScene.participants.length);
-    const newWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !billedWolfIds.has(id));
-    for (const id of newWolfIds) billedWolfIds.add(id);
+    const newWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !headroomWolfIds.has(id));
+    for (const id of newWolfIds) headroomWolfIds.add(id);
     const uncachedWolfForms = newWolfIds.length;
-    scenePricingByIndex.set(i, { panelCount, uncachedWolfForms });
     requiredBatchMillicredits += options.fixedPrice
       ? computeFixedVisualSceneMillicredits({
           imageModel: request.imageModel,
@@ -1060,6 +1127,31 @@ export async function enqueueBatchVisuals(
   }
   if (requiredBatchMillicredits > 0) {
     await assertOperatorCreditHeadroom(db, operatorId, requiredBatchMillicredits, options);
+  }
+
+  // Track wolf forms actually funded during dispatch: if a scene is skipped/rejected before
+  // reserving a hold, its uncached wolf forms transfer automatically to the next eligible scene.
+  const dispatchedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+  for (let i = 0; i < request.scenes.length; i++) {
+    const sceneInput = request.scenes[i]!;
+    const sceneRequestId = sceneRequestIds[i]!;
+    const catalogScene = catalogByKey.get(sceneInput.key);
+    const priorRequest = priorByRequestId.get(sceneRequestId);
+    if (priorRequest) {
+      const samePreview =
+        priorRequest.input.previewKey === sceneInput.key
+        && priorRequest.input.previewHash === sceneInput.previewHash
+        && priorRequest.input.imageModel === request.imageModel;
+      if (samePreview && priorRequest.receipt.accepted && priorRequest.receipt.jobId && catalogScene) {
+        for (const id of catalogSceneWolfIds(catalogScene)) dispatchedWolfIds.add(id);
+      }
+      continue;
+    }
+    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
+    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
+      for (const id of catalogSceneWolfIds(catalogScene)) dispatchedWolfIds.add(id);
+    }
   }
 
   for (let i = 0; i < request.scenes.length; i++) {
@@ -1110,6 +1202,7 @@ export async function enqueueBatchVisuals(
     }
 
     const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    const sceneNewWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !dispatchedWolfIds.has(id));
     if (options.onBeforeUnitDispatch) {
       await options.onBeforeUnitDispatch();
     }
@@ -1132,11 +1225,12 @@ export async function enqueueBatchVisuals(
             bypassCreditEnforcement: options.bypassCreditEnforcement,
             forceCreditEnforcement: options.forceCreditEnforcement,
             fixedPrice: options.fixedPrice,
-            uncachedWolfFormsOverride: scenePricingByIndex.get(i)?.uncachedWolfForms,
+            uncachedWolfFormsOverride: sceneNewWolfIds.length,
             leaseFence: options.leaseFence,
           },
         );
         if (receipt.accepted && receipt.jobId) {
+          for (const id of sceneNewWolfIds) dispatchedWolfIds.add(id);
           const [jobRow] = await db
             .select({ sceneId: schema.visualRepairJobs.sceneId })
             .from(schema.visualRepairJobs)
@@ -1212,11 +1306,12 @@ export async function enqueueBatchVisuals(
           bypassCreditEnforcement: options.bypassCreditEnforcement,
           forceCreditEnforcement: options.forceCreditEnforcement,
           fixedPrice: options.fixedPrice,
-          uncachedWolfFormsOverride: scenePricingByIndex.get(i)?.uncachedWolfForms,
+          uncachedWolfFormsOverride: sceneNewWolfIds.length,
           leaseFence: options.leaseFence,
         },
       );
       if (receipt.accepted && receipt.jobId) {
+        for (const id of sceneNewWolfIds) dispatchedWolfIds.add(id);
         queued.push({
           sceneKey: sceneInput.key,
           sceneId: effectiveSceneId,
@@ -1333,23 +1428,73 @@ export async function enqueueStudioMedia(
   let requiredVisualMillicredits = 0;
   if (targetScenes.length > 0) {
     const sceneRequestIds = targetScenes.map(scene => `${request.requestId}:${scene.key.slice(0, 32)}`);
-    const existingVisualRequests = await db
-      .select({ requestId: schema.visualMediaRequests.requestId })
-      .from(schema.visualMediaRequests)
-      .where(
-        and(
-          eq(schema.visualMediaRequests.gameId, game.id),
-          eq(schema.visualMediaRequests.operatorId, operatorId),
-          inArray(schema.visualMediaRequests.requestId, sceneRequestIds),
+    const existingVisualRequests = await loadPayloads(
+      db
+        .select()
+        .from(schema.visualMediaRequests)
+        .where(
+          and(
+            eq(schema.visualMediaRequests.gameId, game.id),
+            eq(schema.visualMediaRequests.operatorId, operatorId),
+            inArray(schema.visualMediaRequests.requestId, sceneRequestIds),
+          ),
         ),
-      );
-    const existingSet = new Set(existingVisualRequests.map(row => row.requestId));
-    for (let i = 0; i < targetScenes.length; i++) {
-      if (existingSet.has(sceneRequestIds[i]!)) continue;
-      const scene = targetScenes[i]!;
-      requiredVisualMillicredits += options.fixedPrice
-        ? computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) * MILLICREDITS_PER_CREDIT
-        : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
+    );
+    if (existingVisualRequests.length === 0) {
+      for (const scene of targetScenes) {
+        requiredVisualMillicredits += options.fixedPrice
+          ? computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) * MILLICREDITS_PER_CREDIT
+          : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
+      }
+    } else {
+      // Partial retry: re-allocate uncached wolf forms across only non-existing scenes, counting
+      // only matching accepted prior receipts as having funded their wolf forms.
+      const priorByReqId = new Map(existingVisualRequests.map(row => [row.requestId, row]));
+      const catalog = await readReplayVisualSceneCatalog(db, game.id);
+      const catalogByKey = new Map(catalog.scenes.map(scene => [scene.key, scene]));
+      const [cachedWolfIds, activeWolfIds] = game.gameKind === "werewolf"
+        ? await Promise.all([
+            readCachedWolfFormPlayerIds(db, game.id),
+            readActiveGameWolfFormPlayerIds(db, game, catalog),
+          ])
+        : [new Set<string>(), new Set<string>()];
+      const billedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+      for (let i = 0; i < targetScenes.length; i++) {
+        const scene = targetScenes[i]!;
+        const reqId = sceneRequestIds[i]!;
+        const catalogScene = catalogByKey.get(scene.key);
+        const prior = priorByReqId.get(reqId);
+        if (prior) {
+          const samePreview =
+            prior.input.previewKey === scene.key
+            && prior.input.previewHash === scene.previewHash
+            && prior.input.imageModel === request.imageModel;
+          if (samePreview && prior.receipt.accepted && prior.receipt.jobId && catalogScene) {
+            for (const id of catalogSceneWolfIds(catalogScene)) billedWolfIds.add(id);
+          }
+          continue;
+        }
+        const panelCount = catalogScene ? visualScenePanelCount(catalogScene.participants.length) : 1;
+        const newWolfIds = catalogScene
+          ? catalogSceneWolfIds(catalogScene).filter(id => !billedWolfIds.has(id))
+          : [];
+        for (const id of newWolfIds) billedWolfIds.add(id);
+        requiredVisualMillicredits += options.fixedPrice
+          ? computeFixedVisualSceneMillicredits({
+              imageModel: request.imageModel,
+              panelCount,
+              uncachedWolfForms: newWolfIds.length,
+            })
+          : effectiveEnforcedHoldMillicredits(
+              estimateVisualSceneQuote({
+                imageModel: request.imageModel,
+                sceneCount: 1,
+                panelCount,
+                uncachedWolfForms: newWolfIds.length,
+                mode: "regenerate",
+              }).maxHoldMillicredits,
+            );
+      }
     }
   }
 

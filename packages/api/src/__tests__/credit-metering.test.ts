@@ -1249,11 +1249,17 @@ describe("render_jobs and visual_repair_jobs SQL cost rollups & metering integra
       }),
     ).toBe(71_000);
 
-    // Harmonize-only and forms-only modes
+    // Harmonize-only, verify-only (F-004: single saved-panorama localization, not panelCount+1), and forms-only modes
     expect(
       estimateVisualSceneQuote({ imageModel: "google:gemini-nano-banana-3", mode: "harmonize" })
         .estimatedProviderCostMicrousd,
     ).toBe(132_000);
+    expect(
+      estimateVisualSceneQuote({ mode: "verify", panelCount: 1 }).estimatedProviderCostMicrousd,
+    ).toBe(40_000);
+    const verifyLargeCast = estimateVisualSceneQuote({ mode: "verify", panelCount: 3 });
+    expect(verifyLargeCast.estimatedProviderCostMicrousd).toBe(60_000);
+    expect(verifyLargeCast.maxHoldMillicredits).toBe(24_000);
     expect(
       estimateVisualSceneQuote({ mode: "forms", uncachedWolfForms: 2 })
         .estimatedProviderCostMicrousd,

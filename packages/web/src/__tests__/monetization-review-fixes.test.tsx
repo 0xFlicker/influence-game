@@ -12,6 +12,8 @@ import {
   formatExactMillicredits,
   formatLedgerBalanceAfter,
   formatLedgerSignedDelta,
+  formatLedgerSplitDeltas,
+  resolveWalletDisplayBalances,
 } from "@/app/dashboard/billing/billing-content";
 import { quoteFrontierSeatCredits } from "@influence/engine/game-model-routing";
 import type { CreditLedgerEntry } from "@/lib/billing-api";
@@ -178,6 +180,71 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
       purchasedBalanceAfterMillicredits: 250,
     };
     expect(formatLedgerBalanceAfter(modernEntry)).toBe("2 cr");
+
+    // F-002: Split debit (-500 mCr monthly + -500 mCr purchased = -1,000 mCr total) displays as -1 cr total (never -2 cr)
+    expect(formatLedgerSplitDeltas(modernEntry)).toEqual({
+      monthly: "-1 cr",
+      purchased: "—",
+    });
+    expect(
+      formatLedgerSplitDeltas({
+        ...modernEntry,
+        monthlyDeltaMillicredits: -20_400,
+        purchasedDeltaMillicredits: -6_600,
+      }),
+    ).toEqual({
+      monthly: "-20 cr",
+      purchased: "-7 cr",
+    });
+    expect(formatLedgerSplitDeltas(pre0220Entry)).toEqual({
+      monthly: "—",
+      purchased: "—",
+    });
+
+    // F-008: Display wallet balances round exact millicredits to nearest whole credit matching ledger Balance After
+    expect(
+      resolveWalletDisplayBalances({
+        monthlyBalance: 1,
+        purchasedGrant: 0,
+        totalCredits: 1,
+        heldCredits: 0,
+        monthlyAllowanceCap: 0,
+        grantMillicredits: 1_534,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        availableMillicredits: 1_534,
+        updatedAt: null,
+        recentEntries: [],
+      }),
+    ).toEqual({
+      totalCredits: 2,
+      monthlyBalance: 2,
+      purchasedGrant: 0,
+      heldCredits: 0,
+    });
+    // Sub-0.5 cr legacy dust displays as 0 cr across total and buckets
+    expect(
+      resolveWalletDisplayBalances({
+        monthlyBalance: 0,
+        purchasedGrant: 0,
+        totalCredits: 0,
+        heldCredits: 0,
+        monthlyAllowanceCap: 0,
+        grantMillicredits: 200,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        availableMillicredits: 200,
+        updatedAt: null,
+        recentEntries: [],
+      }),
+    ).toEqual({
+      totalCredits: 0,
+      monthlyBalance: 0,
+      purchasedGrant: 0,
+      heldCredits: 0,
+    });
 
     // Admin telemetry entry
     expect(

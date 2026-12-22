@@ -11,15 +11,19 @@ import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.j
 import {
   computeFixedVisualSceneMillicredits,
   ensureCreditAccount,
+  estimateVisualSceneQuote,
   findActiveCreditHoldForTarget,
+  InsufficientCreditsError,
   reserveCreditHold,
   settleCreditHold,
   visualScenePanelCount,
 } from "../services/credit-metering.js";
 import { grantPurchasedCredits, readHouseCreditWallet } from "../services/house-credits.js";
-import { readReplayVisualSceneCatalog } from "../services/visual-replay-production.js";
+import { enqueueBatchVisuals, enqueueStudioMedia, planStudioMedia } from "../services/production-media-planner.js";
+import { readReplayVisualSceneCatalog, renderMissingReplayScene } from "../services/visual-replay-production.js";
+import { buildWerewolfProductionSourceSnapshot } from "../services/werewolf-production-source.js";
 import { WEREWOLF_FORM_REVISION } from "../services/werewolf-scene-plan.js";
-import { setPayloadObjectStoreForTests, storeBinary, storeJson, readJson } from "../services/payload-storage.js";
+import { setPayloadObjectStoreForTests, storeBinary, storeFields, storeJson, readJson } from "../services/payload-storage.js";
 import { AudioTrackConflict, queueSparseAudioGenerate, runAudioTrack } from "../services/audio-tracks.js";
 import { GOOGLE_TTS_MODEL, VOICE_ASSIGNMENT_VERSION } from "@influence/engine/voice-catalog";
 import type { AudioClipRecipe } from "../services/audio-source.js";
@@ -3707,5 +3711,648 @@ describe("Post-game player-funded production upgrades", () => {
     expect(wallet.recentEntries[5]!.description).toBe("Initial test credits");
     expect(wallet.recentEntries[5]!.purchasedDeltaMillicredits).toBe(500_000);
     expect(wallet.recentEntries[5]!.purchasedBalanceAfterMillicredits).toBe(500_000);
+  }, 15_000);
+
+  test("Codex R1 regressions (F-001, F-003): active wolf scene excludes wolves from Studio quote & batch hold, and rejected/skipped first wolf scenes transfer allocation to eligible siblings", async () => {
+    const catalog = await readReplayVisualSceneCatalog(db, fixture.werewolf.id);
+    const wolfScenes = catalog.scenes.filter(
+      (s) => "wolfIds" in s && Array.isArray(s.wolfIds) && s.wolfIds.length > 0,
+    );
+    expect(wolfScenes.length).toBeGreaterThanOrEqual(2);
+    const [firstWolfScene, secondWolfScene] = [wolfScenes[0]!, wolfScenes[1]!];
+    const sharedWolfCount =
+      "wolfIds" in secondWolfScene && Array.isArray(secondWolfScene.wolfIds)
+        ? secondWolfScene.wolfIds.length
+        : 0;
+    expect(sharedWolfCount).toBeGreaterThan(0);
+
+    // F-001: Queue the first wolf scene (pack) as an active job -> its uncached wolves are in-flight.
+    const packReceipt = await renderMissingReplayScene(
+      db,
+      fixture.werewolf.id,
+      fixture.producer.userId,
+      {
+        key: firstWolfScene.key,
+        previewHash: firstWolfScene.previewHash,
+        requestId: `f001-pack-${randomUUID()}`,
+      },
+      { isProducer: true },
+    );
+    expect(packReceipt.accepted).toBe(true);
+
+    // Plan and enqueue ONLY the second wolf scene (hunt) via Studio for a credit-enforced viewer
+    // with the EXACT quoted maxHoldMillicredits (excluding the already-active wolf forms).
+    const werewolfSource = await buildWerewolfProductionSourceSnapshot(db, fixture.werewolf.id, {
+      audience: "omniscient",
+      thinking: true,
+    });
+    const allMoments = werewolfSource.catalog.moments.map((m) => m.id);
+    const fullPlan = await planStudioMedia(db, fixture.werewolf.id, {
+      momentIds: allMoments,
+      audience: "omniscient",
+      thinking: true,
+      visuals: true,
+      audio: false,
+    });
+    const secondPlanItem = fullPlan.visuals.missingScenes.find(
+      (s) => s.key === secondWolfScene.key,
+    );
+    expect(secondPlanItem).toBeTruthy();
+
+    // Narrow plan to ONLY the moments belonging to secondWolfScene (so firstWolfScene is NOT in request.scenes!)
+    const huntOnlyPlan = await planStudioMedia(db, fixture.werewolf.id, {
+      momentIds: secondPlanItem!.momentIds,
+      audience: "omniscient",
+      thinking: true,
+      visuals: true,
+      audio: false,
+    });
+    expect(huntOnlyPlan.visuals.missingScenes).toHaveLength(1);
+    const expectedNoWolfQuote = estimateVisualSceneQuote({
+      sceneCount: 1,
+      panelCount: visualScenePanelCount(secondWolfScene.participants.length),
+      uncachedWolfForms: 0,
+    });
+    expect(huntOnlyPlan.visuals.quote.minMillicredits).toBe(expectedNoWolfQuote.minMillicredits);
+
+    await ensureCreditAccount(db, viewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: huntOnlyPlan.visuals.quote.maxHoldMillicredits,
+        purchasedMillicredits: 0,
+        heldMillicredits: 0,
+      })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    const huntEnqueued = await enqueueStudioMedia(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f001-hunt-${randomUUID()}`,
+        planHash: huntOnlyPlan.planHash,
+        momentIds: secondPlanItem!.momentIds,
+        audience: "omniscient",
+        thinking: true,
+        visuals: true,
+        audio: false,
+      },
+      { isProducer: false, forceCreditEnforcement: true },
+    );
+    expect(huntEnqueued.queuedVisualJobs).toHaveLength(1);
+    const huntHold = await findActiveCreditHoldForTarget(
+      db,
+      "visual_scene",
+      huntEnqueued.queuedVisualJobs[0]!.jobId,
+    );
+    expect(huntHold?.heldMillicredits).toBe(expectedNoWolfQuote.maxHoldMillicredits);
+
+    // F-003: Clear active jobs and test:
+    // (a) a rejected prior receipt on scene 0 does NOT consume the wolf allocation for scene 1.
+    await db.delete(schema.visualRepairJobs).where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    const retryReqId = `f003-partial-${randomUUID()}`;
+    const firstSceneReqId = `${retryReqId}:${firstWolfScene.key.slice(0, 32)}`;
+    const [existingFirstScene] = await db
+      .select({ id: schema.visualScenes.id })
+      .from(schema.visualScenes)
+      .where(eq(schema.visualScenes.gameId, fixture.werewolf.id))
+      .limit(1);
+    await db.insert(schema.visualMediaRequests).values(
+      await storeFields(
+        {
+          id: randomUUID(),
+          gameId: fixture.werewolf.id,
+          operatorId: secondViewerId,
+          requestId: firstSceneReqId,
+          inputHash: "rejected-prior",
+          sceneId: existingFirstScene!.id,
+          action: "regenerate",
+          input: {
+            requestId: firstSceneReqId,
+            sceneId: existingFirstScene!.id,
+            expectedVersion: 0,
+            action: "regenerate",
+            previewKey: firstWolfScene.key,
+            previewHash: firstWolfScene.previewHash,
+          },
+          receipt: { accepted: false, code: "already_pending", message: "Prior rejected" },
+          createdAt: new Date().toISOString(),
+        },
+        { input: "json-gzip" },
+      ),
+    );
+    await ensureCreditAccount(db, secondViewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, secondViewerId));
+
+    const f003Batch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: retryReqId,
+        scenes: [
+          { key: firstWolfScene.key, previewHash: firstWolfScene.previewHash },
+          { key: secondWolfScene.key, previewHash: secondWolfScene.previewHash },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(f003Batch.skipped.some((s) => s.sceneKey === firstWolfScene.key)).toBe(true);
+    expect(f003Batch.queued).toHaveLength(1);
+    expect(f003Batch.queued[0]!.sceneKey).toBe(secondWolfScene.key);
+    const transferredHold = await findActiveCreditHoldForTarget(
+      db,
+      "visual_scene",
+      f003Batch.queued[0]!.jobId,
+    );
+    expect(transferredHold?.heldMillicredits).toBe(
+      computeFixedVisualSceneMillicredits({
+        panelCount: visualScenePanelCount(secondWolfScene.participants.length),
+        uncachedWolfForms: sharedWolfCount,
+      }),
+    );
+
+    // (b) Fresh batch where scene 0 has a stale previewHash (skipped at dispatch) transfers wolf allocation to scene 1
+    await db.delete(schema.visualRepairJobs).where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    const f003Fresh = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: `f003-fresh-${randomUUID()}`,
+        scenes: [
+          { key: firstWolfScene.key, previewHash: "stale-preview-hash" },
+          { key: secondWolfScene.key, previewHash: secondWolfScene.previewHash },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(f003Fresh.skipped.some((s) => s.sceneKey === firstWolfScene.key && s.code === "stale_preview")).toBe(true);
+    expect(f003Fresh.queued).toHaveLength(1);
+    const freshTransferredHold = await findActiveCreditHoldForTarget(
+      db,
+      "visual_scene",
+      f003Fresh.queued[0]!.jobId,
+    );
+    expect(freshTransferredHold?.heldMillicredits).toBe(
+      computeFixedVisualSceneMillicredits({
+        panelCount: visualScenePanelCount(secondWolfScene.participants.length),
+        uncachedWolfForms: sharedWolfCount,
+      }),
+    );
+  }, 15_000);
+
+  test("Codex R1 regressions (F-002, F-005, F-006, F-007, F-008, F-009): split rounding, chunked 105-scene batching, same-ms continuity, anchored 2h window, conservative admission, and hidden/Puzzler visibility", async () => {
+    // F-002 & F-008: 500 mCr monthly + 1,500 mCr purchased (1,534 mCr dust test too):
+    // Settle a 1,000 mCr charge -> split -500/-500 displays as -1 total (never -2), and 1,534 mCr rejects 2,000 mCr hold!
+    const splitUser = `split-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: splitUser, displayName: "Split", handle: splitUser });
+    await ensureCreditAccount(db, splitUser, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", grantMillicredits: 500, purchasedMillicredits: 1_500 })
+      .where(eq(schema.creditAccounts.userId, splitUser));
+    const splitHold = await reserveCreditHold(db, {
+      idempotencyKey: `f002-split-${randomUUID()}`,
+      userId: splitUser,
+      operationKind: "visual_scene",
+      targetId: "split-scene",
+      holdMillicredits: 1_000,
+    });
+    await settleCreditHold(db, {
+      holdId: splitHold.hold.id,
+      providerCostMicrousd: 5_000, // 1,000 mCr
+      pricingSource: "f002-test",
+    });
+    const splitWallet = await readHouseCreditWallet(db, splitUser, { ledgerLimit: 5 });
+    expect(splitWallet.recentEntries).toHaveLength(1);
+    expect(splitWallet.recentEntries[0]!.monthlyDelta + splitWallet.recentEntries[0]!.purchasedDelta).toBe(-1);
+    expect(splitWallet.totalCredits).toBe(1);
+
+    // Conservative spendable check: 1,534 mCr still rejects a 2,000 mCr reservation
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 1_534, purchasedMillicredits: 0, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, splitUser));
+    await expect(
+      reserveCreditHold(db, {
+        idempotencyKey: `f008-reject-${randomUUID()}`,
+        userId: splitUser,
+        operationKind: "visual_scene",
+        targetId: "f008-scene",
+        holdMillicredits: 2_000,
+      }),
+    ).rejects.toThrow(InsufficientCreditsError);
+
+    // F-005: 105 contiguous visual_scene debits (crossing 100-row chunk size) produce identical full batch for ledgerLimit 1 and 10
+    const bulkUser = `bulk-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: bulkUser, displayName: "Bulk", handle: bulkUser });
+    await ensureCreditAccount(db, bulkUser, { isProducer: false });
+    const bulkBaseMs = Date.UTC(2026, 11, 22, 12, 0, 0);
+    const bulkHoldRows = Array.from({ length: 105 }, (_, i) => ({
+      id: randomUUID(),
+      idempotencyKey: `fixed:bulk-hold-${i}-${randomUUID()}`,
+      userId: bulkUser,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene" as const,
+      targetId: `bulk-target-${i}`,
+      heldMillicredits: 1_000,
+      state: "captured" as const,
+    }));
+    await db.insert(schema.creditHolds).values(bulkHoldRows);
+    const bulkRows = bulkHoldRows.map((hold, i) => ({
+      id: randomUUID(),
+      userId: bulkUser,
+      holdId: hold.id,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene" as const,
+      targetId: `scene-${i}`,
+      entryType: "debit" as const,
+      billedMillicredits: 1_000,
+      unpriced: false,
+      pricingSource: "bulk-test",
+      monthlyDeltaMillicredits: -1_000,
+      purchasedDeltaMillicredits: 0,
+      grantBalanceAfterMillicredits: 200_000 - (i + 1) * 1_000,
+      purchasedBalanceAfterMillicredits: 0,
+      createdAt: new Date(bulkBaseMs + i * 1_000),
+    }));
+    await db.insert(schema.creditLedgerEntries).values(bulkRows);
+    const lim1 = await readHouseCreditWallet(db, bulkUser, { ledgerLimit: 1 });
+    const lim10 = await readHouseCreditWallet(db, bulkUser, { ledgerLimit: 10 });
+    expect(lim1.recentEntries).toHaveLength(1);
+    expect(lim10.recentEntries).toHaveLength(1);
+    expect(lim1.recentEntries[0]!.description).toContain("Visual scenes (105 scenes)");
+    expect(lim1.recentEntries[0]!.monthlyDeltaMillicredits).toBe(-105_000);
+    expect(lim1.recentEntries[0]!.grantBalanceAfterMillicredits).toBe(95_000);
+    expect(lim1.recentEntries[0]!).toEqual(lim10.recentEntries[0]!);
+
+    // F-006: Same-millisecond debit + subscription_expiration pair AND A/B/A same-millisecond visual debits
+    const tieUser = `tie-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: tieUser, displayName: "Tie", handle: tieUser });
+    await ensureCreditAccount(db, tieUser, { isProducer: false });
+    const tieTs = new Date(Date.UTC(2026, 11, 22, 14, 0, 0));
+    const tieHoldId = randomUUID();
+    await db.insert(schema.creditHolds).values({
+      id: tieHoldId,
+      idempotencyKey: `fixed:tie-hold-${randomUUID()}`,
+      userId: tieUser,
+      gameId: fixture.werewolf.id,
+      operationKind: "visual_scene",
+      targetId: "tie-target",
+      heldMillicredits: 10_000,
+      state: "captured",
+    });
+    // Intentionally give the OLDER debit a lexicographically LARGER UUID than the NEWER expiration!
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        id: "ffffffff-ffff-4fff-8fff-ffffffffffff",
+        userId: tieUser,
+        holdId: tieHoldId,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "tie-debit",
+        entryType: "debit",
+        billedMillicredits: 10_000,
+        unpriced: false,
+        pricingSource: "tie-test",
+        monthlyDeltaMillicredits: -10_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 40_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: tieTs,
+      },
+      {
+        id: "00000000-0000-4000-8000-000000000001",
+        userId: tieUser,
+        operationKind: "subscription_expiration",
+        targetId: tieHoldId,
+        entryType: "adjustment",
+        billedMillicredits: -40_000,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        description: "Expired remaining monthly allowance",
+        monthlyDeltaMillicredits: -40_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 0,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: tieTs,
+      },
+    ]);
+    const tieWallet = await readHouseCreditWallet(db, tieUser, { ledgerLimit: 10 });
+    expect(tieWallet.recentEntries).toHaveLength(2);
+    expect(tieWallet.recentEntries[0]!.operationKind).toBe("subscription_expiration");
+    expect(tieWallet.recentEntries[0]!.grantBalanceAfterMillicredits).toBe(0);
+    expect(tieWallet.recentEntries[1]!.operationKind).toBe("visual_scene");
+    expect(tieWallet.recentEntries[1]!.grantBalanceAfterMillicredits).toBe(40_000);
+
+    // Same-ms A / B / A visual debits with adversarial UUIDs (A1 > A2 > B1) must preserve B1 boundary!
+    const abaUser = `aba-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: abaUser, displayName: "ABA", handle: abaUser });
+    await ensureCreditAccount(db, abaUser, { isProducer: false });
+    const abaTs = new Date(Date.UTC(2026, 11, 22, 15, 0, 0));
+    const [abaHoldA1, abaHoldB1, abaHoldA2] = [randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(schema.creditHolds).values([
+      {
+        id: abaHoldA1,
+        idempotencyKey: `fixed:aba-a1-${randomUUID()}`,
+        userId: abaUser,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "aba-a1",
+        heldMillicredits: 27_000,
+        state: "captured",
+      },
+      {
+        id: abaHoldB1,
+        idempotencyKey: `fixed:aba-b1-${randomUUID()}`,
+        userId: abaUser,
+        gameId: fixture.influence.id,
+        operationKind: "visual_scene",
+        targetId: "aba-b1",
+        heldMillicredits: 27_000,
+        state: "captured",
+      },
+      {
+        id: abaHoldA2,
+        idempotencyKey: `fixed:aba-a2-${randomUUID()}`,
+        userId: abaUser,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "aba-a2",
+        heldMillicredits: 27_000,
+        state: "captured",
+      },
+    ]);
+    await db.insert(schema.creditLedgerEntries).values([
+      // A1 (oldest): 500 -> 473
+      {
+        id: "ffffffff-0000-4000-8000-000000000003",
+        userId: abaUser,
+        holdId: abaHoldA1,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "aba-a1",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "aba-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 473_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: abaTs,
+      },
+      // B1 (middle, Influence): 473 -> 446
+      {
+        id: "00000000-0000-4000-8000-000000000002",
+        userId: abaUser,
+        holdId: abaHoldB1,
+        gameId: fixture.influence.id,
+        operationKind: "visual_scene",
+        targetId: "aba-b1",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "aba-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 446_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: abaTs,
+      },
+      // A2 (newest): 446 -> 419
+      {
+        id: "eeeeeeee-0000-4000-8000-000000000001",
+        userId: abaUser,
+        holdId: abaHoldA2,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "aba-a2",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "aba-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 419_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: abaTs,
+      },
+    ]);
+    const abaWallet = await readHouseCreditWallet(db, abaUser, { ledgerLimit: 10 });
+    expect(abaWallet.recentEntries).toHaveLength(3);
+    expect(abaWallet.recentEntries[0]!.grantBalanceAfterMillicredits).toBe(419_000);
+    expect(abaWallet.recentEntries[1]!.grantBalanceAfterMillicredits).toBe(446_000);
+    expect(abaWallet.recentEntries[2]!.grantBalanceAfterMillicredits).toBe(473_000);
+
+    // F-007: Anchored 2-hour window: 12:00, 10:30, 09:00 -> 2 groups ([12:00, 10:30] and [09:00]),
+    // while exact 2-hour span (12:00 + 10:00) stays 1 group.
+    const winUser = `win-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: winUser, displayName: "Win", handle: winUser });
+    await ensureCreditAccount(db, winUser, { isProducer: false });
+    const [winH1, winH2, winH3, winH4] = [randomUUID(), randomUUID(), randomUUID(), randomUUID()];
+    await db.insert(schema.creditHolds).values(
+      [winH1, winH2, winH3, winH4].map((id, i) => ({
+        id,
+        idempotencyKey: `fixed:win-hold-${i}-${randomUUID()}`,
+        userId: winUser,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene" as const,
+        targetId: `win-target-${i}`,
+        heldMillicredits: 27_000,
+        state: "captured" as const,
+      })),
+    );
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        id: randomUUID(),
+        userId: winUser,
+        holdId: winH1,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "win-0900",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "win-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 273_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: new Date(Date.UTC(2026, 11, 22, 9, 0, 0)),
+      },
+      {
+        id: randomUUID(),
+        userId: winUser,
+        holdId: winH2,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "win-1000",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "win-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 246_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: new Date(Date.UTC(2026, 11, 22, 10, 0, 0)),
+      },
+      {
+        id: randomUUID(),
+        userId: winUser,
+        holdId: winH3,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "win-1030",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "win-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 219_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: new Date(Date.UTC(2026, 11, 22, 10, 30, 0)),
+      },
+      {
+        id: randomUUID(),
+        userId: winUser,
+        holdId: winH4,
+        gameId: fixture.werewolf.id,
+        operationKind: "visual_scene",
+        targetId: "win-1200",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "win-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 192_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: new Date(Date.UTC(2026, 11, 22, 12, 0, 0)),
+      },
+    ]);
+    const winWallet = await readHouseCreditWallet(db, winUser, { ledgerLimit: 10 });
+    // 12:00, 10:30, 10:00 all fall within 2h of 12:00 (exact 2h boundary included); 09:00 is 3h earlier -> separate row!
+    expect(winWallet.recentEntries).toHaveLength(2);
+    expect(winWallet.recentEntries[0]!.description).toContain("Visual scenes (3 scenes)");
+    expect(winWallet.recentEntries[0]!.monthlyDeltaMillicredits).toBe(-81_000);
+    expect(winWallet.recentEntries[1]!.description).toContain("Visual scene · ");
+    expect(winWallet.recentEntries[1]!.monthlyDeltaMillicredits).toBe(-27_000);
+
+    // F-009: Hidden games and Puzzler games omit restricted titles & slugs while preserving financial amounts
+    const visUser = `vis-user-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({ id: visUser, displayName: "Vis", handle: visUser });
+    await ensureCreditAccount(db, visUser, { isProducer: false });
+    const hiddenGameId = `hidden-game-${randomUUID().slice(0, 8)}`;
+    const puzzlerGameId = `puzzler-game-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.games).values([
+      {
+        id: hiddenGameId,
+        slug: "secret-hidden-slug",
+        gameKind: "werewolf",
+        status: "completed",
+        hiddenAt: new Date().toISOString(),
+        config: "{}",
+      },
+      {
+        id: puzzlerGameId,
+        slug: "secret-puzzler-slug",
+        gameKind: "puzzler",
+        status: "completed",
+        config: "{}",
+      },
+    ]);
+    await db.insert(schema.gameEpisodePresentations).values([
+      {
+        gameId: hiddenGameId,
+        title: "Secret Hidden Episode Title",
+        description: "Hidden",
+        status: "ready",
+      },
+      {
+        gameId: puzzlerGameId,
+        title: "Secret Puzzler Competition Title",
+        description: "Puzzler",
+        status: "ready",
+      },
+    ]);
+    const visHoldHidden = randomUUID();
+    const visHoldPuzzler = randomUUID();
+    await db.insert(schema.creditHolds).values([
+      {
+        id: visHoldHidden,
+        idempotencyKey: `fixed:vis-hidden-${randomUUID()}`,
+        userId: visUser,
+        gameId: hiddenGameId,
+        operationKind: "visual_scene",
+        targetId: "vh-1",
+        heldMillicredits: 27_000,
+        state: "captured",
+      },
+      {
+        id: visHoldPuzzler,
+        idempotencyKey: `fixed:vis-puzzler-${randomUUID()}`,
+        userId: visUser,
+        gameId: puzzlerGameId,
+        operationKind: "audio_track",
+        targetId: "vp-1",
+        heldMillicredits: 50_000,
+        state: "captured",
+      },
+    ]);
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        id: randomUUID(),
+        userId: visUser,
+        holdId: visHoldHidden,
+        gameId: hiddenGameId,
+        operationKind: "visual_scene",
+        targetId: "vh-1",
+        entryType: "debit",
+        billedMillicredits: 27_000,
+        unpriced: false,
+        pricingSource: "vis-test",
+        monthlyDeltaMillicredits: -27_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 73_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: new Date(Date.UTC(2026, 11, 22, 16, 0, 0)),
+      },
+      {
+        id: randomUUID(),
+        userId: visUser,
+        holdId: visHoldPuzzler,
+        gameId: puzzlerGameId,
+        operationKind: "audio_track",
+        targetId: "vp-1",
+        entryType: "debit",
+        billedMillicredits: 50_000,
+        unpriced: false,
+        pricingSource: "vis-test",
+        monthlyDeltaMillicredits: -50_000,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: 23_000,
+        purchasedBalanceAfterMillicredits: 0,
+        createdAt: new Date(Date.UTC(2026, 11, 22, 16, 1, 0)),
+      },
+    ]);
+    const visWallet = await readHouseCreditWallet(db, visUser, { ledgerLimit: 10 });
+    expect(visWallet.recentEntries).toHaveLength(2);
+    expect(visWallet.recentEntries[0]!.description).toBe("Voice audio");
+    expect(visWallet.recentEntries[0]!.description).not.toContain("Secret Puzzler");
+    expect(visWallet.recentEntries[0]!.description).not.toContain("secret-puzzler-slug");
+    expect(visWallet.recentEntries[0]!.monthlyDeltaMillicredits).toBe(-50_000);
+    expect(visWallet.recentEntries[1]!.description).toBe("Visual scene");
+    expect(visWallet.recentEntries[1]!.description).not.toContain("Secret Hidden");
+    expect(visWallet.recentEntries[1]!.description).not.toContain("secret-hidden-slug");
+    expect(visWallet.recentEntries[1]!.monthlyDeltaMillicredits).toBe(-27_000);
   }, 15_000);
 });

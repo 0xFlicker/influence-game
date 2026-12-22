@@ -96,6 +96,11 @@ export interface UserBillingSummary {
     totalCredits: number;
     heldCredits?: number;
     monthlyAllowanceCap: number;
+    grantMillicredits?: number;
+    purchasedMillicredits?: number;
+    heldMillicredits?: number;
+    protectedExpiredGrantMillicredits?: number;
+    availableMillicredits?: number;
     billingMode?: "credit_enforced" | "admin_metered" | "exempt";
     updatedAt: string | null;
     recentEntries: CreditLedgerEntry[];

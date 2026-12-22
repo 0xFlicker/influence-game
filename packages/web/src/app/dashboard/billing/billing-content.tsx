@@ -3,6 +3,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
+import { allocateRoundedSplitCredits } from "@influence/engine/credit-metering";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { ApiError } from "@/lib/api";
 import {
@@ -34,6 +35,104 @@ export function formatLedgerSignedDelta(
   }
   if (fallbackWholeCredits === 0) return "—";
   return `${fallbackWholeCredits > 0 ? "+" : ""}${fallbackWholeCredits.toLocaleString()} cr`;
+}
+
+function formatWholeSignedCredits(wholeCredits: number): string {
+  if (wholeCredits === 0) return "—";
+  return `${wholeCredits > 0 ? "+" : "-"}${Math.abs(wholeCredits).toLocaleString()} cr`;
+}
+
+/**
+ * Formats a ledger row's Monthly and Purchased delta columns together so split debits
+ * (e.g. -500 mCr monthly + -500 mCr purchased = -1 cr) always sum to the exact rounded total.
+ */
+export function formatLedgerSplitDeltas(entry: CreditLedgerEntry): {
+  monthly: string;
+  purchased: string;
+} {
+  if (
+    entry.monthlyDeltaMillicredits === null
+    && entry.purchasedDeltaMillicredits === null
+  ) {
+    return { monthly: "—", purchased: "—" };
+  }
+  if (
+    typeof entry.monthlyDeltaMillicredits === "number"
+    && typeof entry.purchasedDeltaMillicredits === "number"
+  ) {
+    const split = allocateRoundedSplitCredits(
+      entry.monthlyDeltaMillicredits,
+      entry.purchasedDeltaMillicredits,
+    );
+    return {
+      monthly: formatWholeSignedCredits(split.monthly),
+      purchased: formatWholeSignedCredits(split.purchased),
+    };
+  }
+  return {
+    monthly: formatLedgerSignedDelta(entry.monthlyDeltaMillicredits, entry.monthlyDelta),
+    purchased: formatLedgerSignedDelta(entry.purchasedDeltaMillicredits, entry.purchasedDelta),
+  };
+}
+
+/**
+ * Computes nearest-whole-credit display balances for the Billing UI header and bucket cards
+ * from exact millicredit fields while preserving conservative spendable integers for admission.
+ */
+export function resolveWalletDisplayBalances(wallet: UserBillingSummary["wallet"]): {
+  totalCredits: number;
+  monthlyBalance: number;
+  purchasedGrant: number;
+  heldCredits: number;
+} {
+  const heldMc = wallet.heldMillicredits;
+  const heldCredits = typeof heldMc === "number"
+    ? (heldMc > 0 ? Math.max(1, Math.round(heldMc / 1_000)) : 0)
+    : (wallet.heldCredits ?? 0);
+
+  if (
+    typeof wallet.availableMillicredits === "number"
+    && typeof wallet.grantMillicredits === "number"
+    && typeof wallet.purchasedMillicredits === "number"
+  ) {
+    const protectedExpiredMc = Math.min(
+      wallet.grantMillicredits,
+      Math.max(0, wallet.protectedExpiredGrantMillicredits ?? 0),
+    );
+    const spendableGrantMc = Math.max(0, wallet.grantMillicredits - protectedExpiredMc);
+    const totalCredits = Math.round(wallet.availableMillicredits / 1_000);
+    if ((heldMc ?? 0) === 0) {
+      if (totalCredits === 0) {
+        return {
+          totalCredits: 0,
+          monthlyBalance: 0,
+          purchasedGrant: 0,
+          heldCredits,
+        };
+      }
+      const monthlyBalance = Math.min(totalCredits, Math.round(spendableGrantMc / 1_000));
+      const purchasedGrant = totalCredits - monthlyBalance;
+      return {
+        totalCredits,
+        monthlyBalance,
+        purchasedGrant,
+        heldCredits,
+      };
+    }
+    return {
+      totalCredits,
+      monthlyBalance: Math.round(spendableGrantMc / 1_000),
+      purchasedGrant: Math.round(wallet.purchasedMillicredits / 1_000),
+      heldCredits,
+    };
+  }
+
+  return {
+    totalCredits: wallet.totalCredits,
+    monthlyBalance: wallet.monthlyBalance,
+    purchasedGrant: wallet.purchasedGrant,
+    heldCredits,
+  };
 }
 
 export function formatLedgerBalanceAfter(entry: CreditLedgerEntry): string {
@@ -184,6 +283,7 @@ export function BillingContent() {
   if (!summary) return null;
 
   const { wallet, subscription, entitlements, rosterQuota } = summary;
+  const displayWallet = resolveWalletDisplayBalances(wallet);
   const rosterSummary = rosterQuota.unlimited
     ? "Unlimited agent slots."
     : rosterQuota.grandfatheredOverLimit && rosterQuota.limit !== null
@@ -195,7 +295,7 @@ export function BillingContent() {
     wallet.monthlyAllowanceCap > 0
       ? Math.min(
           100,
-          Math.round((wallet.monthlyBalance / wallet.monthlyAllowanceCap) * 100),
+          Math.round((displayWallet.monthlyBalance / wallet.monthlyAllowanceCap) * 100),
         )
       : 0;
 
@@ -299,14 +399,14 @@ export function BillingContent() {
           </div>
           <div className="text-right">
             <p className="text-4xl font-bold font-mono tabular-nums text-text-primary">
-              {wallet.totalCredits.toLocaleString()}
+              {displayWallet.totalCredits.toLocaleString()}
               <span className="text-base font-normal text-text-secondary ml-1.5">
                 credits
               </span>
             </p>
-            {(wallet.heldCredits ?? 0) > 0 && (
+            {displayWallet.heldCredits > 0 && (
               <p className="text-xs font-mono text-amber-200/80 mt-0.5 tabular-nums">
-                {(wallet.heldCredits ?? 0).toLocaleString()} cr held in active production tasks
+                {displayWallet.heldCredits.toLocaleString()} cr held in active production tasks
               </p>
             )}
             {wallet.billingMode === "admin_metered" && (
@@ -324,7 +424,7 @@ export function BillingContent() {
                 Monthly Pass Allowance (Burns First)
               </span>
               <span className="font-mono tabular-nums text-text-primary font-semibold">
-                {wallet.monthlyBalance.toLocaleString()}
+                {displayWallet.monthlyBalance.toLocaleString()}
                 {wallet.monthlyAllowanceCap > 0
                   ? ` / ${wallet.monthlyAllowanceCap.toLocaleString()} cap`
                   : " cr"}
@@ -350,7 +450,7 @@ export function BillingContent() {
                 Purchased Credits (Never Expire)
               </span>
               <span className="font-mono tabular-nums text-text-primary font-semibold">
-                {wallet.purchasedGrant.toLocaleString()} cr
+                {displayWallet.purchasedGrant.toLocaleString()} cr
               </span>
             </div>
             <p className="influence-copy-muted text-xs">
@@ -474,31 +574,28 @@ export function BillingContent() {
                 </tr>
               </thead>
               <tbody className="divide-y divide-white/5">
-                {wallet.recentEntries.map((entry) => (
-                  <tr key={entry.id}>
-                    <td className="py-2.5 pr-4 whitespace-nowrap text-text-secondary">
-                      {formatDate(entry.createdAt)}
-                    </td>
-                    <td className="py-2.5 pr-4 text-text-primary">
-                      {entry.description}
-                    </td>
-                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
-                      {formatLedgerSignedDelta(
-                        entry.monthlyDeltaMillicredits,
-                        entry.monthlyDelta,
-                      )}
-                    </td>
-                    <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
-                      {formatLedgerSignedDelta(
-                        entry.purchasedDeltaMillicredits,
-                        entry.purchasedDelta,
-                      )}
-                    </td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-text-primary font-medium">
-                      {formatLedgerBalanceAfter(entry)}
-                    </td>
-                  </tr>
-                ))}
+                {wallet.recentEntries.map((entry) => {
+                  const splitDeltas = formatLedgerSplitDeltas(entry);
+                  return (
+                    <tr key={entry.id}>
+                      <td className="py-2.5 pr-4 whitespace-nowrap text-text-secondary">
+                        {formatDate(entry.createdAt)}
+                      </td>
+                      <td className="py-2.5 pr-4 text-text-primary">
+                        {entry.description}
+                      </td>
+                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                        {splitDeltas.monthly}
+                      </td>
+                      <td className="py-2.5 pr-4 text-right font-mono tabular-nums">
+                        {splitDeltas.purchased}
+                      </td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-text-primary font-medium">
+                        {formatLedgerBalanceAfter(entry)}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>

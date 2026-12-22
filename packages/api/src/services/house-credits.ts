@@ -1,5 +1,6 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, lt, or, sql, type SQL } from "drizzle-orm";
 import {
+  allocateRoundedSplitCredits,
   MILLICREDITS_PER_CREDIT,
   type CreditBillingMode,
   type CreditLedgerOperationKind,
@@ -9,6 +10,7 @@ import {
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { CreditLedgerEntryType as HouseCreditEntryHint } from "../db/billing-schema.js";
 import { ensureCreditAccount, type CreditAccountRow } from "./credit-metering.js";
+import { isViewerGame } from "./game-visibility.js";
 
 export type CreditTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -138,22 +140,18 @@ const STUDIO_OPERATION_LABELS: Record<string, string> = {
 };
 
 const VISUAL_HISTORY_BATCH_MAX_GAP_MS = 2 * 60 * 60 * 1_000;
+const WALLET_LEDGER_CHUNK_SIZE = 100;
 
 type LedgerRowWithContext = typeof schema.creditLedgerEntries.$inferSelect & {
   holdIdempotencyKey?: string | null;
   gameTitle?: string | null;
   batchedCount?: number;
+  ambiguousTie?: boolean;
 };
 
 function isPlayerProductionRow(row: LedgerRowWithContext): boolean {
   const key = row.holdIdempotencyKey ?? "";
   return key.startsWith("fixed:") || key.startsWith("enforced:");
-}
-
-function roundSignedMillicreditsToWholeCredits(millicredits: number | null): number {
-  if (millicredits === null || millicredits === 0) return 0;
-  const sign = millicredits < 0 ? -1 : 1;
-  return sign * Math.max(1, Math.round(Math.abs(millicredits) / MILLICREDITS_PER_CREDIT));
 }
 
 function formatWholeCreditEquiv(millicredits: number): string {
@@ -198,16 +196,209 @@ function describeUnifiedLedgerEntry(row: LedgerRowWithContext): string {
   return `${row.operationKind}${titleSuffix}`;
 }
 
+function balanceAfterKey(row: LedgerRowWithContext): string | null {
+  if (
+    row.grantBalanceAfterMillicredits === null
+    || row.purchasedBalanceAfterMillicredits === null
+  ) {
+    return null;
+  }
+  return `${row.grantBalanceAfterMillicredits}:${row.purchasedBalanceAfterMillicredits}`;
+}
+
+function balanceBeforeKey(row: LedgerRowWithContext): string | null {
+  if (
+    row.grantBalanceAfterMillicredits === null
+    || row.purchasedBalanceAfterMillicredits === null
+    || row.monthlyDeltaMillicredits === null
+    || row.purchasedDeltaMillicredits === null
+  ) {
+    return null;
+  }
+  return `${row.grantBalanceAfterMillicredits - row.monthlyDeltaMillicredits}:${row.purchasedBalanceAfterMillicredits - row.purchasedDeltaMillicredits}`;
+}
+
+function isBalanceMutatingRow(row: LedgerRowWithContext): boolean {
+  return (
+    row.grantBalanceAfterMillicredits !== null
+    && row.purchasedBalanceAfterMillicredits !== null
+    && row.monthlyDeltaMillicredits !== null
+    && row.purchasedDeltaMillicredits !== null
+    && (row.monthlyDeltaMillicredits !== 0 || row.purchasedDeltaMillicredits !== 0)
+  );
+}
+
+/**
+ * Reconstructs exact chronological order (oldest -> newest) for rows sharing an identical
+ * `createdAt` timestamp using balance continuity (`after(e_i) === before(e_{i+1})`).
+ * Returns `null` if no unique Hamiltonian balance chain exists (ambiguous tie).
+ */
+function findUniqueChronologicalBalanceChain(
+  mutating: readonly LedgerRowWithContext[],
+  olderAnchorAfter: string | null,
+): LedgerRowWithContext[] | null {
+  const n = mutating.length;
+  if (n <= 1) return [...mutating];
+  if (n > 24) return null;
+
+  const beforeKeys = mutating.map((row) => balanceBeforeKey(row)!);
+  const afterKeys = mutating.map((row) => balanceAfterKey(row)!);
+  const afterKeySet = new Set(afterKeys);
+
+  const byBeforeKey = new Map<string, number[]>();
+  for (let i = 0; i < n; i++) {
+    const key = beforeKeys[i]!;
+    const list = byBeforeKey.get(key) ?? [];
+    list.push(i);
+    byBeforeKey.set(key, list);
+  }
+
+  let startCandidates: number[] = [];
+  if (olderAnchorAfter !== null) {
+    startCandidates = byBeforeKey.get(olderAnchorAfter) ?? [];
+  }
+  if (startCandidates.length === 0) {
+    for (let i = 0; i < n; i++) {
+      if (!afterKeySet.has(beforeKeys[i]!)) {
+        startCandidates.push(i);
+      }
+    }
+  }
+  if (startCandidates.length === 0) {
+    startCandidates = Array.from({ length: n }, (_, i) => i);
+  }
+
+  const visited = new Array<boolean>(n).fill(false);
+  const path: number[] = [];
+  let foundPath: number[] | null = null;
+  let pathCount = 0;
+  let dfsSteps = 0;
+  const MAX_DFS_STEPS = 2_000;
+
+  const dfs = (currentIdx: number): void => {
+    if (pathCount >= 2 || dfsSteps >= MAX_DFS_STEPS) return;
+    dfsSteps++;
+    if (path.length === n) {
+      pathCount++;
+      if (pathCount === 1) foundPath = [...path];
+      return;
+    }
+    const nextCandidates = byBeforeKey.get(afterKeys[currentIdx]!) ?? [];
+    for (const nextIdx of nextCandidates) {
+      if (visited[nextIdx]) continue;
+      visited[nextIdx] = true;
+      path.push(nextIdx);
+      dfs(nextIdx);
+      path.pop();
+      visited[nextIdx] = false;
+      if (pathCount >= 2 || dfsSteps >= MAX_DFS_STEPS) return;
+    }
+  };
+
+  for (const startIdx of startCandidates) {
+    visited[startIdx] = true;
+    path.push(startIdx);
+    dfs(startIdx);
+    path.pop();
+    visited[startIdx] = false;
+    if (pathCount >= 2 || dfsSteps >= MAX_DFS_STEPS) break;
+  }
+
+  if (pathCount !== 1 || !foundPath) return null;
+  return (foundPath as number[]).map((idx) => mutating[idx]!);
+}
+
+/**
+ * Re-orders same-millisecond ledger ties by exact balance continuity (resolving
+ * debit + subscription_expiration pairs written with the same `now` timestamp as well
+ * as interleaved same-millisecond game debits). Marks genuinely ambiguous ties so
+ * visual coalescing never merges across them.
+ */
+function orderLedgerRowsByAccountingContinuity(
+  rowsDesc: readonly LedgerRowWithContext[],
+): LedgerRowWithContext[] {
+  if (rowsDesc.length <= 1) return [...rowsDesc];
+
+  // Group into same-timestamp buckets (newest -> oldest).
+  const bucketsDesc: LedgerRowWithContext[][] = [];
+  for (const row of rowsDesc) {
+    const lastBucket = bucketsDesc[bucketsDesc.length - 1];
+    if (lastBucket && lastBucket[0]!.createdAt.getTime() === row.createdAt.getTime()) {
+      lastBucket.push(row);
+    } else {
+      bucketsDesc.push([row]);
+    }
+  }
+
+  // Process oldest bucket -> newest bucket so each bucket knows the exact `olderAnchorAfter` below it.
+  const orderedAsc: LedgerRowWithContext[] = [];
+  let olderAnchorAfter: string | null = null;
+
+  for (let b = bucketsDesc.length - 1; b >= 0; b--) {
+    const bucket = bucketsDesc[b]!;
+    if (bucket.length === 1) {
+      const only = bucket[0]!;
+      orderedAsc.push(only);
+      const after = balanceAfterKey(only);
+      if (after !== null && isBalanceMutatingRow(only)) {
+        olderAnchorAfter = after;
+      }
+      continue;
+    }
+
+    const mutating: LedgerRowWithContext[] = [];
+    const nonMutating: LedgerRowWithContext[] = [];
+    for (const row of bucket) {
+      if (isBalanceMutatingRow(row)) mutating.push(row);
+      else nonMutating.push(row);
+    }
+
+    const uniqueChainAsc = findUniqueChronologicalBalanceChain(mutating, olderAnchorAfter);
+    const hasMixedGamesOrKinds =
+      new Set(bucket.map((r) => `${r.operationKind}:${r.gameId ?? ""}:${r.entryType}`)).size > 1;
+
+    let mutatingAsc: LedgerRowWithContext[];
+    if (uniqueChainAsc) {
+      mutatingAsc = uniqueChainAsc;
+    } else {
+      // Deterministic fallback (oldest -> newest): put debits BEFORE subscription_expiration adjustments
+      // so newest-first display always places post-expiration adjustments above their triggering debit.
+      mutatingAsc = [...mutating]
+        .sort((a, bRow) => {
+          const aExp = a.operationKind === "subscription_expiration" ? 1 : 0;
+          const bExp = bRow.operationKind === "subscription_expiration" ? 1 : 0;
+          if (aExp !== bExp) return aExp - bExp;
+          return a.id.localeCompare(bRow.id);
+        })
+        .map((row) => ({ ...row, ambiguousTie: true }));
+    }
+
+    const nonMutatingAsc = [...nonMutating]
+      .sort((a, bRow) => a.id.localeCompare(bRow.id))
+      .map((row) =>
+        hasMixedGamesOrKinds || nonMutating.length > 1 ? { ...row, ambiguousTie: true } : row,
+      );
+
+    orderedAsc.push(...mutatingAsc, ...nonMutatingAsc);
+    const newestMutating = mutatingAsc[mutatingAsc.length - 1];
+    if (newestMutating) {
+      const after = balanceAfterKey(newestMutating);
+      if (after !== null) olderAnchorAfter = after;
+    }
+  }
+
+  return orderedAsc.reverse();
+}
+
 function coalesceVisualLedgerRows(rows: readonly LedgerRowWithContext[]): LedgerRowWithContext[] {
   const result: LedgerRowWithContext[] = [];
   let current: LedgerRowWithContext | null = null;
-  let currentOldestCreatedAtMs = 0;
 
   const canCoalesce = (
     group: LedgerRowWithContext,
     next: LedgerRowWithContext,
-    oldestCreatedAtMs: number,
   ): boolean => {
+    if (group.ambiguousTie || next.ambiguousTie) return false;
     if (group.operationKind !== "visual_scene" || next.operationKind !== "visual_scene") {
       return false;
     }
@@ -226,33 +417,19 @@ function coalesceVisualLedgerRows(rows: readonly LedgerRowWithContext[]): Ledger
     ) {
       return false;
     }
-    if (Math.abs(oldestCreatedAtMs - next.createdAt.getTime()) > VISUAL_HISTORY_BATCH_MAX_GAP_MS) {
+    // Anchor the 2-hour batch window to the newest row in the group so a sliding chain
+    // cannot merge distinct production sessions across arbitrary time spans.
+    if (Math.abs(group.createdAt.getTime() - next.createdAt.getTime()) > VISUAL_HISTORY_BATCH_MAX_GAP_MS) {
       return false;
     }
     return true;
   };
 
   for (const row of rows) {
-    if (current && canCoalesce(current, row, currentOldestCreatedAtMs)) {
+    if (current && canCoalesce(current, row)) {
       const group: LedgerRowWithContext = current;
-      const sameTimestamp = group.createdAt.getTime() === row.createdAt.getTime();
-      const rowHasLowerPostBalance =
-        sameTimestamp
-        && group.entryType === "debit"
-        && group.grantBalanceAfterMillicredits !== null
-        && group.purchasedBalanceAfterMillicredits !== null
-        && row.grantBalanceAfterMillicredits !== null
-        && row.purchasedBalanceAfterMillicredits !== null
-        && row.grantBalanceAfterMillicredits + row.purchasedBalanceAfterMillicredits <
-          group.grantBalanceAfterMillicredits + group.purchasedBalanceAfterMillicredits;
       current = {
         ...group,
-        ...(rowHasLowerPostBalance
-          ? {
-              grantBalanceAfterMillicredits: row.grantBalanceAfterMillicredits,
-              purchasedBalanceAfterMillicredits: row.purchasedBalanceAfterMillicredits,
-            }
-          : {}),
         billedMillicredits: group.billedMillicredits + row.billedMillicredits,
         monthlyDeltaMillicredits:
           group.monthlyDeltaMillicredits !== null && row.monthlyDeltaMillicredits !== null
@@ -264,11 +441,9 @@ function coalesceVisualLedgerRows(rows: readonly LedgerRowWithContext[]): Ledger
             : null,
         batchedCount: (group.batchedCount ?? 1) + 1,
       };
-      currentOldestCreatedAtMs = Math.min(currentOldestCreatedAtMs, row.createdAt.getTime());
     } else {
       if (current) result.push(current);
       current = { ...row, batchedCount: 1 };
-      currentOldestCreatedAtMs = row.createdAt.getTime();
     }
   }
   if (current) result.push(current);
@@ -280,6 +455,10 @@ function mapLedgerRowForWallet(row: LedgerRowWithContext) {
   const purchasedDeltaMillicredits = row.purchasedDeltaMillicredits ?? null;
   const grantBalanceAfterMillicredits = row.grantBalanceAfterMillicredits ?? null;
   const purchasedBalanceAfterMillicredits = row.purchasedBalanceAfterMillicredits ?? null;
+  const roundedSplit = allocateRoundedSplitCredits(
+    monthlyDeltaMillicredits,
+    purchasedDeltaMillicredits,
+  );
 
   return {
     id: row.idempotencyKey ?? row.id,
@@ -299,8 +478,8 @@ function mapLedgerRowForWallet(row: LedgerRowWithContext) {
                   ? "reservation_refund"
                   : row.entryType,
     operationKind: row.operationKind as CreditLedgerOperationKind,
-    monthlyDelta: roundSignedMillicreditsToWholeCredits(monthlyDeltaMillicredits),
-    purchasedDelta: roundSignedMillicreditsToWholeCredits(purchasedDeltaMillicredits),
+    monthlyDelta: roundedSplit.monthly,
+    purchasedDelta: roundedSplit.purchased,
     monthlyDeltaMillicredits,
     purchasedDeltaMillicredits,
     billedMillicredits: row.billedMillicredits,
@@ -1006,6 +1185,54 @@ export async function refundHouseCredits(
   };
 }
 
+async function fetchWalletLedgerChunk(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  cursor: { createdAt: Date; id: string } | null,
+  limit: number,
+) {
+  const whereClause: SQL | undefined = cursor
+    ? and(
+        eq(schema.creditLedgerEntries.userId, userId),
+        or(
+          lt(schema.creditLedgerEntries.createdAt, cursor.createdAt),
+          and(
+            eq(schema.creditLedgerEntries.createdAt, cursor.createdAt),
+            lt(schema.creditLedgerEntries.id, cursor.id),
+          ),
+        ),
+      )
+    : eq(schema.creditLedgerEntries.userId, userId);
+
+  return db
+    .select({
+      entry: schema.creditLedgerEntries,
+      holdIdempotencyKey: schema.creditHolds.idempotencyKey,
+      episodeTitle: schema.gameEpisodePresentations.title,
+      gameRowId: schema.games.id,
+      gameKind: schema.games.gameKind,
+      gameConfig: schema.games.config,
+      gameHiddenAt: schema.games.hiddenAt,
+      gameSlug: schema.games.slug,
+    })
+    .from(schema.creditLedgerEntries)
+    .leftJoin(
+      schema.creditHolds,
+      eq(schema.creditLedgerEntries.holdId, schema.creditHolds.id),
+    )
+    .leftJoin(
+      schema.games,
+      eq(schema.creditLedgerEntries.gameId, schema.games.id),
+    )
+    .leftJoin(
+      schema.gameEpisodePresentations,
+      eq(schema.creditLedgerEntries.gameId, schema.gameEpisodePresentations.gameId),
+    )
+    .where(whereClause)
+    .orderBy(desc(schema.creditLedgerEntries.createdAt), desc(schema.creditLedgerEntries.id))
+    .limit(limit);
+}
+
 export async function readHouseCreditWallet(
   db: Pick<DrizzleDB, "select">,
   userId: string,
@@ -1017,40 +1244,64 @@ export async function readHouseCreditWallet(
     .from(schema.creditAccounts)
     .where(eq(schema.creditAccounts.userId, userId));
   const maxReturnCount = Math.min(100, Math.max(0, requestedLimit));
-  const rawFetchLimit = maxReturnCount <= 0 ? 0 : Math.min(250, Math.max(maxReturnCount * 10, 50));
-  const rawJoinedEntries =
-    rawFetchLimit <= 0
-      ? []
-      : await db
-          .select({
-            entry: schema.creditLedgerEntries,
-            holdIdempotencyKey: schema.creditHolds.idempotencyKey,
-            episodeTitle: schema.gameEpisodePresentations.title,
-            gameSlug: schema.games.slug,
-          })
-          .from(schema.creditLedgerEntries)
-          .leftJoin(
-            schema.creditHolds,
-            eq(schema.creditLedgerEntries.holdId, schema.creditHolds.id),
-          )
-          .leftJoin(
-            schema.games,
-            eq(schema.creditLedgerEntries.gameId, schema.games.id),
-          )
-          .leftJoin(
-            schema.gameEpisodePresentations,
-            eq(schema.creditLedgerEntries.gameId, schema.gameEpisodePresentations.gameId),
-          )
-          .where(eq(schema.creditLedgerEntries.userId, userId))
-          .orderBy(desc(schema.creditLedgerEntries.createdAt), desc(schema.creditLedgerEntries.id))
-          .limit(rawFetchLimit);
-  const rawEntries: LedgerRowWithContext[] = coalesceVisualLedgerRows(
-    rawJoinedEntries.map((row) => ({
-      ...row.entry,
-      holdIdempotencyKey: row.holdIdempotencyKey ?? null,
-      gameTitle: row.episodeTitle?.trim() || row.gameSlug?.trim() || null,
-    })),
-  ).slice(0, maxReturnCount);
+  let rawEntries: LedgerRowWithContext[] = [];
+  if (maxReturnCount > 0) {
+    const fetchedRows: LedgerRowWithContext[] = [];
+    let cursor: { createdAt: Date; id: string } | null = null;
+    let exhausted = false;
+    while (!exhausted) {
+      const chunk = await fetchWalletLedgerChunk(db, userId, cursor, WALLET_LEDGER_CHUNK_SIZE);
+
+      for (const row of chunk) {
+        // Apply viewer visibility & ordinary-game filtering before exposing game titles or slugs
+        // so hidden games and Puzzler competitions never leak restricted metadata into wallet rows.
+        const gameVisible =
+          row.gameRowId !== null
+          && row.gameKind !== null
+          && row.gameConfig !== null
+          && isViewerGame({
+            id: row.gameRowId,
+            gameKind: row.gameKind,
+            config: row.gameConfig,
+            hiddenAt: row.gameHiddenAt,
+          });
+        fetchedRows.push({
+          ...row.entry,
+          holdIdempotencyKey: row.holdIdempotencyKey ?? null,
+          gameTitle: gameVisible
+            ? (row.episodeTitle?.trim() || row.gameSlug?.trim() || null)
+            : null,
+        });
+      }
+
+      if (chunk.length < WALLET_LEDGER_CHUNK_SIZE) {
+        exhausted = true;
+      } else {
+        const last = chunk[chunk.length - 1]!.entry;
+        cursor = { createdAt: last.createdAt, id: last.id };
+      }
+
+      // Only finalize groups strictly newer than the boundary timestamp when more chunks may exist,
+      // and stop only once we have > maxReturnCount groups so the last returned group is never truncated.
+      if (exhausted) {
+        rawEntries = coalesceVisualLedgerRows(
+          orderLedgerRowsByAccountingContinuity(fetchedRows),
+        ).slice(0, maxReturnCount);
+      } else {
+        const boundaryTs = fetchedRows[fetchedRows.length - 1]!.createdAt.getTime();
+        const safePrefix = fetchedRows.filter((r) => r.createdAt.getTime() > boundaryTs);
+        if (safePrefix.length > 0) {
+          const prefixGroups = coalesceVisualLedgerRows(
+            orderLedgerRowsByAccountingContinuity(safePrefix),
+          );
+          if (prefixGroups.length > maxReturnCount) {
+            rawEntries = prefixGroups.slice(0, maxReturnCount);
+            break;
+          }
+        }
+      }
+    }
+  }
 
   const grantMillicredits = account?.grantMillicredits ?? 0;
   const purchasedMillicredits = account?.purchasedMillicredits ?? 0;

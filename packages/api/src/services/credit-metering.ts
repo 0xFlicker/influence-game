@@ -1395,8 +1395,10 @@ export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): Cre
   }
 
   if (input.mode === "verify") {
+    // Saved-candidate verification performs a single localization pass on the candidate image
+    // and derives any group crops locally (`visual-scene-renderer.ts`), never `panelCount + 1` passes.
     const perSceneVerifyMicrousd = panelCount > 1
-      ? VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD * (panelCount + 1)
+      ? VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD
       : VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD;
     const estimatedProviderCostMicrousd = perSceneVerifyMicrousd * itemCount;
     const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);

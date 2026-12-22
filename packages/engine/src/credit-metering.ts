@@ -369,6 +369,59 @@ function decodeStudioSessionSpendByKindItem(raw: unknown): StudioSessionSpendByK
   };
 }
 
+export function normalizeWholeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+/**
+ * Rounds a signed `(monthlyMillicredits, purchasedMillicredits)` pair to whole credits
+ * such that same-sign splits ALWAYS sum to the rounded total (preventing a 1 cr split
+ * like `-500 mCr` monthly / `-500 mCr` purchased from displaying as `-2 cr`).
+ */
+export function allocateRoundedSplitCredits(
+  monthlyMillicredits: number | null | undefined,
+  purchasedMillicredits: number | null | undefined,
+): { monthly: number; purchased: number } {
+  const m = typeof monthlyMillicredits === "number" && Number.isFinite(monthlyMillicredits)
+    ? monthlyMillicredits
+    : 0;
+  const p = typeof purchasedMillicredits === "number" && Number.isFinite(purchasedMillicredits)
+    ? purchasedMillicredits
+    : 0;
+
+  if (m === 0 && p === 0) return { monthly: 0, purchased: 0 };
+  if (p === 0) {
+    const sign = m < 0 ? -1 : 1;
+    return {
+      monthly: sign * Math.max(1, Math.round(Math.abs(m) / MILLICREDITS_PER_CREDIT)),
+      purchased: 0,
+    };
+  }
+  if (m === 0) {
+    const sign = p < 0 ? -1 : 1;
+    return {
+      monthly: 0,
+      purchased: sign * Math.max(1, Math.round(Math.abs(p) / MILLICREDITS_PER_CREDIT)),
+    };
+  }
+
+  if ((m > 0 && p > 0) || (m < 0 && p < 0)) {
+    const sign = m < 0 ? -1 : 1;
+    const totalAbs = Math.max(1, Math.round(Math.abs(m + p) / MILLICREDITS_PER_CREDIT));
+    const monthlyAbs = Math.min(totalAbs, Math.round(Math.abs(m) / MILLICREDITS_PER_CREDIT));
+    const purchasedAbs = totalAbs - monthlyAbs;
+    return {
+      monthly: normalizeWholeZero(sign * monthlyAbs),
+      purchased: normalizeWholeZero(sign * purchasedAbs),
+    };
+  }
+
+  return {
+    monthly: normalizeWholeZero(Math.round(m / MILLICREDITS_PER_CREDIT)),
+    purchased: normalizeWholeZero(Math.round(p / MILLICREDITS_PER_CREDIT)),
+  };
+}
+
 export function decodeStudioSessionSpendSummary(raw: unknown): StudioSessionSpendSummary {
   const record = plainRecord(raw, "StudioSessionSpendSummary");
   assertAllowedKeys(
