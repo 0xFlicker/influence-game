@@ -233,11 +233,7 @@ export function AdminBillingMarginPanel() {
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
                         <Link
-                          href={
-                            hold.gameKind === "werewolf"
-                              ? `/werewolf/${encodeURIComponent(hold.slug)}`
-                              : `/games/${encodeURIComponent(hold.slug)}`
-                          }
+                          href={`/games/${encodeURIComponent(hold.slug)}`}
                           className="font-mono font-semibold text-white hover:underline"
                         >
                           {hold.slug}

@@ -80,10 +80,7 @@ export function CustomGameHostControls({
   }
 
   async function copyInviteLink() {
-    const path =
-      activeStatus?.gameKind === "werewolf"
-        ? `/werewolf/${encodeURIComponent(slug)}`
-        : `/games/${encodeURIComponent(slug)}`;
+    const path = `/games/${encodeURIComponent(slug)}`;
     const url =
       typeof window !== "undefined" ? `${window.location.origin}${path}` : path;
     try {

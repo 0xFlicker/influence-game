@@ -280,11 +280,7 @@ function CustomGameHostWizard({
               formatManifest: effectiveFormatIds,
             },
       );
-      router.push(
-        created.gameKind === "werewolf"
-          ? `/werewolf/${encodeURIComponent(created.slug)}`
-          : `/games/${encodeURIComponent(created.slug)}`,
-      );
+      router.push(`/games/${encodeURIComponent(created.slug)}`);
     } catch (cause) {
       setError(
         cause instanceof Error
