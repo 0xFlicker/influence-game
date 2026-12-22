@@ -32,6 +32,7 @@ const REFRESH_STALE_MS = 60_000;
 const DENSE_EXCERPT_CHARS = 150;
 const SCENE_NAV_DEBOUNCE_MS = 120;
 const SCENE_PRELOAD_TIMEOUT_MS = 1800;
+const SPECULATIVE_PRELOAD_TIMEOUT_MS = 2000;
 const LOADING_HINT_DELAY_MS = 180;
 const INITIAL_PREFETCH_FALLBACK_MS = 1400;
 const BACKDROP_CROSSFADE_MS = 460;
@@ -82,6 +83,7 @@ interface PendingStageTransition {
   cursor: StageCursor;
   debounceMs: number;
   token: number;
+  source: "auto" | "manual";
   wrappedToFirstScene?: boolean;
   isKindSwitch?: boolean;
 }
@@ -514,24 +516,39 @@ export function HomepageBroadcastStage({
       next: StageCursor,
       options?: { wrappedToFirstScene?: boolean; isKindSwitch?: boolean },
     ) => {
+      const prev = cursorRef.current;
+      const prevResolved = resolveCursorPosition(snapshot, prev);
+      const nextResolved = resolveCursorPosition(snapshot, next);
+      const positionChanged =
+        next.kind !== prev.kind
+        || nextResolved.safeSceneIndex !== prevResolved.safeSceneIndex
+        || nextResolved.safeBeatIndex !== prevResolved.safeBeatIndex
+        || nextResolved.effectiveSubPhase !== prevResolved.effectiveSubPhase;
       transitionTokenRef.current += 1;
       cursorRef.current = next;
       pendingTargetRef.current = null;
+      if (positionChanged) {
+        setAudioEndedKey(null);
+      }
       setCursor(next);
       setPendingTarget(null);
       if (options?.wrappedToFirstScene || options?.isKindSwitch) {
         void refreshScenesIfStale();
       }
     },
-    [refreshScenesIfStale],
+    [refreshScenesIfStale, snapshot],
   );
 
   const requestTransition = useCallback(
     (
       next: StageCursor,
-      options: { debounceMs: number; wrappedToFirstScene?: boolean; isKindSwitch?: boolean },
+      options: {
+        debounceMs: number;
+        source: "auto" | "manual";
+        wrappedToFirstScene?: boolean;
+        isKindSwitch?: boolean;
+      },
     ) => {
-      setAudioEndedKey(null);
       const currentCommitted = cursorRef.current;
       const resolvedNext = resolveCursorPosition(snapshot, next);
       const normalizedNext: StageCursor = {
@@ -555,6 +572,7 @@ export function HomepageBroadcastStage({
         cursor: normalizedNext,
         debounceMs: options.debounceMs,
         token,
+        source: options.source,
         wrappedToFirstScene: options.wrappedToFirstScene,
         isKindSwitch: options.isKindSwitch,
       };
@@ -654,7 +672,8 @@ export function HomepageBroadcastStage({
     void (async () => {
       for (const scene of queue) {
         if (cancelled) return;
-        await preloadSceneAssets(scene);
+        await preloadSceneAssets(scene, { timeoutMs: SPECULATIVE_PRELOAD_TIMEOUT_MS });
+        if (cancelled) return;
       }
     })();
 
@@ -681,6 +700,7 @@ export function HomepageBroadcastStage({
       if (!forward) return;
       requestTransition(forward.next, {
         debounceMs: manual ? SCENE_NAV_DEBOUNCE_MS : 0,
+        source: manual ? "manual" : "auto",
         wrappedToFirstScene: forward.wrappedToFirstScene,
       });
     },
@@ -694,7 +714,7 @@ export function HomepageBroadcastStage({
     setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
-    requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS });
+    requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
   }, [requestTransition, snapshot]);
 
   const stepNext = useCallback(() => {
@@ -706,16 +726,26 @@ export function HomepageBroadcastStage({
   }, [activeScene, advanceStep, scenes.length]);
 
   const focusSuspended = focused && !focusOverridePlay;
-  const autoAdvanceAllowed =
+  const autoPlayEligible =
     Boolean(activeScene)
     && hasMultipleSteps
-    && pendingTarget === null
     && !paused
     && !hovered
     && !focusSuspended
     && !docHidden
     && !reducedMotion
     && !transitioning;
+  const autoAdvanceAllowed = autoPlayEligible && pendingTarget === null;
+
+  // Cancel any in-flight automatic scene transition if the visitor pauses, hovers, focuses,
+  // hides the tab, enables reduced motion, or starts leaving the page (F-002).
+  useEffect(() => {
+    if (!autoPlayEligible && pendingTarget?.source === "auto") {
+      transitionTokenRef.current += 1;
+      pendingTargetRef.current = null;
+      setPendingTarget(null);
+    }
+  }, [autoPlayEligible, pendingTarget]);
 
   const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
 
@@ -731,7 +761,6 @@ export function HomepageBroadcastStage({
     }
     if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) {
       if (activeBeatKey && audioEndedKey === activeBeatKey) {
-        setAudioEndedKey(null);
         advanceStep();
       }
       return;
@@ -818,7 +847,11 @@ export function HomepageBroadcastStage({
     setFocusOverridePlay(false);
     requestTransition(
       { kind: nextKind, sceneIndex: 0, beatIndex: 0, subPhase: "thinking" },
-      { debounceMs: pendingTargetRef.current ? SCENE_NAV_DEBOUNCE_MS : 0, isKindSwitch: true },
+      {
+        debounceMs: pendingTargetRef.current ? SCENE_NAV_DEBOUNCE_MS : 0,
+        source: "manual",
+        isKindSwitch: true,
+      },
     );
   };
 
@@ -1118,12 +1151,16 @@ export function HomepageBroadcastStage({
     if (backdropUrl === lastBackdropUrlRef.current) return;
     const outgoing = lastBackdropUrlRef.current;
     lastBackdropUrlRef.current = backdropUrl;
+    if (reducedMotion) {
+      setPreviousBackdropUrl(null);
+      return;
+    }
     setPreviousBackdropUrl(outgoing);
     const timer = window.setTimeout(() => {
       setPreviousBackdropUrl((current) => (current === outgoing ? null : current));
     }, BACKDROP_CROSSFADE_MS);
     return () => window.clearTimeout(timer);
-  }, [backdropUrl]);
+  }, [backdropUrl, reducedMotion]);
 
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
@@ -1500,11 +1537,11 @@ export function HomepageBroadcastStage({
         preload="none"
         onEnded={() => {
           if (!audioEnabled) return;
-          if (autoAdvanceAllowed) {
-            setAudioEndedKey(null);
-            advanceStep();
-          } else if (activeBeatKey) {
+          if (activeBeatKey) {
             setAudioEndedKey(activeBeatKey);
+          }
+          if (autoAdvanceAllowed) {
+            advanceStep();
           }
         }}
         onError={() => {
