@@ -3022,6 +3022,196 @@ describe("HomepageBroadcastStage", () => {
     expect(evictedLoadingSignal?.aborted).toBe(true);
   });
 
+  test("preempts a lower-priority speculative download when navigating backward to an uncached scene with overlapping queues (F-004)", async () => {
+    const pendingImages = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          const list = pendingImages.get(url) ?? [];
+          list.push(resolve);
+          pendingImages.set(url, list);
+        }),
+    );
+
+    const signals = new Map<string, AbortSignal | undefined>();
+    const requested: string[] = [];
+    const resolvers = new Map<string, (res: { status: "ready" | "error"; objectUrl: string | null }) => void>();
+    setHomepageAudioLoaderForTests(
+      (url, signal) =>
+        new Promise((resolve) => {
+          requested.push(url);
+          signals.set(url, signal);
+          const done = (res: { status: "ready" | "error"; objectUrl: string | null }) => resolve(res);
+          signal?.addEventListener("abort", () => done({ status: "error", objectUrl: null }), { once: true });
+          resolvers.set(url, done);
+        }),
+    );
+
+    const twoSceneSnap: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "scene-a",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinking: null,
+              speech: "Scene A beat 1.",
+              thinkingAudioUrl: null,
+              audioUrl: "/api/games/inf-1/audio/a1?audience=public&thinking=on",
+            },
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+              thinking: null,
+              speech: "Scene A beat 2.",
+              thinkingAudioUrl: null,
+              audioUrl: "/api/games/inf-1/audio/a2?audience=public&thinking=on",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "scene-z",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [{ playerId: "z1", name: "Zara", avatarUrl: "/avatars/zara.png", cutoutUrl: "/avatars/zara.png", personaKey: "zara" }],
+          beats: [
+            {
+              id: "z-b1",
+              speakerId: "z1",
+              speakerName: "Zara",
+              thinking: null,
+              speech: "Scene Z final speech.",
+              thinkingAudioUrl: null,
+              audioUrl: "/api/games/inf-2/audio/z1?audience=public&thinking=on",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={twoSceneSnap} />);
+    const audioEl = view.container.querySelector("audio")!;
+    const playedSrcs: string[] = [];
+    audioEl.play = () => {
+      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Unmute on Scene A beat 1 -> starts downloading Scene A beat 2 ("a2").
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    await waitFor(() => {
+      expect(requested).toEqual(["/api/games/inf-1/audio/a2?audience=public&thinking=on"]);
+    });
+
+    // Click left to jump backward into uncached Scene Z (whose queue is [z1, a2] — overlapping on a2!):
+    // Lower-priority "a2" MUST be preempted so pending destination's first clip "z1" starts immediately!
+    clickStageSide(view.container, "left");
+    expect(signals.get("/api/games/inf-1/audio/a2?audience=public&thinking=on")?.aborted).toBe(true);
+    await waitFor(() => {
+      expect(requested).toContain("/api/games/inf-2/audio/z1?audience=public&thinking=on");
+    });
+
+    // Warm z1 while Scene Z images are still pending, wait for the 120ms navigation debounce to queue
+    // Scene Z's images, then let images settle -> Scene Z plays warm blob!
+    await waitFor(() => {
+      expect(pendingImages.has("/visual/influence/rooms-v1/council.jpg")).toBe(true);
+      expect(pendingImages.has("/avatars/zara.png")).toBe(true);
+    });
+    await act(async () => {
+      resolvers.get("/api/games/inf-2/audio/z1?audience=public&thinking=on")!({
+        status: "ready",
+        objectUrl: "blob:https://thehouse.game/warm-z1",
+      });
+      for (const list of pendingImages.values()) {
+        for (const fn of list) fn({ status: "ready", width: 800, height: 1200 });
+      }
+      pendingImages.clear();
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(playedSrcs.at(-1)).toBe("blob:https://thehouse.game/warm-z1");
+    });
+  });
+
+  test("attributes delayed media errors from a muted retained source to the old clip without invalidating or failing the new beat (F-006)", async () => {
+    const origRevoke = URL.revokeObjectURL;
+    const revokedUrls: string[] = [];
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    try {
+      setHomepageAudioLoaderForTests(async (url) => ({
+        status: "ready",
+        objectUrl: `blob:https://thehouse.game/${encodeURIComponent(url)}`,
+      }));
+
+      const clip1Url = "/api/games/inf-1/audio/delayed-1?audience=public&thinking=on";
+      const clip2Url = "/api/games/inf-1/audio/delayed-2?audience=public&thinking=on";
+      const warm1 = await preloadAudioUrl(clip1Url);
+      const warm2 = await preloadAudioUrl(clip2Url);
+      expect(warm1.status).toBe("ready");
+      expect(warm2.status).toBe("ready");
+
+      const twoClipSnap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: "First warm clip.",
+                thinkingAudioUrl: null,
+                audioUrl: clip1Url,
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: "Second warm clip.",
+                thinkingAudioUrl: null,
+                audioUrl: clip2Url,
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={twoClipSnap} />);
+      const audioEl = view.container.querySelector("audio")!;
+      const playedSrcs: string[] = [];
+      audioEl.play = () => {
+        playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // Unmute on Beat 1 (loads warm1), then Mute (retains warm1), then step to Beat 2 while muted.
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playedSrcs[0]).toBe(warm1.objectUrl!);
+      fireEvent.click(view.getByRole("button", { name: "Mute scene audio" }));
+      clickStageSide(view.container, "right");
+      expect(view.getByText("Second warm clip.")).toBeTruthy();
+
+      // Delayed error arrives from retained Beat 1 source:
+      // Must invalidate & revoke Beat 1's blob, preserve Beat 2's warm blob, and NOT mark Beat 2 failed.
+      fireEvent.error(audioEl);
+      expect(getPreloadedAudioObjectUrl(clip1Url)).toBeNull();
+      expect(revokedUrls).toContain(warm1.objectUrl!);
+      expect(getPreloadedAudioObjectUrl(clip2Url)).toBe(warm2.objectUrl!);
+      expect(revokedUrls).not.toContain(warm2.objectUrl!);
+
+      // Unmuting on Beat 2 immediately plays Beat 2's intact warm blob!
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playedSrcs.at(-1)).toBe(warm2.objectUrl!);
+    } finally {
+      URL.revokeObjectURL = origRevoke;
+    }
+  });
+
   test("supports multi-page timeupdate, deferred metadata seek, and media error invalidation/revocation on warm blob URLs (F-005)", async () => {
     const prevMatchMedia = window.matchMedia;
     const origRevoke = URL.revokeObjectURL;

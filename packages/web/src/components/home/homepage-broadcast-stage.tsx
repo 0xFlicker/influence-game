@@ -1177,7 +1177,13 @@ export function HomepageBroadcastStage({
     audioPrefetchDesiredRef.current = nextQueue;
 
     const current = audioPrefetchCurrentRef.current;
-    if (current && !nextQueue.includes(current.url)) {
+    const pendingPriorityUrl = pendingTarget ? nextQueue[0] : undefined;
+    const shouldPreemptCurrent = Boolean(
+      current
+      && (!nextQueue.includes(current.url)
+        || (pendingPriorityUrl !== undefined && current.url !== pendingPriorityUrl)),
+    );
+    if (current && shouldPreemptCurrent) {
       current.controller.abort();
       audioPrefetchCurrentRef.current = null;
     }
@@ -2521,14 +2527,29 @@ export function HomepageBroadcastStage({
             advanceStep();
           }
         }}
-        onError={() => {
+        onError={(event) => {
           if (unlockingSilentAudioRef.current) return;
-          setAudioEndedKey(null);
-          if (activeAudioUrl) {
+          const audio = event.currentTarget;
+          const loaded = loadedAudioClipRef.current;
+          const matchesLoaded = Boolean(loaded && audio.src === loaded.resolvedSrc);
+          const belongsToActiveBeat = isAudioElementLoadedFor(
+            audio,
+            activeSubPhaseAudioKey,
+            activeAudioUrl,
+          );
+          if (matchesLoaded && loaded) {
+            invalidatePreloadedAudioUrl(loaded.url);
+            loadedAudioClipRef.current = null;
+            setActiveHomepageAudioObjectUrl(null);
+          } else if (belongsToActiveBeat && activeAudioUrl) {
             invalidatePreloadedAudioUrl(activeAudioUrl);
             loadedAudioClipRef.current = null;
             setActiveHomepageAudioObjectUrl(null);
           }
+          if (!belongsToActiveBeat) {
+            return;
+          }
+          setAudioEndedKey(null);
           if (activeSubPhaseAudioKey) {
             setAudioFailedKey(activeSubPhaseAudioKey);
           } else {
