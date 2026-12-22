@@ -18,7 +18,7 @@ import {
   getPreferredActorImageSrc,
   getPreloadedActorDimensions,
   isHomepagePreloadingEnabled,
-  isImageUrlSettled,
+  isImageUrlReady,
   isSceneAssetsReady,
   preloadSceneAssets,
   recordErroredImageUrl,
@@ -1150,7 +1150,7 @@ export function HomepageBroadcastStage({
   const backdropPendingSwap =
     isHomepagePreloadingEnabled()
     && settledBackdropUrl !== backdropUrl
-    && !isImageUrlSettled(backdropUrl);
+    && !isImageUrlReady(backdropUrl);
 
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;

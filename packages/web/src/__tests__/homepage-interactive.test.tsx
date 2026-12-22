@@ -1576,6 +1576,43 @@ describe("HomepageBroadcastStage", () => {
     expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
   });
 
+  test("keeps stale previous room hidden after a failed backdrop preload until the visible img settles (F-002)", async () => {
+    setHomepageImageLoaderForTests(async (url) => {
+      if (url === "/visual/werewolf/rooms-v1/failed-village.webp") {
+        return { status: "error", width: 0, height: 0 };
+      }
+      return { status: "ready", width: 1672, height: 941 };
+    });
+
+    const failedBackdropSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      werewolf: [
+        {
+          ...SAMPLE_SCENES.werewolf[0]!,
+          id: "wolf-failed-bg",
+          backdropUrl: "/visual/werewolf/rooms-v1/failed-village.webp",
+          beats: [{ id: "wfb:1", speakerId: "w1", speakerName: "Kaiya", thinking: null, speech: "Werewolf after failed backdrop preload.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={failedBackdropSnapshot} />);
+    const backdropImg = view.container.querySelector("img[alt='']") as HTMLImageElement;
+
+    // Switch to Werewolf: preload errors terminally so transition commits promptly,
+    // while stale Influence bitmap remains hidden until the visible <img> resolves or errors.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    await waitFor(() => {
+      expect(view.getByText("Werewolf after failed backdrop preload.")).toBeTruthy();
+    });
+    expect(backdropImg.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/failed-village.webp");
+    expect(backdropImg.getAttribute("data-pending-load")).toBe("true");
+
+    // Once the visible <img> settles on error (or load), pending state clears.
+    fireEvent.error(backdropImg);
+    expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
+  });
+
   test("does not replay a completed audio clip on visibility restoration while resuming an uncached transition (F-008)", async () => {
     const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
     setHomepageImageLoaderForTests(
