@@ -154,6 +154,7 @@ export interface HomepageSceneBeat {
   thinking: string | null;
   speech: string;
   audioUrl: string | null;
+  thinkingAudioUrl: string | null;
 }
 
 export interface HomepageHeadRectangle {
@@ -208,6 +209,7 @@ function isHomepageSceneBeat(value: unknown): value is HomepageSceneBeat {
     && typeof value.speech === "string"
     && value.speech.length > 0
     && (value.audioUrl === null || typeof value.audioUrl === "string")
+    && (value.thinkingAudioUrl === null || typeof value.thinkingAudioUrl === "string")
   );
 }
 
@@ -471,7 +473,7 @@ async function hydrateInfluenceGameScenes(
           .orderBy(asc(schema.gameEvents.sequence))
       : Promise.resolve([]),
     readCharacterArtwork(db, row.gameId).catch(() => []),
-    readAudioPublication(db, row.gameId, "public", false).catch(() => null),
+    readAudioPublication(db, row.gameId, "public", true).catch(() => null),
   ]);
 
   const transcriptBySeq = new Map(
@@ -515,11 +517,19 @@ async function hydrateInfluenceGameScenes(
     });
   }
 
-  const audioByEntrySeq = new Map<number, string>();
+  const speechAudioByEntrySeq = new Map<number, string>();
+  const thinkingAudioByEntrySeq = new Map<number, string>();
   if (audioTrack) {
     for (const clip of audioTrack.clips) {
-      if (clip.watch?.kind === "influence" && typeof clip.watch.entrySequence === "number" && !audioByEntrySeq.has(clip.watch.entrySequence)) {
-        audioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+      if (clip.watch?.kind !== "influence" || typeof clip.watch.entrySequence !== "number") continue;
+      if (clip.watch.part === "thinking") {
+        if (!thinkingAudioByEntrySeq.has(clip.watch.entrySequence)) {
+          thinkingAudioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+        }
+      } else if (clip.watch.part === "speech") {
+        if (!speechAudioByEntrySeq.has(clip.watch.entrySequence)) {
+          speechAudioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+        }
       }
     }
   }
@@ -543,13 +553,15 @@ async function hydrateInfluenceGameScenes(
         actorById.get(tr.speakerPlayerId)?.name
         ?? cut.participants.find((p) => p.id === tr.speakerPlayerId)?.name
         ?? "Contestant";
+      const thinking = clampCopy(tr.thinking, MAX_THINKING_CHARS);
       beats.push({
         id: `i:dialogue:${seq}`,
         speakerId: tr.speakerPlayerId,
         speakerName,
-        thinking: clampCopy(tr.thinking, MAX_THINKING_CHARS),
+        thinking,
         speech,
-        audioUrl: audioByEntrySeq.get(seq) ?? null,
+        audioUrl: speechAudioByEntrySeq.get(seq) ?? null,
+        thinkingAudioUrl: thinking ? (thinkingAudioByEntrySeq.get(seq) ?? null) : null,
       });
     }
 
@@ -566,6 +578,7 @@ async function hydrateInfluenceGameScenes(
           thinking: null,
           speech,
           audioUrl: null,
+          thinkingAudioUrl: null,
         });
       }
     }
@@ -720,6 +733,7 @@ async function hydrateWerewolfGameScenes(
         thinking: null,
         speech,
         audioUrl: audioByCursor.get(cursor) ?? null,
+        thinkingAudioUrl: null,
       });
     }
 
@@ -735,6 +749,7 @@ async function hydrateWerewolfGameScenes(
           thinking: null,
           speech,
           audioUrl: null,
+          thinkingAudioUrl: null,
         });
       }
     }

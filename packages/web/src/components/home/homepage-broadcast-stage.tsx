@@ -11,6 +11,7 @@ import {
   type HomepageCuratedScene,
   type HomepageHeadRectangle,
   type HomepageSceneActor,
+  type HomepageSceneBeat,
   type PublicHomepageScenesSnapshot,
 } from "@/lib/api";
 import {
@@ -36,6 +37,23 @@ const SCENE_PRELOAD_TIMEOUT_MS = 1800;
 const SPECULATIVE_PRELOAD_TIMEOUT_MS = 2000;
 const LOADING_HINT_DELAY_MS = 180;
 const INITIAL_PREFETCH_FALLBACK_MS = 1400;
+const AUDIO_START_STALL_TIMEOUT_MS = 6000;
+const TOUCH_HOVER_GUARD_MS = 800;
+// Tiny 1-sample silent PCM WAV used only to unlock <audio> synchronously during an Unmute click
+// when the current sub-phase has no clip yet so subsequent clips are allowed under Safari/Chrome autoplay policies.
+const SILENT_AUDIO_UNLOCK_URI =
+  "data:audio/wav;base64,UklGRigAAABXQVZFZm10IBIAAAABAAEARKwAAIhYAQACABAAAABkYXRhAgAAAAEA";
+
+function clipUrlForSubPhase(
+  beat: HomepageSceneBeat | null,
+  subPhase: BeatSubPhase,
+): string | null {
+  if (!beat) return null;
+  if (subPhase === "thinking") {
+    return beat.thinking ? (beat.thinkingAudioUrl ?? null) : null;
+  }
+  return beat.audioUrl ?? null;
+}
 
 function readingDurationMs(subPhase: BeatSubPhase, text: string): number {
   const length = text.trim().length;
@@ -340,12 +358,14 @@ export function HomepageBroadcastStage({
   const [userInteracted, setUserInteracted] = useState(false);
   const [paused, setPaused] = useState(false);
   const [hovered, setHovered] = useState(false);
+  const [hoverOverridePlay, setHoverOverridePlay] = useState(false);
   const [focused, setFocused] = useState(false);
   const [focusOverridePlay, setFocusOverridePlay] = useState(false);
   const [docHidden, setDocHidden] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
+  const [audioFailedKey, setAudioFailedKey] = useState<string | null>(null);
   const [compactViewport, setCompactViewport] = useState(false);
   const [measuredHead, setMeasuredHead] = useState<MeasuredHeadAnchor | null>(null);
   const [imageDimsByActor, setImageDimsByActor] = useState<
@@ -368,7 +388,11 @@ export function HomepageBroadcastStage({
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
-  const lastAudioBeatKeyRef = useRef<string | null>(null);
+  const lastAudioPlayKeyRef = useRef<string | null>(null);
+  const gestureStartedKeyRef = useRef<string | null>(null);
+  const audioUnlockedRef = useRef(false);
+  const unlockingSilentAudioRef = useRef(false);
+  const lastTouchAtRef = useRef(0);
   const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
@@ -529,6 +553,7 @@ export function HomepageBroadcastStage({
       pendingTargetRef.current = null;
       if (positionChanged) {
         setAudioEndedKey(null);
+        setAudioFailedKey(null);
       }
       setCursor(next);
       setPendingTarget(null);
@@ -714,6 +739,7 @@ export function HomepageBroadcastStage({
     setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
+    setHoverOverridePlay(false);
     requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
   }, [requestTransition, snapshot]);
 
@@ -722,15 +748,17 @@ export function HomepageBroadcastStage({
     setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
+    setHoverOverridePlay(false);
     advanceStep(true);
   }, [activeScene, advanceStep, scenes.length]);
 
+  const hoverSuspended = hovered && !hoverOverridePlay;
   const focusSuspended = focused && !focusOverridePlay;
   const autoPlayEligible =
     Boolean(activeScene)
     && hasMultipleSteps
     && !paused
-    && !hovered
+    && !hoverSuspended
     && !focusSuspended
     && !docHidden
     && !reducedMotion
@@ -748,10 +776,16 @@ export function HomepageBroadcastStage({
   }, [autoPlayEligible, pendingTarget]);
 
   const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
+  const activeAudioUrl = clipUrlForSubPhase(activeBeat, effectiveSubPhase);
+  const activeSubPhaseAudioKey =
+    activeBeatKey && activeAudioUrl ? `${activeBeatKey}:${effectiveSubPhase}` : null;
+  const activeAudioPlayable =
+    Boolean(audioEnabled && activeAudioUrl && activeSubPhaseAudioKey && audioFailedKey !== activeSubPhaseAudioKey);
 
-  // Reset stale audio completion whenever the active beat, sub-phase, or mute setting changes.
+  // Reset stale audio completion/failure whenever the active beat, sub-phase, or mute setting changes.
   useEffect(() => {
     setAudioEndedKey(null);
+    setAudioFailedKey(null);
   }, [activeBeatKey, audioEnabled, effectiveSubPhase]);
 
   // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
@@ -759,11 +793,24 @@ export function HomepageBroadcastStage({
     if (!autoAdvanceAllowed) {
       return;
     }
-    if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) {
-      if (activeBeatKey && audioEndedKey === activeBeatKey) {
+    if (activeAudioPlayable && activeSubPhaseAudioKey) {
+      if (audioEndedKey === activeSubPhaseAudioKey) {
         advanceStep();
+        return;
       }
-      return;
+      // Safety net in real browsers: if an audio stream stalls before starting playback,
+      // fall back to timed progression instead of freezing the stage indefinitely.
+      if (!isHomepagePreloadingEnabled()) {
+        return;
+      }
+      const stallTimer = window.setTimeout(() => {
+        const audio = audioRef.current;
+        if (!audio) return;
+        if (!audio.ended && audio.paused && audio.currentTime === 0) {
+          setAudioFailedKey(activeSubPhaseAudioKey);
+        }
+      }, AUDIO_START_STALL_TIMEOUT_MS);
+      return () => window.clearTimeout(stallTimer);
     }
     const activeText =
       effectiveSubPhase === "thinking" && activeBeat?.thinking
@@ -775,69 +822,205 @@ export function HomepageBroadcastStage({
     }, duration);
     return () => window.clearTimeout(timer);
   }, [
-    activeBeat?.audioUrl,
+    activeAudioPlayable,
     activeBeat?.speech,
     activeBeat?.thinking,
-    activeBeatKey,
+    activeSubPhaseAudioKey,
     advanceStep,
-    audioEnabled,
     audioEndedKey,
     autoAdvanceAllowed,
     effectiveSubPhase,
   ]);
 
-  // Play real beat voice clip when the visitor explicitly enables audio (independent of auto-rotation pause/reduced-motion).
+  const handleAudioPlayRejection = useCallback(
+    (token: number, err: unknown, subPhaseAudioKey: string | null) => {
+      if (audioPlayTokenRef.current !== token) return;
+      const name =
+        err && typeof err === "object" && "name" in err
+          ? String((err as { name: unknown }).name)
+          : "";
+      if (name === "AbortError") return;
+      if (name === "NotAllowedError") {
+        setAudioEnabled(false);
+        return;
+      }
+      if (subPhaseAudioKey) {
+        setAudioFailedKey(subPhaseAudioKey);
+      } else {
+        setAudioEnabled(false);
+      }
+    },
+    [],
+  );
+
+  // Play real beat voice clip (both thinking and speaking when published) when audio is enabled.
   useEffect(() => {
     const audio = audioRef.current;
     if (!audio) return;
+    const keyChanged = lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey;
+    lastAudioPlayKeyRef.current = activeSubPhaseAudioKey;
+
+    if (!activeAudioUrl || !activeSubPhaseAudioKey) {
+      gestureStartedKeyRef.current = null;
+      if (!unlockingSilentAudioRef.current) {
+        audio.pause();
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Synthetic test elements may not support seeking before metadata.
+        }
+      }
+      return;
+    }
+
+    if (keyChanged && gestureStartedKeyRef.current !== activeSubPhaseAudioKey) {
+      try {
+        audio.currentTime = 0;
+      } catch {
+        // Synthetic test elements may not support seeking before metadata.
+      }
+    }
+
+    if (
+      !audioEnabled
+      || docHidden
+      || audioEndedKey === activeSubPhaseAudioKey
+      || audioFailedKey === activeSubPhaseAudioKey
+    ) {
+      gestureStartedKeyRef.current = null;
+      if (!unlockingSilentAudioRef.current) {
+        audio.pause();
+      }
+      return;
+    }
+
+    // If handleToggleAudio already activated this exact clip synchronously inside the Unmute click
+    // gesture, avoid pausing/re-calling play() while still installing the cleanup pause hook.
+    if (gestureStartedKeyRef.current === activeSubPhaseAudioKey) {
+      gestureStartedKeyRef.current = null;
+      return () => {
+        audio.pause();
+      };
+    }
+
     const token = ++audioPlayTokenRef.current;
     let cancelled = false;
-    const beatChanged = lastAudioBeatKeyRef.current !== activeBeatKey;
-    lastAudioBeatKeyRef.current = activeBeatKey;
+    unlockingSilentAudioRef.current = false;
+    audio.muted = false;
 
-    if (effectiveSubPhase !== "speaking" || !activeBeat?.audioUrl) {
-      audio.pause();
-      try {
-        audio.currentTime = 0;
-      } catch {
-        // Synthetic test elements may not support seeking before metadata.
-      }
-      return;
-    }
-
-    if (beatChanged) {
-      try {
-        audio.currentTime = 0;
-      } catch {
-        // Synthetic test elements may not support seeking before metadata.
-      }
-    }
-
-    if (!audioEnabled || docHidden || (activeBeatKey !== null && audioEndedKey === activeBeatKey)) {
-      audio.pause();
-      return;
-    }
-
-    const resolvedHref = new URL(activeBeat.audioUrl, window.location.origin).href;
+    const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
     if (audio.src !== resolvedHref) {
-      audio.src = activeBeat.audioUrl;
+      audio.src = activeAudioUrl;
     }
 
     const playPromise = audio.play();
-    if (playPromise && typeof playPromise.catch === "function") {
-      void playPromise.catch((err: unknown) => {
-        if (cancelled || audioPlayTokenRef.current !== token) return;
-        const name = err && typeof err === "object" && "name" in err ? String((err as { name: unknown }).name) : "";
-        if (name === "AbortError") return;
-        setAudioEnabled(false);
-      });
+    if (playPromise && typeof playPromise.then === "function") {
+      void playPromise
+        .then(() => {
+          if (!cancelled && audioPlayTokenRef.current === token) {
+            audioUnlockedRef.current = true;
+          }
+        })
+        .catch((err: unknown) => {
+          if (cancelled) return;
+          handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
+        });
     }
 
     return () => {
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, audioEndedKey, docHidden, effectiveSubPhase]);
+  }, [
+    activeAudioUrl,
+    activeSubPhaseAudioKey,
+    audioEnabled,
+    audioEndedKey,
+    audioFailedKey,
+    docHidden,
+    handleAudioPlayRejection,
+  ]);
+
+  const handleToggleAudio = () => {
+    setAudioEndedKey(null);
+    setAudioFailedKey(null);
+    const nextEnabled = !audioEnabled;
+    // Clicking Mute/Unmute should never suspend auto-progression via button focus or desktop hover.
+    if (!paused) {
+      setFocusOverridePlay(true);
+      setHoverOverridePlay(true);
+    }
+    setAudioEnabled(nextEnabled);
+
+    const audio = audioRef.current;
+    if (!audio) return;
+
+    if (!nextEnabled) {
+      audioPlayTokenRef.current += 1;
+      gestureStartedKeyRef.current = null;
+      unlockingSilentAudioRef.current = false;
+      audio.pause();
+      return;
+    }
+
+    if (docHidden) return;
+
+    // Activate/unlock <audio> synchronously inside the user-gesture click handler so Safari/iOS/Chrome
+    // allow immediate playback and subsequent sub-phase/scene audio clips without NotAllowedError.
+    if (activeAudioUrl && activeSubPhaseAudioKey) {
+      const token = ++audioPlayTokenRef.current;
+      unlockingSilentAudioRef.current = false;
+      audio.muted = false;
+      const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+      if (audio.src !== resolvedHref) {
+        audio.src = activeAudioUrl;
+        try {
+          audio.currentTime = 0;
+        } catch {
+          // Synthetic test elements may not support seeking before metadata.
+        }
+      }
+      lastAudioPlayKeyRef.current = activeSubPhaseAudioKey;
+      gestureStartedKeyRef.current = activeSubPhaseAudioKey;
+      const playPromise = audio.play();
+      if (playPromise && typeof playPromise.then === "function") {
+        void playPromise
+          .then(() => {
+            if (audioPlayTokenRef.current === token) {
+              audioUnlockedRef.current = true;
+            }
+          })
+          .catch((err: unknown) => {
+            gestureStartedKeyRef.current = null;
+            handleAudioPlayRejection(token, err, activeSubPhaseAudioKey);
+          });
+      }
+    } else if (!audioUnlockedRef.current && isHomepagePreloadingEnabled()) {
+      const token = ++audioPlayTokenRef.current;
+      unlockingSilentAudioRef.current = true;
+      audio.muted = true;
+      audio.src = SILENT_AUDIO_UNLOCK_URI;
+      const unlockPromise = audio.play();
+      if (unlockPromise && typeof unlockPromise.then === "function") {
+        void unlockPromise
+          .then(() => {
+            if (audioPlayTokenRef.current !== token) return;
+            audio.pause();
+            audio.muted = false;
+            unlockingSilentAudioRef.current = false;
+            audioUnlockedRef.current = true;
+          })
+          .catch(() => {
+            if (audioPlayTokenRef.current !== token) return;
+            audio.muted = false;
+            unlockingSilentAudioRef.current = false;
+          });
+      } else {
+        audio.muted = false;
+        unlockingSilentAudioRef.current = false;
+      }
+    }
+  };
 
   const handleSwitchKind = (nextKind: StageKind) => {
     const activeKind = pendingTargetRef.current?.cursor.kind ?? cursorRef.current.kind;
@@ -1137,7 +1320,11 @@ export function HomepageBroadcastStage({
         ? { side: "left" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } }
         : { side: "right" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } };
 
-  const sceneHasAudio = Boolean(activeScene?.beats.some((beat) => Boolean(beat.audioUrl)));
+  const sceneHasAudio = Boolean(
+    activeScene?.beats.some(
+      (beat) => Boolean(beat.audioUrl) || Boolean(beat.thinking && beat.thinkingAudioUrl),
+    ),
+  );
   const backdropUrl =
     activeScene?.backdropUrl
     ?? (kind === "werewolf"
@@ -1258,8 +1445,20 @@ export function HomepageBroadcastStage({
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
       aria-keyshortcuts={hasMultipleSteps ? "ArrowLeft ArrowRight" : undefined}
-      onMouseEnter={() => setHovered(true)}
-      onMouseLeave={() => setHovered(false)}
+      onPointerDownCapture={(event) => {
+        if (event.pointerType === "touch") {
+          lastTouchAtRef.current = Date.now();
+        }
+      }}
+      onMouseEnter={() => {
+        if (Date.now() - lastTouchAtRef.current < TOUCH_HOVER_GUARD_MS) return;
+        setHoverOverridePlay(false);
+        setHovered(true);
+      }}
+      onMouseLeave={() => {
+        setHovered(false);
+        setHoverOverridePlay(false);
+      }}
       onPointerDown={handleStagePointerDown}
       onPointerUp={handleStagePointerUp}
       onPointerCancel={handleStagePointerCancel}
@@ -1422,6 +1621,7 @@ export function HomepageBroadcastStage({
                     setPaused((currentlyPaused) => {
                       const nextPaused = !currentlyPaused;
                       setFocusOverridePlay(!nextPaused);
+                      setHoverOverridePlay(!nextPaused);
                       return nextPaused;
                     });
                   }}
@@ -1442,14 +1642,12 @@ export function HomepageBroadcastStage({
               {sceneHasAudio && (
                 <button
                   type="button"
+                  data-play-control="true"
                   className={styles.stageGhostIconBtn}
                   aria-pressed={audioEnabled}
                   aria-label={audioEnabled ? "Mute scene audio" : "Unmute scene audio"}
                   title={audioEnabled ? "Mute" : "Unmute"}
-                  onClick={() => {
-                    setAudioEndedKey(null);
-                    setAudioEnabled((value) => !value);
-                  }}
+                  onClick={handleToggleAudio}
                 >
                   {audioEnabled ? (
                     <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
@@ -1519,17 +1717,21 @@ export function HomepageBroadcastStage({
         ref={audioRef}
         preload="none"
         onEnded={() => {
-          if (!audioEnabled) return;
-          if (activeBeatKey) {
-            setAudioEndedKey(activeBeatKey);
-          }
+          if (unlockingSilentAudioRef.current) return;
+          if (!audioEnabled || !activeSubPhaseAudioKey) return;
+          setAudioEndedKey(activeSubPhaseAudioKey);
           if (autoAdvanceAllowed) {
             advanceStep();
           }
         }}
         onError={() => {
+          if (unlockingSilentAudioRef.current) return;
           setAudioEndedKey(null);
-          setAudioEnabled(false);
+          if (activeSubPhaseAudioKey) {
+            setAudioFailedKey(activeSubPhaseAudioKey);
+          } else {
+            setAudioEnabled(false);
+          }
         }}
       />
     </section>

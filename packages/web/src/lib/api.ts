@@ -1068,6 +1068,7 @@ export interface HomepageSceneBeat {
   thinking: string | null;
   speech: string;
   audioUrl: string | null;
+  thinkingAudioUrl?: string | null;
 }
 
 export interface HomepageHeadRectangle {

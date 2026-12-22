@@ -1692,6 +1692,126 @@ describe("HomepageBroadcastStage", () => {
     });
     expect(playCalls).toBe(1);
   });
+
+  test("activates thinking audio synchronously on Unmute click, keeps playback running while hovered/focused on Unmute, and advances through thinking -> speaking clips", () => {
+    const thinkingAudioSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+            },
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/v2-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/v2-speech?audience=public&thinking=on",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={thinkingAudioSnapshot} />);
+    const stage = view.container.querySelector("section")!;
+    const audioEl = view.container.querySelector("audio")!;
+    const playedSrcs: string[] = [];
+    audioEl.play = () => {
+      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Simulate desktop visitor moving cursor onto stage, focusing Unmute, and clicking Unmute on thinking sub-phase.
+    fireEvent.mouseEnter(stage);
+    const unmuteBtn = view.getByRole("button", { name: "Unmute scene audio" });
+    fireEvent.focus(unmuteBtn);
+    fireEvent.click(unmuteBtn);
+
+    // Thinking audio starts immediately (single synchronous gesture play, no duplicate play in effect).
+    expect(playedSrcs).toEqual(["/api/games/inf-1/audio/v1-think?audience=public&thinking=on"]);
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+    // Ending thinking audio must advance immediately to speaking even though pointer/focus stayed on Unmute.
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(playedSrcs).toEqual([
+      "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+      "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+    ]);
+
+    // Ending speaking audio advances into Milo's thinking clip automatically.
+    fireEvent.ended(audioEl);
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+    expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v2-think?audience=public&thinking=on");
+
+    // Leaving and re-entering the stage restores normal hover-pause behavior.
+    fireEvent.mouseLeave(stage);
+    fireEvent.mouseEnter(stage);
+    fireEvent.ended(audioEl);
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+    fireEvent.mouseLeave(stage);
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+  });
+
+  test("ignores touch-simulated mouseEnter after tapping Unmute and handles NotAllowedError vs per-clip audio errors cleanly", async () => {
+    const twoPartSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/v1-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/v1-speech?audience=public&thinking=on",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={twoPartSnapshot} />);
+    const stage = view.container.querySelector("section")!;
+    const audioEl = view.container.querySelector("audio")!;
+    let nextRejectNotAllowed = true;
+    const playedSrcs: string[] = [];
+    audioEl.play = () => {
+      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+      if (nextRejectNotAllowed) {
+        const err = new Error("Autoplay blocked");
+        err.name = "NotAllowedError";
+        return Promise.reject(err);
+      }
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // 1. NotAllowedError cleanly re-mutes so the visitor sees Unmute and timed playback isn't stranded.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    await waitFor(() => {
+      expect(view.getByRole("button", { name: "Unmute scene audio" }).getAttribute("aria-pressed")).toBe("false");
+    });
+
+    // 2. Touch tap followed by synthetic mouseEnter must NOT sticky-pause playback.
+    nextRejectNotAllowed = false;
+    fireEvent.pointerDown(stage, { pointerId: 9, pointerType: "touch", clientX: 300, clientY: 600, button: 0 });
+    fireEvent.mouseEnter(stage);
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+
+    // 3. Per-clip media error on thinking audio keeps audioEnabled=true for the next speaking clip.
+    fireEvent.error(audioEl);
+    expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+
+    // Advancing to speaking plays the speaking clip cleanly.
+    clickStageSide(view.container, "right");
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(playedSrcs.at(-1)).toBe("/api/games/inf-1/audio/v1-speech?audience=public&thinking=on");
+  });
 });
 
 describe("HomepageAiBar", () => {
