@@ -53,9 +53,11 @@ describe("site footer", () => {
     expect(shouldShowSiteFooter("/games/cold-navy-horn/highlights")).toBe(true);
   });
 
-  it("keeps the account linker focused without affecting other account pages", () => {
+  it("keeps the account linker and OAuth consent focused without affecting other account pages", () => {
     expect(shouldShowSiteFooter("/discord/verify")).toBe(false);
     expect(shouldShowSiteFooter("/discord/verify/")).toBe(false);
+    expect(shouldShowSiteFooter("/oauth/mcp/authorize")).toBe(false);
+    expect(shouldShowSiteFooter("/oauth/mcp/authorize/")).toBe(false);
     expect(shouldShowSiteFooter("/dashboard")).toBe(true);
   });
 

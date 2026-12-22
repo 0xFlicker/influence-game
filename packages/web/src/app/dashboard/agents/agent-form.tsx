@@ -342,6 +342,7 @@ export function AgentForm({
     "character" | "strategy" | "appearance"
   >("character");
   const referenceEpoch = useRef(0);
+  const formMountedRef = useRef(true);
   const reviewRef = useRef<HTMLElement>(null);
   const [guidedScope, setGuidedScope] = useState<
     { section: CharacterSection } | undefined
@@ -625,7 +626,17 @@ export function AgentForm({
   const discardInFlight = useRef(false);
   const [discarding, setDiscarding] = useState(false);
   const [confirmDiscard, setConfirmDiscard] = useState(false);
+  const [chatCancelNonce, setChatCancelNonce] = useState(0);
   const discardDialog = useRef<HTMLElement>(null);
+  useEffect(() => {
+    formMountedRef.current = true;
+    return () => {
+      formMountedRef.current = false;
+      generationEpoch.current += 1;
+      referenceEpoch.current += 1;
+    };
+  }, []);
+
   useEffect(() => {
     if (!confirmDiscard) return;
     const previous = document.activeElement;
@@ -987,7 +998,6 @@ export function AgentForm({
       !referenceBusy &&
       !referenceRequest.current &&
       !candidateImage &&
-      !conversation?.input &&
       !conversation?.messages.length &&
       guided === initialGuided
     ) {
@@ -1213,17 +1223,23 @@ export function AgentForm({
     setDiscarding(true);
     generationEpoch.current++;
     referenceEpoch.current++;
+    setProfileGenerating(false);
+    setVisualPrepassStatus((status) => (status === "running" ? "idle" : status));
     try {
       await deleteRemoteDraft();
       await discardArtwork();
     } catch (cause) {
       setDraftStorageError(cause, "discard_failed");
+      setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return false;
     }
     if (!retireDraft()) {
       setDraftStorageError("discard_failed");
+      setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return false;
@@ -1553,6 +1569,7 @@ export function AgentForm({
       continuationToken?: string;
     },
   ) {
+    const epoch = ++generationEpoch.current;
     setGeneratingFields(
       context?.sections?.length ? [...context.sections] : [...CHARACTER_FIELDS],
     );
@@ -1573,6 +1590,18 @@ export function AgentForm({
           ? { continuationToken: context.continuationToken }
           : {}),
       });
+      if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
       setHumanSessionValid(true);
       if (turn.usage) {
         setAnonymousUsed(turn.usage.used);
@@ -1594,6 +1623,18 @@ export function AgentForm({
       };
     } catch (error) {
       if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
+      if (
         error instanceof ApiError &&
         error.code === "anonymous_signup_required"
       ) {
@@ -1614,7 +1655,9 @@ export function AgentForm({
       }
       throw error;
     } finally {
-      setProfileGenerating(false);
+      if (formMountedRef.current && epoch === generationEpoch.current) {
+        setProfileGenerating(false);
+      }
     }
   }
 
@@ -1639,6 +1682,7 @@ export function AgentForm({
     editing: boolean;
     continuationToken?: string;
   }) {
+    const epoch = ++generationEpoch.current;
     setGeneratingFields(
       input.sections.length ? [...input.sections] : [...CHARACTER_FIELDS],
     );
@@ -1661,6 +1705,18 @@ export function AgentForm({
           ? { continuationToken: input.continuationToken }
           : {}),
       });
+      if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
       const isVisualAction =
         turn.action === "bring_to_life" || turn.action === "revise_image";
       if (
@@ -1676,15 +1732,37 @@ export function AgentForm({
         visualDesign: turn.profile?.visualDesign,
         continuationToken: turn.continuationToken,
       };
+    } catch (error) {
+      if (
+        !formMountedRef.current ||
+        discardInFlight.current ||
+        epoch !== generationEpoch.current
+      ) {
+        return {
+          action: "clarify" as const,
+          reply: "",
+          hasCharacter: false,
+          stale: true,
+        };
+      }
+      throw error;
     } finally {
-      setProfileGenerating(false);
+      if (formMountedRef.current && epoch === generationEpoch.current) {
+        setProfileGenerating(false);
+      }
     }
   }
 
-  function runVisualDesignPrepass(input: {
-    creationTraitIds: AgentCreationTraitId[];
-    visualNote: string;
-  }): Promise<{ ok: true; visualDesign: string } | { ok: false; cause: unknown }> {
+  function runVisualDesignPrepass(
+    input: {
+      creationTraitIds: AgentCreationTraitId[];
+      visualNote: string;
+    },
+    epoch: number,
+  ): Promise<
+    | { ok: true; visualDesign: string }
+    | { ok: false; cause: unknown; stale?: boolean }
+  > {
     setVisualPrepassStatus("running");
     setVisualPrepassError(null);
     return generateAnonymousVisualDesign({
@@ -1703,11 +1781,25 @@ export function AgentForm({
       ...(input.visualNote.trim() ? { visualNote: input.visualNote.trim() } : {}),
     })
       .then((res) => {
+        if (
+          !formMountedRef.current ||
+          discardInFlight.current ||
+          epoch !== generationEpoch.current
+        ) {
+          return { ok: false as const, cause: null, stale: true };
+        }
         setVisualDesign(res.visualDesign);
         setVisualPrepassStatus("ready");
         return { ok: true as const, visualDesign: res.visualDesign };
       })
       .catch((cause: unknown) => {
+        if (
+          !formMountedRef.current ||
+          discardInFlight.current ||
+          epoch !== generationEpoch.current
+        ) {
+          return { ok: false as const, cause: null, stale: true };
+        }
         setVisualPrepassStatus("error");
         setVisualPrepassError(
           cause instanceof Error && cause.message
@@ -1722,7 +1814,9 @@ export function AgentForm({
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
     precomputedVisualDesign?: string;
-  }) {
+  }): Promise<boolean> {
+    if (!formMountedRef.current || discardInFlight.current) return false;
+    const epoch = ++generationEpoch.current;
     const savedInput = {
       creationTraitIds: [...input.creationTraitIds],
       visualNote: input.visualNote,
@@ -1753,12 +1847,12 @@ export function AgentForm({
           visualNote: input.visualNote,
         });
         setOnboardingSignupOpen(true);
-        return;
+        return true;
       }
 
       if (imageGenerationBlocked) {
         generations.refresh();
-        return;
+        return false;
       }
       if (hasPendingReferenceRequest()) {
         setAiError("image_pending");
@@ -1782,11 +1876,15 @@ export function AgentForm({
         },
         "create",
       );
-      return;
+      return (
+        formMountedRef.current &&
+        !discardInFlight.current &&
+        epoch === generationEpoch.current
+      );
     }
 
     pendingVisualInputsRef.current = savedInput;
-    const prepassRun = runVisualDesignPrepass(savedInput);
+    const prepassRun = runVisualDesignPrepass(savedInput, epoch);
     const prepassPromise = prepassRun.then((result) =>
       result.ok ? result.visualDesign : null,
     );
@@ -1837,10 +1935,18 @@ export function AgentForm({
         });
       });
       setOnboardingSignupOpen(true);
-      return;
+      return true;
     }
 
     const outcome = await prepassRun;
+    if (
+      !formMountedRef.current ||
+      discardInFlight.current ||
+      epoch !== generationEpoch.current ||
+      (!outcome.ok && outcome.stale)
+    ) {
+      return false;
+    }
     if (!outcome.ok || !outcome.visualDesign.trim()) {
       // Keep the user's selected visual ingredients and note intact so they can retry
       // rather than burning an image generation with a stale visual brief.
@@ -1859,7 +1965,7 @@ export function AgentForm({
     setCreationTraitIds([]);
     if (imageGenerationBlocked) {
       generations.refresh();
-      return;
+      return false;
     }
     if (!isEditing) {
       setRevealStageOpen(true);
@@ -1872,6 +1978,11 @@ export function AgentForm({
         visualDesign: finalDesign,
       },
       "create",
+    );
+    return (
+      formMountedRef.current &&
+      !discardInFlight.current &&
+      epoch === generationEpoch.current
     );
   }
 
@@ -1897,8 +2008,17 @@ export function AgentForm({
         let retryCause: unknown = null;
         if (!resolvedDesign?.trim() && savedInputs) {
           // Retry once now that the user is authenticated, preserving their Act II tags & note.
-          const retryOutcome = await runVisualDesignPrepass(savedInputs);
-          if (!active) return;
+          const retryEpoch = ++generationEpoch.current;
+          const retryOutcome = await runVisualDesignPrepass(savedInputs, retryEpoch);
+          if (
+            !active ||
+            !formMountedRef.current ||
+            discardInFlight.current ||
+            retryEpoch !== generationEpoch.current ||
+            (!retryOutcome.ok && retryOutcome.stale)
+          ) {
+            return;
+          }
           if (retryOutcome.ok && retryOutcome.visualDesign.trim()) {
             resolvedDesign = retryOutcome.visualDesign.trim();
           } else if (!retryOutcome.ok) {
@@ -2394,8 +2514,10 @@ export function AgentForm({
   function requestCancel() {
     if (
       pendingRestore ||
+      restoreAlternatives ||
       dirty ||
       Boolean(candidateImage) ||
+      Boolean(conversation?.messages.length) ||
       generationBusy ||
       uploading ||
       unfinishedReplacement
@@ -2410,11 +2532,15 @@ export function AgentForm({
     setDiscarding(true);
     generationEpoch.current++;
     referenceEpoch.current++;
+    setProfileGenerating(false);
+    setVisualPrepassStatus((status) => (status === "running" ? "idle" : status));
     try {
       await deleteRemoteDraft();
       await discardArtwork();
     } catch (cause) {
       setDraftStorageError(cause, "discard_failed");
+      setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return;
@@ -2422,6 +2548,7 @@ export function AgentForm({
     if (!retireDraft()) {
       setDraftStorageError("discard_failed");
       setConfirmDiscard(false);
+      setChatCancelNonce((n) => n + 1);
       discardInFlight.current = false;
       setDiscarding(false);
       return;
@@ -2917,7 +3044,6 @@ export function AgentForm({
       !referenceBusy &&
       !referenceRequest.current &&
       !candidateImage &&
-      !conversation?.input &&
       !conversation?.messages.length &&
       guided === initialGuided
     )
@@ -3190,6 +3316,18 @@ export function AgentForm({
     !fullBodyReferenceUrl &&
     !candidateImage &&
     !focusedEntry;
+  const hasDiscardableDraft = Boolean(
+    pendingRestore ||
+      restoreAlternatives ||
+      unreadableDraft ||
+      dirty ||
+      candidateImage ||
+      conversation?.messages.length ||
+      conversation?.input?.trim() ||
+      generationBusy ||
+      uploading ||
+      unfinishedReplacement,
+  );
   const revealAcceptLabel = draftScope.startsWith("create:daily_free:")
     ? "Accept & enter Season 1 →"
     : submitLabel
@@ -3429,6 +3567,14 @@ export function AgentForm({
                 Advanced
               </button>
             </div>
+            {streamlinedGuidedCreate && hasDiscardableDraft && (
+              <button
+                type="button"
+                onClick={requestCancel}
+              >
+                Discard
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {
@@ -3914,6 +4060,15 @@ export function AgentForm({
                 onRequireAccount={requestAccount}
               />
               <AgentCreationChat
+                cancelNonce={chatCancelNonce}
+                inlineIssueNotice={
+                  streamlinedGuidedCreate &&
+                  activeIssue &&
+                  !reviewOpen &&
+                  !activityOpen
+                    ? issueNotice
+                    : null
+                }
                 composerNotice={guided && !focusedEntry ? <>{draftSyncNotice}{inlineImage}</> : null}
                 key={conversationKey}
                 conversation={conversation}
@@ -3964,6 +4119,10 @@ export function AgentForm({
                 }}
                 onCreationTurn={handleSignedInCreationTurn}
                 onAppearance={async (message, operation, precomputedVisualDesign) => {
+                  if (!formMountedRef.current || discardInFlight.current) {
+                    return false;
+                  }
+                  const epoch = generationEpoch.current;
                   if (precomputedVisualDesign?.trim()) {
                     if (imageGenerationBlocked) {
                       generations.refresh();
@@ -3989,14 +4148,24 @@ export function AgentForm({
                       },
                       operation,
                     );
-                    return true;
+                    return (
+                      formMountedRef.current &&
+                      !discardInFlight.current &&
+                      epoch === generationEpoch.current
+                    );
                   }
-                  return Boolean(
+                  const ok = Boolean(
                     await handleGenerate({
                       message,
                       appearance: true,
                       imageOperation: operation,
                     }),
+                  );
+                  return (
+                    ok &&
+                    formMountedRef.current &&
+                    !discardInFlight.current &&
+                    epoch === generationEpoch.current
                   );
                 }}
                 busy={profileGenerating || uploading}
@@ -4677,7 +4846,7 @@ export function AgentForm({
         <footer className={styles.editorFooter} aria-label="Editor actions"
           hidden={streamlinedGuidedCreate || (focusedEntry && !dirty && !activityCount && !activeIssue && !referenceBusy && !pendingRestore && !restoreAlternatives)}>
           <div className={styles.footerStatus}>
-            {activeIssue && !reviewOpen && !activityOpen ? (
+            {!streamlinedGuidedCreate && activeIssue && !reviewOpen && !activityOpen ? (
               issueNotice
             ) : (
               <>

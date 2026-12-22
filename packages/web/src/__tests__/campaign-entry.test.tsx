@@ -788,3 +788,79 @@ test("CreationCta dock opens Ideas popover, skips remote draft fetch on passive 
   const ideaId = dest.searchParams.get("idea")!;
   expect(readCampaignIdea(ideaId)?.text).toBe(expectedPrompt);
 });
+
+test("extractCreationDraftSummary ignores unsent input-only drafts with zero generation", async () => {
+  const { extractCreationDraftSummary } = await import("../components/campaigns/season-one-entry");
+  const { AGENT_EDITOR_DRAFT_VERSION } = await import("../app/dashboard/agents/agent-editor-storage");
+
+  expect(
+    extractCreationDraftSummary(
+      {
+        version: AGENT_EDITOR_DRAFT_VERSION,
+        savedAt: "2026-12-21T00:00:00Z",
+        current: { name: "", personality: "", backstory: "", fullBodyReferenceUrl: null },
+        conversation: {
+          input: "A brass-feathered clockwork owl.",
+          messages: [],
+        },
+      },
+      "create:manage:none",
+    ),
+  ).toBeNull();
+
+  expect(
+    extractCreationDraftSummary(
+      {
+        version: AGENT_EDITOR_DRAFT_VERSION,
+        savedAt: "2026-12-21T00:00:00Z",
+        current: { name: "Owlsworth", personality: "Quiet observer.", backstory: "" },
+        conversation: { input: "", messages: [] },
+      },
+      "create:manage:none",
+    ),
+  ).toMatchObject({
+    name: "Owlsworth",
+    preview: "Quiet observer.",
+    scope: "create:manage:none",
+  });
+
+  // F-003: findLatestRemoteCreationDraft skips arbitrarily many newer legacy input-only scopes and returns the older generated draft
+  const { findLatestRemoteCreationDraft } = await import("../components/campaigns/season-one-entry");
+  const found = await findLatestRemoteCreationDraft(
+    [
+      { scope: "create:manage:none", updatedAt: "2026-12-21T15:00:00Z" },
+      { scope: "create:join_game:g1", updatedAt: "2026-12-21T14:00:00Z" },
+      { scope: "create:join_game:g2", updatedAt: "2026-12-21T13:00:00Z" },
+      { scope: "create:join_game:g3", updatedAt: "2026-12-21T12:00:00Z" },
+      { scope: "create:join_game:g4", updatedAt: "2026-12-21T11:00:00Z" },
+      { scope: "create:daily_free:s1", updatedAt: "2026-12-20T10:00:00Z" },
+    ],
+    async (scope) => {
+      if (scope !== "create:daily_free:s1") {
+        return {
+          version: "v2",
+          document: {
+            version: AGENT_EDITOR_DRAFT_VERSION,
+            savedAt: "2026-12-21T10:00:00Z",
+            current: { name: "", personality: "", backstory: "" },
+            conversation: { input: "Unsent legacy prompt", messages: [] },
+          },
+        };
+      }
+      return {
+        version: "v1",
+        document: {
+          version: AGENT_EDITOR_DRAFT_VERSION,
+          savedAt: "2026-12-20T10:00:00Z",
+          current: { name: "Vesper", personality: "Sharp strategist.", backstory: "" },
+          conversation: { input: "", messages: [] },
+        },
+      };
+    },
+  );
+  expect(found).toMatchObject({
+    name: "Vesper",
+    preview: "Sharp strategist.",
+    scope: "create:daily_free:s1",
+  });
+});

@@ -1,28 +1,48 @@
 "use client";
 
+import { useEffect } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
-import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
+import {
+  HouseAccessDenied,
+  HouseAccessLanding,
+  type HouseAccessPreset,
+  type HouseAccessSecondaryLink,
+} from "@/components/auth/house-access-landing";
 
 interface PermissionPageGateProps {
   permission: string;
+  requiredPermissions?: ReadonlyArray<string>;
+  requiredRoles?: ReadonlyArray<string>;
   children: React.ReactNode;
+  accessPreset?: HouseAccessPreset;
+  deniedEyebrow?: string;
   deniedTitle?: string;
   deniedMessage?: string;
+  deniedLinks?: ReadonlyArray<HouseAccessSecondaryLink>;
   unauthenticatedMessage?: string;
 }
 
 export function PermissionPageGate({
   permission,
+  requiredPermissions,
+  requiredRoles,
   children,
+  accessPreset = "create_game",
+  deniedEyebrow = "The House · Permission required",
   deniedTitle = "Access denied.",
   deniedMessage = "This page is restricted to authorized operators.",
-  unauthenticatedMessage = "Sign in to access this page.",
+  deniedLinks,
+  unauthenticatedMessage,
 }: PermissionPageGateProps) {
-  const { ready, authenticated, openSignIn } = useAuth();
-  const { loading, hasPermission } = usePermissions();
-  const { suppressWebsiteAuthChrome, isMiniApp } = useMiniApp();
+  const { ready, authenticated, account } = useAuth();
+  const { loading, hasPermission, roles = [] } = usePermissions();
+
+  useEffect(() => {
+    observeAuthSession(authenticated, account?.id ?? null);
+  }, [account?.id, authenticated]);
 
   if (!ready || loading) {
     return (
@@ -40,30 +60,36 @@ export function PermissionPageGate({
 
   if (!authenticated) {
     return (
-      <div className="influence-panel mx-auto flex min-h-64 max-w-lg flex-col items-center justify-center gap-4 rounded-xl px-6 py-10 text-center">
-        <p className="influence-copy">
-          {isMiniApp || suppressWebsiteAuthChrome
-            ? "Connecting with Farcaster…"
-            : unauthenticatedMessage}
-        </p>
-        {!suppressWebsiteAuthChrome && (
-          <button
-            onClick={openSignIn}
-            className="influence-button-primary rounded-lg px-6 py-2"
-          >
-            Sign in
-          </button>
-        )}
-      </div>
+      <HouseAccessLanding
+        preset={accessPreset}
+        description={unauthenticatedMessage}
+      />
     );
   }
 
-  if (!hasPermission(permission)) {
+  const permissionsToCheck = requiredPermissions && requiredPermissions.length > 0
+    ? requiredPermissions
+    : [permission];
+  const hasAllPermissions = permissionsToCheck.every((perm) => hasPermission(perm));
+  const hasRequiredRole =
+    !requiredRoles
+    || requiredRoles.length === 0
+    || requiredRoles.some((role) => roles.includes(role));
+
+  if (!hasAllPermissions || !hasRequiredRole) {
     return (
-      <div className="influence-panel mx-auto flex min-h-64 max-w-lg flex-col items-center justify-center gap-2 rounded-xl px-6 py-10 text-center">
-        <p className="influence-copy-strong font-medium">{deniedTitle}</p>
-        <p className="influence-copy-muted text-sm">{deniedMessage}</p>
-      </div>
+      <HouseAccessDenied
+        eyebrow={deniedEyebrow}
+        title={deniedTitle}
+        message={deniedMessage}
+        secondaryLinks={
+          deniedLinks ?? [
+            { href: "/agents/create", label: "Create an agent" },
+            { href: "/seasons", label: "Enter Season 1" },
+            { href: "/games", label: "Watch games" },
+          ]
+        }
+      />
     );
   }
 

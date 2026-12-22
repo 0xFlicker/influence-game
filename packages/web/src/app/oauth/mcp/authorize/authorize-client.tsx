@@ -1,9 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { AuthenticationWrapper } from "@/components/authentication-wrapper";
 import { HouseActionWakeStatus } from "@/components/cold-start/house-cold-start";
+import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useAuth } from "@/hooks/use-auth";
 import { usePermissions } from "@/hooks/use-permissions";
 import {
@@ -17,9 +19,13 @@ import {
 } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import {
+  describeMcpOAuthClient,
   parseMcpOAuthSearchParams,
+  summarizeRequestedMcpScopes,
   type McpOAuthAuthorizeRequest,
+  type McpOAuthClientDisplay,
 } from "@/lib/mcp-oauth";
+import styles from "./authorize.module.css";
 
 type FlowState =
   | { kind: "checking" }
@@ -32,7 +38,7 @@ type FlowState =
   | { kind: "redirecting"; label: string; detail: string; steps: readonly [string, string, string] };
 
 type SignOutTransition =
-  | { status: "pending"; previousUserId: string | null }
+  | { status: "pending"; previousUserId: string | null; logoutSettled: boolean }
   | { status: "failed"; message: string }
   | null;
 
@@ -78,13 +84,37 @@ export function McpOAuthAuthorizeClient() {
     [searchKey],
   );
 
-  const { ready, authenticated, openSignIn, logout } = useAuth();
+  const { ready, authenticated, logout, runFarcasterMiniAppLogin } = useAuth();
   const runtimeConfig = useRuntimeConfig();
+  const {
+    isMiniApp,
+    suppressWebsiteAuthChrome,
+    status: miniAppStatus,
+    error: miniAppDetectionError,
+    retryDetection,
+  } = useMiniApp();
   const { loading: permissionsLoading, user, authError } = usePermissions();
+  const allowWebsiteAccountSwitch = !isMiniApp && !suppressWebsiteAuthChrome;
+  const allowSignUp = allowWebsiteAccountSwitch && runtimeConfig.MANAGED_AUTH_MODE !== "existing-only";
 
   const [flow, setFlow] = useState<FlowState>({ kind: "checking" });
   const [submitting, setSubmitting] = useState<McpOAuthDecision | null>(null);
   const [signOutTransition, setSignOutTransition] = useState<SignOutTransition>(null);
+  const signOutActiveRef = useRef(false);
+  const signOutSawSignedOutRef = useRef(false);
+  const [miniAppBusy, setMiniAppBusy] = useState(false);
+
+  useEffect(() => {
+    const markSignedOut = () => {
+      if (signOutActiveRef.current) signOutSawSignedOutRef.current = true;
+    };
+    window.addEventListener("auth:session-cleared", markSignedOut);
+    return () => {
+      signOutActiveRef.current = false;
+      window.removeEventListener("auth:session-cleared", markSignedOut);
+    };
+  }, []);
+  const [miniAppError, setMiniAppError] = useState<string | null>(null);
   const [savedScopeSelection, setSavedScopeSelection] = useState<{
     key: string;
     scopes: McpOAuthScope[];
@@ -93,16 +123,49 @@ export function McpOAuthAuthorizeClient() {
 
   const selectionScopeKey = `${searchKey}::${user?.id ?? ""}`;
   const signingOut = signOutTransition?.status === "pending";
+  const clientInfo = useMemo<McpOAuthClientDisplay | null>(
+    () => (parsed.ok ? describeMcpOAuthClient(parsed.request) : null),
+    [parsed],
+  );
+  const requestedCapabilities = useMemo(
+    () => (parsed.ok ? summarizeRequestedMcpScopes(parsed.request.scope) : []),
+    [parsed],
+  );
+
+  const handleMiniAppSignIn = useCallback(async () => {
+    if (miniAppBusy) return;
+    setMiniAppBusy(true);
+    setMiniAppError(null);
+    try {
+      const outcome = await runFarcasterMiniAppLogin();
+      if (outcome === "failed") {
+        setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+      }
+    } catch {
+      setMiniAppError("Could not finish Farcaster sign-in. Try again.");
+    } finally {
+      setMiniAppBusy(false);
+    }
+  }, [miniAppBusy, runFarcasterMiniAppLogin]);
 
   const handleSignOut = useCallback(async () => {
     if (signOutTransition?.status === "pending" || submitting !== null) return;
     const previousUserId = user?.id ?? null;
+    signOutActiveRef.current = true;
+    signOutSawSignedOutRef.current = !authenticated;
     setSavedScopeSelection(null);
-    setSignOutTransition({ status: "pending", previousUserId });
+    setSignOutTransition({ status: "pending", previousUserId, logoutSettled: false });
     setFlow({ kind: "signing_out" });
     try {
       await logout();
+      setSignOutTransition((current) =>
+        current?.status === "pending"
+          ? { ...current, logoutSettled: true }
+          : current,
+      );
     } catch (err) {
+      signOutActiveRef.current = false;
+      signOutSawSignedOutRef.current = false;
       const message =
         err instanceof Error && err.message.trim()
           ? err.message
@@ -114,19 +177,25 @@ export function McpOAuthAuthorizeClient() {
         signOutFailed: true,
       });
     }
-  }, [logout, signOutTransition?.status, submitting, user?.id]);
+  }, [authenticated, logout, signOutTransition?.status, submitting, user?.id]);
 
   useEffect(() => {
     if (signOutTransition?.status === "pending") {
+      if (!authenticated) {
+        signOutSawSignedOutRef.current = true;
+      }
       const signedOutConfirmed =
         !authenticated
+        || signOutSawSignedOutRef.current
         || (signOutTransition.previousUserId !== null
           && user !== null
           && user.id !== signOutTransition.previousUserId);
-      if (!signedOutConfirmed) {
+      if (!signedOutConfirmed || !signOutTransition.logoutSettled) {
         setFlow({ kind: "signing_out" });
         return;
       }
+      signOutActiveRef.current = false;
+      signOutSawSignedOutRef.current = false;
       setSignOutTransition(null);
       if (!authenticated) {
         setFlow({ kind: "signin" });
@@ -286,145 +355,278 @@ export function McpOAuthAuthorizeClient() {
   const showHeaderAccountBar =
     ready
     && authenticated
+    && allowWebsiteAccountSwitch
     && !signingOut
     && flow.kind !== "redirecting"
     && flow.kind !== "signing_out";
+  const isTwoColumnSignIn = flow.kind === "signin";
 
   return (
-    <main className="min-h-screen bg-[rgb(var(--void))] px-4 py-10 text-[rgb(var(--text-primary))]">
-      <section className="mx-auto flex min-h-[72vh] max-w-2xl items-center justify-center">
-        <div className="influence-panel w-full rounded-lg p-6 shadow-2xl sm:p-8">
-          <div className="mb-6 flex flex-wrap items-start justify-between gap-4 border-b border-[rgb(var(--border-active)/0.5)] pb-5">
-            <div>
-              <p className="influence-section-title">OAuth Authorization</p>
-              <h1 className="mt-3 text-2xl font-semibold tracking-normal text-[rgb(var(--text-primary))]">
-                Game MCP Access
-              </h1>
-            </div>
-            {showHeaderAccountBar && (
-              <div className="flex flex-wrap items-center gap-2.5 self-end sm:self-center">
-                {signedInLabel && (
-                  <span className="max-w-[14rem] truncate text-xs text-[rgb(var(--text-secondary))]">
-                    {signedInLabel}
-                  </span>
+    <div className={styles.shell}>
+      <header className={styles.header}>
+        <Link href="/" className={styles.wordmark}>
+          <span className={styles.wordmarkCrest} aria-hidden="true">
+            {/* eslint-disable-next-line @next/next/no-img-element -- House brand emblem */}
+            <img src="/logo.png" alt="" />
+          </span>
+          The House
+        </Link>
+        <div className={styles.headerRight}>
+          {showHeaderAccountBar ? (
+            <>
+              {signedInLabel && (
+                <span className={styles.headerUser}>{signedInLabel}</span>
+              )}
+              <button
+                type="button"
+                onClick={handleSignOut}
+                disabled={signingOut || submitting !== null}
+                className={styles.headerSignOut}
+              >
+                Sign out
+              </button>
+            </>
+          ) : (
+            <span className={styles.headerTag}>Game MCP · OAuth</span>
+          )}
+        </div>
+      </header>
+
+      <main className={`${styles.main} ${isTwoColumnSignIn ? "" : styles.mainCompact}`}>
+        <section className={styles.panel} aria-labelledby="mcp-oauth-title">
+          {flow.kind === "signin" ? (
+            <div className={styles.signInGrid}>
+              <div className={styles.signInIntro}>
+                <p className={styles.eyebrow}>
+                  {clientInfo ? `The House × ${clientInfo.name}` : "OAuth Authorization"}
+                </p>
+                <h1 id="mcp-oauth-title" className={styles.title}>
+                  Game MCP Access
+                </h1>
+                <p className={styles.subtitle}>
+                  {!allowWebsiteAccountSwitch
+                    ? `Sign in with your Farcaster House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
+                    : allowSignUp
+                      ? `Sign in or create a free House account to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`
+                      : `Sign in to your House account or continue with Privy to connect ${clientInfo?.name ?? "your AI assistant"} to your AI contestants, Influence and Werewolf games, and replays.`}
+                </p>
+
+                {clientInfo && (
+                  <ConnectionBridge
+                    accountName="Your House account"
+                    accountDetail={
+                      !allowWebsiteAccountSwitch
+                        ? "Farcaster sign-in"
+                        : allowSignUp
+                          ? "Sign in or create free"
+                          : "Sign in to connect"
+                    }
+                    clientName={clientInfo.name}
+                    clientDetail={clientInfo.hostLabel}
+                  />
                 )}
-                <button
-                  type="button"
-                  onClick={handleSignOut}
-                  disabled={signingOut || submitting !== null}
-                  className="influence-button-quiet rounded-lg px-3 py-1.5 text-xs font-medium"
-                >
-                  Sign out
-                </button>
+
+                {!allowSignUp && allowWebsiteAccountSwitch && (
+                  <p role="status" className={styles.reassurance}>
+                    New email/password sign-ups are temporarily paused. Sign in with an existing account or continue with Privy.
+                  </p>
+                )}
+
+                {requestedCapabilities.length > 0 && (
+                  <ul className={styles.capabilityList} aria-label="Requested capabilities">
+                    {requestedCapabilities.map((item) => (
+                      <li key={item.id} className={styles.capabilityItem}>
+                        <span className={styles.capabilityDiamond} aria-hidden="true" />
+                        <div>
+                          <span className={styles.capabilityTitle}>
+                            {item.label}
+                            {item.privileged && (
+                              <span className={styles.capabilityBadge}>Role required</span>
+                            )}
+                          </span>
+                          <span className={styles.capabilityDetail}>{item.detail}</span>
+                        </div>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+
+                <p className={styles.reassurance}>
+                  You’ll review and choose exact permissions on the next step before
+                  any access is granted.
+                </p>
               </div>
-            )}
-          </div>
 
-          {flow.kind === "checking" && (
-            <StatusActivity
-              steps={["Checking session", "Verifying client", "Preparing scopes"]}
-              title="Checking authorization…"
-              detail="Verifying your account and loading the requested permissions."
-            />
-          )}
+              <div className={styles.signInAuth}>
+                {isMiniApp ? (
+                  <div className="space-y-4">
+                    <p className={styles.subtitle}>
+                      Continue with your Farcaster account to review permissions for{" "}
+                      {clientInfo?.name ?? "this MCP client"}.
+                    </p>
+                    <button
+                      type="button"
+                      disabled={miniAppBusy}
+                      className={styles.primaryButton}
+                      onClick={() => void handleMiniAppSignIn()}
+                    >
+                      {miniAppBusy ? "Connecting with Farcaster…" : "Continue with Farcaster"}
+                    </button>
+                    {miniAppError && (
+                      <p role="alert" className={styles.problemMessage}>
+                        {miniAppError}
+                      </p>
+                    )}
+                  </div>
+                ) : suppressWebsiteAuthChrome && miniAppStatus === "error" ? (
+                  <div className="space-y-4">
+                    <p role="alert" className={styles.problemMessage}>
+                      {miniAppDetectionError || "Could not verify the Farcaster host environment."}
+                    </p>
+                    <div className={styles.decisionButtons}>
+                      <button
+                        type="button"
+                        className={styles.primaryButton}
+                        onClick={() => retryDetection?.()}
+                      >
+                        Retry Farcaster connection
+                      </button>
+                      <button
+                        type="button"
+                        className={styles.secondaryButton}
+                        onClick={() => window.location.reload()}
+                      >
+                        Reload page
+                      </button>
+                    </div>
+                  </div>
+                ) : suppressWebsiteAuthChrome ? (
+                  <p role="status" className={styles.subtitle}>
+                    Connecting with Farcaster…
+                  </p>
+                ) : (
+                  <AuthenticationWrapper
+                    managedAuthMode={runtimeConfig.MANAGED_AUTH_MODE}
+                    presentation="inline"
+                    surface="embedded"
+                  />
+                )}
+              </div>
+            </div>
+          ) : (
+            <div className={styles.panelInner}>
+              <div className={styles.consentHeader}>
+                <p className={styles.eyebrow}>
+                  {clientInfo ? `The House × ${clientInfo.name}` : "OAuth Authorization"}
+                </p>
+                <h1 id="mcp-oauth-title" className={styles.title}>
+                  Game MCP Access
+                </h1>
+                {flow.kind === "ready" && (
+                  <p className={styles.subtitle}>
+                    {clientInfo?.name ?? "This MCP client"} is requesting access to
+                    your House account. Choose which permissions to grant below.
+                  </p>
+                )}
+              </div>
 
-          {flow.kind === "signing_out" && (
-            <StatusActivity
-              steps={["Ending session", "Clearing credentials", "Ready to sign in"]}
-              title="Signing out…"
-              detail="Ending your current session so you can sign in with another account."
-            />
-          )}
+              {flow.kind === "checking" && (
+                <StatusActivity
+                  steps={["Checking session", "Verifying client", "Preparing scopes"]}
+                  title="Checking authorization…"
+                  detail="Verifying your account and loading the requested permissions."
+                />
+              )}
 
-          {flow.kind === "signin" && (
-            <div className="space-y-5">
-              <p className="influence-copy">
-                Sign in to continue the Game MCP authorization flow.
-              </p>
-              {runtimeConfig.MANAGED_AUTH_MODE === "disabled" ? (
-                <button
-                  type="button"
-                  onClick={openSignIn}
-                  className="influence-button-primary rounded-lg px-5 py-2 text-sm font-medium"
-                >
-                  Sign in
-                </button>
-              ) : (
-                <AuthenticationWrapper
-                  managedAuthMode={runtimeConfig.MANAGED_AUTH_MODE}
-                  presentation="inline"
+              {flow.kind === "signing_out" && (
+                <StatusActivity
+                  steps={["Ending session", "Clearing credentials", "Ready to sign in"]}
+                  title="Signing out…"
+                  detail="Ending your current session so you can sign in with another account."
+                />
+              )}
+
+              {flow.kind === "invalid" && (
+                <ProblemState
+                  title="Invalid OAuth Request"
+                  message={flow.message}
+                  details={flow.details}
+                  redirectTo={flow.redirectTo}
+                />
+              )}
+
+              {flow.kind === "denied" && (
+                <ProblemState
+                  title={parsed.ok && isProducerAuthorizationRequest(parsed.request)
+                    ? "MCP Role Required"
+                    : "Authorization Denied"}
+                  message={flow.message}
+                  redirectTo={flow.redirectTo}
+                  onSwitchAccount={authenticated && allowWebsiteAccountSwitch ? handleSignOut : undefined}
+                />
+              )}
+
+              {flow.kind === "error" && (
+                <ProblemState
+                  title={
+                    flow.signOutFailed
+                      ? "Sign-out Failed"
+                      : flow.waking
+                        ? "The House is still waking up"
+                        : "Authorization Error"
+                  }
+                  message={flow.message}
+                  redirectTo={flow.redirectTo}
+                  onRetry={() => {
+                    setSignOutTransition(null);
+                    setInspectAttempt((count) => count + 1);
+                  }}
+                  onSwitchAccount={authenticated && allowWebsiteAccountSwitch ? handleSignOut : undefined}
+                  switchAccountLabel={flow.signOutFailed ? "Try signing out again" : undefined}
+                />
+              )}
+
+              {flow.kind === "redirecting" && (
+                <StatusActivity
+                  steps={flow.steps}
+                  title={flow.label}
+                  detail={flow.detail}
+                />
+              )}
+
+              {flow.kind === "ready" && parsed.ok && (
+                <ConsentDetails
+                  preview={flow.preview}
+                  clientInfo={clientInfo}
+                  selectedScopes={reconcileSelectedScopes(
+                    savedScopeSelection?.key === selectionScopeKey ? savedScopeSelection.scopes : null,
+                    flow.preview,
+                  )}
+                  onSelectedScopesChange={(scopes) =>
+                    setSavedScopeSelection({ key: selectionScopeKey, scopes })}
+                  displayName={user?.displayName}
+                  handle={user?.handle}
+                  walletAddress={user?.walletAddress}
+                  submitting={submitting}
+                  signingOut={signingOut}
+                  onSwitchAccount={allowWebsiteAccountSwitch ? handleSignOut : undefined}
+                  onDecision={(decision, selectedScopes) =>
+                    submitDecision(parsed.request, decision, selectedScopes)}
                 />
               )}
             </div>
           )}
+        </section>
 
-          {flow.kind === "invalid" && (
-            <ProblemState
-              title="Invalid OAuth Request"
-              message={flow.message}
-              details={flow.details}
-              redirectTo={flow.redirectTo}
-            />
-          )}
-
-          {flow.kind === "denied" && (
-            <ProblemState
-              title={parsed.ok && isProducerAuthorizationRequest(parsed.request)
-                ? "MCP Role Required"
-                : "Authorization Denied"}
-              message={flow.message}
-              redirectTo={flow.redirectTo}
-              onSwitchAccount={authenticated ? handleSignOut : undefined}
-            />
-          )}
-
-          {flow.kind === "error" && (
-            <ProblemState
-              title={
-                flow.signOutFailed
-                  ? "Sign-out Failed"
-                  : flow.waking
-                    ? "The House is still waking up"
-                    : "Authorization Error"
-              }
-              message={flow.message}
-              redirectTo={flow.redirectTo}
-              onRetry={() => {
-                setSignOutTransition(null);
-                setInspectAttempt((count) => count + 1);
-              }}
-              onSwitchAccount={authenticated ? handleSignOut : undefined}
-              switchAccountLabel={flow.signOutFailed ? "Try signing out again" : undefined}
-            />
-          )}
-
-          {flow.kind === "redirecting" && (
-            <StatusActivity
-              steps={flow.steps}
-              title={flow.label}
-              detail={flow.detail}
-            />
-          )}
-
-          {flow.kind === "ready" && parsed.ok && (
-            <ConsentDetails
-              preview={flow.preview}
-              selectedScopes={reconcileSelectedScopes(
-                savedScopeSelection?.key === selectionScopeKey ? savedScopeSelection.scopes : null,
-                flow.preview,
-              )}
-              onSelectedScopesChange={(scopes) =>
-                setSavedScopeSelection({ key: selectionScopeKey, scopes })}
-              displayName={user?.displayName}
-              walletAddress={user?.walletAddress}
-              submitting={submitting}
-              onDecision={(decision, selectedScopes) =>
-                submitDecision(parsed.request, decision, selectedScopes)}
-            />
-          )}
-        </div>
-      </section>
-    </main>
+        <p className={styles.privacyFoot}>
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true">
+            <rect x="5" y="10" width="14" height="11" rx="3" />
+            <path d="M8 10V7a4 4 0 0 1 8 0v3" />
+          </svg>
+          OAuth 2.1 with PKCE. Your password and private credentials are never shared with connected clients.
+        </p>
+      </main>
+    </div>
   );
 }
 
@@ -438,21 +640,70 @@ function isProducerAuthorizationRequest(request: McpOAuthAuthorizeRequest): bool
   }
 }
 
+function ConnectionBridge({
+  accountName,
+  accountDetail,
+  clientName,
+  clientDetail,
+}: {
+  accountName: string;
+  accountDetail: string;
+  clientName: string;
+  clientDetail: string;
+}) {
+  return (
+    <div className={styles.bridgeGrid}>
+      <div className={styles.bridgeNode}>
+        <span className={styles.bridgeIcon} aria-hidden="true">
+          {/* eslint-disable-next-line @next/next/no-img-element -- House brand emblem */}
+          <img src="/logo.png" alt="" />
+        </span>
+        <span className={styles.bridgeKicker}>The House</span>
+        <strong className={styles.bridgeName}>{accountName}</strong>
+        <span className={styles.bridgeMeta}>{accountDetail}</span>
+      </div>
+      <span className={styles.bridgeLink} aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.75">
+          <path d="M6 9h12m0 0-3-3m3 3-3 3M18 15H6m0 0 3-3m-3 3 3 3" strokeLinecap="round" strokeLinejoin="round" />
+        </svg>
+      </span>
+      <div className={styles.bridgeNode}>
+        <span className={styles.bridgeIcon} aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.7">
+            <path d="M12 3l2.2 5.3L20 10.5l-5.8 2.2L12 18l-2.2-5.3L4 10.5l5.8-2.2L12 3z" strokeLinejoin="round" />
+          </svg>
+        </span>
+        <span className={styles.bridgeKicker}>MCP Client</span>
+        <strong className={styles.bridgeName}>{clientName}</strong>
+        <span className={styles.bridgeMeta}>{clientDetail}</span>
+      </div>
+    </div>
+  );
+}
+
 function ConsentDetails({
   preview,
+  clientInfo,
   selectedScopes,
   onSelectedScopesChange,
   displayName,
+  handle,
   walletAddress,
   submitting,
+  signingOut,
+  onSwitchAccount,
   onDecision,
 }: {
   preview: McpOAuthAuthorizePreview;
+  clientInfo: McpOAuthClientDisplay | null;
   selectedScopes: McpOAuthScope[];
   onSelectedScopesChange: (scopes: McpOAuthScope[]) => void;
   displayName?: string | null;
+  handle?: string | null;
   walletAddress?: string | null;
   submitting: McpOAuthDecision | null;
+  signingOut: boolean;
+  onSwitchAccount?: () => void;
   onDecision: (
     decision: Exclude<McpOAuthDecision, "inspect">,
     selectedScopes?: McpOAuthScope[],
@@ -491,16 +742,55 @@ function ConsentDetails({
     onSelectedScopesChange(ordered);
   }, [onSelectedScopesChange, preview.grantableScopes, selectedScopes]);
 
-  const canApprove = selectedScopes.length > 0 && submitting === null;
+  const canApprove = selectedScopes.length > 0 && submitting === null && !signingOut;
+  const primaryAccountName = displayName ?? walletAddress ?? "Current user";
+  const showHandle = Boolean(handle && displayName && displayName !== `@${handle}`);
 
   return (
-    <div className="space-y-6">
-      <dl className="grid gap-3 rounded-lg border border-[rgb(var(--border-active)/0.5)] bg-[rgb(var(--surface-raised)/0.42)] p-4 text-sm sm:grid-cols-2">
-        <Detail label="Signed in as" value={displayName ?? walletAddress ?? "Current user"} />
-        <Detail label="Wallet" value={walletAddress ?? "No wallet"} />
-      </dl>
+    <div>
+      {clientInfo && (
+        <ConnectionBridge
+          accountName={primaryAccountName}
+          accountDetail={showHandle ? `@${handle}` : "Active House session"}
+          clientName={clientInfo.name}
+          clientDetail={clientInfo.hostLabel}
+        />
+      )}
 
-      <div className="space-y-4">
+      <div className={styles.accountCard}>
+        <dl className={styles.accountDetails}>
+          <div>
+            <dt className={styles.detailLabel}>Signed in as</dt>
+            <dd className={styles.detailValue}>
+              {primaryAccountName}
+              {showHandle ? <span className={styles.detailHandle}>@{handle}</span> : null}
+            </dd>
+          </div>
+          <div>
+            <dt className={styles.detailLabel}>Wallet</dt>
+            <dd className={styles.detailValue}>{walletAddress ?? "No wallet"}</dd>
+          </div>
+        </dl>
+        {onSwitchAccount && (
+          <button
+            type="button"
+            onClick={onSwitchAccount}
+            disabled={signingOut || submitting !== null}
+            className={styles.switchButton}
+          >
+            Switch account
+          </button>
+        )}
+      </div>
+
+      <div className={styles.scopesHeadingRow}>
+        <h2 className={styles.scopesHeading}>Permissions</h2>
+        <p className={styles.scopesCounter}>
+          {selectedScopes.length} of {preview.grantableScopes.length} selected
+        </p>
+      </div>
+
+      <div className={styles.scopeGroups}>
         {grantableGroups.agents.length > 0 && (
           <ScopeGroup
             title="Agents"
@@ -529,12 +819,22 @@ function ConsentDetails({
           />
         )}
         {grantableGroups.competitions.length > 0 && (
-          <ScopeGroup title="Puzzler" scopes={grantableGroups.competitions}
-            selectedSet={selectedSet} onToggle={toggleScope} disabled={submitting !== null} />
+          <ScopeGroup
+            title="Puzzler"
+            scopes={grantableGroups.competitions}
+            selectedSet={selectedSet}
+            onToggle={toggleScope}
+            disabled={submitting !== null}
+          />
         )}
         {grantableGroups.assets.length > 0 && (
-          <ScopeGroup title="Game images" scopes={grantableGroups.assets}
-            selectedSet={selectedSet} onToggle={toggleScope} disabled={submitting !== null} />
+          <ScopeGroup
+            title="Game images"
+            scopes={grantableGroups.assets}
+            selectedSet={selectedSet}
+            onToggle={toggleScope}
+            disabled={submitting !== null}
+          />
         )}
         {grantableGroups.developer.length > 0 && (
           <ScopeGroup
@@ -547,43 +847,80 @@ function ConsentDetails({
         )}
       </div>
 
-      <details className="rounded-md border border-[rgb(var(--border-active)/0.35)] bg-[rgb(var(--surface-raised)/0.18)] p-3 text-xs">
-        <summary className="cursor-pointer select-none text-xs font-medium uppercase tracking-[0.12em] text-[rgb(var(--text-muted))]">
+      {preview.blockedScopes.length > 0 && (
+        <div className={styles.blockedBox}>
+          <p className={styles.blockedTitle}>
+            Not available on this account
+          </p>
+          <ul className={styles.blockedList}>
+            {preview.blockedScopes.map((scope) => (
+              <li key={scope.scope}>
+                <strong>{scope.label}</strong> — {scope.reason}
+              </li>
+            ))}
+          </ul>
+          {onSwitchAccount && (
+            <p className={styles.blockedHint}>
+              Need those permissions from a different House account?{" "}
+              <button
+                type="button"
+                onClick={onSwitchAccount}
+                disabled={signingOut || submitting !== null}
+                className={styles.inlineLinkButton}
+              >
+                Switch to another account
+              </button>
+            </p>
+          )}
+        </div>
+      )}
+
+      <details className={styles.debugDetails}>
+        <summary className={styles.debugSummary}>
           Debug details
         </summary>
-        <dl className="mt-3 grid gap-3 sm:grid-cols-2">
-          <Detail label="Client" value={preview.clientId} />
-          <Detail label="Selected scopes" value={selectedScopeText || "None selected"} />
-          <Detail label="Resource" value={preview.resource} wide />
-          <Detail label="Redirect" value={preview.redirectUri} wide />
+        <dl className={styles.debugGrid}>
+          <DebugDetail label="Client" value={preview.clientId} />
+          <DebugDetail label="Selected scopes" value={selectedScopeText || "None selected"} />
+          <DebugDetail label="Resource" value={preview.resource} wide />
+          <DebugDetail label="Redirect" value={preview.redirectUri} wide />
         </dl>
       </details>
 
-      <div className="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
-        <button
-          type="button"
-          onClick={() => onDecision("cancel")}
-          disabled={submitting !== null}
-          className="influence-button-quiet rounded-lg px-4 py-2 text-sm font-medium"
-        >
-          Cancel
-        </button>
-        <button
-          type="button"
-          onClick={() => onDecision("deny")}
-          disabled={submitting !== null}
-          className="influence-button-secondary rounded-lg px-4 py-2 text-sm font-medium"
-        >
-          Deny
-        </button>
-        <button
-          type="button"
-          onClick={() => onDecision("approve", selectedScopes)}
-          disabled={!canApprove}
-          className="influence-button-primary rounded-lg px-5 py-2 text-sm font-medium"
-        >
-          Approve
-        </button>
+      <div className={styles.decisionBar}>
+        <p className={styles.decisionNote}>
+          {selectedScopes.length === 0
+            ? "Select at least one permission to approve."
+            : onSwitchAccount
+              ? "Switching accounts keeps this OAuth request intact."
+              : "Review your selected permissions before approving."}
+        </p>
+        <div className={styles.decisionButtons}>
+          <button
+            type="button"
+            onClick={() => onDecision("cancel")}
+            disabled={submitting !== null}
+            className={styles.quietButton}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={() => onDecision("deny")}
+            disabled={submitting !== null}
+            className={styles.secondaryButton}
+          >
+            Deny
+          </button>
+          <button
+            type="button"
+            onClick={() => onDecision("approve", selectedScopes)}
+            disabled={!canApprove}
+            className={styles.primaryButton}
+          >
+            Approve
+          </button>
+        </div>
       </div>
     </div>
   );
@@ -603,30 +940,21 @@ function ScopeGroup({
   onToggle: (scope: McpOAuthScope, checked: boolean) => void;
 }) {
   return (
-    <section className="rounded-lg border border-[rgb(var(--border-active)/0.45)] bg-[rgb(var(--surface-raised)/0.28)] p-4">
-      <h2 className="text-sm font-semibold text-[rgb(var(--text-primary))]">
-        {title}
-      </h2>
-      <div className="mt-3 space-y-3">
+    <section className={styles.scopeGroup}>
+      <h3 className={styles.scopeGroupTitle}>{title}</h3>
+      <div className={styles.scopeList}>
         {scopes.map((scope) => (
-          <label
-            key={scope.scope}
-            className="grid cursor-pointer grid-cols-[auto_1fr] gap-3 rounded-md p-2 transition hover:bg-[rgb(var(--surface-raised)/0.4)]"
-          >
+          <label key={scope.scope} className={styles.scopeRow}>
             <input
               type="checkbox"
               checked={selectedSet.has(scope.scope)}
               disabled={disabled}
               onChange={(event) => onToggle(scope.scope, event.target.checked)}
-              className="mt-1 h-4 w-4 accent-[rgb(var(--accent-rgb))]"
+              className={styles.scopeCheckbox}
             />
             <span>
-              <span className="block text-sm font-medium text-[rgb(var(--text-primary))]">
-                {scope.label}
-              </span>
-              <span className="mt-1 block text-sm leading-5 text-[rgb(var(--text-secondary))]">
-                {scope.description}
-              </span>
+              <span className={styles.scopeLabel}>{scope.label}</span>
+              <span className={styles.scopeDescription}>{scope.description}</span>
             </span>
           </label>
         ))}
@@ -635,7 +963,7 @@ function ScopeGroup({
   );
 }
 
-function Detail({
+function DebugDetail({
   label,
   value,
   wide,
@@ -645,13 +973,9 @@ function Detail({
   wide?: boolean;
 }) {
   return (
-    <div className={wide ? "sm:col-span-2" : undefined}>
-      <dt className="influence-copy-muted text-xs uppercase tracking-[0.12em]">
-        {label}
-      </dt>
-      <dd className="mt-1 break-words text-[rgb(var(--text-primary)/0.94)]">
-        {value}
-      </dd>
+    <div className={wide ? styles.debugWide : undefined}>
+      <dt className={styles.detailLabel}>{label}</dt>
+      <dd className={styles.debugValue}>{value}</dd>
     </div>
   );
 }
@@ -666,7 +990,7 @@ function StatusActivity({
   detail: string;
 }) {
   return (
-    <div className="py-4">
+    <div className="pt-6">
       <HouseActionWakeStatus
         active
         steps={steps}
@@ -697,22 +1021,20 @@ function ProblemState({
   switchAccountLabel?: string;
 }) {
   return (
-    <div className="space-y-5">
-      <div className="rounded-lg border border-[rgb(var(--danger-rgb)/0.34)] bg-[rgb(var(--danger-rgb)/0.08)] p-4">
-        <h2 className="text-base font-semibold text-[rgb(var(--text-primary))]">
-          {title}
-        </h2>
-        <p className="mt-2 influence-copy text-sm">{message}</p>
-        {details ? <p className="mt-2 influence-copy-muted text-xs">{details}</p> : null}
+    <div>
+      <div className={styles.problemBox}>
+        <h2 className={styles.problemTitle}>{title}</h2>
+        <p className={styles.problemMessage}>{message}</p>
+        {details ? <p className={styles.problemDetails}>{details}</p> : null}
       </div>
 
       {(onRetry || onSwitchAccount || redirectTo) ? (
-        <div className="flex flex-wrap gap-3">
+        <div className={styles.problemActions}>
           {onRetry ? (
             <button
               type="button"
               onClick={onRetry}
-              className="influence-button-primary rounded-lg px-4 py-2 text-sm font-medium"
+              className={styles.primaryButton}
             >
               Try again
             </button>
@@ -721,7 +1043,7 @@ function ProblemState({
             <button
               type="button"
               onClick={onSwitchAccount}
-              className="influence-button-secondary rounded-lg px-4 py-2 text-sm font-medium"
+              className={onRetry ? styles.secondaryButton : styles.primaryButton}
             >
               {switchAccountLabel ?? "Sign out and switch account"}
             </button>
@@ -730,7 +1052,7 @@ function ProblemState({
             <button
               type="button"
               onClick={() => window.location.assign(redirectTo)}
-              className="influence-button-quiet rounded-lg px-4 py-2 text-sm font-medium"
+              className={styles.quietButton}
             >
               Return
             </button>

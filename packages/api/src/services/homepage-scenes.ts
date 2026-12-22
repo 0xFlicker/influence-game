@@ -1,0 +1,687 @@
+import { and, asc, desc, eq, inArray, isNotNull, sql } from "drizzle-orm";
+import { validHeadRectangle } from "@influence/engine/character-portrait";
+import { enabledGameKinds } from "@influence/engine/game-availability";
+import {
+  hydrateInfluencePublicationReplayHrefs,
+  type HouseCutsPublication,
+  type PublishedHouseCut,
+} from "@influence/engine/house-cuts/publication";
+import { walkWerewolfHistory } from "@influence/engine/werewolf/watch";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
+import { readAudioPublication } from "./audio-publication.js";
+import { readCharacterArtwork } from "./character-art.js";
+import { readEpisodePresentations, type EpisodeCast } from "./episode-presentation.js";
+import { publicGameFilter } from "./game-visibility.js";
+import { loadHouseCutSource } from "./house-cut-source.js";
+import { loadPayloads } from "./payload-storage.js";
+import { readViewerMedia } from "./visual-media-viewer.js";
+
+const MAX_GAMES_PER_KIND = 12;
+const MAX_SCENES_PER_KIND = 12;
+const MAX_CUTS_PER_GAME = 2;
+const MAX_BEATS_PER_SCENE = 4;
+const MAX_ACTORS_PER_SCENE = 4;
+const MAX_SPEECH_CHARS = 240;
+const MAX_THINKING_CHARS = 200;
+
+const INFLUENCE_DEFAULT_BACKDROP = "/home/influence-home-background.png";
+const WEREWOLF_VILLAGE_BACKDROP = "/visual/werewolf/rooms-v1/village-hall.webp";
+const WEREWOLF_INTRO_BACKDROP = "/visual/werewolf/lantern-village.webp";
+
+export interface HomepageSceneBeat {
+  id: string;
+  speakerId: string;
+  speakerName: string;
+  thinking: string | null;
+  speech: string;
+  audioUrl: string | null;
+}
+
+export interface HomepageHeadRectangle {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export interface HomepageSceneActor {
+  playerId: string;
+  name: string;
+  avatarUrl: string | null;
+  cutoutUrl: string | null;
+  personaKey: string | null;
+  headRectangle?: HomepageHeadRectangle | null;
+}
+
+export interface HomepageCuratedScene {
+  id: string;
+  gameId: string;
+  gameSlug: string;
+  gameKind: "influence" | "werewolf";
+  gameTitle: string;
+  cutTitle: string;
+  phaseLabel: string;
+  replayHref: string;
+  completedAt: string;
+  backdropUrl: string;
+  actors: HomepageSceneActor[];
+  beats: HomepageSceneBeat[];
+}
+
+export interface PublicHomepageScenesSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  influence: HomepageCuratedScene[];
+  werewolf: HomepageCuratedScene[];
+}
+
+function isObjectRecord(value: unknown): value is Record<string, unknown> {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function isHomepageSceneBeat(value: unknown): value is HomepageSceneBeat {
+  if (!isObjectRecord(value)) return false;
+  return (
+    typeof value.id === "string"
+    && typeof value.speakerId === "string"
+    && typeof value.speakerName === "string"
+    && (value.thinking === null || typeof value.thinking === "string")
+    && typeof value.speech === "string"
+    && value.speech.length > 0
+    && (value.audioUrl === null || typeof value.audioUrl === "string")
+  );
+}
+
+function isHomepageSceneActor(value: unknown): value is HomepageSceneActor {
+  if (!isObjectRecord(value)) return false;
+  return (
+    typeof value.playerId === "string"
+    && typeof value.name === "string"
+    && (value.avatarUrl === null || typeof value.avatarUrl === "string")
+    && (value.cutoutUrl === null || typeof value.cutoutUrl === "string")
+    && (value.personaKey === null || typeof value.personaKey === "string")
+    && (value.headRectangle === undefined || value.headRectangle === null || validHeadRectangle(value.headRectangle))
+  );
+}
+
+function isHomepageCuratedScene(value: unknown): value is HomepageCuratedScene {
+  if (!isObjectRecord(value)) return false;
+  return (
+    typeof value.id === "string"
+    && typeof value.gameId === "string"
+    && typeof value.gameSlug === "string"
+    && (value.gameKind === "influence" || value.gameKind === "werewolf")
+    && typeof value.gameTitle === "string"
+    && typeof value.cutTitle === "string"
+    && typeof value.phaseLabel === "string"
+    && typeof value.replayHref === "string"
+    && typeof value.completedAt === "string"
+    && typeof value.backdropUrl === "string"
+    && Array.isArray(value.actors)
+    && value.actors.every(isHomepageSceneActor)
+    && Array.isArray(value.beats)
+    && value.beats.length > 0
+    && value.beats.every(isHomepageSceneBeat)
+  );
+}
+
+export function isHomepageScenesSnapshot(value: unknown): value is PublicHomepageScenesSnapshot {
+  if (!isObjectRecord(value)) return false;
+  return (
+    value.schemaVersion === 1
+    && typeof value.generatedAt === "string"
+    && Array.isArray(value.influence)
+    && value.influence.every(isHomepageCuratedScene)
+    && Array.isArray(value.werewolf)
+    && value.werewolf.every(isHomepageCuratedScene)
+  );
+}
+
+function clampCopy(raw: string | null | undefined, maxChars: number): string | null {
+  if (typeof raw !== "string") return null;
+  const normalized = raw.replace(/\s+/g, " ").trim();
+  if (!normalized) return null;
+  if (normalized.length <= maxChars) return normalized;
+  const sliced = normalized.slice(0, maxChars - 1);
+  const lastSpace = sliced.lastIndexOf(" ");
+  const cut = lastSpace > maxChars * 0.65 ? sliced.slice(0, lastSpace) : sliced;
+  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+}
+
+function formatInfluencePhaseLabel(round: number, phase: string): string {
+  const cleanPhase = phase
+    .replace(/_/g, " ")
+    .toLowerCase()
+    .replace(/\b\w/g, (ch) => ch.toUpperCase());
+  if (phase === "INTRODUCTION") return "Introductions";
+  if (phase === "OPENING_STATEMENTS" || phase === "JURY_QUESTIONS" || phase === "CLOSING_ARGUMENTS" || phase === "JURY_VOTE") {
+    return `Finale · ${cleanPhase}`;
+  }
+  return round > 0 ? `Round ${round} · ${cleanPhase}` : cleanPhase;
+}
+
+function parseInfluenceDialogueSequences(cut: PublishedHouseCut): number[] {
+  const seen = new Set<number>();
+  const refs = [
+    ...cut.sourceRefs,
+    ...cut.quotes.map((quote) => quote.sourceRef).filter((ref): ref is string => Boolean(ref)),
+  ];
+  for (const ref of refs) {
+    const match = /^i:dialogue:([1-9]\d*)$/.exec(ref);
+    if (!match) continue;
+    const seq = Number(match[1]);
+    if (Number.isSafeInteger(seq)) seen.add(seq);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
+function parseWerewolfCursors(cut: PublishedHouseCut): number[] {
+  const seen = new Set<number>();
+  const refs = [
+    ...cut.sourceRefs,
+    ...cut.quotes.map((quote) => quote.sourceRef).filter((ref): ref is string => Boolean(ref)),
+  ];
+  for (const ref of refs) {
+    const match = /^w:([1-9]\d*)(?::speech)?$/.exec(ref);
+    if (!match) continue;
+    const cursor = Number(match[1]);
+    if (Number.isSafeInteger(cursor)) seen.add(cursor);
+  }
+  return [...seen].sort((a, b) => a - b);
+}
+
+function selectCutsForGame(cuts: readonly PublishedHouseCut[]): PublishedHouseCut[] {
+  const withDialogue = cuts.filter((cut) => cut.quotes.length > 0 || cut.sourceRefs.length > 0);
+  const sorted = [...withDialogue].sort((a, b) => {
+    const aHasReplay = a.replayHref ? 1 : 0;
+    const bHasReplay = b.replayHref ? 1 : 0;
+    if (bHasReplay !== aHasReplay) return bHasReplay - aHasReplay;
+    return b.quotes.length - a.quotes.length;
+  });
+  return sorted.slice(0, MAX_CUTS_PER_GAME);
+}
+
+function buildActorsForScene(
+  beats: readonly HomepageSceneBeat[],
+  participants: readonly { id: string; name: string }[],
+  actorById: ReadonlyMap<string, HomepageSceneActor>,
+): HomepageSceneActor[] {
+  const orderedIds: string[] = [];
+  const pushId = (id: string) => {
+    if (!id || orderedIds.includes(id)) return;
+    orderedIds.push(id);
+  };
+  for (const beat of beats) pushId(beat.speakerId);
+  for (const participant of participants) pushId(participant.id);
+
+  const actors: HomepageSceneActor[] = [];
+  for (const id of orderedIds.slice(0, MAX_ACTORS_PER_SCENE)) {
+    const known = actorById.get(id);
+    if (known) {
+      actors.push(known);
+      continue;
+    }
+    const fallbackName =
+      beats.find((beat) => beat.speakerId === id)?.speakerName
+      ?? participants.find((participant) => participant.id === id)?.name
+      ?? "Contestant";
+    actors.push({
+      playerId: id,
+      name: fallbackName,
+      avatarUrl: null,
+      cutoutUrl: null,
+      personaKey: null,
+    });
+  }
+  return actors;
+}
+
+interface ReadyCutGameRow {
+  gameId: string;
+  slug: string;
+  gameKind: "influence" | "werewolf";
+  endedAt: string;
+  seasonId: string | null;
+  publication: HouseCutsPublication;
+  cuts: PublishedHouseCut[];
+}
+
+async function queryReadyCutGames(
+  db: DrizzleDB,
+  gameKind: "influence" | "werewolf",
+): Promise<ReadyCutGameRow[]> {
+  const audience = gameKind === "werewolf" ? "mystery" : "public";
+  const rows = await loadPayloads(
+    db
+      .select({
+        gameId: schema.games.id,
+        slug: schema.games.slug,
+        gameKind: schema.games.gameKind,
+        endedAt: schema.games.endedAt,
+        seasonId: schema.games.seasonId,
+        publication: schema.houseCutJobs.publication,
+      })
+      .from(schema.houseCutJobs)
+      .innerJoin(schema.games, eq(schema.houseCutJobs.gameId, schema.games.id))
+      .where(
+        and(
+          eq(schema.games.gameKind, gameKind),
+          eq(schema.games.status, "completed"),
+          isNotNull(schema.games.endedAt),
+          publicGameFilter(),
+          eq(schema.houseCutJobs.audience, audience),
+          eq(schema.houseCutJobs.status, "ready"),
+        ),
+      )
+      .orderBy(desc(sql`${schema.games.endedAt}::timestamptz`), asc(schema.games.id))
+      .limit(MAX_GAMES_PER_KIND),
+  );
+
+  return rows.flatMap((row) => {
+    if (!row.endedAt || !row.publication?.cuts?.length) return [];
+    return [{
+      gameId: row.gameId,
+      slug: row.slug,
+      gameKind,
+      endedAt: row.endedAt,
+      seasonId: row.seasonId,
+      publication: row.publication,
+      cuts: row.publication.cuts,
+    }];
+  });
+}
+
+async function hydrateInfluenceGameScenes(
+  db: DrizzleDB,
+  row: ReadyCutGameRow,
+  gameTitle: string,
+  episodeCast: readonly EpisodeCast[],
+): Promise<HomepageCuratedScene[]> {
+  let publication = row.publication;
+  if (publication.cuts.some((cut) => cut.replayHref === null && cut.sourceRefs.length > 0)) {
+    try {
+      const source = await loadHouseCutSource(db, row.gameId, "public");
+      publication = hydrateInfluencePublicationReplayHrefs(publication, source);
+    } catch {
+      // Preserve previously published cuts as-is when canonical anchor verification is unavailable.
+    }
+  }
+  const selectedCuts = selectCutsForGame(publication.cuts);
+  if (selectedCuts.length === 0) return [];
+
+  const allSequences = [...new Set(selectedCuts.flatMap(parseInfluenceDialogueSequences))];
+  const [transcriptRows, artworkRows, viewerMedia, audioTrack] = await Promise.all([
+    allSequences.length > 0
+      ? db
+          .select({
+            entrySequence: schema.transcripts.entrySequence,
+            round: schema.transcripts.round,
+            phase: schema.transcripts.phase,
+            speakerPlayerId: schema.transcripts.speakerPlayerId,
+            text: schema.transcripts.text,
+            thinking: schema.transcripts.thinking,
+          })
+          .from(schema.transcripts)
+          .where(
+            and(
+              eq(schema.transcripts.gameId, row.gameId),
+              eq(schema.transcripts.scope, "public"),
+              inArray(schema.transcripts.entrySequence, allSequences),
+            ),
+          )
+          .orderBy(asc(schema.transcripts.entrySequence))
+      : Promise.resolve([]),
+    readCharacterArtwork(db, row.gameId).catch(() => []),
+    readViewerMedia(db, row.gameId).catch(() => ({
+      publicationSnapshot: {} as Record<string, number>,
+      bindings: {} as Record<string, string>,
+      scenes: [] as Array<{ id: string; imageUrl: string }>,
+    })),
+    readAudioPublication(db, row.gameId, "public", false).catch(() => null),
+  ]);
+
+  const transcriptBySeq = new Map(
+    transcriptRows.flatMap((t) => (t.entrySequence !== null ? [[t.entrySequence, t] as const] : [])),
+  );
+  const artworkByPlayerId = new Map(artworkRows.map((a) => [a.id, a] as const));
+  const actorById = new Map<string, HomepageSceneActor>();
+  for (const member of episodeCast) {
+    const art = artworkByPlayerId.get(member.id);
+    const cutoutUrl = resolveOptionalPublicObjectDeliveryUrl(art?.fullBodyReferenceUrl ?? null);
+    actorById.set(member.id, {
+      playerId: member.id,
+      name: member.name,
+      avatarUrl: member.avatarUrl ?? null,
+      cutoutUrl: cutoutUrl ?? member.avatarUrl ?? null,
+      personaKey: member.personaKey ?? null,
+      headRectangle: cutoutUrl ? (art?.headRectangle ?? null) : null,
+    });
+  }
+
+  const audioByEntrySeq = new Map<number, string>();
+  if (audioTrack) {
+    for (const clip of audioTrack.clips) {
+      if (clip.watch?.kind === "influence" && typeof clip.watch.entrySequence === "number" && !audioByEntrySeq.has(clip.watch.entrySequence)) {
+        audioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+      }
+    }
+  }
+
+  const viewerSceneById = new Map(
+    viewerMedia.scenes.map((scene) => [scene.id, scene.imageUrl] as const),
+  );
+
+  const pickBackdrop = (beatSequences: readonly number[]): string => {
+    for (const seq of beatSequences) {
+      const sceneId = viewerMedia.bindings[String(seq)];
+      if (!sceneId) continue;
+      const imageUrl = viewerSceneById.get(sceneId);
+      if (imageUrl) return imageUrl;
+    }
+    return INFLUENCE_DEFAULT_BACKDROP;
+  };
+
+  const scenes: HomepageCuratedScene[] = [];
+  for (const cut of selectedCuts) {
+    const sequences = parseInfluenceDialogueSequences(cut);
+    const beats: HomepageSceneBeat[] = [];
+    const beatSequences: number[] = [];
+    let firstRound = 0;
+    let firstPhase = "";
+
+    for (const seq of sequences) {
+      if (beats.length >= MAX_BEATS_PER_SCENE) break;
+      const tr = transcriptBySeq.get(seq);
+      if (!tr || !tr.speakerPlayerId) continue;
+      const speech = clampCopy(tr.text, MAX_SPEECH_CHARS);
+      if (!speech) continue;
+      if (beatSequences.length === 0) {
+        firstRound = tr.round;
+        firstPhase = tr.phase;
+      }
+      beatSequences.push(seq);
+      const speakerName =
+        actorById.get(tr.speakerPlayerId)?.name
+        ?? cut.participants.find((p) => p.id === tr.speakerPlayerId)?.name
+        ?? "Contestant";
+      beats.push({
+        id: `i:dialogue:${seq}`,
+        speakerId: tr.speakerPlayerId,
+        speakerName,
+        thinking: clampCopy(tr.thinking, MAX_THINKING_CHARS),
+        speech,
+        audioUrl: audioByEntrySeq.get(seq) ?? null,
+      });
+    }
+
+    // Fallback to published canonical quotes when transcript refs did not resolve
+    if (beats.length === 0) {
+      for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
+        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        if (!speech) continue;
+        const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
+        beats.push({
+          id: quote.sourceRef ?? `${cut.id}:q:${idx}`,
+          speakerId: participant?.id ?? `speaker-${idx}`,
+          speakerName: quote.name,
+          thinking: null,
+          speech,
+          audioUrl: null,
+        });
+      }
+    }
+
+    if (beats.length === 0) continue;
+
+    scenes.push({
+      id: `${row.gameId}:${cut.id}`,
+      gameId: row.gameId,
+      gameSlug: row.slug,
+      gameKind: "influence",
+      gameTitle,
+      cutTitle: cut.title,
+      phaseLabel: firstPhase ? formatInfluencePhaseLabel(firstRound, firstPhase) : "Influence",
+      replayHref: cut.replayHref ?? `/games/${encodeURIComponent(row.slug)}/replay`,
+      completedAt: row.endedAt,
+      backdropUrl: pickBackdrop(beatSequences),
+      actors: buildActorsForScene(beats, cut.participants, actorById),
+      beats,
+    });
+  }
+
+  return scenes;
+}
+
+async function hydrateWerewolfGameScenes(
+  db: DrizzleDB,
+  row: ReadyCutGameRow,
+  gameTitle: string,
+  episodeCast: readonly EpisodeCast[],
+): Promise<HomepageCuratedScene[]> {
+  const selectedCuts = selectCutsForGame(row.cuts);
+  if (selectedCuts.length === 0) return [];
+
+  const [eventRows, artworkRows, audioTrack] = await Promise.all([
+    db
+      .select({ sequence: schema.werewolfEvents.sequence, event: schema.werewolfEvents.event })
+      .from(schema.werewolfEvents)
+      .where(eq(schema.werewolfEvents.gameId, row.gameId))
+      .orderBy(asc(schema.werewolfEvents.sequence)),
+    readCharacterArtwork(db, row.gameId).catch(() => []),
+    readAudioPublication(db, row.gameId, "mystery", false).catch(() => null),
+  ]);
+
+  const events = eventRows.map((r) => r.event);
+  if (events.length === 0) return [];
+
+  const artworkByPlayerId = new Map(artworkRows.map((a) => [a.id, a] as const));
+  const startedEvent = events.find((e) => e.type === "werewolf.started");
+  const fullBodyPlayerIds = new Set(
+    startedEvent && startedEvent.type === "werewolf.started"
+      ? startedEvent.payload.players.filter((p) => Boolean(p.fullBodyReferenceUrl)).map((p) => p.id)
+      : [],
+  );
+
+  const actorById = new Map<string, HomepageSceneActor>();
+  for (const member of episodeCast) {
+    const cutoutUrl = fullBodyPlayerIds.has(member.id)
+      ? `/api/werewolf/${encodeURIComponent(row.gameId)}/characters/${encodeURIComponent(member.id)}?audience=mystery&cursor=1&image=body`
+      : member.avatarUrl ?? null;
+    const art = artworkByPlayerId.get(member.id);
+    actorById.set(member.id, {
+      playerId: member.id,
+      name: member.name,
+      avatarUrl: member.avatarUrl ?? null,
+      cutoutUrl,
+      personaKey: member.personaKey ?? null,
+      headRectangle: fullBodyPlayerIds.has(member.id) ? (art?.headRectangle ?? null) : null,
+    });
+  }
+
+  const mysteryDialogueByCursor = new Map<number, { speakerId: string; text: string; day: number }>();
+  try {
+    for (const frame of walkWerewolfHistory(events, "mystery")) {
+      const { entry, cursor } = frame;
+      if (!entry || entry.kind === "phase" || entry.kind === "result") continue;
+      if (entry.kind === "speech" && entry.purpose === "retrospective") continue;
+      if (entry.kind === "discussion") {
+        const text = entry.contribution.text?.trim();
+        if (text) {
+          mysteryDialogueByCursor.set(cursor, {
+            speakerId: entry.contribution.actorId,
+            text,
+            day: entry.day,
+          });
+        }
+      } else if (entry.kind === "speech" || entry.kind === "conversation") {
+        const text = entry.text?.trim();
+        if (text) {
+          mysteryDialogueByCursor.set(cursor, {
+            speakerId: entry.actorId,
+            text,
+            day: entry.day,
+          });
+        }
+      } else if ((entry.kind === "ballot" || entry.kind === "proposal") && entry.text?.trim()) {
+        mysteryDialogueByCursor.set(cursor, {
+          speakerId: entry.actorId,
+          text: entry.text,
+          day: entry.day,
+        });
+      }
+    }
+  } catch {
+    return [];
+  }
+
+  const audioByCursor = new Map<number, string>();
+  if (audioTrack) {
+    for (const clip of audioTrack.clips) {
+      if (clip.watch?.kind === "werewolf" && typeof clip.watch.cursor === "number" && !audioByCursor.has(clip.watch.cursor)) {
+        audioByCursor.set(clip.watch.cursor, clip.url);
+      }
+    }
+  }
+
+  const scenes: HomepageCuratedScene[] = [];
+  for (const cut of selectedCuts) {
+    const cursors = parseWerewolfCursors(cut);
+    const beats: HomepageSceneBeat[] = [];
+    let firstDay: number | null = null;
+
+    for (const cursor of cursors) {
+      if (beats.length >= MAX_BEATS_PER_SCENE) break;
+      const entry = mysteryDialogueByCursor.get(cursor);
+      if (!entry) continue;
+      const speech = clampCopy(entry.text, MAX_SPEECH_CHARS);
+      if (!speech) continue;
+      if (firstDay === null) firstDay = entry.day;
+      const speakerName =
+        actorById.get(entry.speakerId)?.name
+        ?? cut.participants.find((p) => p.id === entry.speakerId)?.name
+        ?? "Villager";
+      // Mystery audience strictly omits private wolf/role thinking to stay spoiler-free.
+      beats.push({
+        id: `w:${cursor}`,
+        speakerId: entry.speakerId,
+        speakerName,
+        thinking: null,
+        speech,
+        audioUrl: audioByCursor.get(cursor) ?? null,
+      });
+    }
+
+    if (beats.length === 0) {
+      for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
+        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        if (!speech) continue;
+        const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
+        beats.push({
+          id: quote.sourceRef ?? `${cut.id}:q:${idx}`,
+          speakerId: participant?.id ?? `speaker-${idx}`,
+          speakerName: quote.name,
+          thinking: null,
+          speech,
+          audioUrl: null,
+        });
+      }
+    }
+
+    if (beats.length === 0) continue;
+
+    const phaseLabel = firstDay === null
+      ? "Werewolf"
+      : firstDay === 0
+        ? "Introductions"
+        : `Day ${firstDay} · Village`;
+
+    scenes.push({
+      id: `${row.gameId}:${cut.id}`,
+      gameId: row.gameId,
+      gameSlug: row.slug,
+      gameKind: "werewolf",
+      gameTitle,
+      cutTitle: cut.title,
+      phaseLabel,
+      replayHref: cut.replayHref ?? `/games/${encodeURIComponent(row.slug)}/replay?mode=mystery`,
+      completedAt: row.endedAt,
+      backdropUrl: firstDay === 0 ? WEREWOLF_INTRO_BACKDROP : WEREWOLF_VILLAGE_BACKDROP,
+      actors: buildActorsForScene(beats, cut.participants, actorById),
+      beats,
+    });
+  }
+
+  return scenes;
+}
+
+export async function buildPublicHomepageScenesSnapshot(
+  db: DrizzleDB,
+  now = new Date(),
+): Promise<PublicHomepageScenesSnapshot> {
+  const kinds = new Set(enabledGameKinds());
+  const [influenceRows, werewolfRows] = await Promise.all([
+    kinds.has("influence") ? queryReadyCutGames(db, "influence") : Promise.resolve([]),
+    kinds.has("werewolf") ? queryReadyCutGames(db, "werewolf") : Promise.resolve([]),
+  ]);
+
+  const allGameRows = [...influenceRows, ...werewolfRows];
+  if (allGameRows.length === 0) {
+    return {
+      schemaVersion: 1,
+      generatedAt: now.toISOString(),
+      influence: [],
+      werewolf: [],
+    };
+  }
+
+  const episodes = await readEpisodePresentations(
+    db,
+    allGameRows.map((row) => ({
+      id: row.gameId,
+      slug: row.slug,
+      gameKind: row.gameKind,
+      status: "completed" as const,
+      seasonId: row.seasonId,
+    })),
+  );
+
+  const influenceScenes: HomepageCuratedScene[] = [];
+  for (const row of influenceRows) {
+    if (influenceScenes.length >= MAX_SCENES_PER_KIND) break;
+    const episode = episodes.get(row.gameId);
+    const hydrated = await hydrateInfluenceGameScenes(
+      db,
+      row,
+      episode?.title ?? row.slug,
+      episode?.cast ?? [],
+    );
+    for (const scene of hydrated) {
+      if (influenceScenes.length >= MAX_SCENES_PER_KIND) break;
+      influenceScenes.push(scene);
+    }
+  }
+
+  const werewolfScenes: HomepageCuratedScene[] = [];
+  for (const row of werewolfRows) {
+    if (werewolfScenes.length >= MAX_SCENES_PER_KIND) break;
+    const episode = episodes.get(row.gameId);
+    const hydrated = await hydrateWerewolfGameScenes(
+      db,
+      row,
+      episode?.title ?? row.slug,
+      episode?.cast ?? [],
+    );
+    for (const scene of hydrated) {
+      if (werewolfScenes.length >= MAX_SCENES_PER_KIND) break;
+      werewolfScenes.push(scene);
+    }
+  }
+
+  return {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    influence: influenceScenes,
+    werewolf: werewolfScenes,
+  };
+}

@@ -26,6 +26,8 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
   const { Window } = await import("happy-dom");
   const { InfluenceAuthContext } = await import("../hooks/use-auth");
   type InfluenceAuthState = import("../hooks/use-auth").InfluenceAuthState;
+  const { MiniAppContext } = await import("../components/farcaster-miniapp-provider");
+  type MiniAppState = import("../components/farcaster-miniapp-provider").MiniAppState;
   const { RuntimeConfigProvider } = await import("../lib/runtime-config");
   type PublicRuntimeConfig = import("../lib/runtime-config").PublicRuntimeConfig;
   const {
@@ -47,6 +49,7 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
     "Element",
     "Node",
     "Event",
+    "CustomEvent",
     "localStorage",
     "sessionStorage",
   ] as const;
@@ -73,8 +76,18 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
   }));
 
   mock.module("@/components/authentication-wrapper", () => ({
-    AuthenticationWrapper: ({ presentation }: { presentation?: string }) => (
-      <div data-testid="inline-auth-wrapper" data-presentation={presentation}>
+    AuthenticationWrapper: ({
+      presentation,
+      surface,
+    }: {
+      presentation?: string;
+      surface?: string;
+    }) => (
+      <div
+        data-testid="inline-auth-wrapper"
+        data-presentation={presentation}
+        data-surface={surface}
+      >
         Inline Sign In Form
       </div>
     ),
@@ -718,6 +731,307 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       });
 
       expect(view.getByRole("button", { name: "Sign out and switch account" })).toBeTruthy();
+    });
+
+    test("renders onboarding context + embedded inline sign-in/sign-up when signed out, and Switch account waits for provider logout settlement before mounting inline auth", async () => {
+      let resolveProviderLogout!: () => void;
+      const logoutPromise = new Promise<void>((resolve) => {
+        resolveProviderLogout = resolve;
+      });
+      const inspectCalls: Array<Record<string, unknown>> = [];
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        inspectCalls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            ...multiScopePreview,
+            blockedScopes: [
+              {
+                scope: "producer",
+                label: "Producer tools",
+                description: "Studio production access.",
+                group: "developer",
+                requiredScopes: [],
+                reason: "Producer role is required.",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      function ProviderLogoutRaceHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                logout: async () => {
+                  // Simulate InfluenceSessionCoordinator clearing local state immediately
+                  // while Clerk/Privy provider logouts are still settling.
+                  setAuthenticated(false);
+                  setAccount(null);
+                  await logoutPromise;
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<ProviderLogoutRaceHarness />);
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Switch account" })).toBeTruthy();
+      });
+      expect(view.getByText("Not available on this account")).toBeTruthy();
+      expect(view.getByRole("button", { name: "Switch to another account" })).toBeTruthy();
+
+      // Click Switch account: local auth clears immediately, but provider logout has not resolved yet!
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      });
+      expect(view.getByText("Signing out…")).toBeTruthy();
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+
+      // Once provider logout settles, the unified embedded Sign in / Create account panel mounts.
+      await act(async () => {
+        resolveProviderLogout();
+        await Promise.resolve();
+      });
+      await waitFor(() => {
+        const inline = view.getByTestId("inline-auth-wrapper");
+        expect(inline.getAttribute("data-presentation")).toBe("inline");
+        expect(inline.getAttribute("data-surface")).toBe("embedded");
+      });
+      expect(view.getByText(/Sign in or create a free House account/)).toBeTruthy();
+      expect(view.getByText("Local MCP Client")).toBeTruthy();
+      expect(inspectCalls.length).toBe(1);
+    });
+
+    test("keeps OAuth onboarding copy accurate when MANAGED_AUTH_MODE is existing-only", () => {
+      const view = render(
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "existing-only" })}>
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false, account: null })}>
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      expect(view.getByText(/Sign in to your House account or continue with Privy to connect/)).toBeTruthy();
+      expect(view.queryByText(/create a free House account/i)).toBeNull();
+      expect(view.getByRole("status").textContent).toContain("New email/password sign-ups are temporarily paused");
+    });
+
+    test("handles confirmed Farcaster Mini App and failed host detection cleanly in OAuth flow", async () => {
+      let quickAuthCalls = 0;
+      let retryDetectionCalls = 0;
+
+      const confirmedMiniApp: MiniAppState = {
+        status: "miniapp",
+        isMiniApp: true,
+        modeHint: true,
+        suppressWebsiteAuthChrome: true,
+        contextUser: { fid: 99, username: "miniuser" },
+        error: null,
+        markReady: async () => undefined,
+        retryDetection: () => { retryDetectionCalls += 1; },
+      };
+
+      // 1. Authenticated confirmed Mini App hides Sign out / Switch account controls.
+      const view = render(
+        <MiniAppContext.Provider value={confirmedMiniApp}>
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: true, account: sampleUser1 })}>
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        </MiniAppContext.Provider>,
+      );
+
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+      expect(view.queryByRole("button", { name: "Sign out" })).toBeNull();
+      expect(view.queryByRole("button", { name: "Switch account" })).toBeNull();
+      expect(view.getByText("Review your selected permissions before approving.")).toBeTruthy();
+
+      // 2. Signed-out confirmed Mini App exposes recoverable Quick Auth retry (fail -> succeed).
+      view.rerender(
+        <MiniAppContext.Provider value={confirmedMiniApp}>
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated: false,
+                account: null,
+                runFarcasterMiniAppLogin: async () => {
+                  quickAuthCalls += 1;
+                  return quickAuthCalls === 1 ? "failed" : "authenticated";
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        </MiniAppContext.Provider>,
+      );
+
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+      expect(view.queryByText(/Privy/i)).toBeNull();
+      expect(view.getByText(/Farcaster House account/)).toBeTruthy();
+      fireEvent.click(view.getByRole("button", { name: "Continue with Farcaster" }));
+      await waitFor(() => {
+        expect(quickAuthCalls).toBe(1);
+        expect(view.getByRole("alert").textContent).toContain("Could not finish Farcaster sign-in");
+      });
+      fireEvent.click(view.getByRole("button", { name: "Continue with Farcaster" }));
+      await waitFor(() => {
+        expect(quickAuthCalls).toBe(2);
+        expect(view.queryByRole("alert")).toBeNull();
+      });
+
+      // 3. Rejected Farcaster host detection (status: "error") shows recoverable error + retry instead of infinite connecting.
+      const failedDetectionMiniApp: MiniAppState = {
+        status: "error",
+        isMiniApp: false,
+        modeHint: true,
+        suppressWebsiteAuthChrome: true,
+        contextUser: null,
+        error: "Mini App host detection timed out",
+        markReady: async () => undefined,
+        retryDetection: () => { retryDetectionCalls += 1; },
+      };
+
+      view.rerender(
+        <MiniAppContext.Provider value={failedDetectionMiniApp}>
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false, account: null })}>
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        </MiniAppContext.Provider>,
+      );
+
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+      expect(view.queryByText("Connecting with Farcaster…")).toBeNull();
+      expect(view.queryByText(/Privy/i)).toBeNull();
+      expect(view.getByText(/Farcaster House account/)).toBeTruthy();
+      expect(view.getByRole("alert").textContent).toContain("Mini App host detection timed out");
+      fireEvent.click(view.getByRole("button", { name: "Retry Farcaster connection" }));
+      expect(retryDetectionCalls).toBe(1);
+    });
+
+    test("leaves Signing out cleanly when the same account session is restored before OAuth provider logout settles", async () => {
+      let resolveLogout!: () => void;
+      const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+
+      function RestoredSessionOAuthHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                logout: async () => {
+                  setAuthenticated(false);
+                  setAccount(null);
+                  await Promise.resolve();
+                  setAuthenticated(true);
+                  setAccount(sampleUser1);
+                  await logoutDone;
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<RestoredSessionOAuthHarness />);
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(view.getByText("Signing out…")).toBeTruthy();
+
+      await act(async () => {
+        resolveLogout();
+        await logoutDone;
+      });
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+    });
+
+    test("exits Signing out cleanly when auth:session-cleared and same-account restoration occur within one batched update before logout resolves", async () => {
+      let resolveLogout!: () => void;
+      const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+
+      function BatchedRestoredOAuthHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                account,
+                logout: async () => {
+                  // Dispatch auth:session-cleared and restore the same account in a single React batch
+                  // so the effect never renders an intermediate authenticated=false frame.
+                  window.dispatchEvent(new CustomEvent("auth:session-cleared"));
+                  setAuthenticated(false);
+                  setAccount(null);
+                  setAuthenticated(true);
+                  setAccount(sampleUser1);
+                  await logoutDone;
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<BatchedRestoredOAuthHarness />);
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+
+      fireEvent.click(view.getByRole("button", { name: "Switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(view.getByText("Signing out…")).toBeTruthy();
+
+      await act(async () => {
+        resolveLogout();
+        await logoutDone;
+      });
+      await waitFor(() => {
+        expect(view.queryByText("Signing out…")).toBeNull();
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
     });
 
     test("enforces typed wake-retry eligibility across all 4 OAuth decisions, retry exhaustion, retryable: false, and backoff abort (WEB-4)", async () => {

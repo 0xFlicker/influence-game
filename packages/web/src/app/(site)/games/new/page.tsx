@@ -12,20 +12,22 @@ export default async function NewGamePage({ searchParams }: { searchParams: Prom
   return (
     <div className="influence-page min-h-screen flex flex-col">
       <Nav />
-      <main className="flex-1 px-6 py-10 max-w-4xl mx-auto w-full">
-        <div className="flex items-center gap-3 mb-8">
-          <Link
-            href="/games"
-            className="influence-copy-muted hover:text-text-primary text-sm transition-colors"
-          >
-            ← Games
-          </Link>
-          <span className="influence-copy-muted text-xs">/</span>
-          <h1 className="text-2xl font-bold text-text-primary">
-            Create Game
-          </h1>
+      <main className="flex-1 px-4 py-8 sm:px-6 sm:py-10 w-full">
+        <div className="mx-auto w-full max-w-4xl">
+          <div className="flex items-center gap-3 mb-8">
+            <Link
+              href="/games"
+              className="influence-copy-muted hover:text-text-primary text-sm transition-colors"
+            >
+              ← Games
+            </Link>
+            <span className="influence-copy-muted text-xs">/</span>
+            <h1 className="text-2xl font-bold text-text-primary">
+              Create Game
+            </h1>
+          </div>
+          <NewGamePageContent initialKind={game === "werewolf" ? "werewolf" : "influence"} />
         </div>
-        <NewGamePageContent initialKind={game === "werewolf" ? "werewolf" : "influence"} />
       </main>
     </div>
   );

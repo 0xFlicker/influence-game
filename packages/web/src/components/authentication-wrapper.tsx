@@ -37,6 +37,7 @@ const FOCUSABLE_SELECTOR = [
 export function AuthenticationWrapper({
   managedAuthMode,
   presentation = "modal",
+  surface = "panel",
   initialIntent = "sign_in",
   initialEmail = "",
   optimisticSignupForm = false,
@@ -44,6 +45,7 @@ export function AuthenticationWrapper({
 }: {
   managedAuthMode: ManagedAuthMode | "disabled";
   presentation?: "modal" | "inline";
+  surface?: "panel" | "embedded";
   initialIntent?: PasswordFlowIntent;
   initialEmail?: string;
   optimisticSignupForm?: boolean;
@@ -333,7 +335,7 @@ export function AuthenticationWrapper({
   const passwordMode: ManagedAuthMode = managedAuthMode === "disabled"
     ? "existing-only"
     : managedAuthMode;
-  const showPrimaryTabs = managedAuthMode === "full"
+  const showPrimaryTabs = (managedAuthMode === "full" || managedAuthMode === "disabled")
     && (!privyStarting || showingSignupStep)
     && !privyAccountHandoff
     && (intent === "sign_in" || intent === "create_account");
@@ -386,7 +388,19 @@ export function AuthenticationWrapper({
     />
   ) : attempt && managedAuthMode === "disabled" ? (
     <PrivyOnlyEntry
-      onContinue={() => beginPrivyAuthentication({ intent: "sign_in" })}
+      intent={intent === "create_account" ? "create_account" : "sign_in"}
+      acceptedLegalTerms={acceptedPrivyLegalTerms}
+      onAcceptedLegalTermsChange={setAcceptedPrivyLegalTerms}
+      onContinue={() =>
+        beginPrivyAuthentication(
+          intent === "create_account"
+            ? {
+              intent: "create_account",
+              legalAcceptance: PRESENTED_LEGAL_ACCEPTANCE,
+            }
+            : { intent: "sign_in" },
+        )}
+      hidePrimaryHeading={showPrimaryTabs}
     />
   ) : attempt ? (
     <PasswordFlow
@@ -453,10 +467,13 @@ export function AuthenticationWrapper({
     : null;
 
   if (presentation === "inline") {
+    const inlineClassName = surface === "embedded"
+      ? "house-auth-embedded ph-no-capture"
+      : "house-auth-panel ph-no-capture rounded-2xl p-4 shadow-2xl sm:p-5";
     return (
-      <section aria-label="Authentication" className="house-auth-panel ph-no-capture rounded-2xl p-4 shadow-2xl sm:p-5">
-        {primaryTabs && <div className="mb-3.5">{primaryTabs}</div>}
-        <div className="min-h-[24.5rem]">{panelBody}</div>
+      <section aria-label="Authentication" className={inlineClassName}>
+        {primaryTabs && <div className="mb-4">{primaryTabs}</div>}
+        <div className={surface === "embedded" ? "min-h-[16rem]" : "min-h-[20rem]"}>{panelBody}</div>
       </section>
     );
   }
@@ -638,22 +655,59 @@ function PrivySwitchError({ message }: { message: string }) {
 }
 
 function PrivyOnlyEntry({
+  intent,
+  acceptedLegalTerms,
+  onAcceptedLegalTermsChange,
   onContinue,
+  hidePrimaryHeading = false,
 }: {
+  intent: "sign_in" | "create_account";
+  acceptedLegalTerms: boolean;
+  onAcceptedLegalTermsChange: (accepted: boolean) => void;
   onContinue: () => void;
+  hidePrimaryHeading?: boolean;
 }) {
+  const isCreate = intent === "create_account";
   return (
-    <div className="space-y-5">
-      <h2 tabIndex={-1} className="influence-section-title text-xl outline-none">
-        Sign in
-      </h2>
-      <button
-        type="button"
-        className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
-        onClick={onContinue}
+    <div className="space-y-4">
+      <h2
+        tabIndex={-1}
+        className={hidePrimaryHeading ? "sr-only" : "influence-section-title text-xl outline-none"}
       >
-        Continue with Privy
-      </button>
+        {isCreate ? "Create account" : "Sign in"}
+      </h2>
+      <p className="influence-copy text-sm">
+        {isCreate
+          ? "Create your House account with Privy email or wallet."
+          : "Sign in to your House account with Privy email or wallet."}
+      </p>
+      {isCreate ? (
+        <SignupAvailabilityGate>
+          <div className="space-y-4">
+            <AccountLegalConsent
+              checked={acceptedLegalTerms}
+              disabled={false}
+              onChange={onAcceptedLegalTermsChange}
+            />
+            <button
+              type="button"
+              disabled={!acceptedLegalTerms}
+              className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium"
+              onClick={onContinue}
+            >
+              Continue with Privy
+            </button>
+          </div>
+        </SignupAvailabilityGate>
+      ) : (
+        <button
+          type="button"
+          className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm font-medium"
+          onClick={onContinue}
+        >
+          Continue with Privy
+        </button>
+      )}
     </div>
   );
 }
@@ -703,7 +757,7 @@ function PrimaryIntentTabs({
             aria-selected={selected}
             tabIndex={selected ? 0 : -1}
             data-active={selected}
-            className="min-h-10 rounded-lg px-3 py-2 text-sm font-medium text-white/65 transition-colors hover:text-amber-50/90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200/70 data-[active=true]:bg-amber-200/15 data-[active=true]:text-amber-50 data-[active=true]:ring-1 data-[active=true]:ring-amber-200/30"
+            className="min-h-10 whitespace-nowrap rounded-lg px-2.5 py-2 text-sm font-medium text-white/70 transition-colors hover:text-amber-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200/70 data-[active=true]:bg-amber-200/15 data-[active=true]:text-amber-50 data-[active=true]:ring-1 data-[active=true]:ring-amber-200/35"
             onClick={() => onSelect(tab.intent)}
             onKeyDown={(event) => {
               if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") {

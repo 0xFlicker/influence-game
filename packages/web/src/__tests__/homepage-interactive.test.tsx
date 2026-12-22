@@ -1,0 +1,1026 @@
+import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
+import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { Window } from "happy-dom";
+import { AGENT_EDITOR_DRAFT_VERSION } from "../app/dashboard/agents/agent-editor-storage";
+import { readCampaignIdea } from "../components/campaigns/season-one-entry";
+import { HomepageAiBar } from "../components/home/homepage-ai-bar";
+import { HomepageBroadcastStage } from "../components/home/homepage-broadcast-stage";
+import { HomepageHero } from "../components/home/homepage-hero";
+import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
+import type { PublicHomepageScenesSnapshot } from "../lib/api";
+import { RuntimeConfigProvider } from "../lib/runtime-config";
+
+const pushedRoutes: string[] = [];
+mock.module("next/navigation", () => ({
+  useRouter: () => ({
+    push: (href: string) => pushedRoutes.push(href),
+    replace: (href: string) => pushedRoutes.push(href),
+  }),
+}));
+
+const BASE_RUNTIME_CONFIG = {
+  TURNSTILE_SITE_KEY: "",
+  PRIVY_APP_ID: "",
+  CLERK_PUBLISHABLE_KEY: "",
+  MANAGED_AUTH_MODE: "full" as const,
+  API_URL: "",
+  WS_URL: "",
+  MCP_OAUTH_RESOURCE_URI: "",
+  ADMIN_ADDRESS: "",
+  EPHEMERAL: false,
+  EPHEMERAL_PR: "",
+};
+
+const SAMPLE_SCENES: PublicHomepageScenesSnapshot = {
+  schemaVersion: 1,
+  generatedAt: "2026-12-06T12:00:00.000Z",
+  influence: [
+    {
+      id: "inf-1:cut-1",
+      gameId: "inf-1",
+      gameSlug: "abacus-spill",
+      gameKind: "influence",
+      gameTitle: "Abacus, Static, and Spill",
+      cutTitle: "The Abacus Deal",
+      phaseLabel: "Round 3 · Mingle",
+      replayHref: "/games/abacus-spill/replay?seq=10",
+      completedAt: "2026-12-06T12:00:00.000Z",
+      backdropUrl: "/home/influence-home-background.png",
+      actors: [
+        { playerId: "p1", name: "Claudia", avatarUrl: "/avatars/claudia-avatar.png", cutoutUrl: "/avatars/claudia-cutout.png", personaKey: "claudia" },
+        { playerId: "p2", name: "Milo", avatarUrl: "/avatars/milo.png", cutoutUrl: "/avatars/milo.png", personaKey: "milo" },
+      ],
+      beats: [
+        {
+          id: "i:dialogue:10",
+          speakerId: "p1",
+          speakerName: "Claudia",
+          thinking: "Lock his vote before revealing mine.",
+          speech: "Tell me where your first vote goes.",
+          audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
+        },
+        {
+          id: "i:dialogue:11",
+          speakerId: "p2",
+          speakerName: "Milo",
+          thinking: "She might flip tomorrow.",
+          speech: "Deal. We survive tonight together.",
+          audioUrl: "/api/games/inf-1/audio/v2?audience=public&thinking=off",
+        },
+      ],
+    },
+  ],
+  werewolf: [
+    {
+      id: "wolf-1:wcut-1",
+      gameId: "wolf-1",
+      gameSlug: "hazy-ruby-sand",
+      gameKind: "werewolf",
+      gameTitle: "Hazy Ruby Sand",
+      cutTitle: "The Seer Claim",
+      phaseLabel: "Day 1 · Village",
+      replayHref: "/games/hazy-ruby-sand/replay?mode=mystery&cursor=3",
+      completedAt: "2026-12-06T15:00:00.000Z",
+      backdropUrl: "/visual/werewolf/rooms-v1/village-hall.webp",
+      actors: [
+        { playerId: "w1", name: "Kaiya", avatarUrl: "/avatars/kaiya.png", cutoutUrl: "/avatars/kaiya.png", personaKey: "kaiya" },
+        { playerId: "w2", name: "Marlow", avatarUrl: "/avatars/marlow.png", cutoutUrl: "/avatars/marlow.png", personaKey: "marlow" },
+      ],
+      beats: [
+        {
+          id: "w:2",
+          speakerId: "w1",
+          speakerName: "Kaiya",
+          thinking: null,
+          speech: "I checked Marlow last night. He is a wolf.",
+          audioUrl: null,
+        },
+      ],
+    },
+  ],
+};
+
+function makeAuthState(opts: {
+  ready?: boolean;
+  authenticated?: boolean;
+  userId?: string | null;
+  withHydratedAccount?: boolean;
+} = {}): InfluenceAuthState {
+  const authenticated = opts.authenticated ?? false;
+  const userId = opts.userId ?? (authenticated ? "u-1" : null);
+  return {
+    ready: opts.ready ?? true,
+    authenticated,
+    token: authenticated ? `tok-${userId}` : null,
+    tokenClaims: authenticated && userId ? { userId } : null,
+    account: authenticated && opts.withHydratedAccount && userId ? { id: userId } : null,
+    login: async () => {},
+    logout: async () => {},
+    openSignIn: () => {},
+    refreshAccount: async () => {},
+  } as unknown as InfluenceAuthState;
+}
+
+const domKeys = [
+  "window",
+  "document",
+  "navigator",
+  "HTMLElement",
+  "HTMLTextAreaElement",
+  "Element",
+  "Node",
+  "Event",
+  "InputEvent",
+  "KeyboardEvent",
+  "PointerEvent",
+  "sessionStorage",
+] as const;
+
+const savedDescriptors = new Map(
+  domKeys.map((key) => [key, Object.getOwnPropertyDescriptor(globalThis, key)]),
+);
+const originalFetch = globalThis.fetch;
+
+let happyWindow: Window;
+
+beforeEach(() => {
+  pushedRoutes.length = 0;
+  happyWindow = new Window({ url: "https://thehouse.game/" });
+  for (const key of domKeys) {
+    const val =
+      key === "window"
+        ? happyWindow
+        : key === "PointerEvent"
+          ? happyWindow.PointerEvent ?? happyWindow.MouseEvent
+          : happyWindow[key];
+    Object.defineProperty(globalThis, key, {
+      configurable: true,
+      writable: true,
+      value: val,
+    });
+  }
+  globalThis.fetch = Object.assign(
+    async () => new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } }),
+    { preconnect: originalFetch.preconnect },
+  );
+});
+
+afterEach(async () => {
+  await act(async () => {
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+  });
+  globalThis.fetch = originalFetch;
+  happyWindow.close();
+  for (const key of domKeys) {
+    const descriptor = savedDescriptors.get(key);
+    if (descriptor) Object.defineProperty(globalThis, key, descriptor);
+    else Reflect.deleteProperty(globalThis, key);
+  }
+});
+
+function clickStageSide(container: HTMLElement, side: "left" | "right") {
+  const stage = container.querySelector("section") as HTMLElement;
+  stage.getBoundingClientRect = () =>
+    ({ left: 0, top: 0, width: 1200, height: 680, right: 1200, bottom: 680, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+  fireEvent.click(stage, { clientX: side === "right" ? 960 : 240, clientY: 320 });
+}
+
+describe("HomepageBroadcastStage", () => {
+  test("renders minimal Watch/Pause/Mute controls, supports left/right stage click, mobile swipe, keyboard arrows, and switches cleanly to Werewolf", () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+
+    // Sub-phase 1: Head-attached thought bubble + trailing thought dots + minimal 3-control bar
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+    expect(view.getByText(/Lock his vote before revealing mine/)).toBeTruthy();
+    expect(view.container.querySelectorAll("[data-thought-tail]").length).toBe(3);
+    expect(view.container.querySelector("[data-in-scene-thinking]")).toBeTruthy();
+    expect(view.getByRole("link", { name: /Watch/ }).getAttribute("href")).toBe(
+      "/games/abacus-spill/replay?seq=10",
+    );
+    expect(view.getByRole("button", { name: "Pause scenes" })).toBeTruthy();
+    expect(view.getByRole("button", { name: "Unmute scene audio" })).toBeTruthy();
+    // Removed busy chrome from active stage footer
+    expect(view.queryByRole("button", { name: "Previous moment" })).toBeNull();
+    expect(view.queryByRole("button", { name: "Next moment" })).toBeNull();
+    expect(view.queryByRole("group", { name: "Scenes" })).toBeNull();
+    expect(view.queryByRole("link", { name: /All games/ })).toBeNull();
+
+    // Right-side click advances to Claudia's speech bubble with diamond caret
+    clickStageSide(view.container, "right");
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(view.container.querySelector("[data-speech-bubble]")).toBeTruthy();
+    expect(view.container.querySelector("[data-speech-tail]")).toBeTruthy();
+
+    // Touch swipe left advances to Milo thinks (without double-firing on synthetic click)
+    const stage = view.container.querySelector("section") as HTMLElement;
+    stage.getBoundingClientRect = () =>
+      ({ left: 0, top: 0, width: 390, height: 610, right: 390, bottom: 610, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+    fireEvent.pointerDown(stage, { pointerId: 1, pointerType: "touch", clientX: 300, clientY: 260, button: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 1, pointerType: "touch", clientX: 180, clientY: 265, button: 0 });
+    fireEvent.click(stage, { clientX: 180, clientY: 265 });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+
+    // Vertical scroll drag does not step forward/backward
+    fireEvent.pointerDown(stage, { pointerId: 2, pointerType: "touch", clientX: 200, clientY: 420, button: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 2, pointerType: "touch", clientX: 210, clientY: 240, button: 0 });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+
+    // ArrowRight keyboard navigation advances to Milo speaks; swipe right goes back to Milo thinks
+    fireEvent.keyDown(stage, { key: "ArrowRight" });
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    fireEvent.pointerDown(stage, { pointerId: 3, pointerType: "touch", clientX: 100, clientY: 260, button: 0 });
+    fireEvent.pointerUp(stage, { pointerId: 3, pointerType: "touch", clientX: 220, clientY: 262, button: 0 });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+
+    // Switch to Werewolf button (aria-pressed) — mystery mode has no thought bubble, goes straight to speech bubble with caret
+    const wolfBtn = view.getByRole("button", { name: "Werewolf" });
+    fireEvent.click(wolfBtn);
+    expect(wolfBtn.getAttribute("aria-pressed")).toBe("true");
+    expect(view.getByText(/I checked Marlow last night/)).toBeTruthy();
+    expect(view.container.querySelector("[data-in-scene-thinking]")).toBeNull();
+    expect(view.container.querySelector("[data-speech-tail]")).toBeTruthy();
+    expect(view.getByRole("link", { name: /Watch/ }).getAttribute("href")).toBe(
+      "/games/hazy-ruby-sand/replay?mode=mystery&cursor=3",
+    );
+  });
+
+  test("left-side click wraps to last beat in single-scene and crosses to preceding scene's final beat (F-018)", () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    // Starting at beat 0 thinking -> left click wraps to beat 1 speaking (Milo)
+    clickStageSide(view.container, "left");
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    // Left click again steps to Milo's thinking
+    clickStageSide(view.container, "left");
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+    // Left click again steps to Claudia's speaking
+    clickStageSide(view.container, "left");
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+  });
+
+  test("reduced-motion allows explicit audio playback after stepping without auto-advancing on ended (F-010)", () => {
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("prefers-reduced-motion"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let playCalls = 0;
+      audioEl.play = () => {
+        playCalls += 1;
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      // Step to speaking sub-phase via right-side click (sets paused=true internally)
+      clickStageSide(view.container, "right");
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+      // Explicit unmute still plays audio even under reduced-motion + manual step
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      expect(playCalls).toBe(1);
+
+      // Audio ended must NOT auto-advance under reduced-motion
+      fireEvent.ended(audioEl);
+      expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("consumes pending audio completion when Play, unhover, or blur resumes after audio end, preserves position on visibility change, and resets on beat change (F-022, F-027)", () => {
+    // 1. Manual pause -> audio ends -> Play resumes and consumes completion once
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    const audioEl = view.container.querySelector("audio")!;
+    audioEl.play = () => Promise.resolve();
+    audioEl.pause = () => {};
+
+    clickStageSide(view.container, "right");
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    // Tab hide/show preserves nonzero playback position (F-027)
+    audioEl.currentTime = 1.75;
+    Object.defineProperty(document, "hidden", { configurable: true, value: true });
+    fireEvent(document, new Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", { configurable: true, value: false });
+    fireEvent(document, new Event("visibilitychange"));
+    expect(audioEl.currentTime).toBe(1.75);
+
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    // Stepping back to thinking rewinds audio currentTime to 0 and clears stale ended state;
+    // stepping forward again replays from the opening instead of resuming halfway through
+    audioEl.currentTime = 2.1;
+    clickStageSide(view.container, "left");
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+    expect(audioEl.currentTime).toBe(0);
+    clickStageSide(view.container, "right");
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    expect(audioEl.currentTime).toBe(0);
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+
+    // Pause manually -> audio ends -> pressing Play immediately consumes ended audio and advances
+    fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+
+    // 2. Hover suspension on Milo speaking -> audio ends -> mouse leave resumes and advances to Claudia thinks
+    clickStageSide(view.container, "right");
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    const stageSection = view.container.querySelector("section")!;
+    fireEvent.mouseEnter(stageSection);
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Deal\. We survive tonight together/)).toBeTruthy();
+    fireEvent.mouseLeave(stageSection);
+    expect(view.getByText("Claudia thinks")).toBeTruthy();
+
+    // 3. Focus suspension -> advance to Claudia speaking, unpause, focus Watch, audio ends -> blur advances to Milo thinks
+    clickStageSide(view.container, "right");
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    const watchLink = view.getByRole("link", { name: /Watch/ });
+    fireEvent.focus(watchLink);
+    fireEvent.ended(audioEl);
+    expect(view.getByText(/Tell me where your first vote goes/)).toBeTruthy();
+    fireEvent.blur(watchLink, { relatedTarget: null });
+    expect(view.getByText("Milo thinks")).toBeTruthy();
+  });
+
+  test("anchors speech caret and thought-tail dots to measured headRectangle and handles wide cutouts vs avatar fallbacks (F-029, F-032)", () => {
+    const makeSceneWithRect = (headRectangle: { x: number; y: number; width: number; height: number }): PublicHomepageScenesSnapshot => ({
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          actors: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.actors[0]!,
+              headRectangle,
+            },
+            SAMPLE_SCENES.influence[0]!.actors[1]!,
+          ],
+        },
+      ],
+    });
+
+    const attachGeometry = (container: HTMLElement) => {
+      const castLayer = container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const bubbleAnchor = container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const activeActor = container.querySelector('[data-active="true"]') as HTMLDivElement;
+      castLayer.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width: 1280, height: 646, right: 1280, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      bubbleAnchor.getBoundingClientRect = () =>
+        ({ left: 40, top: 86, width: 1200, height: 474, right: 1240, bottom: 560, x: 40, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(activeActor, "offsetWidth", { configurable: true, value: 420 });
+      Object.defineProperty(activeActor, "offsetHeight", { configurable: true, value: 568 });
+      return { bubbleAnchor };
+    };
+
+    // Independent expected headY calculator matching CSS active transform (scale 1.13, translateY -4, origin 20% of 568)
+    const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
+      const localHeadY = (rectY + rectH / 2) * renderedH;
+      const originY = 710 - actorH + 0.2 * actorH;
+      const screenY = originY + (localHeadY - 0.2 * actorH) * 1.13 - 4;
+      return screenY - 86;
+    };
+
+    // 1. Wide cutout (1200x1000 -> rendered 420x350) honors its approved headRectangle (F-029, F-032)
+    const viewHigh = render(<HomepageBroadcastStage initialScenes={makeSceneWithRect({ x: 0.4, y: 0.05, width: 0.2, height: 0.14 })} />);
+    const { bubbleAnchor: anchorHigh } = attachGeometry(viewHigh.container);
+    const imgHigh = viewHigh.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(imgHigh, "naturalWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(imgHigh, "naturalHeight", { configurable: true, value: 1000 });
+    fireEvent.load(imgHigh);
+    const expectedHighY = expectedHeadY(350, 0.05, 0.14);
+    const highDots = Array.from(anchorHigh.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
+    expect(highDots.length).toBeGreaterThanOrEqual(2);
+    const highDotCenterY = Number.parseFloat(highDots[0]!.style.top) + Number.parseFloat(highDots[0]!.style.height) / 2;
+    expect(Math.abs(highDotCenterY - expectedHighY)).toBeLessThan(2);
+
+    clickStageSide(viewHigh.container, "right");
+    const highSlot = anchorHigh.querySelector('[data-side="right"]') as HTMLElement;
+    const highTail = anchorHigh.querySelector("[data-speech-tail]") as HTMLElement;
+    const highCaretCenterY = Number.parseFloat(highSlot.style.top) + 2 + Number.parseFloat(highTail.style.top) + 8;
+    expect(Math.abs(highCaretCenterY - expectedHighY)).toBeLessThan(2);
+    viewHigh.unmount();
+
+    // 2. Lower headRectangle shifts both thought-tail dots and [data-speech-tail] center to the independent expected headY (F-032)
+    const viewLow = render(<HomepageBroadcastStage initialScenes={makeSceneWithRect({ x: 0.4, y: 0.22, width: 0.2, height: 0.14 })} />);
+    const { bubbleAnchor: anchorLow } = attachGeometry(viewLow.container);
+    const imgLow = viewLow.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(imgLow, "naturalWidth", { configurable: true, value: 1200 });
+    Object.defineProperty(imgLow, "naturalHeight", { configurable: true, value: 1000 });
+    fireEvent.load(imgLow);
+    const expectedLowY = expectedHeadY(350, 0.22, 0.14);
+    const lowDots = Array.from(anchorLow.querySelectorAll("[data-thought-tail]")) as HTMLElement[];
+    expect(lowDots.length).toBeGreaterThanOrEqual(2);
+    const lowDotCenterY = Number.parseFloat(lowDots[0]!.style.top) + Number.parseFloat(lowDots[0]!.style.height) / 2;
+    expect(Math.abs(lowDotCenterY - expectedLowY)).toBeLessThan(2);
+
+    clickStageSide(viewLow.container, "right");
+    const slot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
+    const tailEl = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
+    expect(tailEl).toBeTruthy();
+    const caretCenterY = Number.parseFloat(slot.style.top) + 2 + Number.parseFloat(tailEl.style.top) + 8;
+    expect(Math.abs(caretCenterY - expectedLowY)).toBeLessThan(2);
+
+    // 3. Fallback to narrow avatar after cutout error ignores failed cutout's headRectangle (F-029)
+    fireEvent.error(imgLow);
+    const fallbackAvatar = viewLow.getByAltText("Claudia") as HTMLImageElement;
+    Object.defineProperty(fallbackAvatar, "naturalWidth", { configurable: true, value: 600 });
+    Object.defineProperty(fallbackAvatar, "naturalHeight", { configurable: true, value: 900 });
+    fireEvent.load(fallbackAvatar);
+    const expectedAvatarY = expectedHeadY(630, 0.22, 0.44);
+    const avatarSlot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
+    const avatarTail = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
+    const avatarCaretCenterY = Number.parseFloat(avatarSlot.style.top) + 2 + Number.parseFloat(avatarTail.style.top) + 8;
+    expect(Math.abs(avatarCaretCenterY - expectedAvatarY)).toBeLessThan(2);
+    viewLow.unmount();
+
+    // 4. Narrow avatar-only actors (identical cutoutUrl === avatarUrl AND cutoutUrl: null) use portrait geometry (F-029)
+    for (const cutoutUrl of ["/avatars/narrow.png", null]) {
+      const avatarOnlySnap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              { playerId: "p1", name: "Claudia", avatarUrl: "/avatars/narrow.png", cutoutUrl, personaKey: "claudia", headRectangle: null },
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+            ],
+          },
+        ],
+      };
+      const viewAv = render(<HomepageBroadcastStage initialScenes={avatarOnlySnap} />);
+      const { bubbleAnchor: avAnchor } = attachGeometry(viewAv.container);
+      const avImg = viewAv.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(avImg, "naturalWidth", { configurable: true, value: 600 });
+      Object.defineProperty(avImg, "naturalHeight", { configurable: true, value: 900 });
+      fireEvent.load(avImg);
+      clickStageSide(viewAv.container, "right");
+      const avSlot = avAnchor.querySelector('[data-side="right"]') as HTMLElement;
+      const avTail = avAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      const avCaretY = Number.parseFloat(avSlot.style.top) + 2 + Number.parseFloat(avTail.style.top) + 8;
+      expect(Math.abs(avCaretY - expectedAvatarY)).toBeLessThan(2);
+      viewAv.unmount();
+    }
+
+    // 5. Cramped desktop (~730px) holds data-bubble-top="true" across BOTH thinking and speaking,
+    //    tracks real observed elements on ResizeObserver, remeasures actor-only height changes,
+    //    and converges without oscillation at the 920x750 narrow-avatar and 730x580 off-center cutout thresholds (F-028, F-033)
+    const observers: Array<{ observed: Set<Element>; cb: () => void }> = [];
+    const dispatchResizeFor = (target: Element) => {
+      act(() => {
+        for (const entry of observers) {
+          if (entry.observed.has(target)) entry.cb();
+        }
+      });
+    };
+    const prevResizeObserver = globalThis.ResizeObserver;
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private entry: { observed: Set<Element>; cb: () => void };
+      constructor(cb: ResizeObserverCallback) {
+        this.entry = {
+          observed: new Set(),
+          cb: () => cb([], this as unknown as ResizeObserver),
+        };
+        observers.push(this.entry);
+      }
+      observe(el: Element) {
+        this.entry.observed.add(el);
+      }
+      unobserve(el: Element) {
+        this.entry.observed.delete(el);
+      }
+      disconnect() {
+        this.entry.observed.clear();
+      }
+    } as unknown as typeof ResizeObserver;
+
+    try {
+      const threeCastCentered: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              SAMPLE_SCENES.influence[0]!.actors[0]!,
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+            ],
+          },
+        ],
+      };
+      const viewCramped = render(<HomepageBroadcastStage initialScenes={threeCastCentered} />);
+      const crampedCast = viewCramped.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const crampedAnchor = viewCramped.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const crampedActor = viewCramped.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      let width = 730;
+      let actorHeight = 426;
+      crampedCast.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width, height: 646, right: width, bottom: 710, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      crampedAnchor.getBoundingClientRect = () =>
+        ({ left: 20, top: 86, width: width - 40, height: 474, right: width - 20, bottom: 560, x: 20, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(crampedActor, "offsetWidth", { configurable: true, get: () => 280 });
+      Object.defineProperty(crampedActor, "offsetHeight", { configurable: true, get: () => actorHeight });
+
+      const crampedImg = viewCramped.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(crampedImg, "naturalWidth", { configurable: true, value: 800 });
+      Object.defineProperty(crampedImg, "naturalHeight", { configurable: true, value: 1400 });
+      fireEvent.load(crampedImg);
+      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+
+      // Stepping from thinking to speaking keeps top placement stable (no 66% -> 88% actor jump, F-028)
+      clickStageSide(viewCramped.container, "right");
+      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+
+      // Resizing cast layer to wide (1280px) exits top mode; dispatching an actor-only resize event updates caret to 88% headY (F-033)
+      width = 1280;
+      dispatchResizeFor(crampedCast);
+      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeNull();
+      actorHeight = 568;
+      dispatchResizeFor(crampedActor);
+      const wideSlot = crampedAnchor.querySelector('[data-side="right"]') as HTMLElement;
+      const wideTail = crampedAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      const wideCaretCenterY = Number.parseFloat(wideSlot.style.top) + 2 + Number.parseFloat(wideTail.style.top) + 8;
+      // 800x1400 cutout in 280x(568*1.48) -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
+      const expectedWideY = expectedHeadY(490, 0.03, 0.14, 568);
+      expect(Math.abs(wideCaretCenterY - expectedWideY)).toBeLessThan(2);
+      viewCramped.unmount();
+
+      // 6. Centered narrow-avatar threshold (920x750, 856px anchor, 450x1000 avatar) straddles old 220px threshold
+      //    and must stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      const narrowAvatarCentered: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              { playerId: "p1", name: "Claudia", avatarUrl: "/avatars/tall-avatar.png", cutoutUrl: null, personaKey: "claudia", headRectangle: null },
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+            ],
+          },
+        ],
+      };
+      const viewThresh = render(<HomepageBroadcastStage initialScenes={narrowAvatarCentered} />);
+      const threshCast = viewThresh.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const threshAnchor = viewThresh.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const threshActor = viewThresh.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      let threshActorH = 604; // 88% of 686
+      threshCast.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width: 920, height: 686, right: 920, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      threshAnchor.getBoundingClientRect = () =>
+        ({ left: 32, top: 86, width: 856, height: 500, right: 888, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(threshActor, "offsetWidth", { configurable: true, value: 360 });
+      Object.defineProperty(threshActor, "offsetHeight", { configurable: true, get: () => threshActorH });
+      const threshImg = viewThresh.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(threshImg, "naturalWidth", { configurable: true, value: 450 });
+      Object.defineProperty(threshImg, "naturalHeight", { configurable: true, value: 1000 });
+      fireEvent.load(threshImg);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+
+      threshActorH = 453; // 66% of 686
+      dispatchResizeFor(threshActor);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      dispatchResizeFor(threshActor);
+      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      viewThresh.unmount();
+
+      // 7. Off-center headRectangle cutout (730x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
+      //    must also stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      const offCenterFourCast: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              {
+                ...SAMPLE_SCENES.influence[0]!.actors[0]!,
+                headRectangle: { x: 0.52, y: 0.04, width: 0.32, height: 0.16 },
+              },
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+              { playerId: "p4", name: "Nora", avatarUrl: "/avatars/nora.png", cutoutUrl: "/avatars/nora.png", personaKey: "nora" },
+            ],
+          },
+        ],
+      };
+      const viewOffCenter = render(<HomepageBroadcastStage initialScenes={offCenterFourCast} />);
+      const offCast = viewOffCenter.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const offAnchor = viewOffCenter.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const offActor = viewOffCenter.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      let offActorH = 454; // 88% of 516
+      offCast.getBoundingClientRect = () =>
+        ({ left: 0, top: 64, width: 730, height: 516, right: 730, bottom: 580, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      offAnchor.getBoundingClientRect = () =>
+        ({ left: 22, top: 86, width: 686, height: 416, right: 708, bottom: 502, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(offActor, "offsetWidth", { configurable: true, value: 280 });
+      Object.defineProperty(offActor, "offsetHeight", { configurable: true, get: () => offActorH });
+      const offImg = viewOffCenter.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(offImg, "naturalWidth", { configurable: true, value: 400 });
+      Object.defineProperty(offImg, "naturalHeight", { configurable: true, value: 1000 });
+      fireEvent.load(offImg);
+      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+
+      offActorH = 341; // 66% of 516
+      dispatchResizeFor(offActor);
+      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      dispatchResizeFor(offActor);
+      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+    } finally {
+      globalThis.ResizeObserver = prevResizeObserver;
+    }
+  });
+
+  test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {
+    const prevMatchMedia = window.matchMedia;
+    window.matchMedia = ((query: string) => ({
+      matches: query.includes("max-width: 720px"),
+      media: query,
+      onchange: null,
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      addListener: () => {},
+      removeListener: () => {},
+      dispatchEvent: () => false,
+    })) as unknown as typeof window.matchMedia;
+
+    try {
+      const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+      const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]")!;
+      expect(bubbleAnchor).toBeTruthy();
+      const thinkingEl = bubbleAnchor.querySelector("[data-in-scene-thinking]");
+      expect(thinkingEl).toBeTruthy();
+      expect(bubbleAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+      // Top bar precedes bubble anchor in DOM order inside the HUD flex column
+      const topBar = view.getByRole("heading", { level: 1 }).closest("div")!;
+      expect(Boolean(topBar.compareDocumentPosition(bubbleAnchor) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+
+      // Step to speaking sub-phase: bottom-pointing speech caret also renders inside bubbleAnchor
+      clickStageSide(view.container, "right");
+      expect(bubbleAnchor.querySelector("[data-speech-bubble]")).toBeTruthy();
+      expect(bubbleAnchor.querySelector("[data-speech-tail]")).toBeTruthy();
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
+  test("renders full 200-char thinking and 240-char speech with dense fitting instead of clipping", () => {
+    const longThinking = "A".repeat(165) + " decisive final thought clause.";
+    const longSpeech = "B".repeat(205) + " decisive final speech clause.";
+    const longSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinking: longThinking,
+              speech: longSpeech,
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={longSnapshot} />);
+    const thoughtP = view.getByText(longThinking);
+    expect(thoughtP.getAttribute("data-dense")).toBe("true");
+
+    clickStageSide(view.container, "right");
+    const speechP = view.getByText(longSpeech);
+    expect(speechP.getAttribute("data-dense")).toBe("true");
+  });
+
+  test("falls back from cutout to avatar to monogram initials without infinite retry loops (F-003)", () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    const claudiaImg = view.getByAltText("Claudia") as HTMLImageElement;
+    expect(claudiaImg.getAttribute("src")).toBe("/avatars/claudia-cutout.png");
+
+    // 1st failure: falls back to avatarUrl
+    fireEvent.error(claudiaImg);
+    const fallbackImg = view.getByAltText("Claudia") as HTMLImageElement;
+    expect(fallbackImg.getAttribute("src")).toBe("/avatars/claudia-avatar.png");
+
+    // 2nd failure: stops retrying images and renders initials monogram
+    fireEvent.error(fallbackImg);
+    expect(view.queryByAltText("Claudia")).toBeNull();
+    expect(view.getByText("CL")).toBeTruthy();
+  });
+
+  test("ignores stale audio play rejections after switching beats (F-011)", async () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    const audioEl = view.container.querySelector("audio")!;
+    let rejectFirst!: (reason?: unknown) => void;
+    let playCall = 0;
+    audioEl.play = () => {
+      playCall += 1;
+      if (playCall === 1) {
+        return new Promise<void>((_resolve, reject) => {
+          rejectFirst = reject;
+        });
+      }
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Advance to speaking sub-phase so audio starts playing on beat 1
+    clickStageSide(view.container, "right");
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+
+    const audioToggle = view.getByRole("button", { name: "Unmute scene audio" });
+    fireEvent.click(audioToggle);
+    expect(audioToggle.getAttribute("aria-pressed")).toBe("true");
+
+    // Advance to beat 2 speaking before first play promise rejects
+    clickStageSide(view.container, "right");
+    clickStageSide(view.container, "right");
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+
+    await act(async () => {
+      rejectFirst(new Error("stale failure"));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+
+    // Audio must remain enabled for the newer beat
+    expect(view.getByRole("button", { name: "Mute scene audio" }).getAttribute("aria-pressed")).toBe("true");
+  });
+
+  test("shows clean empty stage with zero hardcoded dev characters when env has no ready cuts", () => {
+    const emptySnapshot: PublicHomepageScenesSnapshot = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-06T12:00:00.000Z",
+      influence: [],
+      werewolf: [],
+    };
+    const view = render(<HomepageBroadcastStage initialScenes={emptySnapshot} />);
+
+    expect(view.getByText("The stage is set.")).toBeTruthy();
+    expect(view.queryByText(/Thinking ·/)).toBeNull();
+    expect(view.queryByText("Marlow Reed")).toBeNull();
+    expect(view.queryByText("Vivienne Ashcombe")).toBeNull();
+  });
+
+  test("preserves distinct loading, waking-error recovery, and genuine empty states when SSR returns null", async () => {
+    let attempt = 0;
+    globalThis.fetch = Object.assign(
+      async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return new Response(JSON.stringify({ error: "Server unavailable" }), {
+            status: 500,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify(SAMPLE_SCENES), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const view = render(<HomepageBroadcastStage initialScenes={null} />);
+
+    // Initial cold state shows HouseWakeNotice bar instead of falsely showing the empty catalog state
+    expect(view.container.querySelector('[data-stage-status="loading"]')).toBeTruthy();
+    expect(view.queryByText("The stage is set.")).toBeNull();
+
+    // Failed fetch surfaces alert recovery state with Try again button (never falls through to empty)
+    const alert = await view.findByRole("alert");
+    expect(alert.getAttribute("data-testid")).toBe("house-cold-start-error");
+    expect(view.queryByText("The stage is set.")).toBeNull();
+
+    // Clicking Try again recovers cleanly into the live broadcast stage
+    fireEvent.click(view.getByRole("button", { name: "Try again" }));
+    expect(await view.findByText("Claudia thinks")).toBeTruthy();
+  });
+
+  test("renders SSR server HTML with curated thought bubble, cold loading bar, and genuine empty fallback cleanly (F-017)", () => {
+    const populatedHtml = renderToStaticMarkup(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
+      </RuntimeConfigProvider>,
+    );
+    expect(populatedHtml).toContain("Lock his vote before revealing mine.");
+    expect(populatedHtml).toContain("data-in-scene-thinking");
+    expect(populatedHtml).toContain("/games/abacus-spill/replay?seq=10");
+
+    // SSR null (cold miss/timeout) renders the HouseWakeNotice loading bar rather than claiming an empty catalog
+    const coldLoadingHtml = renderToStaticMarkup(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <HomepageHero initialScenes={null} recentUpdates={[]} />
+      </RuntimeConfigProvider>,
+    );
+    expect(coldLoadingHtml).toContain("Opening stage");
+    expect(coldLoadingHtml).not.toContain("The stage is set.");
+
+    // Genuine empty snapshot renders the approved empty stage
+    const emptyHtml = renderToStaticMarkup(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <HomepageHero
+          initialScenes={{
+            schemaVersion: 1,
+            generatedAt: "2026-12-06T12:00:00.000Z",
+            influence: [],
+            werewolf: [],
+          }}
+          recentUpdates={[]}
+        />
+      </RuntimeConfigProvider>,
+    );
+    expect(emptyHtml).toContain("The stage is set.");
+  });
+});
+
+describe("HomepageAiBar", () => {
+  test("picks a spark from Ideas, manages Escape focus, and routes directly into /agents/create?idea=<id>", async () => {
+    const view = render(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+          <HomepageAiBar />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+
+    const ideasTrigger = view.getByRole("button", { name: "Ideas" });
+    fireEvent.click(ideasTrigger);
+    const dialog = view.getByRole("dialog", { name: "Character ideas" });
+    const sparkButtons = dialog.querySelectorAll("button[aria-pressed]");
+    expect(sparkButtons.length).toBeGreaterThan(0);
+
+    // Escape closes dialog and restores focus to trigger (F-016)
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
+    expect(document.activeElement).toBe(ideasTrigger);
+
+    // Reopen, pick spark, and submit
+    fireEvent.click(ideasTrigger);
+    const reopened = view.getByRole("dialog", { name: "Character ideas" });
+    fireEvent.click(reopened.querySelectorAll("button[aria-pressed]")[0]!);
+
+    const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
+    expect(textarea.value.length).toBeGreaterThan(10);
+    const chosenText = textarea.value;
+    // Simulate a multi-line expanded textarea before submit; entering busy must reset inline height so "Opening…" aligns with Ideas
+    textarea.style.height = "64px";
+
+    fireEvent.click(view.getByRole("button", { name: "Create contestant" }));
+
+    await waitFor(() => {
+      expect(pushedRoutes).toHaveLength(1);
+    });
+    expect(textarea.style.height).toBe("");
+
+    const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
+    expect(dest.pathname).toBe("/agents/create");
+    expect(dest.searchParams.get("flow")).toBeNull();
+    const ideaId = dest.searchParams.get("idea");
+    expect(ideaId).toBeTruthy();
+    expect(readCampaignIdea(ideaId!)?.text).toBe(chosenText);
+  });
+
+  test("clears account A remote draft immediately on switching to account B (F-002)", async () => {
+    globalThis.fetch = Object.assign(
+      async (input: string | URL | Request) => {
+        const url = String(input);
+        if (url.endsWith("/api/agent-profiles/drafts")) {
+          return new Response(
+            JSON.stringify([
+              { scope: "create:manage:none", name: "", updatedAt: "2026-12-07T12:00:00.000Z" },
+              { scope: "create", name: "Alice Draft", updatedAt: "2026-12-06T12:00:00.000Z" },
+            ]),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (url.endsWith("/api/agent-profiles/drafts/create%3Amanage%3Anone")) {
+          return new Response(
+            JSON.stringify({
+              version: "v5",
+              document: {
+                version: AGENT_EDITOR_DRAFT_VERSION,
+                savedAt: "2026-12-07T12:00:00.000Z",
+                current: { name: "", personality: "" },
+                conversation: { input: "Legacy unsent prompt only", messages: [] },
+              },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            version: "v4",
+            document: {
+              version: AGENT_EDITOR_DRAFT_VERSION,
+              savedAt: "2026-12-06T12:00:00.000Z",
+              current: { name: "Alice Draft", personality: "Sharp schemer" },
+            },
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      },
+      { preconnect: originalFetch.preconnect },
+    );
+
+    const view = render(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <InfluenceAuthContext.Provider
+          value={makeAuthState({ authenticated: true, userId: "user-a", withHydratedAccount: true })}
+        >
+          <HomepageAiBar />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+
+    expect(await view.findByText(/Continue Alice Draft/)).toBeTruthy();
+
+    // Switch to account B whose fetch fails — account A's draft must vanish immediately
+    globalThis.fetch = Object.assign(
+      async () => new Response("error", { status: 500 }),
+      { preconnect: originalFetch.preconnect },
+    );
+    view.rerender(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <InfluenceAuthContext.Provider
+          value={makeAuthState({ authenticated: true, userId: "user-b", withHydratedAccount: true })}
+        >
+          <HomepageAiBar />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+
+    expect(view.queryByText(/Continue Alice Draft/)).toBeNull();
+  });
+
+  test("locks submitted idea during pending auth verification and cancels delayed navigation on unmount (F-012, F-013)", async () => {
+    // 1. F-012: Capture original text while authReady=false and close Ideas dialog
+    const view = render(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <InfluenceAuthContext.Provider value={makeAuthState({ ready: false, authenticated: false })}>
+          <HomepageAiBar />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+
+    const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
+    fireEvent.input(textarea, { target: { value: "A quiet librarian with knives" } });
+    fireEvent.click(view.getByRole("button", { name: "Ideas" }));
+    expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+
+    // Submit while auth is not ready -> popover closes immediately and locks submission
+    fireEvent.click(view.getByRole("button", { name: "Create contestant" }));
+    expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
+
+    // Auth finishes loading -> proceeds with exact original text
+    view.rerender(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <InfluenceAuthContext.Provider value={makeAuthState({ ready: true, authenticated: false })}>
+          <HomepageAiBar />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+
+    await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+    const ideaId = new URL(pushedRoutes[0]!, "https://thehouse.game").searchParams.get("idea")!;
+    expect(readCampaignIdea(ideaId)?.text).toBe("A quiet librarian with knives");
+    view.unmount();
+
+    // 2. F-013: Unmounting during transition delay prevents storage write & router push
+    pushedRoutes.length = 0;
+    const beforeStorageCount = sessionStorage.length;
+    const view2 = render(
+      <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+        <InfluenceAuthContext.Provider value={makeAuthState({ ready: true, authenticated: false })}>
+          <HomepageAiBar onTransitionStart={() => {}} />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+    const textarea2 = view2.getByLabelText("Make your contestant") as HTMLTextAreaElement;
+    fireEvent.input(textarea2, { target: { value: "Unmount test contestant" } });
+    fireEvent.click(view2.getByRole("button", { name: "Create contestant" }));
+    view2.unmount();
+
+    await new Promise((resolve) => setTimeout(resolve, 230));
+    expect(pushedRoutes).toHaveLength(0);
+    expect(sessionStorage.length).toBe(beforeStorageCount);
+  });
+});

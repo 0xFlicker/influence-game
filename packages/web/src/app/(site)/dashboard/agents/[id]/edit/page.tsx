@@ -4,7 +4,7 @@ import { AgentEditContent } from "@/app/dashboard/agents/agent-edit-content";
 import type { AgentEntryIntent } from "@/lib/agent-entry";
 
 export const metadata = {
-  title: "Edit Agent — Influence",
+  title: "Edit Agent — The House",
 };
 
 export default async function AgentEditPage({
@@ -21,10 +21,10 @@ export default async function AgentEditPage({
     : query.flow === "daily_free" ? { flow: "daily_free", seasonId: query.seasonId, season: query.season } : undefined;
 
   return (
-    <div className="min-h-screen flex flex-col">
+    <div className="influence-page min-h-screen flex flex-col">
       <Nav />
       <main className="w-full flex-1">
-        <AuthGate>
+        <AuthGate preset="agents">
           <AgentEditContent returnTo={query.returnTo} agentId={id} imageRequest={query.imageRequest} sourceReviewId={query.sourceReviewId} profileRequest={query.profileRequest === "1" && !query.sourceReviewId} intent={intent} />
         </AuthGate>
       </main>

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import {
   isAgentCreationAction,
   type AgentCreationAction,
@@ -10,6 +10,7 @@ import {
   AnonymousHumanCheck,
   type AnonymousHumanCheckState,
 } from "@/components/anonymous-human-check";
+import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import { apiFetch, ApiError, type AgentGender } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
@@ -67,6 +68,7 @@ export interface CreationTurnOutcome {
   hasCharacter: boolean;
   visualDesign?: string;
   continuationToken?: string;
+  stale?: boolean;
 }
 
 function formatMessageForHistory(message: CharacterConversationMessage): string {
@@ -112,6 +114,8 @@ function CreationMessageBubble({
 
 export function AgentCreationChat({
   onIssue,
+  inlineIssueNotice,
+  cancelNonce = 0,
   preferences,
   composerNotice,
   editing = false,
@@ -144,6 +148,8 @@ export function AgentCreationChat({
   onAutoSendConsumed,
 }: {
   onIssue?: (cause: unknown) => void;
+  inlineIssueNotice?: ReactNode;
+  cancelNonce?: number;
   preferences?: ReactNode;
   composerNotice?: ReactNode;
   editing?: boolean;
@@ -185,7 +191,7 @@ export function AgentCreationChat({
     creationTraitIds: AgentCreationTraitId[];
     visualNote: string;
     precomputedVisualDesign?: string;
-  }) => Promise<void> | void;
+  }) => Promise<boolean | void> | boolean | void;
   visualPrepassBusy?: boolean;
   artworkStarted?: boolean;
   autoSendRequest?: {
@@ -270,8 +276,13 @@ export function AgentCreationChat({
 
   const autoSentIds = useRef<Set<string>>(new Set());
   const inFlight = useRef(false);
+  const activeSendId = useRef(0);
+  const activeOriginalInput = useRef("");
+  const handledCancelNonce = useRef(cancelNonce);
   const composer = useRef<HTMLTextAreaElement>(null);
+  const composerShell = useRef<HTMLDivElement>(null);
   const composerDock = useRef<HTMLDivElement>(null);
+  const { isTargetHidden, registerTarget } = useCreatorBarTransition();
   const handledScope = useRef<typeof scope>(undefined);
   const chatLog = useRef<HTMLDivElement>(null);
 
@@ -333,10 +344,37 @@ export function AgentCreationChat({
     }
   }, [messages, submitted, working]);
 
+  // Release an invalidated in-flight send immediately (e.g. after a failed Discard)
+  // and restore the pending user prompt without letting the stale request disturb later turns.
+  useEffect(() => {
+    if (cancelNonce === handledCancelNonce.current) return;
+    handledCancelNonce.current = cancelNonce;
+    if (!inFlight.current) return;
+    activeSendId.current += 1;
+    inFlight.current = false;
+    setPending(false);
+    setSubmitted(null);
+    const restored = activeOriginalInput.current;
+    activeOriginalInput.current = "";
+    if (restored) {
+      setInput((current) => current || restored);
+    }
+  }, [cancelNonce]);
+
+  // Register composer shell for shared-element glide from `/` or `/season-1/create`.
+  useLayoutEffect(() => {
+    registerTarget(composerShell.current);
+    return () => registerTarget(null);
+  }, [registerTarget, ended]);
+
   // Auto-size single-line textarea cleanly without manual resize handles.
   useEffect(() => {
     const el = composer.current;
     if (!el) return;
+    if (composerBusy || !input) {
+      el.style.height = "";
+      return;
+    }
     el.style.height = "auto";
     const nextHeight = Math.min(el.scrollHeight || 0, 112);
     if (nextHeight > 0) el.style.height = `${nextHeight}px`;
@@ -412,15 +450,19 @@ export function AgentCreationChat({
     setIngredientsOpen(false);
     setInput("");
     if (visualUserMessage) setSubmitted(visualUserMessage);
+    const sendId = ++activeSendId.current;
+    activeOriginalInput.current = visualNote;
     inFlight.current = true;
     setPending(true);
     setError(null);
+    let succeeded = false;
     try {
-      await onPrepareVisualReveal({
+      const accepted = await onPrepareVisualReveal({
         creationTraitIds,
         visualNote,
         ...(precomputedVisualDesign ? { precomputedVisualDesign } : {}),
       });
+      if (accepted === false || sendId !== activeSendId.current) return;
       if (visualUserMessage) {
         setMessages((current) => {
           const base = current.length ? current : [openingMessage];
@@ -435,13 +477,19 @@ export function AgentCreationChat({
         });
       }
       setStage("portrait");
+      succeeded = true;
     } catch (cause) {
+      if (sendId !== activeSendId.current) return;
       if (visualNote) setInput(visualNote);
       setError(cause);
     } finally {
-      setSubmitted(null);
-      inFlight.current = false;
-      setPending(false);
+      if (sendId === activeSendId.current) {
+        activeOriginalInput.current = "";
+        if (!succeeded && visualNote) setInput((current) => current || visualNote);
+        setSubmitted(null);
+        inFlight.current = false;
+        setPending(false);
+      }
     }
   }
 
@@ -498,6 +546,8 @@ export function AgentCreationChat({
         ? "Design their appearance using these look & style ingredients."
         : "Create a character from these ingredients.");
     const originalInput = text || input;
+    const sendId = ++activeSendId.current;
+    activeOriginalInput.current = originalInput;
     let succeeded = false;
 
     setIngredientsOpen(false);
@@ -569,6 +619,10 @@ export function AgentCreationChat({
         };
       }
 
+      if (turn.stale || sendId !== activeSendId.current) {
+        return;
+      }
+
       if (turn.continuationToken) {
         setContinuationToken(turn.continuationToken);
       }
@@ -591,20 +645,21 @@ export function AgentCreationChat({
       if (action === "bring_to_life" || action === "revise_image") {
         const activeTraitIds = [...creationTraitIds];
         if (action === "bring_to_life" && !editing && !hasImage && onPrepareVisualReveal) {
-          await onPrepareVisualReveal({
+          const accepted = await onPrepareVisualReveal({
             creationTraitIds: activeTraitIds,
             visualNote: trimmedText,
             ...(turn.visualDesign?.trim()
               ? { precomputedVisualDesign: turn.visualDesign.trim() }
               : {}),
           });
+          if (accepted === false || sendId !== activeSendId.current) return;
         } else {
           const accepted = await onAppearance(
             requestMessage,
             action === "revise_image" ? "edit" : "create",
             turn.visualDesign?.trim() || undefined,
           );
-          if (!accepted) return;
+          if (!accepted || sendId !== activeSendId.current) return;
         }
         setMessages((current) => [
           ...(current.length ? current : [openingMessage]),
@@ -630,6 +685,7 @@ export function AgentCreationChat({
       setSections([]);
       succeeded = true;
     } catch (cause) {
+      if (sendId !== activeSendId.current) return;
       setPoolBusy(
         cause instanceof ApiError && cause.code === "anonymous_pool_busy",
       );
@@ -644,10 +700,13 @@ export function AgentCreationChat({
       }
       setError(cause);
     } finally {
-      if (!succeeded) setInput((current) => current || originalInput);
-      setSubmitted(null);
-      inFlight.current = false;
-      setPending(false);
+      if (sendId === activeSendId.current) {
+        activeOriginalInput.current = "";
+        if (!succeeded) setInput((current) => current || originalInput);
+        setSubmitted(null);
+        inFlight.current = false;
+        setPending(false);
+      }
     }
   }
 
@@ -899,7 +958,7 @@ export function AgentCreationChat({
 
           <div className="space-y-2">
 
-          {!onIssue && error && (
+          {inlineIssueNotice ?? (!onIssue && error ? (
             <AgentIssueNotice
               issue={error}
               onAction={
@@ -908,7 +967,7 @@ export function AgentCreationChat({
                   : undefined
               }
             />
-          )}
+          ) : null)}
 
           {anonymous && poolBusy && (
             <div className="flex items-center gap-4 text-sm">
@@ -1012,9 +1071,11 @@ export function AgentCreationChat({
 
           {!ended && (
             <div
+              ref={composerShell}
               className="agent-creation-composer-shell"
               data-updating={composerBusy || undefined}
               data-ready-reveal={readyForDirectReveal || undefined}
+              data-handoff-hidden={isTargetHidden || undefined}
             >
               {selectedChips.length > 0 && onCreationTraitIdsChange && (
                 <div
@@ -1047,7 +1108,7 @@ export function AgentCreationChat({
                 </div>
               )}
 
-              <div className="flex items-end gap-2 px-2.5 py-2">
+              <div className="flex items-end gap-2.5 px-2.5 py-[9px]">
                 {onCreationTraitIdsChange && (
                   <button
                     type="button"
@@ -1110,27 +1171,27 @@ export function AgentCreationChat({
                     }
                   }}
                   rows={1}
-                  className="agent-creation-composer min-h-[36px] max-h-28 w-full flex-1 resize-none border-0 bg-transparent px-1.5 py-1.5 text-base leading-6 text-white placeholder:text-white/45 focus:outline-none"
+                  className="agent-creation-composer min-h-[38px] max-h-28 w-full flex-1 resize-none border-0 bg-transparent px-1 py-[7px] text-base leading-6 text-white placeholder:text-white/45 focus:outline-none"
                 />
 
                 <button
                   type="button"
                   aria-label={sendButtonLabel}
                   title={sendButtonLabel}
-                  aria-busy={working}
+                  aria-busy={composerBusy}
                   data-ready-reveal={readyForDirectReveal || undefined}
                   disabled={sendButtonDisabled}
                   onClick={() => void send()}
-                  className="agent-composer-submit group flex size-9 shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 disabled:opacity-35"
+                  className="agent-composer-submit group flex size-[38px] shrink-0 items-center justify-center rounded-full focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-200 disabled:opacity-35"
                 >
                   <span
-                    className={`flex size-8 items-center justify-center rounded-full transition-colors ${
+                    className={`flex size-[38px] items-center justify-center rounded-full transition-colors ${
                       readyForDirectReveal
                         ? "bg-[#e3c796] text-[#1a130b] shadow-[0_0_16px_rgba(227,199,150,0.4)] group-hover:bg-[#f0d9ad]"
-                        : "bg-[#dec294] text-[#241b10] group-hover:bg-[#ead4ac]"
+                        : "bg-[#e1c698] text-[#1f170c] group-hover:bg-[#f0d9ad]"
                     }`}
                   >
-                    {working ? (
+                    {composerBusy ? (
                       <span
                         aria-hidden="true"
                         className="size-4 animate-spin rounded-full border-2 border-current/25 border-t-current motion-reduce:animate-none"

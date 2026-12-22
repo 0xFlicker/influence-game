@@ -3,7 +3,7 @@ import { Nav } from "@/components/nav";
 import { AuthenticationRoute } from "@/components/authentication-route";
 
 export const metadata: Metadata = {
-  title: "Create account — Influence",
+  title: "Create account — The House",
 };
 
 export default function SignUpPage() {

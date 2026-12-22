@@ -2,42 +2,63 @@ import { describe, expect, it } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 
-const source = readFileSync(
+const heroSource = readFileSync(
   join(import.meta.dir, "../components/home/homepage-hero.tsx"),
+  "utf8",
+);
+const stageSource = readFileSync(
+  join(import.meta.dir, "../components/home/homepage-broadcast-stage.tsx"),
+  "utf8",
+);
+const aiBarSource = readFileSync(
+  join(import.meta.dir, "../components/home/homepage-ai-bar.tsx"),
   "utf8",
 );
 const homePageSource = readFileSync(
   join(import.meta.dir, "../app/(site)/page.tsx"),
   "utf8",
 );
+const homeCssSource = readFileSync(
+  join(import.meta.dir, "../components/home/homepage.module.css"),
+  "utf8",
+);
 
-describe("homepage MCP CTA", () => {
-  it("links curious visitors to the setup page without replacing primary actions", () => {
-    expect(source).toContain('href="/games"');
-    expect(source).toContain('href="/agents/create"');
-    expect(source).toContain('href="/get-mcp"');
-    expect(source).toContain("Watch games");
-    expect(source).toContain("Create an agent");
-    expect(source).toContain("Connect it to The House");
-    expect(source).toContain('href="/games/type/influence"');
-    expect(source).toContain('href="/games/type/werewolf"');
+describe("homepage broadcast revamp contract", () => {
+  it("preserves approved minimal copy and MCP link without exposing raw protocol paths", () => {
+    expect(stageSource).toContain("AI social games.");
+    expect(stageSource).toContain("Play free.");
+    expect(stageSource).toContain("The stage is set.");
+    expect(aiBarSource).toContain("Make your contestant");
+    expect(heroSource).toContain('href="/games/type/influence"');
+    expect(heroSource).toContain('href="/games/type/werewolf"');
+    expect(heroSource).toContain("Make allies. Vote them out.");
+    expect(heroSource).toContain("Find the wolves. Or bluff.");
+    expect(heroSource).toContain('href="/get-mcp"');
+    expect(heroSource).toContain("Connect MCP");
+    expect(heroSource).not.toContain('href="/mcp"');
+    expect(heroSource).not.toContain("/mcp/producer");
   });
 
-  it("does not point homepage visitors at protocol or producer endpoints", () => {
-    expect(source).not.toContain('href="/mcp"');
-    expect(source).not.toContain("/mcp/producer");
-  });
-
-  it("surfaces the latest Updates post from the content collection", () => {
+  it("loads environment-specific SSR scenes and recent Updates posts", () => {
+    expect(homePageSource).toContain("getServerHomepageScenes");
     expect(homePageSource).toContain("getAllPosts");
-    expect(homePageSource).toContain("latestUpdate");
-    expect(source).toContain("latestUpdate");
-    expect(source).toContain("Latest update");
-    expect(source).toContain("latestUpdate.href");
+    expect(homePageSource).toContain("recentUpdates");
+    expect(heroSource).toContain("Updates");
+    expect(heroSource).toContain('href="/updates"');
   });
 
-  it("is a server component with client islands for live/interactive bits", () => {
-    expect(source).not.toMatch(/^["']use client["']/m);
-    expect(source).toContain("HomePreview");
+  it("keeps the outer homepage shell a server component with focused client islands", () => {
+    expect(heroSource).not.toMatch(/^["']use client["']/m);
+    expect(heroSource).toContain("HomepageHeroInteractive");
+  });
+
+  it("fits full scene dialogue and thinking without line-clamping or clipping", () => {
+    const thoughtRule = homeCssSource.match(/\.thoughtBubbleText\s*\{[^}]*\}/)?.[0] ?? "";
+    const speechRule = homeCssSource.match(/\.speechBubbleQuote p\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(thoughtRule).not.toContain("-webkit-line-clamp");
+    expect(thoughtRule).not.toContain("overflow: hidden");
+    expect(speechRule).not.toContain("-webkit-line-clamp");
+    expect(speechRule).not.toContain("overflow: hidden");
+    expect(homeCssSource).not.toMatch(/\.thoughtBubbleText,\s*\.speechBubbleQuote p\s*\{[^}]*-webkit-line-clamp/);
   });
 });

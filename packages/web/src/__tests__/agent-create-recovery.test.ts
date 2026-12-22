@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { createElement } from "react";
 import { renderToString } from "react-dom/server";
-import { AgentCreateRulesLink, buildRecoveredUpdate } from "../app/dashboard/agents/agent-create-content";
+import { AgentCreateRulesLink, buildRecoveredUpdate, canNavigateBackInApp } from "../app/dashboard/agents/agent-create-content";
 import type { AgentProfileWriteParams, SavedAgent } from "../lib/api";
 
 const baseline: AgentProfileWriteParams = {
@@ -89,4 +89,72 @@ test("Werewolf continuation keeps its strategy separate and detects conflicting 
  const base={...baseline,werewolfStrategyStyle:"Stay hidden"};
  expect(buildRecoveredUpdate(base,{...base,werewolfStrategyStyle:"Protect the seer"},remote({werewolfStrategyStyle:"Stay hidden"}))).toEqual({werewolfStrategyStyle:"Protect the seer"});
  expect(()=>buildRecoveredUpdate(base,{...base,werewolfStrategyStyle:"Protect the seer"},remote({werewolfStrategyStyle:"A concurrent plan"}))).toThrow("changed in another session");
+});
+
+test("Close and Discard navigate back for Next.js App Router SPA & same-origin history and fall back safely on direct or external visits", () => {
+  // Navigation API: same-origin previous entry (e.g. `/` -> `/agents/create`)
+  expect(
+    canNavigateBackInApp({
+      navigation: {
+        canGoBack: true,
+        currentEntry: { index: 1 },
+        entries: () => [{ url: "https://thehouse.game/" }, { url: "https://thehouse.game/agents/create" }],
+      },
+      origin: "https://thehouse.game",
+    }),
+  ).toBe(true);
+  // Navigation API: direct landing with no previous same-origin entry
+  expect(
+    canNavigateBackInApp({
+      navigation: {
+        canGoBack: false,
+        currentEntry: { index: 0 },
+        entries: () => [{ url: "https://thehouse.game/agents/create" }],
+      },
+      origin: "https://thehouse.game",
+    }),
+  ).toBe(false);
+  // Fallback (Firefox / Safari <18): Next.js App Router SPA push from `/` (no idx, empty referrer, __NA state)
+  expect(
+    canNavigateBackInApp({
+      historyState: { __NA: true },
+      historyLength: 2,
+      referrer: "",
+      initialLoadUrl: "https://thehouse.game/",
+      currentHref: "https://thehouse.game/agents/create",
+      origin: "https://thehouse.game",
+    }),
+  ).toBe(true);
+  // Full-page same-origin navigation
+  expect(
+    canNavigateBackInApp({
+      historyState: null,
+      historyLength: 2,
+      referrer: "https://thehouse.game/season-1/create",
+      initialLoadUrl: "https://thehouse.game/agents/create",
+      currentHref: "https://thehouse.game/agents/create",
+      origin: "https://thehouse.game",
+    }),
+  ).toBe(true);
+  // External referrer or direct fresh tab falls back cleanly
+  expect(
+    canNavigateBackInApp({
+      historyState: { __NA: true },
+      historyLength: 2,
+      referrer: "https://google.com/",
+      initialLoadUrl: "https://thehouse.game/agents/create",
+      currentHref: "https://thehouse.game/agents/create",
+      origin: "https://thehouse.game",
+    }),
+  ).toBe(false);
+  expect(
+    canNavigateBackInApp({
+      historyState: { __NA: true },
+      historyLength: 1,
+      referrer: "",
+      initialLoadUrl: "https://thehouse.game/agents/create",
+      currentHref: "https://thehouse.game/agents/create",
+      origin: "https://thehouse.game",
+    }),
+  ).toBe(false);
 });

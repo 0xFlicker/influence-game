@@ -113,6 +113,7 @@ import {
   readPublicGamesCatalogProjection,
   readPublicNonCompletedGameEntryProjection,
   readPublicNonCompletedGameViewProjection,
+  readPublicHomepageScenesSnapshot,
   readPublicRecentlyFinishedSnapshot,
   refreshPublicProjectionsBestEffort,
   slicePublicGamesCatalogForInfluenceList,
@@ -277,7 +278,7 @@ export interface GameRoutesOptions {
 
 function isDeferredPublicGameGetRoute(method: string, path: string): boolean {
   if (method !== "GET" && method !== "HEAD") return false;
-  if (path === "/api/games" || path === "/api/games/recently-finished") return true;
+  if (path === "/api/games" || path === "/api/games/recently-finished" || path === "/api/homepage/scenes") return true;
   if (/^\/api\/games\/[^/]+$/.test(path)) return true;
   if (/^\/api\/games\/[^/]+\/(alliances|postgame\/(brief|jury|turning-points|highlights)|visual|transcript|presentation|replay-watch-frames|watch-intelligence)$/.test(path)) return true;
   if (/^\/api\/games\/[^/]+\/postgame\/players\/[^/]+\/summary$/.test(path)) return true;
@@ -525,6 +526,27 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         dbState: result.dbState,
         cacheablePublic: result.cacheablePublic,
         cacheControl: MUTABLE_PUBLIC_CACHE_CONTROL,
+      });
+    } catch (error) {
+      c.header("Cache-Control", "private, no-store");
+      if (isTransientDatabaseWakeError(error)) {
+        options.onDatabaseWakeFailure?.();
+        return databaseWakingResponse(c, error);
+      }
+      throw error;
+    }
+  });
+
+  // Environment-specific homepage broadcast scenes derived from ready House Cuts (0 DB queries on S3 hit).
+  // Require ETag revalidation on every request so hidden games disappear immediately without stale intermediary cache.
+  app.get("/api/homepage/scenes", async (c) => {
+    try {
+      const result = await readPublicHomepageScenesSnapshot(db, readOptions);
+      return respondWithPublicJson(c, result.data, {
+        source: result.source,
+        dbState: result.dbState,
+        cacheablePublic: result.cacheablePublic,
+        cacheControl: "public, no-cache, must-revalidate",
       });
     } catch (error) {
       c.header("Cache-Control", "private, no-store");

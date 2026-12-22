@@ -1,9 +1,19 @@
 "use client";
 
+import Image from "next/image";
 import Link from "next/link";
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
+import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
+import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
+import { HouseAccessLanding } from "@/components/auth/house-access-landing";
+import styles from "@/components/auth/house-access-landing.module.css";
+
+type SwitchTransition = {
+  previousAccountId: string | null;
+  logoutSettled: boolean;
+} | null;
 
 export function AuthenticationRoute({
   intent,
@@ -13,103 +23,290 @@ export function AuthenticationRoute({
   const {
     ready,
     authenticated,
+    account,
     openSignIn,
     openCreateAccount,
+    logout,
   } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
+  const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const openedRef = useRef(false);
+  const switchActiveRef = useRef(false);
+  const switchSawSignedOutRef = useRef(false);
+  const switchSupersededRef = useRef(false);
+  const releaseSwitchRef = useRef<(() => void) | null>(null);
+  const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
+  const [switchError, setSwitchError] = useState<string | null>(null);
+  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
+  const switching = Boolean(switchTransition && !switchReadyToOpen);
+  const isFullManagedAuth = MANAGED_AUTH_MODE === "full";
   const createAccountAvailable =
-    intent === "create_account" && MANAGED_AUTH_MODE === "full";
+    isFullManagedAuth || MANAGED_AUTH_MODE === "disabled";
+  const allowWebsiteAccountSwitch = !isMiniApp && !suppressWebsiteAuthChrome;
+  const accountId = account?.id ?? null;
+
+  useEffect(() => () => {
+    switchActiveRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    const markSuperseded = () => {
+      if (switchActiveRef.current) switchSupersededRef.current = true;
+    };
+    const markSignedOut = () => {
+      if (switchActiveRef.current) switchSawSignedOutRef.current = true;
+    };
+    window.addEventListener("auth:open-sign-in", markSuperseded);
+    window.addEventListener("auth:open-create-account", markSuperseded);
+    window.addEventListener("auth:session-cleared", markSignedOut);
+    return () => {
+      window.removeEventListener("auth:open-sign-in", markSuperseded);
+      window.removeEventListener("auth:open-create-account", markSuperseded);
+      window.removeEventListener("auth:session-cleared", markSignedOut);
+    };
+  }, []);
 
   const openAuthentication = useCallback(() => {
     if (intent === "create_account") {
-      if (MANAGED_AUTH_MODE === "full") openCreateAccount();
+      if (createAccountAvailable) openCreateAccount();
       return;
     }
     openSignIn();
   }, [
+    createAccountAvailable,
     intent,
-    MANAGED_AUTH_MODE,
     openCreateAccount,
     openSignIn,
   ]);
 
   useEffect(() => {
-    if (!ready || authenticated || openedRef.current) return;
+    if (switchTransition) {
+      if (!authenticated) {
+        switchSawSignedOutRef.current = true;
+      }
+      const replacedByAnotherAccount =
+        authenticated
+        && accountId !== null
+        && switchTransition.previousAccountId !== null
+        && accountId !== switchTransition.previousAccountId;
+      const hasReplacementSession =
+        authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
+      if (!switchTransition.logoutSettled) return;
+      if (authenticated && !hasReplacementSession) return;
+      let cancelled = false;
+      queueMicrotask(() => {
+        if (cancelled) return;
+        const shouldOpenAuth =
+          !hasReplacementSession
+          && !authenticated
+          && allowWebsiteAccountSwitch
+          && !switchSupersededRef.current;
+        switchActiveRef.current = false;
+        releaseSwitchRef.current?.();
+        releaseSwitchRef.current = null;
+        setSwitchTransition(null);
+        if (shouldOpenAuth) {
+          if (intent === "create_account" && createAccountAvailable) {
+            openCreateAccount();
+          } else {
+            openSignIn();
+          }
+        }
+      });
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (!ready || authenticated || openedRef.current || !allowWebsiteAccountSwitch) return;
     if (intent === "create_account" && !createAccountAvailable) return;
     openedRef.current = true;
     queueMicrotask(openAuthentication);
   }, [
+    accountId,
+    allowWebsiteAccountSwitch,
     authenticated,
     createAccountAvailable,
     intent,
     openAuthentication,
+    openCreateAccount,
+    openSignIn,
     ready,
+    switchTransition,
   ]);
 
-  const title =
-    intent === "create_account"
-      ? "Create an Influence account"
-      : "Sign in to Influence";
+  const handleSwitchAccount = useCallback(async () => {
+    if (switching || !allowWebsiteAccountSwitch) return;
+    openedRef.current = true;
+    switchActiveRef.current = true;
+    switchSawSignedOutRef.current = !authenticated;
+    switchSupersededRef.current = false;
+    releaseSwitchRef.current?.();
+    releaseSwitchRef.current = beginAccountSwitch();
+    const previousAccountId = accountId;
+    setSwitchTransition({ previousAccountId, logoutSettled: false });
+    setSwitchError(null);
+    try {
+      await logout();
+      setSwitchTransition((current) =>
+        current ? { ...current, logoutSettled: true } : current,
+      );
+    } catch (error) {
+      switchActiveRef.current = false;
+      releaseSwitchRef.current?.();
+      releaseSwitchRef.current = null;
+      setSwitchTransition(null);
+      setSwitchError(
+        error instanceof Error && error.message.trim()
+          ? error.message
+          : "Could not sign out cleanly. Please try again.",
+      );
+    }
+  }, [accountId, allowWebsiteAccountSwitch, authenticated, logout, switching]);
+
+  const signedInLabel =
+    account?.displayName
+    ?? (account?.handle ? `@${account.handle}` : null)
+    ?? account?.walletAddress
+    ?? "Your House account";
+
+  if (authenticated || switching) {
+    return (
+      <main className="flex flex-1 flex-col justify-center py-6">
+        <div className={`${styles.wrap} ${styles.wrapRestricted}`}>
+          <section className={styles.stage} aria-labelledby="auth-route-signed-in">
+            <div className={styles.restrictedCard}>
+              <div className={styles.crestRow}>
+                <span className={styles.crestFrame} aria-hidden="true">
+                  <Image src="/logo.png" alt="" width={22} height={22} className={styles.crestImage} />
+                </span>
+                <p className={styles.eyebrow}>
+                  {switching ? "The House · Switching account" : "The House · Signed in"}
+                </p>
+              </div>
+              <h1 id="auth-route-signed-in" className={`${styles.title} ${styles.titleRestricted}`}>
+                {switching ? "Signing out…" : "You’re already inside The House."}
+              </h1>
+              <p role="status" className={styles.description}>
+                {switching
+                  ? "Finishing sign-out cleanly before opening authentication for another account."
+                  : allowWebsiteAccountSwitch
+                    ? "Your session is active. Head to your dashboard or switch to another account below."
+                    : "Your Farcaster session is active. Continue to your dashboard or explore The House."}
+              </p>
+
+              {!switching && (
+                <div className={styles.accountStrip}>
+                  <div className={styles.accountIdentity}>
+                    <span className={styles.accountLabel}>Signed in as</span>
+                    <span className={styles.accountValue}>{signedInLabel}</span>
+                  </div>
+                  {allowWebsiteAccountSwitch && (
+                    <button
+                      type="button"
+                      disabled={switching}
+                      className={styles.secondaryButton}
+                      onClick={() => void handleSwitchAccount()}
+                    >
+                      Switch account
+                    </button>
+                  )}
+                </div>
+              )}
+
+              {switchError && (
+                <p role="alert" className={styles.switchError}>
+                  {switchError}
+                </p>
+              )}
+
+              {!switching && (
+                <>
+                  <div className={`${styles.actions} ${styles.actionsCentered}`}>
+                    <Link href="/dashboard" className={styles.primaryButton}>
+                      Continue to dashboard <span aria-hidden="true">↗</span>
+                    </Link>
+                    <Link href="/" className={styles.secondaryButton}>
+                      Explore The House
+                    </Link>
+                  </div>
+
+                  {allowWebsiteAccountSwitch && (
+                    intent === "create_account" ? (
+                      <p className={styles.utilityLinks}>
+                        Need to sign into another account?{" "}
+                        <Link href="/sign-in" className={styles.utilityLink}>
+                          Sign in
+                        </Link>
+                      </p>
+                    ) : createAccountAvailable ? (
+                      <p className={styles.utilityLinks}>
+                        New to The House?{" "}
+                        <Link href="/sign-up" className={styles.utilityLink}>
+                          Create account
+                        </Link>
+                      </p>
+                    ) : null
+                  )}
+                </>
+              )}
+            </div>
+          </section>
+        </div>
+      </main>
+    );
+  }
+
+  const createDescription = !allowWebsiteAccountSwitch
+    ? "Continue with your Farcaster account to design AI contestants, enter Season 1, and follow live games inside The House."
+    : isFullManagedAuth
+      ? "Create a free account with email/password or Privy to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
+      : MANAGED_AUTH_MODE === "disabled"
+        ? "Create a free account with Privy email or wallet to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
+        : "New email/password sign-ups are temporarily paused. Existing House accounts and Privy users can sign in below.";
+
+  const signInDescription = !allowWebsiteAccountSwitch
+    ? "Continue with your Farcaster account to return to your agents, active games, and coaching reviews inside The House."
+    : isFullManagedAuth || MANAGED_AUTH_MODE === "existing-only"
+      ? "Sign in with email/password, Privy email, or your wallet to return to your agents, active games, and coaching reviews."
+      : "Sign in with Privy email or your wallet to return to your agents, active games, and coaching reviews.";
 
   return (
-    <main className="mx-auto flex w-full max-w-xl flex-1 flex-col justify-center px-6 py-16">
-      <section className="influence-panel space-y-6 rounded-xl p-8">
-        <div className="space-y-3">
-          <p className="influence-table-header text-xs font-semibold uppercase tracking-wider">
-            Influence authentication
-          </p>
-          <h1 className="influence-phase-title text-3xl font-bold">{title}</h1>
-          <p className="influence-copy">
-            {intent === "create_account"
-              ? "Create an account with a verified email and password."
-              : "Use email/password, Privy email, or your wallet."}
-          </p>
-        </div>
-
-        {authenticated ? (
-          <p role="status" className="influence-copy">
-            You are already signed in.{" "}
-            <Link href="/" className="influence-link">
-              Continue to Influence
-            </Link>.
-          </p>
-        ) : intent === "create_account" && !createAccountAvailable ? (
-          <p role="status" className="influence-copy">
-            Email/password account creation is temporarily unavailable.{" "}
-            <Link href="/sign-in" className="influence-link">
-              Sign in with an existing method
-            </Link>.
-          </p>
-        ) : (
-          <button
-            type="button"
-            disabled={!ready}
-            className="influence-button-primary min-h-11 rounded-lg px-4 py-2 text-sm"
-            onClick={openAuthentication}
-          >
-            {intent === "create_account" ? "Create account" : "Open sign in"}
-          </button>
-        )}
-
-        <p className="influence-copy-muted text-sm">
-          {intent === "create_account" ? (
-            <>
-              Already have an account?{" "}
-              <Link href="/sign-in" className="influence-link">
-                Sign in
-              </Link>.
-            </>
-          ) : (
-            <>
-              Need an email/password account?{" "}
-              <Link href="/sign-up" className="influence-link">
-                Create one
-              </Link>.
-            </>
-          )}
-        </p>
-      </section>
+    <main className="flex flex-1 flex-col justify-center py-6">
+      <HouseAccessLanding
+        preset="dashboard"
+        eyebrow={intent === "create_account" ? "The House · Create account" : "The House · Sign in"}
+        title={intent === "create_account" ? "Claim your seat at The House." : "Welcome back to The House."}
+        description={intent === "create_account" ? createDescription : signInDescription}
+        allowSignUp={allowWebsiteAccountSwitch && createAccountAvailable}
+        primaryIntent={intent === "create_account" && createAccountAvailable ? "create_account" : "sign_in"}
+        secondaryLinks={
+          !allowWebsiteAccountSwitch
+            ? [
+              { href: "/agents/create", label: "Character creator" },
+              { href: "/games", label: "Watch games" },
+            ]
+            : intent === "create_account"
+              ? [
+                { href: "/sign-in", label: "Sign in instead" },
+                { href: "/agents/create", label: "Character creator" },
+                { href: "/games", label: "Watch games" },
+              ]
+              : createAccountAvailable
+                ? [
+                  { href: "/sign-up", label: "Create account" },
+                  { href: "/agents/create", label: "Character creator" },
+                  { href: "/games", label: "Watch games" },
+                ]
+                : [
+                  { href: "/agents/create", label: "Character creator" },
+                  { href: "/games", label: "Watch games" },
+                ]
+        }
+        onSignIn={openSignIn}
+        onCreateAccount={openCreateAccount}
+      />
     </main>
   );
 }

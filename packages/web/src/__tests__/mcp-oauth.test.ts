@@ -5,11 +5,21 @@ import {
   MCP_OAUTH_CLIENT_ID,
   MCP_OAUTH_SCOPE,
   buildMcpOAuthAuthorizeBody,
+  describeMcpOAuthClient,
   parseMcpOAuthSearchParams,
+  summarizeRequestedMcpScopes,
 } from "../lib/mcp-oauth";
 
 const authorizeClientSource = readFileSync(
   join(import.meta.dir, "../app/oauth/mcp/authorize/authorize-client.tsx"),
+  "utf8",
+);
+const authorizeStylesSource = readFileSync(
+  join(import.meta.dir, "../app/oauth/mcp/authorize/authorize.module.css"),
+  "utf8",
+);
+const cliSessionClientSource = readFileSync(
+  join(import.meta.dir, "../app/auth/cli/cli-session-client.tsx"),
   "utf8",
 );
 
@@ -139,5 +149,80 @@ describe("MCP OAuth authentication boundary", () => {
     );
     expect(authorizeClientSource).not.toContain("router.push");
     expect(authorizeClientSource).not.toContain("router.replace");
+  });
+
+  it("shares the OAuth theme custom property scope with the CLI authorization surface", () => {
+    expect(authorizeStylesSource).toMatch(/\.theme,\s*\.shell\s*\{[\s\S]*--gold-ink:[\s\S]*--ink:[\s\S]*--line-strong:/);
+    expect(cliSessionClientSource).toContain("styles.theme");
+  });
+});
+
+describe("MCP OAuth display helpers", () => {
+  it("classifies hosted AI assistants and local loopback clients for display only", () => {
+    expect(describeMcpOAuthClient({
+      client_id: "c1",
+      redirect_uri: "https://chatgpt.com/connector/oauth/_syG1DzKsjXV",
+    })).toEqual({ name: "ChatGPT", kind: "hosted", hostLabel: "chatgpt.com" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c2",
+      redirect_uri: "https://claude.ai/api/mcp/auth_callback",
+    })).toEqual({ name: "Claude", kind: "hosted", hostLabel: "claude.ai" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c3",
+      redirect_uri: "https://grok.com/connectors-oauth-exchange-code/",
+    })).toEqual({ name: "Grok", kind: "hosted", hostLabel: "grok.com" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c4",
+      redirect_uri: "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-abcdef0123456789",
+    })).toEqual({
+      name: "Gemini",
+      kind: "hosted",
+      hostLabel: "oauth-redirect.googleusercontent.com",
+    });
+
+    expect(describeMcpOAuthClient({
+      client_id: "c5",
+      redirect_uri: "https://antigravity.google/oauth-callback",
+    })).toEqual({ name: "Antigravity", kind: "hosted", hostLabel: "antigravity.google" });
+
+    expect(describeMcpOAuthClient({
+      client_id: MCP_OAUTH_CLIENT_ID,
+      redirect_uri: "http://127.0.0.1:34567/oauth/callback",
+    })).toEqual({ name: "Local MCP Client", kind: "local", hostLabel: "127.0.0.1:34567" });
+
+    expect(describeMcpOAuthClient({
+      client_id: "custom-client",
+      redirect_uri: "not-a-url",
+    })).toEqual({ name: "AI Assistant", kind: "hosted", hostLabel: "custom-client" });
+  });
+
+  it("summarizes requested scopes cleanly for signed-out onboarding", () => {
+    const standard = summarizeRequestedMcpScopes("agents:read agents:write games:read");
+    expect(standard.map((item) => item.id)).toEqual(["agents", "games"]);
+    expect(standard[0]?.label).toContain("read & manage");
+
+    const privileged = summarizeRequestedMcpScopes("agents:read producer moderation:read competitions:run assets:manage");
+    expect(privileged.map((item) => item.id)).toEqual([
+      "agents",
+      "producer",
+      "moderation",
+      "competitions",
+      "assets",
+    ]);
+    expect(privileged.filter((item) => item.privileged).map((item) => item.id)).toEqual([
+      "producer",
+      "moderation",
+      "competitions",
+      "assets",
+    ]);
+
+    const resumeOnly = summarizeRequestedMcpScopes("games:read games:resume");
+    expect(resumeOnly.map((item) => item.id)).toEqual(["games", "retrospective_resume"]);
+    expect(resumeOnly[1]?.label).toBe("Resume game retrospectives");
+    expect(resumeOnly[1]?.detail).toContain("model charges");
+    expect(resumeOnly[1]?.privileged).toBe(true);
   });
 });
