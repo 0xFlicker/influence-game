@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { eq, and } from "drizzle-orm";
+import sharp from "sharp";
 import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
@@ -9,11 +10,18 @@ import { createProductionUpgradeRoutes } from "../routes/production-upgrade.js";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.js";
 import { ensureCreditAccount, findActiveCreditHoldForTarget, settleCreditHold } from "../services/credit-metering.js";
 import { grantPurchasedCredits } from "../services/house-credits.js";
-import { setPayloadObjectStoreForTests, storeJson } from "../services/payload-storage.js";
+import { setPayloadObjectStoreForTests, storeBinary, storeJson } from "../services/payload-storage.js";
 import { AudioTrackConflict, queueSparseAudioGenerate, runAudioTrack } from "../services/audio-tracks.js";
-import type { AudioProvider } from "../services/audio-provider.js";
+import { AudioProviderFailure, type AudioProvider } from "../services/audio-provider.js";
 import { controlVisualMedia, VisualLeaseLostError } from "../services/visual-media-repair.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "../services/visual-media-worker.js";
+import {
+  preparePlayerVisualJobRetry,
+  reserveVisualRender,
+  visualImageJournal,
+  VisualRenderRecoveryRequired,
+} from "../services/visual-render-journal.js";
+import { storeVisualArtifact } from "../services/visual-scene-store.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import {
   readGamesMediaProductionFlags,
@@ -1472,7 +1480,7 @@ describe("Post-game player-funded production upgrades", () => {
     expect(settled.account.purchasedMillicredits).toBe(500_000 - fixedHold!.heldMillicredits);
   });
 
-  test("retrying an incomplete failed audio track with an interrupted generating clip resets it cleanly via post-game upgrade", async () => {
+  test("retrying an incomplete failed audio track with an interrupted generating clip refunds the failed run 100% (preserving COGS) and charges exactly once on successful retry", async () => {
     await db.transaction(async (tx) => {
       await grantPurchasedCredits(tx, {
         userId: viewerId,
@@ -1482,13 +1490,19 @@ describe("Post-game player-funded production upgrades", () => {
       });
     });
 
+    const accountBefore = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    const balanceBeforeMc = accountBefore.purchasedMillicredits + accountBefore.grantMillicredits;
+
     // 1. Initial audio enqueue
     const quote1Res = await app.request(
       `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
       { headers: authHeaders(viewerToken) },
     );
     expect(quote1Res.status).toBe(200);
-    const quote1 = (await quote1Res.json()) as { planHash: string };
+    const quote1 = (await quote1Res.json()) as {
+      planHash: string;
+      audio: { credits: number; maxHoldMillicredits: number };
+    };
     const enqueue1Res = await app.request(
       `/api/games/${fixture.werewolf.id}/production-upgrade`,
       {
@@ -1506,7 +1520,66 @@ describe("Post-game player-funded production upgrades", () => {
     const enqueue1 = (await enqueue1Res.json()) as { audioTrackId: string };
     expect(enqueue1.audioTrackId).toBeTruthy();
 
-    // 2. Simulate hard server crash mid-clip -> lease expiry -> track failed + hold settled + 1 clip stuck in "generating"
+    const initialHold = await findActiveCreditHoldForTarget(
+      db,
+      "audio_track",
+      enqueue1.audioTrackId,
+    );
+    expect(initialHold).toBeTruthy();
+    expect(initialHold!.idempotencyKey.startsWith("fixed:")).toBe(true);
+
+    // 2. Drive the original track through real worker terminal failure with a priced failed attempt
+    //    (503 triggers 1 bounded cooldown probe if >=6 clips; clear retryAfterAt and run probe pickup so it terminates)
+    const failingProvider: AudioProvider = async () => {
+      throw new AudioProviderFailure("Upstream TTS 503", false, { status: 503 }, { status: 503 });
+    };
+    const ranFailed = await runAudioTrack(db, failingProvider, undefined, enqueue1.audioTrackId);
+    expect(ranFailed).toBe(true);
+    let [failedTrack] = await db
+      .select({ status: schema.gameAudioTracks.status })
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, enqueue1.audioTrackId))
+      .limit(1);
+    if (failedTrack?.status === "queued") {
+      await db
+        .update(schema.gameAudioTracks)
+        .set({ retryAfterAt: new Date(Date.now() - 1000) })
+        .where(eq(schema.gameAudioTracks.id, enqueue1.audioTrackId));
+      expect(await runAudioTrack(db, failingProvider, undefined, enqueue1.audioTrackId)).toBe(true);
+      [failedTrack] = await db
+        .select({ status: schema.gameAudioTracks.status })
+        .from(schema.gameAudioTracks)
+        .where(eq(schema.gameAudioTracks.id, enqueue1.audioTrackId))
+        .limit(1);
+    }
+    expect(failedTrack?.status).toBe("failed");
+
+    // Failed fixed-price track MUST release 100% of the hold, keep wallet unchanged, and record COGS
+    const [releasedHold] = await db
+      .select({ state: schema.creditHolds.state })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, initialHold!.id))
+      .limit(1);
+    expect(releasedHold?.state).toBe("released");
+
+    const accountAfterFail = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    expect(accountAfterFail.purchasedMillicredits + accountAfterFail.grantMillicredits).toBe(balanceBeforeMc);
+    expect(accountAfterFail.heldMillicredits).toBe(0);
+
+    const cogsRows = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.holdId, initialHold!.id),
+          eq(schema.creditLedgerEntries.entryType, "admin_telemetry"),
+        ),
+      );
+    expect(cogsRows).toHaveLength(1);
+    expect(cogsRows[0]!.billedMillicredits).toBe(0);
+    expect(cogsRows[0]!.providerCostMicrousd).toBeGreaterThan(0);
+
+    // Also leave clip 0 in "generating" on the failed track (simulating an interrupted legacy clip)
     const trackClips = await db
       .select({ id: schema.gameAudioClips.id, momentId: schema.gameAudioClips.momentId })
       .from(schema.gameAudioClips)
@@ -1517,26 +1590,6 @@ describe("Post-game player-funded production upgrades", () => {
       .update(schema.gameAudioClips)
       .set({ status: "generating", attempts: 1 })
       .where(eq(schema.gameAudioClips.id, interruptedClip.id));
-    await db
-      .update(schema.gameAudioTracks)
-      .set({
-        status: "failed",
-        leaseId: null,
-        leaseExpiresAt: null,
-        error: "Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.",
-      })
-      .where(eq(schema.gameAudioTracks.id, enqueue1.audioTrackId));
-    const initialHold = await findActiveCreditHoldForTarget(
-      db,
-      "audio_track",
-      enqueue1.audioTrackId,
-    );
-    expect(initialHold).toBeTruthy();
-    await settleCreditHold(db, {
-      holdId: initialHold!.id,
-      providerCostMicrousd: 1_000,
-      pricingSource: "audio-provider-rates-2027-01",
-    });
 
     // 3. Ordinary sparse call WITHOUT allowResetInterruptedClips still fails closed
     await expect(
@@ -1550,7 +1603,7 @@ describe("Post-game player-funded production upgrades", () => {
       }),
     ).rejects.toBeInstanceOf(AudioTrackConflict);
 
-    // 4. Explicit player post-game audio retry succeeds (202), resets generating clip to pending, and re-queues track
+    // 4. Explicit player post-game audio retry succeeds (202), resets generating clip to pending, and completes with ONE fixed debit
     const quote2Res = await app.request(
       `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
       { headers: authHeaders(viewerToken) },
@@ -1558,7 +1611,7 @@ describe("Post-game player-funded production upgrades", () => {
     expect(quote2Res.status).toBe(200);
     const quote2 = (await quote2Res.json()) as {
       planHash: string;
-      audio: { inProgress: boolean; alreadyComplete: boolean };
+      audio: { inProgress: boolean; alreadyComplete: boolean; maxHoldMillicredits: number };
     };
     expect(quote2.audio.inProgress).toBe(false);
     expect(quote2.audio.alreadyComplete).toBe(false);
@@ -1592,16 +1645,295 @@ describe("Post-game player-funded production upgrades", () => {
     expect(resetClip?.status).toBe("pending");
     expect(resetClip?.attempts).toBe(0);
 
-    const [requeuedTrack] = await db
+    const okProvider: AudioProvider = async (recipe) => ({
+      bytes: new TextEncoder().encode(`mock MP3 ${recipe.synthesisText}`),
+      durationMs: 1200,
+      evidence: { status: 200 },
+    });
+    expect(await runAudioTrack(db, okProvider, undefined, enqueue1.audioTrackId)).toBe(true);
+
+    const [completedTrack] = await db
       .select({ status: schema.gameAudioTracks.status, error: schema.gameAudioTracks.error })
       .from(schema.gameAudioTracks)
       .where(eq(schema.gameAudioTracks.id, enqueue1.audioTrackId))
       .limit(1);
-    expect(requeuedTrack?.status).toBe("queued");
-    expect(requeuedTrack?.error).toBeNull();
+    expect(completedTrack?.status).toBe("ready");
+    expect(completedTrack?.error).toBeNull();
+
+    // Across BOTH the failed run and the successful retry, the player paid EXACTLY ONE fixed debit
+    const debitEntries = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.userId, viewerId),
+          eq(schema.creditLedgerEntries.targetId, enqueue1.audioTrackId),
+          eq(schema.creditLedgerEntries.entryType, "debit"),
+        ),
+      );
+    expect(debitEntries).toHaveLength(1);
+    expect(debitEntries[0]!.billedMillicredits).toBe(quote2.audio.maxHoldMillicredits);
+
+    const accountAfterSuccess = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    expect(accountAfterSuccess.purchasedMillicredits + accountAfterSuccess.grantMillicredits).toBe(
+      balanceBeforeMc - quote2.audio.maxHoldMillicredits,
+    );
   });
 
-  test("fixed 1.25x pricing, automatic audio self-healing on abandoned crash, and visual auto-retry + 100% refund on exhaustion", async () => {
+  test("F-001: visual-only fixed-price admission accepts exact quoted balance and rejects 1 credit below", async () => {
+    const quoteRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    expect(quoteRes.status).toBe(200);
+    const quote = (await quoteRes.json()) as {
+      planHash: string;
+      visuals: { credits: number; missingScenes: number; maxHoldMillicredits: number };
+    };
+    expect(quote.visuals.missingScenes).toBeGreaterThan(0);
+    expect(quote.visuals.credits).toBeGreaterThan(1);
+
+    // Fund 1 credit BELOW the fixed quote -> 402 insufficient_credits
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: viewerId,
+        credits: quote.visuals.credits - 1,
+        ledgerId: `seed-f001-short-${randomUUID()}`,
+        description: "One credit short",
+      });
+    });
+
+    const shortRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: false,
+          includeVisuals: true,
+          planHash: quote.planHash,
+          requestId: `vis-short-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(shortRes.status).toBe(402);
+
+    // Top up 1 credit so balance === EXACT quoted fixed price (still below old 2x Studio max hold)
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: viewerId,
+        credits: 1,
+        ledgerId: `seed-f001-exact-${randomUUID()}`,
+        description: "Exact balance top-up",
+      });
+    });
+
+    const exactRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: false,
+          includeVisuals: true,
+          planHash: quote.planHash,
+          requestId: `vis-exact-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(exactRes.status).toBe(202);
+    const exactBody = (await exactRes.json()) as { queuedVisualCount: number };
+    expect(exactBody.queuedVisualCount).toBe(quote.visuals.missingScenes);
+  });
+
+  test("F-002 & F-005: audio cooldown recovery probes once then terminates cleanly (no infinite requeue), and exhausted 429 terminates immediately with 100% refund + COGS", async () => {
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: viewerId,
+        credits: 2000,
+        ledgerId: `seed-f002-${randomUUID()}`,
+        description: "Audio cooldown test pack",
+      });
+    });
+
+    const accountBefore = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    const balanceBeforeMc = accountBefore.purchasedMillicredits + accountBefore.grantMillicredits;
+
+    // 1. Enqueue fixed-price audio track and ensure >= 6 same-provider pending clips
+    const quoteRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    const quote = (await quoteRes.json()) as { planHash: string };
+    const enqueueRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: quote.planHash,
+          requestId: `cooldown-audio-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(enqueueRes.status).toBe(202);
+    const { audioTrackId } = (await enqueueRes.json()) as { audioTrackId: string };
+    const audioHold = await findActiveCreditHoldForTarget(db, "audio_track", audioTrackId);
+    expect(audioHold?.idempotencyKey.startsWith("fixed:")).toBe(true);
+
+    const existingClips = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.trackId, audioTrackId));
+    expect(existingClips.length).toBeGreaterThan(0);
+    const templateClip = existingClips[0]!;
+    for (let i = existingClips.length; i < 6; i++) {
+      await db.insert(schema.gameAudioClips).values({
+        id: randomUUID(),
+        trackId: audioTrackId,
+        momentId: `${templateClip.momentId}:extra-${i}`,
+        sourceHash: `${templateClip.sourceHash}-extra-${i}`,
+        recipeHash: `${templateClip.recipeHash}-extra-${i}`,
+        recipe: templateClip.recipe,
+        status: "pending",
+        attempts: 0,
+      });
+    }
+
+    // Provider fails non-retryably with 503 on every clip (billed failure)
+    const always503: AudioProvider = async () => {
+      throw new AudioProviderFailure("Upstream 503", false, { status: 503 }, { status: 503 });
+    };
+
+    // Pickup 1: fails 5 consecutive clips, leaves clip 6 pending, defers once for cooldown probe
+    expect(await runAudioTrack(db, always503, undefined, audioTrackId)).toBe(true);
+    const [afterPickup1] = await db
+      .select({ status: schema.gameAudioTracks.status, retryAfterAt: schema.gameAudioTracks.retryAfterAt })
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, audioTrackId))
+      .limit(1);
+    expect(afterPickup1?.status).toBe("queued");
+    expect(afterPickup1?.retryAfterAt).not.toBeNull();
+
+    // Advance past cooldown and run Pickup 2: probes clip 6, which also fails -> MUST terminate as "failed"
+    await db
+      .update(schema.gameAudioTracks)
+      .set({ retryAfterAt: new Date(Date.now() - 1000) })
+      .where(eq(schema.gameAudioTracks.id, audioTrackId));
+    expect(await runAudioTrack(db, always503, undefined, audioTrackId)).toBe(true);
+
+    const [afterPickup2] = await db
+      .select({ status: schema.gameAudioTracks.status })
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, audioTrackId))
+      .limit(1);
+    expect(afterPickup2?.status).toBe("failed");
+
+    const [releasedHold] = await db
+      .select({ state: schema.creditHolds.state })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, audioHold!.id))
+      .limit(1);
+    expect(releasedHold?.state).toBe("released");
+
+    const accountAfter503 = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    expect(accountAfter503.purchasedMillicredits + accountAfter503.grantMillicredits).toBe(balanceBeforeMc);
+    expect(accountAfter503.heldMillicredits).toBe(0);
+
+    // Ledger retains provider COGS on the refunded fixed-price failure
+    const [cogsRow] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.holdId, audioHold!.id),
+          eq(schema.creditLedgerEntries.entryType, "admin_telemetry"),
+        ),
+      )
+      .limit(1);
+    expect(cogsRow).toBeTruthy();
+    expect(cogsRow!.billedMillicredits).toBe(0);
+    expect(cogsRow!.providerCostMicrousd).toBeGreaterThan(0);
+
+    // 2. Exhausted 429 followed by a pending clip MUST terminate on Pickup 1 without requeuing
+    const quoteInfRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    const quoteInf = (await quoteInfRes.json()) as { planHash: string };
+    const enqueueInfRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: quoteInf.planHash,
+          requestId: `exhausted-429-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(enqueueInfRes.status).toBe(202);
+    const { audioTrackId: track429Id } = (await enqueueInfRes.json()) as { audioTrackId: string };
+    const hold429 = await findActiveCreditHoldForTarget(db, "audio_track", track429Id);
+    const clips429 = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.trackId, track429Id));
+    // Always add a second clip sharing clip 0's exact provider so a pending same-provider clip remains
+    // after the first clip exhausts 429.
+    await db.insert(schema.gameAudioClips).values({
+      id: randomUUID(),
+      trackId: track429Id,
+      momentId: `${clips429[0]!.momentId}:second`,
+      sourceHash: `${clips429[0]!.sourceHash}-second`,
+      recipeHash: `${clips429[0]!.recipeHash}-second`,
+      recipe: clips429[0]!.recipe,
+      status: "pending",
+      attempts: 0,
+    });
+    // Pre-seed all clips with exhausted rateLimitRetries so the first clip per provider exhausts
+    // 429 immediately with zero backoff delay, skipping any remaining same-provider pending clips.
+    await db
+      .update(schema.gameAudioClips)
+      .set({ attempts: 2, rateLimitRetries: 10 })
+      .where(eq(schema.gameAudioClips.trackId, track429Id));
+    let providerCalls429 = 0;
+    const exhausted429Provider: AudioProvider = async () => {
+      providerCalls429 += 1;
+      throw new AudioProviderFailure("Rate limited 429", true, { status: 429 }, { status: 429, dispatched: false });
+    };
+    expect(await runAudioTrack(db, exhausted429Provider, undefined, track429Id)).toBe(true);
+    // At most 1 call per distinct provider (<= 2 total across google + xai), never calling the extra same-provider clip
+    expect(providerCalls429).toBeLessThanOrEqual(2);
+    expect(providerCalls429).toBeLessThan(clips429.length + 1);
+    const clips429After = await db
+      .select({ status: schema.gameAudioClips.status })
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.trackId, track429Id));
+    expect(clips429After.some((c) => c.status === "pending")).toBe(true);
+    const [track429After] = await db
+      .select({ status: schema.gameAudioTracks.status })
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, track429Id))
+      .limit(1);
+    expect(track429After?.status).toBe("failed");
+
+    const [released429Hold] = await db
+      .select({ state: schema.creditHolds.state })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, hold429!.id))
+      .limit(1);
+    expect(released429Hold?.state).toBe("released");
+
+    const accountAfter429 = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    expect(accountAfter429.purchasedMillicredits + accountAfter429.grantMillicredits).toBe(balanceBeforeMc);
+  });
+
+  test("fixed 1.25x pricing, audio crash self-healing, and real journal-backed visual recovery, late-receipt safety, and bounded 3-attempt exhaustion + COGS", async () => {
     await db.transaction(async (tx) => {
       await grantPurchasedCredits(tx, {
         userId: viewerId,
@@ -1672,8 +2004,7 @@ describe("Post-game player-funded production upgrades", () => {
       durationMs: 1200,
       evidence: { status: 200 },
     });
-    const ran = await runAudioTrack(db, okProvider, undefined, enqueueBody.audioTrackId);
-    expect(ran).toBe(true);
+    expect(await runAudioTrack(db, okProvider, undefined, enqueueBody.audioTrackId)).toBe(true);
 
     const [healedTrack] = await db
       .select({ status: schema.gameAudioTracks.status, error: schema.gameAudioTracks.error })
@@ -1683,7 +2014,6 @@ describe("Post-game player-funded production upgrades", () => {
     expect(healedTrack?.status).toBe("ready");
     expect(healedTrack?.error).toBeNull();
 
-    // Fixed hold settled for the EXACT upfront fixed price (no surprise refund or overcharge on success)
     const [settledAudioHold] = await db
       .select({ state: schema.creditHolds.state })
       .from(schema.creditHolds)
@@ -1691,15 +2021,251 @@ describe("Post-game player-funded production upgrades", () => {
       .limit(1);
     expect(settledAudioHold?.state).toBe("captured");
 
-    // 3. Visual fixed-price job auto-retries transient errors up to 3 attempts, then refunds 100% on exhaustion
+    // 3. F-003, F-004, F-006: Real durable visual journal multi-operation recovery + late receipt safety
+    const noOpResolveVariants = async (
+      _db: DrizzleDB,
+      _gameId: string,
+      plan: Parameters<typeof executeVisualMediaJob>[1]["plan"],
+    ) => plan;
+    const sampleImageBytes = new Uint8Array(
+      await sharp({
+        create: { width: 16, height: 16, channels: 4, background: { r: 120, g: 130, b: 140, alpha: 1 } },
+      })
+        .png()
+        .toBuffer(),
+    );
+    const sampleStoredImage = await storeBinary(sampleImageBytes);
+    const sampleImageArtifactId = await storeVisualArtifact(db, fixture.influence.id, sampleImageBytes);
+
+    const balanceBeforeVisRecovery = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    const visRecoveryStartMc =
+      balanceBeforeVisRecovery.purchasedMillicredits + balanceBeforeVisRecovery.grantMillicredits;
+
+    const recoverReceipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      viewerId,
+      {
+        requestId: `recover-vis-${randomUUID()}`,
+        sceneId: fixture.influence.sceneId,
+        expectedVersion: 0,
+        action: "regenerate",
+      },
+      { isProducer: false, fixedPrice: true, autoPublishVerified: true },
+    );
+    expect(recoverReceipt.accepted).toBe(true);
+    const recoverJobId = recoverReceipt.jobId!;
+    const recoverHold = await findActiveCreditHoldForTarget(db, "visual_scene", recoverJobId);
+    expect(recoverHold?.idempotencyKey.startsWith("fixed:")).toBe(true);
+
+    // Seed 3 already-completed journal operations (must NEVER consume retry budget or be re-dispatched)
+    for (let i = 1; i <= 3; i++) {
+      const doneOp = await reserveVisualRender(
+        db,
+        fixture.influence.id,
+        `media:${recoverJobId}:panel-${i}`,
+        {
+          operation: "create",
+          background: "opaque",
+          imageModel: "google:gemini-nano-banana-3",
+          prompt: `Panel ${i}`,
+          width: 1024,
+          height: 1024,
+          references: [],
+        },
+        fixture.influence.sceneId,
+        recoverJobId,
+      );
+      await db.insert(schema.visualRenderAttempts).values({
+        id: randomUUID(),
+        operationId: doneOp.id,
+        generation: doneOp.generation,
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: `req-hash-panel-${i}`,
+        costMicrousd: 42_000,
+        image: sampleStoredImage,
+        imageHash: `hash-panel-${i}`,
+        receipt: {
+          provider: "google",
+          model: "gemini-nano-banana-3",
+          requestHash: `req-hash-panel-${i}`,
+          requestId: `req-panel-${i}`,
+          status: 200,
+          elapsedMs: 400,
+          usage: null,
+          chargeUncertain: false,
+        },
+        createdAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      });
+    }
+
+    // Seed 4th operation with an interrupted (unresolved) gen-1 attempt from a crashed worker
+    const mainSceneRequest = {
+      operation: "create" as const,
+      background: "opaque" as const,
+      imageModel: "google:gemini-nano-banana-3" as const,
+      prompt: "Main scene",
+      width: 1024,
+      height: 1024,
+      references: [] as const,
+    };
+    const crashedOp = await reserveVisualRender(
+      db,
+      fixture.influence.id,
+      `media:${recoverJobId}:scene`,
+      mainSceneRequest,
+      fixture.influence.sceneId,
+      recoverJobId,
+    );
+    const crashedAttemptId = randomUUID();
+    await db.insert(schema.visualRenderAttempts).values({
+      id: crashedAttemptId,
+      operationId: crashedOp.id,
+      generation: 1,
+      provider: "google",
+      model: "gemini-nano-banana-3",
+      requestHash: "req-hash-crashed-gen1",
+      costMicrousd: null,
+      receipt: null,
+      createdAt: new Date().toISOString(),
+      finishedAt: null,
+    });
+
+    // Simulate expired lease from crashed worker 1
+    await db
+      .update(schema.visualRepairJobs)
+      .set({
+        status: "rendering",
+        owner: "crashed-worker",
+        leaseUntil: new Date(Date.now() - 60_000).toISOString(),
+      })
+      .where(eq(schema.visualRepairJobs.id, recoverJobId));
+
+    // Worker 2 reclaims lease -> reconciles ONLY crashedOp, advances crashedOp gen 1->2,
+    // preserves all 3 completed panel attempts' definitive 42_000 cost (F-006), and succeeds on gen 2!
+    let recoveryProviderCalls = 0;
+    const claimedRecovery = await claimVisualMediaJob(db, "recovery-worker-2");
+    expect(claimedRecovery?.id).toBe(recoverJobId);
+
+    const journalBackedSuccessRender: Parameters<typeof executeVisualMediaJob>[3] = async (
+      innerDb,
+      scene,
+      _sig,
+      guard,
+      opts,
+    ) => {
+      const op = await reserveVisualRender(
+        innerDb,
+        scene.gameId,
+        `${opts!.operationPrefix}:scene`,
+        mainSceneRequest,
+        scene.id,
+        opts!.jobId,
+      );
+      // Mirror renderDurableVisualImage: reject if any unsuccessful attempt exists in current op.generation
+      const prior = await innerDb
+        .select()
+        .from(schema.visualRenderAttempts)
+        .where(
+          and(
+            eq(schema.visualRenderAttempts.operationId, op.id),
+            eq(schema.visualRenderAttempts.generation, op.generation),
+          ),
+        );
+      if (prior.length > 0) {
+        throw new VisualRenderRecoveryRequired(op.id, "Generation was not advanced");
+      }
+      recoveryProviderCalls += 1;
+      const journal = visualImageJournal(innerDb, op, guard);
+      const reqHash = `req-hash-recovered-gen-${op.generation}`;
+      await journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: reqHash });
+      await journal.finish(
+        {
+          provider: "google",
+          model: "gemini-nano-banana-3",
+          requestHash: reqHash,
+          requestId: "req-recovered-gen2",
+          status: 200,
+          elapsedMs: 500,
+          usage: {
+            total_input_tokens: 1000,
+            output_tokens_by_modality: [{ modality: "image", tokens: 2000 }],
+          },
+          chargeUncertain: false,
+        },
+        sampleImageBytes,
+      );
+      return {
+        imageArtifactId: sampleImageArtifactId,
+        localization: {
+          count: scene.plan.cast.length,
+          anchors: [],
+          verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+        },
+      };
+    };
+
+    await executeVisualMediaJob(
+      db,
+      claimedRecovery!,
+      new AbortController().signal,
+      journalBackedSuccessRender,
+      noOpResolveVariants,
+    );
+
+    expect(recoveryProviderCalls).toBe(1);
+    const [recoveredJob] = await db
+      .select({ status: schema.visualRepairJobs.status })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, recoverJobId))
+      .limit(1);
+    expect(recoveredJob?.status).toBe("ready");
+
+    // Crashed op advanced to generation 2, while completed panel ops stayed at generation 1 with original 42_000 cost intact (F-006)
+    const [updatedCrashedOp] = await db
+      .select({ generation: schema.visualRenderOperations.generation })
+      .from(schema.visualRenderOperations)
+      .where(eq(schema.visualRenderOperations.id, crashedOp.id))
+      .limit(1);
+    expect(updatedCrashedOp?.generation).toBe(2);
+
+    const panelAttempts = await db
+      .select({
+        costMicrousd: schema.visualRenderAttempts.costMicrousd,
+        reconciliation: schema.visualRenderAttempts.reconciliation,
+      })
+      .from(schema.visualRenderAttempts)
+      .innerJoin(
+        schema.visualRenderOperations,
+        eq(schema.visualRenderAttempts.operationId, schema.visualRenderOperations.id),
+      )
+      .where(eq(schema.visualRenderOperations.operationKey, `media:${recoverJobId}:panel-1`));
+    expect(panelAttempts).toHaveLength(1);
+    expect(panelAttempts[0]!.costMicrousd).toBe(42_000);
+    expect(panelAttempts[0]!.reconciliation).toBeNull();
+
+    // Player paid the exact fixed price ONCE
+    const balanceAfterVisRecovery = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    expect(
+      balanceAfterVisRecovery.purchasedMillicredits + balanceAfterVisRecovery.grantMillicredits,
+    ).toBe(visRecoveryStartMc - recoverHold!.heldMillicredits);
+
+    // 4. F-009 & F-005: Real journal-backed priced visual exhaustion -> EXACTLY 3 provider dispatches,
+    //    status="failed", 100% wallet refund, and incurred 184_500 micro-USD COGS retained in ledger
+    const exhaustStartAccount = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    const exhaustStartMc =
+      exhaustStartAccount.purchasedMillicredits + exhaustStartAccount.grantMillicredits;
+
     const visReceipt = await controlVisualMedia(
       db,
       fixture.influence.id,
       viewerId,
       {
-        requestId: `selfheal-vis-${randomUUID()}`,
+        requestId: `selfheal-vis-exhaust-${randomUUID()}`,
         sceneId: fixture.influence.sceneId,
-        expectedVersion: 0,
+        expectedVersion: 1,
         action: "regenerate",
       },
       { isProducer: false, fixedPrice: true, autoPublishVerified: true },
@@ -1709,40 +2275,108 @@ describe("Post-game player-funded production upgrades", () => {
     const visHold = await findActiveCreditHoldForTarget(db, "visual_scene", visJobId);
     expect(visHold?.idempotencyKey.startsWith("fixed:")).toBe(true);
 
-    const failingRender = async () => {
-      throw new Error("Transient upstream 503");
+    const failingSceneRequest = {
+      operation: "create" as const,
+      background: "opaque" as const,
+      imageModel: "google:gemini-nano-banana-3" as const,
+      prompt: "Failing scene",
+      width: 1024,
+      height: 1024,
+      references: [] as const,
     };
-    const noOpResolveVariants = async (_db: DrizzleDB, _gameId: string, plan: Parameters<typeof executeVisualMediaJob>[1]["plan"]) => plan;
+    let exhaustProviderCalls = 0;
+    const journalBackedFailingRender: Parameters<typeof executeVisualMediaJob>[3] = async (
+      innerDb,
+      scene,
+      _sig,
+      guard,
+      opts,
+    ) => {
+      const op = await reserveVisualRender(
+        innerDb,
+        scene.gameId,
+        `${opts!.operationPrefix}:scene`,
+        failingSceneRequest,
+        scene.id,
+        opts!.jobId,
+      );
+      const prior = await innerDb
+        .select()
+        .from(schema.visualRenderAttempts)
+        .where(
+          and(
+            eq(schema.visualRenderAttempts.operationId, op.id),
+            eq(schema.visualRenderAttempts.generation, op.generation),
+          ),
+        );
+      if (prior.length > 0) {
+        throw new VisualRenderRecoveryRequired(op.id, "Generation was not advanced before retry");
+      }
+      exhaustProviderCalls += 1;
+      const journal = visualImageJournal(innerDb, op, guard);
+      const reqHash = `req-hash-fail-${exhaustProviderCalls}`;
+      await journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: reqHash });
+      await journal.finish({
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: reqHash,
+        requestId: `req-fail-${exhaustProviderCalls}`,
+        status: 200,
+        elapsedMs: 300,
+        usage: {
+          total_input_tokens: 1000,
+          output_tokens_by_modality: [{ modality: "image", tokens: 2000 }],
+        },
+        chargeUncertain: false,
+        failure: {
+          kind: "response",
+          name: "VisualImageFailure",
+          message: "Output contract rejected",
+        },
+      });
+      throw new Error("Output contract rejected");
+    };
 
-    // Attempt 1 -> auto-requeues cleanly (status = "queued", hold remains held)
+    // Attempt 1 (gen 1) -> fails & auto-requeues as 1/2, advancing operation to gen 2
     const claimed1 = await claimVisualMediaJob(db, "worker-1");
     expect(claimed1?.id).toBe(visJobId);
-    await executeVisualMediaJob(db, claimed1!, new AbortController().signal, failingRender, noOpResolveVariants);
+    await executeVisualMediaJob(db, claimed1!, new AbortController().signal, journalBackedFailingRender, noOpResolveVariants);
     const [after1] = await db
       .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
       .from(schema.visualRepairJobs)
       .where(eq(schema.visualRepairJobs.id, visJobId))
       .limit(1);
     expect(after1?.status).toBe("queued");
-    expect(after1?.step).toBe("retrying automatically (1/3)");
+    expect(after1?.step).toBe("retrying automatically (1/2)");
     expect(await findActiveCreditHoldForTarget(db, "visual_scene", visJobId)).toBeTruthy();
 
-    // Attempt 2 -> auto-requeues cleanly (2/3)
+    // F-006 check: preparing retry again while attempt 1 already has definitive 61_500 cost never alters it
     const claimed2 = await claimVisualMediaJob(db, "worker-2");
-    await executeVisualMediaJob(db, claimed2!, new AbortController().signal, failingRender, noOpResolveVariants);
+    const lateReceiptCheck = await preparePlayerVisualJobRetry(db, {
+      jobId: visJobId,
+      gameId: fixture.influence.id,
+      owner: "worker-2",
+      conservativeCostMicrousd: 999_999,
+      maxFailedGenerations: 3,
+      advanceGeneration: false,
+    });
+    expect(lateReceiptCheck.hasUnresolvedCurrentAttempt).toBe(false);
+
+    // Attempt 2 (gen 2) -> fails & auto-requeues as 2/2, advancing operation to gen 3
+    await executeVisualMediaJob(db, claimed2!, new AbortController().signal, journalBackedFailingRender, noOpResolveVariants);
     const [after2] = await db
       .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
       .from(schema.visualRepairJobs)
       .where(eq(schema.visualRepairJobs.id, visJobId))
       .limit(1);
     expect(after2?.status).toBe("queued");
-    expect(after2?.step).toBe("retrying automatically (2/3)");
+    expect(after2?.step).toBe("retrying automatically (2/2)");
 
-    // Attempt 3 -> auto-requeues cleanly (3/3), then attempt 4 exhausts retries -> failed + 100% refunded!
+    // Attempt 3 (gen 3) -> EXHAUSTS 3-attempt ceiling -> status="failed", 100% refunded, COGS preserved
     const claimed3 = await claimVisualMediaJob(db, "worker-3");
-    await executeVisualMediaJob(db, claimed3!, new AbortController().signal, failingRender, noOpResolveVariants);
-    const claimed4 = await claimVisualMediaJob(db, "worker-4");
-    await executeVisualMediaJob(db, claimed4!, new AbortController().signal, failingRender, noOpResolveVariants);
+    await executeVisualMediaJob(db, claimed3!, new AbortController().signal, journalBackedFailingRender, noOpResolveVariants);
+
+    expect(exhaustProviderCalls).toBe(3);
 
     const [afterExhausted] = await db
       .select({ status: schema.visualRepairJobs.status })
@@ -1757,5 +2391,25 @@ describe("Post-game player-funded production upgrades", () => {
       .where(eq(schema.creditHolds.id, visHold!.id))
       .limit(1);
     expect(refundedVisHold?.state).toBe("released");
+
+    // Player balance 100% restored!
+    const exhaustEndAccount = await ensureCreditAccount(db, viewerId, { isProducer: false });
+    expect(exhaustEndAccount.purchasedMillicredits + exhaustEndAccount.grantMillicredits).toBe(exhaustStartMc);
+    expect(exhaustEndAccount.heldMillicredits).toBe(0);
+
+    // Incurred COGS (3 × 61_500 = 184_500 micro-USD) preserved in credit_ledger_entries as admin_telemetry!
+    const [visCogsRow] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.holdId, visHold!.id),
+          eq(schema.creditLedgerEntries.entryType, "admin_telemetry"),
+        ),
+      )
+      .limit(1);
+    expect(visCogsRow).toBeTruthy();
+    expect(visCogsRow!.billedMillicredits).toBe(0);
+    expect(visCogsRow!.providerCostMicrousd).toBe(184_500);
   });
 });

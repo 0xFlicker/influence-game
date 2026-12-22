@@ -196,16 +196,22 @@ export function ProductionUpgradeModal({
           initializedSelectionRef.current = true;
           const canSelectAudio = !next.audio.alreadyComplete && !next.audio.inProgress;
           const canSelectVisuals = !next.visuals.alreadyComplete && !next.visuals.inProgress;
-          const prefAudio = initialSelectionRef.current?.audio ?? true;
-          const prefVisuals = initialSelectionRef.current?.visuals ?? true;
-          const nextAudio = canSelectAudio && prefAudio;
-          const nextVisuals = canSelectVisuals && prefVisuals;
-          if (!nextAudio && !nextVisuals && (canSelectAudio || canSelectVisuals)) {
-            setIncludeAudio(canSelectAudio);
-            setIncludeVisuals(canSelectVisuals);
-          } else {
+          const explicit = initialSelectionRef.current;
+          if (explicit) {
+            // Respect explicit retry selection strictly: never silently switch to an unrelated
+            // paid modality if the requested retry target already finished or started elsewhere.
+            const nextAudio = canSelectAudio && Boolean(explicit.audio);
+            const nextVisuals = canSelectVisuals && Boolean(explicit.visuals);
             setIncludeAudio(nextAudio);
             setIncludeVisuals(nextVisuals);
+            if (!nextAudio && !nextVisuals && (canSelectAudio || canSelectVisuals)) {
+              setStaleNotice(
+                "The requested retry is already complete or running. Select another option below if you want to add it.",
+              );
+            }
+          } else {
+            setIncludeAudio(canSelectAudio);
+            setIncludeVisuals(canSelectVisuals);
           }
         } else {
           if (next.audio.alreadyComplete || next.audio.inProgress) setIncludeAudio(false);
@@ -772,85 +778,122 @@ export function ProductionUpgradeModal({
                   </div>
 
                   {/* Fixed-height status/notice slot: swaps in-place for errors, stale quotes,
-                      paused accounts, or insufficient balance without reflowing modal height. */}
-                  {submitError ? (
-                    <div
-                      role="alert"
-                      data-testid="production-modal-status-slot"
-                      data-analytics-private
-                      className="ph-no-capture flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
-                    >
-                      <span className="line-clamp-2 leading-4" title={submitError}>
-                        {submitError}
-                      </span>
-                    </div>
-                  ) : accountPaused ? (
-                    <div
-                      role="alert"
-                      data-testid="production-modal-status-slot"
-                      className="flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
-                    >
-                      <span className="line-clamp-2 leading-4">
-                        Your credit account is currently paused.
-                      </span>
-                    </div>
-                  ) : insufficientBalance ? (
-                    <div
-                      role="alert"
-                      data-testid="production-modal-status-slot"
-                      data-analytics-private
-                      className="ph-no-capture flex h-[56px] items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-950/35 px-3.5 text-xs text-amber-100"
-                    >
-                      <span className="line-clamp-2 leading-4">
-                        Need{" "}
-                        <strong className="font-mono">{selectedCredits.toLocaleString()} cr</strong>{" "}
-                        (have{" "}
-                        <strong className="font-mono">
-                          {quote.wallet.totalCredits.toLocaleString()} cr
-                        </strong>
-                        ). Uncheck one or top up.
-                      </span>
-                      <Link
-                        href="/pricing#packs"
-                        onClick={onClose}
-                        className="influence-button-primary shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                      paused accounts, or insufficient balance without reflowing modal height.
+                      Preserves server/partial-queue error copy alongside the Buy Credits action
+                      whenever the refreshed balance cannot cover the current selection. */}
+                  {(() => {
+                    const showBuyCredits = insufficientBalance && !accountPaused;
+                    if (submitError) {
+                      return (
+                        <div
+                          role="alert"
+                          data-testid="production-modal-status-slot"
+                          data-analytics-private
+                          className="ph-no-capture flex h-[56px] items-center justify-between gap-3 rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
+                        >
+                          <span className="line-clamp-2 leading-4" title={submitError}>
+                            {submitError}
+                          </span>
+                          {showBuyCredits && (
+                            <Link
+                              href="/pricing#packs"
+                              onClick={onClose}
+                              className="influence-button-primary shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                            >
+                              Buy Credits
+                            </Link>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (accountPaused) {
+                      return (
+                        <div
+                          role="alert"
+                          data-testid="production-modal-status-slot"
+                          className="flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
+                        >
+                          <span className="line-clamp-2 leading-4">
+                            Your credit account is currently paused.
+                          </span>
+                        </div>
+                      );
+                    }
+                    if (justQueued?.audioError) {
+                      const audioErrText = `Audio could not be queued: ${justQueued.audioError}`;
+                      return (
+                        <div
+                          role="alert"
+                          data-testid="production-modal-status-slot"
+                          data-analytics-private
+                          className="ph-no-capture flex h-[56px] items-center justify-between gap-3 rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 text-xs text-amber-200"
+                        >
+                          <span className="line-clamp-2 leading-4" title={audioErrText}>
+                            {audioErrText}
+                          </span>
+                          {showBuyCredits && (
+                            <Link
+                              href="/pricing#packs"
+                              onClick={onClose}
+                              className="influence-button-primary shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                            >
+                              Buy Credits
+                            </Link>
+                          )}
+                        </div>
+                      );
+                    }
+                    if (insufficientBalance) {
+                      return (
+                        <div
+                          role="alert"
+                          data-testid="production-modal-status-slot"
+                          data-analytics-private
+                          className="ph-no-capture flex h-[56px] items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-950/35 px-3.5 text-xs text-amber-100"
+                        >
+                          <span className="line-clamp-2 leading-4">
+                            Need{" "}
+                            <strong className="font-mono">{selectedCredits.toLocaleString()} cr</strong>{" "}
+                            (have{" "}
+                            <strong className="font-mono">
+                              {quote.wallet.totalCredits.toLocaleString()} cr
+                            </strong>
+                            ). Uncheck one or top up.
+                          </span>
+                          <Link
+                            href="/pricing#packs"
+                            onClick={onClose}
+                            className="influence-button-primary shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
+                          >
+                            Buy Credits
+                          </Link>
+                        </div>
+                      );
+                    }
+                    if (staleNotice) {
+                      return (
+                        <div
+                          role="status"
+                          data-testid="production-modal-status-slot"
+                          className="flex h-[56px] items-center rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 text-xs text-amber-100"
+                        >
+                          <span className="line-clamp-2 leading-4" title={staleNotice}>
+                            {staleNotice}
+                          </span>
+                        </div>
+                      );
+                    }
+                    return (
+                      <div
+                        data-testid="production-modal-status-slot"
+                        className="flex h-[56px] items-center text-[11px] leading-4 text-[#9b8d79]"
                       >
-                        Buy Credits
-                      </Link>
-                    </div>
-                  ) : justQueued?.audioError ? (
-                    <div
-                      role="alert"
-                      data-testid="production-modal-status-slot"
-                      className="flex h-[56px] items-center rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 text-xs text-amber-200"
-                    >
-                      <span
-                        className="line-clamp-2 leading-4"
-                        title={`Audio could not be queued: ${justQueued.audioError}`}
-                      >
-                        Audio could not be queued: {justQueued.audioError}
-                      </span>
-                    </div>
-                  ) : staleNotice ? (
-                    <div
-                      role="status"
-                      data-testid="production-modal-status-slot"
-                      className="flex h-[56px] items-center rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 text-xs text-amber-100"
-                    >
-                      <span className="line-clamp-2 leading-4" title={staleNotice}>
-                        {staleNotice}
-                      </span>
-                    </div>
-                  ) : (
-                    <div
-                      data-testid="production-modal-status-slot"
-                      className="flex h-[56px] items-center text-[11px] leading-4 text-[#9b8d79]"
-                    >
-                      <span className="line-clamp-2">
-                        Credits are charged when you start and refunded automatically on failure.
-                      </span>
-                    </div>
-                  )}
+                        <span className="line-clamp-2">
+                          Credits are charged when you start and refunded automatically on failure.
+                        </span>
+                      </div>
+                    );
+                  })()}
                 </div>
               )}
             </div>

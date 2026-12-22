@@ -405,6 +405,11 @@ describe("Post-game production upgrade UI & CTA model", () => {
           mock.module("@/lib/api", () => ({
             ...realApi,
             getAuthToken: () => "opaque-test-token",
+            getAccountNextActions: async () => null,
+            getOwnerLearningEligibleInputs: async () => null,
+          }));
+          mock.module("next/navigation", () => ({
+            usePathname: () => "/games",
           }));
           const realBilling = await import("@/lib/billing-api");
           mock.module("@/lib/billing-api", () => ({
@@ -436,10 +441,12 @@ describe("Post-game production upgrade UI & CTA model", () => {
             audioTrackId: "track-1",
             wallet: { totalCredits: 400, monthlyBalance: 0, purchasedGrant: 400 },
           });
+          let tasksHandler = async () => ({ tasks: [], activeCount: 0 });
           mock.module("@/lib/production-upgrade-api", () => ({
             ...realUpgradeApi,
             getProductionUpgradeQuote: (...args) => quoteHandler(...args),
             enqueueProductionUpgrade: (...args) => enqueueHandler(...args),
+            getUserProductionTasks: (...args) => tasksHandler(...args),
           }));
 
           const { InfluenceAuthContext } = await import("@/hooks/use-auth");
@@ -600,10 +607,14 @@ describe("Post-game production upgrade UI & CTA model", () => {
           await waitFor(() => assert.ok(modalView.queryByText(/Generating \\(3\\/12\\)/i)));
           modalView.unmount();
 
-          // 3. Retry modal respects initialSelection (audio-only retry does not pre-select visuals)
-          //    and renders 409 server error messages in-place inside the fixed-height status slot.
+          // 3. F-011: End-to-end task list -> real HouseNextActionProvider -> ProductionUpgradeModal retry wiring
+          //    verifies displayed totals and submitted payloads for both audio-only and visual-only retries.
           const { ApiError } = realApi;
-          quoteHandler = async () => ({
+          const { HouseNextActionProvider, useHouseNextAction } = await import(
+            "@/components/cta/house-next-action-provider"
+          );
+
+          const makeRetryQuote = (overrides = {}) => ({
             gameId: "g-2",
             gameSlug: "whispers",
             gameKind: "werewolf",
@@ -634,12 +645,124 @@ describe("Post-game production upgrade UI & CTA model", () => {
               alreadyComplete: false,
               inProgress: false,
             },
+            ...overrides,
           });
-          enqueueHandler = async () => {
-            throw new ApiError(409, "Specific conflict reason from API", "already_in_progress");
+
+          const submittedPayloads = [];
+          quoteHandler = async () => makeRetryQuote();
+          enqueueHandler = async (_gameId, payload) => {
+            submittedPayloads.push(payload);
+            return {
+              ok: true,
+              gameId: "g-2",
+              gameSlug: "whispers",
+              queuedVisualCount: payload.includeVisuals ? 7 : 0,
+              skippedVisualCount: 0,
+              queuedAudioClipCount: payload.includeAudio ? 74 : 0,
+              audioTrackId: payload.includeAudio ? "track-retry" : null,
+              wallet: { totalCredits: 1424, monthlyBalance: 0, purchasedGrant: 1424 },
+            };
           };
 
-          const retryView = render(
+          function OpenTasksButton() {
+            const { openProductionTasks } = useHouseNextAction();
+            return createElement(
+              "button",
+              { type: "button", onClick: openProductionTasks },
+              "Open Tasks Harness",
+            );
+          }
+
+          // 3a. Audio-only incomplete task -> provider opens modal -> submits { includeAudio: true, includeVisuals: false }
+          const audioRetryTask = {
+            gameId: "g-2",
+            gameSlug: "whispers",
+            gameKind: "werewolf",
+            gameTitle: "Whispers, Wrenches, and Warnings",
+            status: "failed",
+            visuals: null,
+            audio: { status: "failed", readyClips: 69, totalClips: 143 },
+            updatedAt: "2026-12-22T01:00:00.000Z",
+          };
+          tasksHandler = async () => ({ tasks: [audioRetryTask], activeCount: 0 });
+          const audioHarness = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(HouseNextActionProvider, null, createElement(OpenTasksButton)),
+            ),
+          );
+          fireEvent.click(audioHarness.getByText("Open Tasks Harness"));
+          const retryAudioLink = await waitFor(() => audioHarness.getByText(/Retry remaining/i));
+          fireEvent.click(retryAudioLink);
+          const produceAudioBtn = await waitFor(() => audioHarness.getByText(/Produce audio \\(221 cr\\)/i));
+          assert.ok(audioHarness.queryByText(/Total:/i));
+          assert.equal(audioHarness.queryByText(/Max hold:/i), null);
+          const audioCheckboxes = audioHarness.getAllByRole("checkbox");
+          assert.equal(audioCheckboxes[0].checked, true);
+          assert.equal(audioCheckboxes[1].checked, false);
+          const initialSlot = audioHarness.getByTestId("production-modal-status-slot");
+          assert.ok(initialSlot.className.includes("h-[56px]"));
+          assert.ok(
+            initialSlot.textContent?.includes(
+              "Credits are charged when you start and refunded automatically on failure.",
+            ),
+          );
+          fireEvent.click(produceAudioBtn);
+          await waitFor(() => assert.equal(submittedPayloads.length, 1));
+          assert.equal(submittedPayloads[0].includeAudio, true);
+          assert.equal(submittedPayloads[0].includeVisuals, false);
+          audioHarness.unmount();
+
+          // 3b. Visual-only incomplete task -> provider opens modal -> submits { includeAudio: false, includeVisuals: true }
+          const visualRetryTask = {
+            gameId: "g-2",
+            gameSlug: "whispers",
+            gameKind: "werewolf",
+            gameTitle: "Whispers, Wrenches, and Warnings",
+            status: "failed",
+            visuals: { total: 7, ready: 0, active: 0, failed: 7 },
+            audio: null,
+            updatedAt: "2026-12-22T01:00:00.000Z",
+          };
+          tasksHandler = async () => ({ tasks: [visualRetryTask], activeCount: 0 });
+          const visualHarness = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(HouseNextActionProvider, null, createElement(OpenTasksButton)),
+            ),
+          );
+          fireEvent.click(visualHarness.getByText("Open Tasks Harness"));
+          const retryVisualLink = await waitFor(() => visualHarness.getByText(/Retry remaining/i));
+          fireEvent.click(retryVisualLink);
+          const produceVisualsBtn = await waitFor(() => visualHarness.getByText(/Produce visuals \\(210 cr\\)/i));
+          const visualCheckboxes = visualHarness.getAllByRole("checkbox");
+          assert.equal(visualCheckboxes[0].checked, false);
+          assert.equal(visualCheckboxes[1].checked, true);
+          fireEvent.click(produceVisualsBtn);
+          await waitFor(() => assert.equal(submittedPayloads.length, 2));
+          assert.equal(submittedPayloads[1].includeAudio, false);
+          assert.equal(submittedPayloads[1].includeVisuals, true);
+          visualHarness.unmount();
+
+          // 4. F-007: Stale audio-only retry where audio already completed MUST NOT preselect paid visuals!
+          quoteHandler = async () =>
+            makeRetryQuote({
+              audio: {
+                credits: 0,
+                totalMoments: 143,
+                voicedMoments: 143,
+                unvoicedMoments: 0,
+                readyClips: 143,
+                totalClips: 143,
+                activeTrackId: "track-done",
+                activeTrackStatus: "ready",
+                alreadyComplete: true,
+                inProgress: false,
+              },
+            });
+          const staleRetryView = render(
             createElement(
               InfluenceAuthContext.Provider,
               { value: userAuth },
@@ -652,46 +775,115 @@ describe("Post-game production upgrade UI & CTA model", () => {
               }),
             ),
           );
-          const produceAudioBtn = await waitFor(() => retryView.getByText(/Produce audio \\(221 cr\\)/i));
-          assert.ok(produceAudioBtn);
-          const checkboxes = retryView.getAllByRole("checkbox");
-          assert.equal(checkboxes[0].checked, true);
-          assert.equal(checkboxes[1].checked, false);
-
-          // Fixed-height status slot renders assertive credit copy initially, and balance bar shows Total (not Max hold)
-          const initialSlot = retryView.getByTestId("production-modal-status-slot");
-          assert.ok(initialSlot.className.includes("h-[56px]"));
+          await waitFor(() => staleRetryView.getByText(/Select Audio or Visuals/i));
+          const staleBoxes = staleRetryView.getAllByRole("checkbox");
+          assert.equal(staleBoxes[0].checked, false);
+          assert.equal(staleBoxes[1].checked, false);
           assert.ok(
-            initialSlot.textContent?.includes(
-              "Credits are charged when you start and refunded automatically on failure.",
+            staleRetryView.getByTestId("production-modal-status-slot").textContent?.includes(
+              "The requested retry is already complete or running.",
             ),
           );
-          assert.ok(retryView.queryByText(/Total:/i));
-          assert.equal(retryView.queryByText(/Max hold:/i), null);
+          staleRetryView.unmount();
 
-          // Submitting a failing 409 swaps the same fixed-height slot in-place with the exact API message
-          fireEvent.click(produceAudioBtn);
-          await waitFor(() =>
-            assert.ok(
-              retryView.getByTestId("production-modal-status-slot").textContent?.includes(
-                "Specific conflict reason from API",
-              ),
+          // 5. F-008: Server 402 + low balance preserves exact server error AND renders Buy Credits in the same h-[56px] slot;
+          //    and partial visual success + audioError + low refreshed balance preserves audioError AND Buy Credits!
+          let quoteCallCount402 = 0;
+          quoteHandler = async () => {
+            quoteCallCount402 += 1;
+            return makeRetryQuote({
+              wallet: {
+                totalCredits: quoteCallCount402 === 1 ? 500 : 10,
+                monthlyBalance: 0,
+                purchasedGrant: quoteCallCount402 === 1 ? 500 : 10,
+                paused: false,
+              },
+            });
+          };
+          enqueueHandler = async () => {
+            throw new ApiError(402, "You need 211 more credits for this upgrade.", "insufficient_credits");
+          };
+          const err402View = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(ProductionUpgradeModal, {
+                gameId: "g-2",
+                gameSlug: "whispers",
+                gameTitle: "Whispers, Wrenches, and Warnings",
+                initialSelection: { audio: true, visuals: false },
+                onClose: () => {},
+              }),
             ),
           );
-          assert.equal(retryView.getAllByTestId("production-modal-status-slot").length, 1);
-          assert.ok(
-            retryView.getByTestId("production-modal-status-slot").className.includes("h-[56px]"),
-          );
+          const submit402Btn = await waitFor(() => err402View.getByText(/Produce audio \\(221 cr\\)/i));
+          fireEvent.click(submit402Btn);
+          await waitFor(() => {
+            const slotText = err402View.getByTestId("production-modal-status-slot").textContent ?? "";
+            assert.ok(slotText.includes("You need 211 more credits for this upgrade."));
+            assert.ok(slotText.includes("Buy Credits"));
+          });
+          assert.equal(err402View.getAllByTestId("production-modal-status-slot").length, 1);
+          assert.ok(err402View.getByTestId("production-modal-status-slot").className.includes("h-[56px]"));
+          err402View.unmount();
 
-          // Toggling a checkbox clears the error notice back to the calm credit notice in the same slot
-          fireEvent.click(checkboxes[1]);
-          await waitFor(() =>
-            assert.ok(
-              retryView.getByTestId("production-modal-status-slot").textContent?.includes(
-                "Credits are charged when you start and refunded automatically on failure.",
-              ),
+          // 5b. Partial visual success + audioError + low refreshed balance keeps audioError AND Buy Credits
+          let partialRefreshStep = 0;
+          quoteHandler = async () => {
+            partialRefreshStep += 1;
+            return makeRetryQuote({
+              wallet: {
+                totalCredits: partialRefreshStep === 1 ? 500 : 15,
+                monthlyBalance: 0,
+                purchasedGrant: partialRefreshStep === 1 ? 500 : 15,
+                paused: false,
+              },
+              visuals: {
+                credits: partialRefreshStep === 1 ? 210 : 0,
+                missingScenes: partialRefreshStep === 1 ? 7 : 0,
+                readyScenes: 0,
+                totalScenes: 7,
+                activeScenes: partialRefreshStep === 1 ? 0 : 7,
+                alreadyComplete: false,
+                inProgress: partialRefreshStep > 1,
+              },
+            });
+          };
+          enqueueHandler = async () => ({
+            ok: true,
+            gameId: "g-2",
+            gameSlug: "whispers",
+            queuedVisualCount: 7,
+            skippedVisualCount: 0,
+            queuedAudioClipCount: 0,
+            audioTrackId: null,
+            audioError: {
+              code: "audio_unavailable",
+              message: "Audio service temporarily unavailable",
+            },
+            wallet: { totalCredits: 15, monthlyBalance: 0, purchasedGrant: 15 },
+          });
+          const partialView = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(ProductionUpgradeModal, {
+                gameId: "g-2",
+                gameSlug: "whispers",
+                gameTitle: "Whispers, Wrenches, and Warnings",
+                onClose: () => {},
+              }),
             ),
           );
+          const submitBothBtn = await waitFor(() => partialView.getByText(/Produce both \\(431 cr\\)/i));
+          fireEvent.click(submitBothBtn);
+          await waitFor(() => {
+            const slotText = partialView.getByTestId("production-modal-status-slot").textContent ?? "";
+            assert.ok(slotText.includes("Audio service temporarily unavailable"));
+            assert.ok(slotText.includes("Buy Credits"));
+          });
+          assert.equal(partialView.getAllByTestId("production-modal-status-slot").length, 1);
+          assert.ok(partialView.getByTestId("production-modal-status-slot").className.includes("h-[56px]"));
           cleanup();
         `,
       ],

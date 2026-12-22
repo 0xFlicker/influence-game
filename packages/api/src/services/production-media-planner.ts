@@ -928,13 +928,15 @@ export async function enqueueBatchVisuals(
     newBillableSceneCount++;
   }
   if (newBillableSceneCount > 0) {
-    const perSceneHold = effectiveEnforcedHoldMillicredits(
-      estimateVisualSceneQuote({
-        imageModel: request.imageModel,
-        sceneCount: 1,
-        mode: "regenerate",
-      }).maxHoldMillicredits,
-    );
+    const perSceneHold = options.fixedPrice
+      ? computeFixedVisualSceneMillicredits(request.imageModel)
+      : effectiveEnforcedHoldMillicredits(
+          estimateVisualSceneQuote({
+            imageModel: request.imageModel,
+            sceneCount: 1,
+            mode: "regenerate",
+          }).maxHoldMillicredits,
+        );
     await assertOperatorCreditHeadroom(db, operatorId, perSceneHold * newBillableSceneCount, options);
   }
 

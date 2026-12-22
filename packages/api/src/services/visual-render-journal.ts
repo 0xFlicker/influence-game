@@ -5,7 +5,7 @@ import { VISUAL_LOCALIZATION_MODEL, VISUAL_LOCALIZATION_VERSION } from "./visual
 import { visualReceiptCostMicrousd } from "./visual-pricing.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { createHash, randomUUID } from "node:crypto";
-import { and, desc, eq, getTableColumns, sql } from "drizzle-orm";
+import { and, asc, desc, eq, getTableColumns, inArray, like, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { stableJson } from "./stable-hash.js";
 import {
@@ -332,6 +332,212 @@ export async function retryVisualRender(db: VisualRetryDB, operationId: string, 
     if (!current.length || current.some((entry) => (entry.image !== null || entry.localization !== null) && !entry.receipt?.failure)) throw new Error("Only a failed visual render can be retried");
     const [next] = await loadPayloads(tx.update(operations).set({ generation: expectedGeneration + 1 }).where(eq(operations.id, operationId)).returning());
     return next!;
+  });
+}
+
+export interface PreparePlayerVisualJobRetryResult {
+  owned: boolean;
+  eligible: boolean;
+  nonRetryable: boolean;
+  hasUnresolvedCurrentAttempt: boolean;
+  failedGenerationCount: number;
+  advancedOperationIds: string[];
+}
+
+function isCompletedVisualAttempt(
+  entry: Pick<Attempt, "image" | "localization" | "receipt">,
+): boolean {
+  return (
+    (entry.image !== null || entry.localization !== null)
+    && entry.receipt !== null
+    && !entry.receipt.failure
+    && !entry.receipt.chargeUncertain
+  );
+}
+
+/**
+ * Atomically inspects, reconciles, and optionally advances failed durable visual journal
+ * operations for a player-funded auto-recoverable repair job.
+ *
+ * Serializes against late provider `finish()` writes by locking each operation row `FOR UPDATE`
+ * in deterministic ID order and re-reading attempts inside the transaction before reconciling
+ * only still-unresolved attempts. Completed operations are never counted against retry budget
+ * and remain reusable at zero cost.
+ */
+export async function preparePlayerVisualJobRetry(
+  db: DrizzleDB,
+  input: {
+    jobId: string;
+    gameId: string;
+    owner: string;
+    conservativeCostMicrousd: number;
+    maxFailedGenerations: number;
+    advanceGeneration: boolean;
+    /** Optional job update executed atomically in the same transaction when eligible. */
+    requeueStep?: string;
+  },
+): Promise<PreparePlayerVisualJobRetryResult> {
+  return db.transaction(async (tx) => {
+    const [jobRow] = await tx
+      .select({ id: schema.visualRepairJobs.id })
+      .from(schema.visualRepairJobs)
+      .where(
+        and(
+          eq(schema.visualRepairJobs.id, input.jobId),
+          eq(schema.visualRepairJobs.owner, input.owner),
+        ),
+      )
+      .for("update");
+    if (!jobRow) {
+      return {
+        owned: false,
+        eligible: false,
+        nonRetryable: false,
+        hasUnresolvedCurrentAttempt: false,
+        failedGenerationCount: 0,
+        advancedOperationIds: [],
+      };
+    }
+
+    const opPrefix = `media:${input.jobId}`;
+    const jobOps = await loadPayloads(
+      tx
+        .select()
+        .from(operations)
+        .where(
+          and(
+            eq(operations.gameId, input.gameId),
+            or(
+              eq(operations.repairJobId, input.jobId),
+              eq(operations.operationKey, opPrefix),
+              like(operations.operationKey, `${opPrefix}:%`),
+            ),
+          ),
+        )
+        .orderBy(asc(operations.id))
+        .for("update"),
+    );
+
+    const opIds = jobOps.map((op) => op.id);
+    const allAttempts =
+      opIds.length > 0
+        ? await loadPayloads(
+            tx
+              .select()
+              .from(attempts)
+              .where(inArray(attempts.operationId, opIds))
+              .orderBy(asc(attempts.createdAt), asc(attempts.id)),
+          )
+        : [];
+
+    const attemptsByOp = new Map<string, Attempt[]>();
+    for (const entry of allAttempts) {
+      const bucket = attemptsByOp.get(entry.operationId);
+      if (bucket) bucket.push(entry);
+      else attemptsByOp.set(entry.operationId, [entry]);
+    }
+
+    let nonRetryable = false;
+    let hasUnresolvedCurrentAttempt = false;
+    let failedGenerationCount = 0;
+    const unresolvedToReconcile: Attempt[] = [];
+    const opsNeedingAdvance: Operation[] = [];
+
+    for (const op of jobOps) {
+      const opAttempts = attemptsByOp.get(op.id) ?? [];
+      if (opAttempts.length === 0) continue;
+
+      const byGen = new Map<number, Attempt[]>();
+      for (const entry of opAttempts) {
+        const genList = byGen.get(entry.generation);
+        if (genList) genList.push(entry);
+        else byGen.set(entry.generation, [entry]);
+      }
+
+      for (const [gen, genAttempts] of byGen) {
+        const completed = genAttempts.some(isCompletedVisualAttempt);
+        if (!completed) {
+          failedGenerationCount += 1;
+        }
+        if (gen === op.generation) {
+          if (completed) continue;
+          const unresolvedInGen = genAttempts.filter(unresolved);
+          if (unresolvedInGen.length > 0) {
+            hasUnresolvedCurrentAttempt = true;
+            unresolvedToReconcile.push(...unresolvedInGen);
+          }
+          if (genAttempts.some((entry) => isNonRetryableVisualReceipt(entry.receipt))) {
+            nonRetryable = true;
+          }
+          opsNeedingAdvance.push(op);
+        }
+      }
+    }
+
+    const eligible = !nonRetryable && failedGenerationCount < input.maxFailedGenerations;
+    const advancedOperationIds: string[] = [];
+
+    if (eligible && input.advanceGeneration) {
+      const reconciledAt = new Date().toISOString();
+      for (const entry of unresolvedToReconcile) {
+        const costMicrousd = entry.costMicrousd ?? input.conservativeCostMicrousd;
+        await tx
+          .update(attempts)
+          .set({
+            costMicrousd,
+            reconciliation: {
+              operatorId: "system:player-upgrade-auto-retry",
+              note: "Auto-reconciled interrupted player upgrade attempt before bounded retry",
+              at: reconciledAt,
+            },
+          })
+          .where(eq(attempts.id, entry.id));
+        if (input.gameId) {
+          await recordVisualOperationEvent(tx, input.gameId, `${entry.id}:reconciled`, {
+            operationId: entry.operationId,
+            sceneId: jobOps.find((op) => op.id === entry.operationId)?.sceneId ?? null,
+            kind: "reconciliation",
+            outcome: "success",
+            message: `system:player-upgrade-auto-retry: Auto-reconciled interrupted attempt (${costMicrousd} micro-USD)`,
+          });
+        }
+      }
+
+      for (const op of opsNeedingAdvance) {
+        await tx
+          .update(operations)
+          .set({ generation: op.generation + 1 })
+          .where(and(eq(operations.id, op.id), eq(operations.generation, op.generation)));
+        advancedOperationIds.push(op.id);
+      }
+
+      if (input.requeueStep) {
+        await tx
+          .update(schema.visualRepairJobs)
+          .set({
+            status: "queued",
+            step: input.requeueStep,
+            failure: null,
+            owner: null,
+            leaseUntil: null,
+          })
+          .where(
+            and(
+              eq(schema.visualRepairJobs.id, input.jobId),
+              eq(schema.visualRepairJobs.owner, input.owner),
+            ),
+          );
+      }
+    }
+
+    return {
+      owned: true,
+      eligible,
+      nonRetryable,
+      hasUnresolvedCurrentAttempt,
+      failedGenerationCount,
+      advancedOperationIds,
+    };
   });
 }
 

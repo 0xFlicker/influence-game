@@ -96,7 +96,17 @@ async function finalizeAudioTrackMetering(
   const totalCost = pricedCount > 0 ? Number(agg?.totalCost ?? 0) : null;
   const isFixedPlayerHold = activeHold.idempotencyKey.startsWith("fixed:");
   if (outcome === "failed" && (isFixedPlayerHold || attemptCount === 0 || billedAttemptCount === 0)) {
-    await releaseCreditHold(tx, { holdId: activeHold.id });
+    const cogsRecord =
+      isFixedPlayerHold && attemptCount > 0 && billedAttemptCount > 0
+        ? {
+            providerCostMicrousd: totalCost,
+            pricingSource: "audio-provider-rates-2027-01",
+          }
+        : undefined;
+    await releaseCreditHold(tx, {
+      holdId: activeHold.id,
+      ...(cogsRecord ? { cogsRecord } : {}),
+    });
     return;
   }
   const providerCostMicrousd = attemptCount === 0 ? 0 : totalCost;
@@ -1500,6 +1510,7 @@ export async function runAudioTrack(
     const deferredProviderDelays = new Map<"xai" | "google", number>();
     const providerStoppedErrors = new Map<"xai" | "google", string>();
     const providerStoppedPermanent = new Set<"xai" | "google">();
+    const providerStoppedDuringThisPickup = new Set<"xai" | "google">();
     const consecutiveProviderFailures: Record<"xai" | "google", number> = { xai: 0, google: 0 };
 
     if (isBackfill) {
@@ -1568,11 +1579,20 @@ export async function runAudioTrack(
           if (!failedAfterLastSuccess) continue;
           const clipErr = clip.error ?? "Audio generation failed";
           consecutiveProviderFailures[clipProvider] += 1;
-          if (
-            consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES
-            || clip.rateLimitRetries >= maxRateLimitRetries
-            || /\((?:401|403)\)|_API_KEY is unavailable/.test(clipErr)
-          ) {
+          const isPermanentClipErr = /\((?:401|403)\)|_API_KEY is unavailable/.test(clipErr);
+          const isExhaustedRateLimit = clip.rateLimitRetries >= maxRateLimitRetries;
+          if (isPermanentClipErr || isExhaustedRateLimit) {
+            providerStoppedPermanent.add(clipProvider);
+            providerStoppedErrors.set(clipProvider, clipErr);
+          } else if (isPlayerAutoRecoverable) {
+            // Player-funded tracks allow ONE bounded cooldown probe after hitting
+            // MAX_CONSECUTIVE_PROVIDER_FAILURES; if that probe also fails (count >= +1),
+            // stop permanently so the track never requeues indefinitely.
+            if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES + 1) {
+              providerStoppedPermanent.add(clipProvider);
+              providerStoppedErrors.set(clipProvider, clipErr);
+            }
+          } else if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
             providerStoppedErrors.set(clipProvider, clipErr);
           }
         }
@@ -1744,15 +1764,25 @@ export async function runAudioTrack(
               error instanceof AudioProviderFailure || error instanceof InvalidAudioArtifactError;
             if (!isBackfill || !isIsolatableProviderOrArtifactFailure) throw error;
             clipFailures.push(errMessage);
-            if (isRateLimit429 || isProviderAuthOrConfigFailure(error)) {
+            if (
+              isRateLimit429
+              || (error instanceof AudioProviderFailure && error.status === 429)
+              || isProviderAuthOrConfigFailure(error)
+            ) {
               providerStoppedErrors.set(clipProvider, errMessage);
-              if (isProviderAuthOrConfigFailure(error)) {
-                providerStoppedPermanent.add(clipProvider);
-              }
+              providerStoppedPermanent.add(clipProvider);
             } else {
               consecutiveProviderFailures[clipProvider] += 1;
               if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
                 providerStoppedErrors.set(clipProvider, errMessage);
+                if (
+                  isPlayerAutoRecoverable
+                  && consecutiveProviderFailures[clipProvider] === MAX_CONSECUTIVE_PROVIDER_FAILURES
+                ) {
+                  providerStoppedDuringThisPickup.add(clipProvider);
+                } else if (isPlayerAutoRecoverable) {
+                  providerStoppedPermanent.add(clipProvider);
+                }
               }
             }
             handledNonFatalFailure = true;
@@ -1900,8 +1930,8 @@ export async function runAudioTrack(
       }
     }
 
-    if (isPlayerAutoRecoverable && providerStoppedErrors.size > 0) {
-      for (const providerKey of providerStoppedErrors.keys()) {
+    if (isPlayerAutoRecoverable && providerStoppedDuringThisPickup.size > 0) {
+      for (const providerKey of providerStoppedDuringThisPickup) {
         if (providerStoppedPermanent.has(providerKey)) continue;
         const hasRemainingPendingForProvider = syncQueue.some(
           ({ clip, recipe }) =>

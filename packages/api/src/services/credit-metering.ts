@@ -746,7 +746,16 @@ export async function settleCreditHold(
   });
 }
 
-export type ReleaseCreditHoldInput = HoldLookup;
+export type ReleaseCreditHoldInput = HoldLookup & {
+  /**
+   * Optional internal COGS telemetry to record atomically when releasing a failed fixed-price
+   * hold (0 mCr charged to the player while preserving incurred provider costs in ledger COGS).
+   */
+  cogsRecord?: {
+    providerCostMicrousd: number | null;
+    pricingSource: string;
+  };
+};
 
 export interface ReleaseCreditHoldResult {
   hold: CreditHoldRow;
@@ -865,6 +874,34 @@ export async function releaseCreditHold(
       });
     }
 
+    if (input.cogsRecord) {
+      const cogsMicrousd = input.cogsRecord.providerCostMicrousd === null
+        ? null
+        : assertNonNegativeSafeInt(input.cogsRecord.providerCostMicrousd, "providerCostMicrousd");
+      if (cogsMicrousd === null || cogsMicrousd > 0) {
+        await tx.insert(schema.creditLedgerEntries).values({
+          userId: hold.userId,
+          studioSessionId: hold.studioSessionId,
+          holdId: hold.id,
+          gameId: hold.gameId,
+          operationKind: hold.operationKind,
+          targetId: hold.targetId,
+          entryType: "admin_telemetry",
+          providerCostMicrousd: cogsMicrousd,
+          billedMillicredits: 0,
+          unpriced: cogsMicrousd === null,
+          pricingSource: assertNonEmptyString(input.cogsRecord.pricingSource, "pricingSource", 128),
+          idempotencyKey: `hold-release-cogs:${hold.id}`,
+          description: "Refunded failed fixed-price upgrade (provider COGS recorded)",
+          monthlyDeltaMillicredits: 0,
+          purchasedDeltaMillicredits: 0,
+          grantBalanceAfterMillicredits: nextGrant,
+          purchasedBalanceAfterMillicredits: account.purchasedMillicredits,
+          createdAt: now,
+        });
+      }
+    }
+
     return {
       hold: updatedHold!,
       account: updatedAccount!,
@@ -981,10 +1018,14 @@ export async function releaseActiveCreditHoldForTarget(
   dbOrTx: CreditMeteringDb,
   operationKind: CreditOperationKind,
   targetId: string,
+  options?: { cogsRecord?: ReleaseCreditHoldInput["cogsRecord"] },
 ): Promise<ReleaseCreditHoldResult | null> {
   const active = await findActiveCreditHoldForTarget(dbOrTx, operationKind, targetId);
   if (!active) return null;
-  return releaseCreditHold(dbOrTx, { holdId: active.id });
+  return releaseCreditHold(dbOrTx, {
+    holdId: active.id,
+    ...(options?.cogsRecord ? { cogsRecord: options.cogsRecord } : {}),
+  });
 }
 
 export async function markActiveCreditHoldUncertainForTarget(
