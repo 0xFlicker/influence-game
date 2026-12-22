@@ -16,8 +16,12 @@ import { useDashboardHistory } from "./use-dashboard-history";
 import { ProfileContent } from "./profile/profile-content";
 import { JoinGameModal } from "./join-game-modal";
 import { HouseNextActionSlot } from "@/components/cta/house-next-action-ui";
+import { useHouseNextAction } from "@/components/cta/house-next-action-context";
 import { hasActiveNotificationPermissionOverlay } from "@/components/cta/notification-permission-overlay";
+import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
 import { dispatchHouseEnrolledEvent } from "@/lib/browser-notifications";
+import { HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT } from "@/lib/production-upgrade-api";
+import type { HouseParticipation } from "@influence/engine/house-participation";
 import { HouseWakeEmblem, useColdStartStage } from "@/components/cold-start/house-cold-start";
 import styles from "./dashboard.module.css";
 
@@ -53,6 +57,7 @@ export function DashboardContent() {
   const { account, authenticated } = useAuth();
   const accountId = account?.id;
   const { hasPermission } = usePermissions();
+  const nextAction = useHouseNextAction();
   const identity = useAuthenticatedPublicIdentity();
   const router = useRouter();
   const searchParams = useSearchParams();
@@ -93,6 +98,7 @@ export function DashboardContent() {
   const invalidateDataRequest = useCallback(() => { dataRequest.current++; }, []);
   const [joinTarget, setJoinTarget] = useState<GameSummary | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
+  const [upgradeTarget, setUpgradeTarget] = useState<HouseParticipation | null>(null);
 
   const fetchData = useCallback(() => {
     if (!authenticated || !accountId || !getAuthToken()) return;
@@ -113,11 +119,22 @@ export function DashboardContent() {
         if (request === dataRequest.current) setWalletSummary(null);
       });
   }, [accountId, authenticated]);
+  const reloadHistory = history.reload;
   useEffect(() => {
-    const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
+    const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setUpgradeTarget(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
+    const onUpgradeChanged = () => {
+      fetchData();
+      reloadHistory();
+    };
     window.addEventListener("auth:session-ready", fetchData);
-    return () => { invalidateDataRequest(); window.clearTimeout(initial); window.removeEventListener("auth:session-ready", fetchData); };
-  }, [accountId, fetchData, invalidateDataRequest]);
+    window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onUpgradeChanged);
+    return () => {
+      invalidateDataRequest();
+      window.clearTimeout(initial);
+      window.removeEventListener("auth:session-ready", fetchData);
+      window.removeEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onUpgradeChanged);
+    };
+  }, [accountId, fetchData, invalidateDataRequest, reloadHistory]);
   useEffect(() => {
     if (!requestedJoinGameId) return;
     let active = true;
@@ -136,6 +153,13 @@ export function DashboardContent() {
       : null;
   const showCreditReadout = Boolean(
     visibleWallet && (visibleWallet.totalCredits > 0 || visibleWallet.gameMasterActive),
+  );
+  const isOperator = Boolean(
+    authenticated &&
+      account?.roles?.some((role) => role === "admin" || role === "sysop" || role === "producer"),
+  );
+  const canUpgradeHistory = Boolean(
+    authenticated && accountId && (isOperator || (visibleWallet && visibleWallet.totalCredits > 0)),
   );
   const dashboardLoading = dataOwner !== accountId || agentsLoading || history.loading;
   const wakeStage = useColdStartStage(dashboardLoading);
@@ -193,11 +217,38 @@ export function DashboardContent() {
     <div className={styles.review}><HouseNextActionSlot onOpenSettings={openSettings} /></div>
     <div className={styles.columns}>
       <DashboardAgentBench agents={visibleAgents.slice(0, 3)} loading={dataOwner !== accountId || agentsLoading} error={agentsError} />
-      <div><DashboardHistory entries={history.entries} loading={history.loading} error={history.error} kind={history.kind} page={history.page} hasNext={history.nextCursor !== null} onKindChange={history.setKind} onPrevious={history.previous} onNext={history.next} onRetry={history.retry} />
+      <div>
+        <DashboardHistory
+          entries={history.entries}
+          loading={history.loading}
+          error={history.error}
+          kind={history.kind}
+          page={history.page}
+          hasNext={history.nextCursor !== null}
+          canUpgrade={canUpgradeHistory}
+          onUpgradeGame={(entry) => setUpgradeTarget(entry)}
+          onKindChange={history.setKind}
+          onPrevious={history.previous}
+          onNext={history.next}
+          onRetry={history.retry}
+        />
         <div className={styles.profileLine}><div><h3>Your public profile</h3><p>{identity?.displayName ?? "Complete your public identity"}{identity?.handle ? ` · @${identity.handle}` : ""}</p></div>{identity?.publicIdentityOnboarding.state === "complete" ? <Link className={styles.link} href={playerProfileHref(identity)}>View profile →</Link> : <button type="button" className={styles.link} onClick={() => setSettingsOpen(true)}>Complete profile →</button>}</div>
       </div>
     </div>
     <McpSetupCard hasHistory={history.hasAnyHistory} />
     {settingsOpen && <SettingsDialog onClose={closeSettings} initialSection={settingsSection} />}
+    {upgradeTarget && (
+      <ProductionUpgradeModal
+        gameId={upgradeTarget.gameId}
+        gameSlug={upgradeTarget.gameSlug}
+        gameTitle={upgradeTarget.gameTitle}
+        onClose={() => setUpgradeTarget(null)}
+        onSubmitted={() => {
+          fetchData();
+          history.reload();
+        }}
+        onOpenTasks={nextAction?.openProductionTasks}
+      />
+    )}
   </div>;
 }

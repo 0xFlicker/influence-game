@@ -26,7 +26,11 @@ import { CustomGameHostControls } from "@/components/billing/custom-game-host-co
 import { AgentSelector } from "@/components/casting/agent-selector";
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import { useAuth } from "@/hooks/use-auth";
+import { useCanUpgradeMedia } from "@/hooks/use-can-upgrade-media";
 import { usePermissions } from "@/hooks/use-permissions";
+import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
+import { useHouseNextAction } from "@/components/cta/house-next-action-context";
+import { isMediaUpgradeable } from "@/lib/production-upgrade-api";
 import { getPersonaLabel } from "@/lib/personas";
 import { agentProfileHref } from "@/components/agent-profile-link";
 import { getWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, startWerewolfLobby, stopWerewolf, type WerewolfLobbyData } from "@/lib/werewolf-api";
@@ -78,6 +82,9 @@ function WerewolfEntryLoaded({
   const [mediaPollPaused, setMediaPollPaused] = useState(false);
   const [mediaRefreshNonce, setMediaRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const { canUpgrade } = useCanUpgradeMedia();
+  const nextAction = useHouseNextAction();
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
 
@@ -202,8 +209,35 @@ function WerewolfEntryLoaded({
       )}
       notice={notice}
       share={<HouseShareButton href={gameHref(game.slug)} label={readyMedia ? "Share trailer" : "Share game"} title={title} text={description} />}
-      actions={<><div className="w-full sm:w-[304px]"><WerewolfWatchChoices slug={game.slug}/></div>{game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}</>}
-      information={<p>{game.playerCount} players · {game.modelLabel}</p>} /></GameSiteEntry>;
+      actions={
+        <>
+          <div className="w-full sm:w-[332px]"><WerewolfWatchChoices slug={game.slug} className="episode-landing-watch-choice"/></div>
+          {game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}
+          {game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}
+          {game.status === "completed" && canUpgrade && isMediaUpgradeable(game.mediaProduction) && (
+            <button
+              type="button"
+              className="influence-button-secondary"
+              data-testid="game-upgrade-trigger"
+              onClick={() => setUpgradeOpen(true)}
+            >
+              {game.mediaProduction?.active ? "✨ Producing…" : "✨ Add visuals / audio"}
+            </button>
+          )}
+        </>
+      }
+      information={<p>{game.playerCount} players · {game.modelLabel}</p>} />
+      {upgradeOpen && (
+        <ProductionUpgradeModal
+          gameId={game.id}
+          gameSlug={game.slug}
+          gameTitle={title}
+          onClose={() => setUpgradeOpen(false)}
+          onSubmitted={() => void query.refetch()}
+          onOpenTasks={nextAction?.openProductionTasks}
+        />
+      )}
+    </GameSiteEntry>;
   }
   return <GameSiteEntry><section className="mx-auto flex min-h-[80dvh] max-w-3xl flex-col justify-center px-6 py-12">
     <Link href="/games" className="mb-10 text-sm text-white/60">← All games</Link>

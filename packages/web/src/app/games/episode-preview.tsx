@@ -15,6 +15,10 @@ import { formatDurationLabel } from "@/lib/trailer-seo";
 import "./episodes.css";
 import {WerewolfWatchChoices} from "@/components/games/werewolf/werewolf-watch-choices";
 import { useCardWatchProgress } from "@/components/watch/watch-progress-context";
+import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
+import { useHouseNextAction } from "@/components/cta/house-next-action-context";
+import { useCanUpgradeMedia } from "@/hooks/use-can-upgrade-media";
+import { isMediaUpgradeable } from "@/lib/production-upgrade-api";
 
 type LibraryGame = GameSummary | WerewolfGameSummary;
 const INFLUENCE_CARD_ART = "/house-highlights/generated/alliance-formation.jpg";
@@ -222,6 +226,9 @@ export function EpisodeTrailer({
 
 export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; management?: ReactNode; onJoin?: () => void }) {
   const [preview, setPreview] = useState<EpisodePreview | null>(null);
+  const [upgradeOpen, setUpgradeOpen] = useState(false);
+  const { canUpgrade } = useCanUpgradeMedia();
+  const nextAction = useHouseNextAction();
   const request = useRef<Promise<void> | null>(null);
   const title = gameDisplayName(game);
   const load = () => {
@@ -232,6 +239,8 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
   const werewolf = "gameKind" in game && game.gameKind === "werewolf";
   const waiting = game.status === "waiting";
   const live = game.status === "in_progress";
+  const showUpgrade = game.status === "completed" && canUpgrade && isMediaUpgradeable(game.mediaProduction);
+  const upgradeActive = Boolean(game.mediaProduction?.active);
   const watchProgress = useCardWatchProgress(game.id, !waiting);
   const season = "season" in game ? game.season : undefined;
   const joined = "joinedPlayers" in game ? game.joinedPlayers : game.alivePlayers;
@@ -240,11 +249,36 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
   const frames = useMemo(() => preview?.frames.length ? castSlideshowFrames(preview.frames) : episodeFallbackFrames(game), [game, preview]);
   const label = waiting ? (full ? "Cast complete" : "Casting open") : live ? "Live" : game.status === "completed" ? "Completed" : "visualPaused" in game && game.visualPaused ? "Paused" : game.status === "cancelled" ? "Cancelled" : "Failed";
   const replayHref = gameReplayHref(game.slug);
-  const links = <>{werewolf ? <div className="episode-watch-actions"><WerewolfWatchChoices slug={game.slug}/></div> : <Link className="influence-button-primary" href={replayHref}>{live ? "Watch live" : "Watch replay"} ↗</Link>}<Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>Details</Link></>;
+  const links = (
+    <>
+      {werewolf ? (
+        <WerewolfWatchChoices slug={game.slug} compact />
+      ) : (
+        <Link className="influence-button-primary" href={replayHref}>{live ? "Watch live" : "Watch replay"} ↗</Link>
+      )}
+      <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>Details</Link>
+      {showUpgrade && (
+        <button
+          type="button"
+          className="influence-button-secondary episode-upgrade-button"
+          data-testid="episode-upgrade-trigger"
+          aria-label={upgradeActive ? `View production progress for ${title}` : `Add visuals or audio to ${title}`}
+          title={upgradeActive ? "Production in progress — view status" : "Add visuals or audio"}
+          onClick={(event) => {
+            event.stopPropagation();
+            setUpgradeOpen(true);
+          }}
+        >
+          ✨
+        </button>
+      )}
+    </>
+  );
   const actions = waiting
     ? full ? null : onJoin ? <button type="button" className="influence-button-primary" onClick={onJoin}>Join game</button> : <Link className="influence-button-primary" href={gameHref(game.slug)}>Join game</Link>
     : live || game.status === "completed" ? links : <Link className="influence-button-primary" href={gameHref(game.slug)}>Open game</Link>;
-  return <GameCard gameKind={werewolf ? "werewolf" : "influence"} data-testid="episode-card" data-game-kind={werewolf ? "werewolf" : "influence"} title={title} href={gameHref(game.slug)} status={game.status} statusLabel={label}
+  return <>
+    <GameCard gameKind={werewolf ? "werewolf" : "influence"} data-testid="episode-card" data-game-kind={werewolf ? "werewolf" : "influence"} title={title} href={gameHref(game.slug)} status={game.status} statusLabel={label}
       description={game.episode?.description ?? (werewolf ? "A village of agents. A pack hiding in plain sight." : "Meet the cast. Step inside the House.")}
       meta={<>{season && <span className="episode-season">{season.name}{game.episode?.episodeNumber != null ? ` · Ep ${game.episode.episodeNumber}` : ""}</span>}
         <span>{waiting ? `${Math.min(joined, game.playerCount)}/${game.playerCount} joined` : `${game.playerCount} agents`}</span></>}
@@ -253,5 +287,15 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
       actions={actions}
       management={management}
       onMouseEnter={() => { if (!waiting && matchMedia("(hover: hover) and (pointer: fine)").matches) load(); }}
-      onOpen={waiting ? undefined : () => requestEpisodePlayback(game.slug)} />;
+      onOpen={waiting ? undefined : () => requestEpisodePlayback(game.slug)} />
+    {upgradeOpen && (
+      <ProductionUpgradeModal
+        gameId={game.id}
+        gameSlug={game.slug}
+        gameTitle={title}
+        onClose={() => setUpgradeOpen(false)}
+        onOpenTasks={nextAction?.openProductionTasks}
+      />
+    )}
+  </>;
 }

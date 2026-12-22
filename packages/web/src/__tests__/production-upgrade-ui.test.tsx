@@ -1,0 +1,329 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { renderToStaticMarkup } from "react-dom/server";
+import type { HouseParticipation } from "@influence/engine/house-participation";
+import { InfluenceAuthContext, type InfluenceAuthState } from "@/hooks/use-auth";
+import { resetCanUpgradeMediaCacheForTests } from "@/hooks/use-can-upgrade-media";
+import {
+  isMediaUpgradeable,
+  type UserProductionTaskItem,
+} from "@/lib/production-upgrade-api";
+import {
+  productionTaskDismissKey,
+  selectHouseNextAction,
+  type SelectHouseNextActionInput,
+} from "@/components/cta/house-next-action-model";
+import {
+  formatProductionTaskSummary,
+  ProductionTasksModal,
+} from "@/components/billing/production-tasks-modal";
+import { DashboardHistory } from "@/app/dashboard/dashboard-history";
+import { EpisodeCard } from "@/app/games/episode-preview";
+import type { GameSummary } from "@/lib/api";
+
+afterEach(() => {
+  resetCanUpgradeMediaCacheForTests();
+});
+
+function makeBaseCtaInput(
+  overrides: Partial<SelectHouseNextActionInput> = {},
+): SelectHouseNextActionInput {
+  return {
+    authenticated: true,
+    pathname: "/games",
+    placement: "dock",
+    summary: {
+      agentCount: 1,
+      activeSeasonOpen: true,
+      activeSeasonSlug: "season-1",
+      activeSeasonName: "Season 1",
+      hasEligibleSeasonAgent: true,
+      enrolledInActiveSeason: false,
+      seasonPromptSuppressed: false,
+      hasCompletedGames: true,
+      pushConfigured: false,
+      hasActivePushSubscription: false,
+      vapidPublicKey: "",
+    },
+    eligibleReview: null,
+    identity: null,
+    pushEnv: {
+      supported: false,
+      isIos: false,
+      isStandalone: false,
+      requiresIosHomeScreen: false,
+      permission: "unsupported",
+    },
+    vapidConfigured: false,
+    currentBrowserSubscribed: false,
+    notificationInviteSnoozed: false,
+    contextualEnrollmentMoment: false,
+    sessionDismissedKinds: new Set<string>(),
+    ...overrides,
+  };
+}
+
+function makeTask(
+  overrides: Partial<UserProductionTaskItem> = {},
+): UserProductionTaskItem {
+  return {
+    gameId: "game-1",
+    gameSlug: "crimson-iron-bell",
+    gameKind: "influence",
+    gameTitle: "The Bell of Crimson Iron",
+    status: "active",
+    visuals: { total: 10, ready: 4, active: 6, failed: 0 },
+    audio: { status: "running" },
+    updatedAt: "2026-12-22T01:00:00.000Z",
+    ...overrides,
+  };
+}
+
+function makeCompletedGameSummary(overrides: Partial<GameSummary> = {}): GameSummary {
+  return {
+    id: "game-completed-1",
+    slug: "crimson-iron-bell",
+    status: "completed",
+    playerCount: 6,
+    currentRound: 5,
+    maxRounds: 10,
+    currentPhase: "END",
+    phaseTimeRemaining: null,
+    alivePlayers: 1,
+    eliminatedPlayers: 5,
+    modelLabel: "Gemini 4 Hydrogen",
+    visibility: "public",
+    createdAt: "2026-12-20T00:00:00.000Z",
+    completedAt: "2026-12-20T01:00:00.000Z",
+    mediaProduction: { visualsReady: false, audioReady: false, active: false },
+    ...overrides,
+  };
+}
+
+describe("Post-game production upgrade UI & CTA model", () => {
+  test("isMediaUpgradeable returns false only when both visuals and audio are ready and inactive", () => {
+    expect(isMediaUpgradeable(undefined)).toBe(true);
+    expect(isMediaUpgradeable({ visualsReady: false, audioReady: false, active: false })).toBe(true);
+    expect(isMediaUpgradeable({ visualsReady: true, audioReady: false, active: false })).toBe(true);
+    expect(isMediaUpgradeable({ visualsReady: false, audioReady: true, active: false })).toBe(true);
+    expect(isMediaUpgradeable({ visualsReady: true, audioReady: true, active: true })).toBe(true);
+    expect(isMediaUpgradeable({ visualsReady: true, audioReady: true, active: false })).toBe(false);
+  });
+
+  test("selectHouseNextAction prioritizes active and undismissed production tasks in CTA area and respects suppressed routes", () => {
+    const activeTask = makeTask({ status: "active" });
+    const activeAction = selectHouseNextAction(
+      makeBaseCtaInput({
+        productionTasks: { tasks: [activeTask], activeCount: 1 },
+      }),
+    );
+    expect(activeAction?.kind).toBe("production_tasks");
+    if (activeAction?.kind === "production_tasks") {
+      expect(activeAction.activeCount).toBe(1);
+      expect(activeAction.primaryTask.gameId).toBe("game-1");
+    }
+
+    // Suppressed during movie-mode replay playback
+    expect(
+      selectHouseNextAction(
+        makeBaseCtaInput({
+          pathname: "/games/crimson-iron-bell/replay",
+          productionTasks: { tasks: [activeTask], activeCount: 1 },
+        }),
+      ),
+    ).toBeNull();
+
+    // Terminal ready task surfaces until dismissed, then falls through to enter_season
+    const readyTask = makeTask({
+      status: "ready",
+      visuals: { total: 10, ready: 10, active: 0, failed: 0 },
+      audio: { status: "ready" },
+      updatedAt: "2026-12-22T02:00:00.000Z",
+    });
+    const readyAction = selectHouseNextAction(
+      makeBaseCtaInput({
+        productionTasks: { tasks: [readyTask], activeCount: 0 },
+      }),
+    );
+    expect(readyAction?.kind).toBe("production_tasks");
+
+    const dismissedKey = productionTaskDismissKey(readyTask);
+    const afterDismiss = selectHouseNextAction(
+      makeBaseCtaInput({
+        productionTasks: { tasks: [readyTask], activeCount: 0 },
+        dismissedProductionKeys: new Set([dismissedKey]),
+      }),
+    );
+    expect(afterDismiss?.kind).toBe("enter_season");
+
+    // A newer updatedAt on the same game resurfaces the CTA cleanly
+    const newerTask = { ...readyTask, updatedAt: "2026-12-22T03:00:00.000Z" };
+    const resurfaced = selectHouseNextAction(
+      makeBaseCtaInput({
+        productionTasks: { tasks: [newerTask], activeCount: 0 },
+        dismissedProductionKeys: new Set([dismissedKey]),
+      }),
+    );
+    expect(resurfaced?.kind).toBe("production_tasks");
+  });
+
+  test("formatProductionTaskSummary and ProductionTasksModal render progress, ready, and failed states", () => {
+    const activeTask = makeTask();
+    expect(formatProductionTaskSummary(activeTask)).toBe(
+      "Visuals 4/10 scenes · Audio generating…",
+    );
+
+    const failedTask = makeTask({
+      gameId: "game-2",
+      gameSlug: "amber-dusk-gate",
+      gameTitle: "Amber Dusk Gate",
+      status: "failed",
+      visuals: { total: 8, ready: 6, active: 0, failed: 2 },
+      audio: { status: "failed" },
+    });
+    expect(formatProductionTaskSummary(failedTask)).toBe(
+      "Visuals 6/8 (2 failed) · Audio failed",
+    );
+
+    const modalHtml = renderToStaticMarkup(
+      <ProductionTasksModal
+        tasks={[activeTask, failedTask]}
+        onClose={() => {}}
+        onUpgradeGame={() => {}}
+      />,
+    );
+    expect(modalHtml).toContain("The Bell of Crimson Iron");
+    expect(modalHtml).toContain('role="progressbar"');
+    expect(modalHtml).toContain("Amber Dusk Gate");
+    expect(modalHtml).toContain("Retry remaining ✨");
+    expect(modalHtml).toContain("/games/crimson-iron-bell/replay");
+  });
+
+  test("EpisodeCard shows ✨ trigger only for authorized users on upgradeable completed games", () => {
+    const signedOutAuth = {
+      authenticated: false,
+      ready: true,
+      account: null,
+    } as unknown as InfluenceAuthState;
+    const adminAuth = {
+      authenticated: true,
+      ready: true,
+      account: { id: "admin-1", roles: ["admin"] },
+    } as unknown as InfluenceAuthState;
+
+    const upgradeableGame = makeCompletedGameSummary();
+    const completeGame = makeCompletedGameSummary({
+      id: "game-done",
+      mediaProduction: { visualsReady: true, audioReady: true, active: false },
+    });
+
+    // Signed-out viewer never sees ✨
+    const signedOutHtml = renderToStaticMarkup(
+      <InfluenceAuthContext.Provider value={signedOutAuth}>
+        <EpisodeCard game={upgradeableGame} />
+      </InfluenceAuthContext.Provider>,
+    );
+    expect(signedOutHtml).not.toContain("episode-upgrade-trigger");
+
+    // Admin sees ✨ on upgradeable completed game
+    const adminUpgradeableHtml = renderToStaticMarkup(
+      <InfluenceAuthContext.Provider value={adminAuth}>
+        <EpisodeCard game={upgradeableGame} />
+      </InfluenceAuthContext.Provider>,
+    );
+    expect(adminUpgradeableHtml).toContain("episode-upgrade-trigger");
+    expect(adminUpgradeableHtml).toContain("✨");
+
+    // Passive public auth route (/games hard reload): account is null, tokenClaims has userId + roles
+    const passiveAdminAuth = {
+      authenticated: true,
+      ready: true,
+      account: null,
+      tokenClaims: { userId: "admin-1", roles: ["admin"], permissions: [] },
+    } as unknown as InfluenceAuthState;
+    const passiveAdminHtml = renderToStaticMarkup(
+      <InfluenceAuthContext.Provider value={passiveAdminAuth}>
+        <EpisodeCard game={upgradeableGame} />
+      </InfluenceAuthContext.Provider>,
+    );
+    expect(passiveAdminHtml).toContain("episode-upgrade-trigger");
+    expect(passiveAdminHtml).toContain("✨");
+
+    // Admin does NOT see ✨ when both visuals & audio are already complete
+    const adminCompleteHtml = renderToStaticMarkup(
+      <InfluenceAuthContext.Provider value={adminAuth}>
+        <EpisodeCard game={completeGame} />
+      </InfluenceAuthContext.Provider>,
+    );
+    expect(adminCompleteHtml).not.toContain("episode-upgrade-trigger");
+  });
+
+  test("DashboardHistory renders ✨ Upgrade only when canUpgrade is true and media is incomplete", () => {
+    const entries: HouseParticipation[] = [
+      {
+        gameId: "g-1",
+        gameSlug: "crimson-iron-bell",
+        gameKind: "influence",
+        gameTitle: "Crimson Iron Bell",
+        playerId: "p-1",
+        agentProfileId: "a-1",
+        agentName: "Vera",
+        totalPlayers: 6,
+        completedAt: "2026-12-20T00:00:00.000Z",
+        result: null,
+        mediaProduction: { visualsReady: false, audioReady: false, active: false },
+      },
+      {
+        gameId: "g-2",
+        gameSlug: "silent-lantern-hall",
+        gameKind: "werewolf",
+        gameTitle: "Silent Lantern Hall",
+        playerId: "p-2",
+        agentProfileId: "a-1",
+        agentName: "Vera",
+        totalPlayers: 6,
+        completedAt: "2026-12-21T00:00:00.000Z",
+        result: null,
+        mediaProduction: { visualsReady: true, audioReady: true, active: false },
+      },
+    ];
+
+    const unfundedHtml = renderToStaticMarkup(
+      <DashboardHistory
+        entries={entries}
+        loading={false}
+        error={null}
+        kind="all"
+        page={0}
+        hasNext={false}
+        canUpgrade={false}
+        onUpgradeGame={() => {}}
+        onKindChange={() => {}}
+        onPrevious={() => {}}
+        onNext={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    expect(unfundedHtml).not.toContain("dashboard-history-upgrade");
+
+    const fundedHtml = renderToStaticMarkup(
+      <DashboardHistory
+        entries={entries}
+        loading={false}
+        error={null}
+        kind="all"
+        page={0}
+        hasNext={false}
+        canUpgrade={true}
+        onUpgradeGame={() => {}}
+        onKindChange={() => {}}
+        onPrevious={() => {}}
+        onNext={() => {}}
+        onRetry={() => {}}
+      />,
+    );
+    // Only the first entry is upgradeable; the second is already complete
+    const matches = fundedHtml.match(/dashboard-history-upgrade/g) ?? [];
+    expect(matches).toHaveLength(1);
+    expect(fundedHtml).toContain("✨ Upgrade");
+  });
+});

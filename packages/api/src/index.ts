@@ -55,6 +55,7 @@ import { createBillingRoutes } from "./routes/billing.js";
 import { createCustomGameRoutes } from "./routes/custom-games.js";
 import { createAgentMemoryRoutes } from "./routes/agent-memory.js";
 import { createModelPolicyRoutes } from "./routes/model-policy.js";
+import { createProductionUpgradeRoutes } from "./routes/production-upgrade.js";
 import { createModerationRoutes } from "./routes/moderation.js";
 import { startEpisodeWorker } from "./services/episode-presentation.js";
 import { startVisualMediaWorker } from "./services/visual-media-worker.js";
@@ -873,8 +874,9 @@ app.route("/", createWerewolfAdminRoutes(db));
 // Shared assets enforce their own access policy before the Influence-only game guard.
 app.route("/", createGameAssetRoutes(db, undefined, wakeRouteOptions));
 app.route("/", createCharacterCutoutRoutes(db));
-// Cross-format audio handles its own game visibility and audience checks.
+// Cross-format audio and post-game production upgrades handle their own game visibility and kind checks.
 app.route("/", createAudioRoutes(db, wakeRouteOptions));
+app.route("/", createProductionUpgradeRoutes(db));
 const gameRoutes = createGameRoutes(db, wakeRouteOptions);
 app.route("/", gameRoutes);
 

@@ -4,8 +4,25 @@ import type {
   OwnerLearningEligibleInputs,
 } from "@/lib/api";
 import type { PushEnvironment } from "@/lib/browser-notifications";
+import type {
+  UserProductionTaskItem,
+  UserProductionTasksResponse,
+} from "@/lib/production-upgrade-api";
+
+export function productionTaskDismissKey(
+  task: Pick<UserProductionTaskItem, "gameId" | "status" | "updatedAt">,
+): string {
+  return `production_tasks:${task.gameId}:${task.status}:${task.updatedAt}`;
+}
 
 export type HouseNextAction =
+  | {
+      kind: "production_tasks";
+      primaryTask: UserProductionTaskItem;
+      activeCount: number;
+      totalCount: number;
+      dismissKey: string;
+    }
   | {
       kind: "enable_notifications";
       contextual: boolean;
@@ -55,6 +72,8 @@ export interface SelectHouseNextActionInput {
   contextualEnrollmentMoment: boolean;
   allowDeniedForRecovery?: boolean;
   sessionDismissedKinds: ReadonlySet<string>;
+  productionTasks?: UserProductionTasksResponse | null;
+  dismissedProductionKeys?: ReadonlySet<string>;
   contextGameId?: string;
 }
 
@@ -158,6 +177,38 @@ export function selectHouseNextAction(input: SelectHouseNextActionInput): HouseN
   if (!input.authenticated) return null;
   if (isCtaSuppressedRoute(input.pathname)) return null;
   if (input.placement === "dock" && routeHasInlineCtaSlot(input.pathname)) return null;
+
+  // 0. Active or newly finished player-funded visual/audio production tasks
+  const productionTasks = input.productionTasks?.tasks ?? [];
+  if (productionTasks.length > 0) {
+    const activeTasks = productionTasks.filter((task) => task.status === "active");
+    if (activeTasks.length > 0) {
+      const primaryTask = activeTasks[0]!;
+      return {
+        kind: "production_tasks",
+        primaryTask,
+        activeCount: activeTasks.length,
+        totalCount: productionTasks.length,
+        dismissKey: productionTaskDismissKey(primaryTask),
+      };
+    }
+    const newestTerminal = productionTasks[0];
+    if (newestTerminal) {
+      const dismissKey = productionTaskDismissKey(newestTerminal);
+      const isDismissed =
+        Boolean(input.dismissedProductionKeys?.has(dismissKey)) ||
+        input.sessionDismissedKinds.has(dismissKey);
+      if (!isDismissed) {
+        return {
+          kind: "production_tasks",
+          primaryTask: newestTerminal,
+          activeCount: 0,
+          totalCount: productionTasks.length,
+          dismissKey,
+        };
+      }
+    }
+  }
 
   const inviteMode = canOfferNotificationInvite(input);
   const contextualPushMoment =

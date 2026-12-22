@@ -993,6 +993,7 @@ export interface GameSummary {
   episode?: EpisodePresentation;
   audioMode?: boolean;
   visualMode?: boolean;
+  mediaProduction?: import("@influence/engine/house-participation").GameMediaProductionFlags;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
   visualFallbackImageModel?: VisualFallbackImageModelId;
@@ -3792,6 +3793,7 @@ export interface GameDetail {
   episode?: EpisodePresentation;
   audioMode?: boolean;
   visualMode?: boolean;
+  mediaProduction?: import("@influence/engine/house-participation").GameMediaProductionFlags;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
   visualFallbackImageModel?: VisualFallbackImageModelId;

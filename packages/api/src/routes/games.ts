@@ -18,6 +18,7 @@ import { getPersistedGameProjection } from "../services/game-projection-read-mod
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
+import { readGamesMediaProductionFlags } from "../services/production-upgrade.js";
 import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
 import {
   FrontierSeatBillingError,
@@ -192,6 +193,7 @@ export async function buildInfluenceGameDetailProjection(
     episodeMap,
     castLocked,
     kernelHealth,
+    mediaProductionByGameId,
   ] = await Promise.all([
     getGameCompletionSettlementState(readDb, game.id),
     resultPromise,
@@ -206,11 +208,14 @@ export async function buildInfluenceGameDetailProjection(
       ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(readDb, game.id))
       : Promise.resolve(false),
     getRedactedKernelHealth(readDb, game.id),
+    readGamesMediaProductionFlags(readDb, [game]),
   ]);
 
   const episode = episodeMap.get(game.id);
+  const mediaProduction = mediaProductionByGameId.get(game.id);
   const detail = {
     episode,
+    ...(mediaProduction ? { mediaProduction } : {}),
     id: game.id,
     slug: game.slug,
     status: game.status,

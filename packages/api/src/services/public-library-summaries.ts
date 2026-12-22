@@ -9,6 +9,7 @@ import { getGameCompletionSettlementStateMap } from "./game-completion-settlemen
 import { getRedactedKernelHealthByGameId, type RedactedKernelHealth } from "./game-kernel-health.js";
 import { buildFallbackGameWatchStateSummary, getGameWatchStateSummaryReadsByGameIds } from "./game-watch-state-summary.js";
 import { readEpisodePresentations } from "./episode-presentation.js";
+import { readGamesMediaProductionFlags } from "./production-upgrade.js";
 
 const PUBLIC_SUSPENDED_ERROR_INFO = "Execution is paused. Committed play remains available.";
 
@@ -30,12 +31,13 @@ export function publicErrorInfo(
 export async function readPublicInfluenceSummaries(db: Pick<DrizzleDB, "select" | "selectDistinctOn">, rows: Array<typeof schema.games.$inferSelect>, options: { includeEpisodeNumbers: boolean; includeKernelHealth?: boolean }) {
   if (!rows.length) return [];
   const gameIds = rows.map((game) => game.id);
-  const [episodes, kernelHealthByGameId, watchSummaryReadsByGameId, seasonById, settlementStateByGameId] = await Promise.all([
+  const [episodes, kernelHealthByGameId, watchSummaryReadsByGameId, seasonById, settlementStateByGameId, mediaProductionByGameId] = await Promise.all([
     readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers }),
     options.includeKernelHealth === false ? Promise.resolve(new Map<string, RedactedKernelHealth>()) : getRedactedKernelHealthByGameId(db, gameIds),
     getGameWatchStateSummaryReadsByGameIds(db, gameIds),
     getGameSeasonIdentityMap(db, rows.map((game) => game.seasonId)),
     getGameCompletionSettlementStateMap(db, gameIds),
+    readGamesMediaProductionFlags(db, rows),
   ]);
 
   const summaries = rows.flatMap((game) => {
@@ -65,6 +67,7 @@ export async function readPublicInfluenceSummaries(db: Pick<DrizzleDB, "select" 
         visibility: config.visibility ?? "public",
         audioMode: config.audioMode === true,
         visualMode: config.visualMode === true,
+        ...(mediaProductionByGameId.has(game.id) ? { mediaProduction: mediaProductionByGameId.get(game.id) } : {}),
         visualFailurePolicy: config.visualFailurePolicy === "require_visuals" ? "require_visuals" : "best_effort",
         visualPaused: game.status === "suspended" && Boolean(config.visualPause),
         formatManifest,
@@ -101,15 +104,16 @@ type WerewolfSummaryRow = Pick<typeof schema.games.$inferSelect, "id" | "slug" |
 export async function readPublicWerewolfSummaries(db: Pick<DrizzleDB, "select" | "selectDistinctOn">, rows: WerewolfSummaryRow[], options: { includeEpisodeNumbers: boolean }) {
   if (!rows.length) return [];
   const waitingIds = rows.filter(game => game.status === "waiting").map(game => game.id);
-  const [seats, episodes] = await Promise.all([
+  const [seats, episodes, mediaProductionByGameId] = await Promise.all([
     waitingIds.length ? db.select({ gameId: schema.werewolfLobbySeats.gameId, total: count() }).from(schema.werewolfLobbySeats)
       .where(inArray(schema.werewolfLobbySeats.gameId, waitingIds)).groupBy(schema.werewolfLobbySeats.gameId) : Promise.resolve([]),
     readEpisodePresentations(db, rows, { includeEpisodeNumbers: options.includeEpisodeNumbers }),
+    readGamesMediaProductionFlags(db, rows),
   ]);
   const joined = new Map(seats.map(row => [row.gameId, row.total]));
   return rows.flatMap(({ config, endedAt, ...game }) => {
     try {
-      return [{ ...game, completedAt: endedAt ?? undefined, episode: episodes.get(game.id), gameKind: "werewolf" as const, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.playerCount, modelLabel: modelLabelFromConfig(JSON.parse(config)) }];
+      return [{ ...game, completedAt: endedAt ?? undefined, episode: episodes.get(game.id), gameKind: "werewolf" as const, joinedPlayers: game.status === "waiting" ? joined.get(game.id) ?? 0 : game.playerCount, modelLabel: modelLabelFromConfig(JSON.parse(config)), ...(mediaProductionByGameId.has(game.id) ? { mediaProduction: mediaProductionByGameId.get(game.id) } : {}) }];
     } catch {
       console.warn(`[werewolf] Skipping corrupt list row for game ${game.id}: invalid model configuration`);
       return [];

@@ -946,6 +946,7 @@ export async function readHouseCreditWallet(
     protectedExpiredGrantMillicredits,
     availableMillicredits,
     billingMode: account?.billingMode ?? ("credit_enforced" as CreditBillingMode),
+    paused: Boolean(account?.paused),
     updatedAt: account?.updatedAt.toISOString() ?? null,
     recentEntries: rawEntries.map(mapLedgerRowForWallet),
   };
