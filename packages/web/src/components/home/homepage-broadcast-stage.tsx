@@ -266,14 +266,24 @@ function upcomingAudioUrls(
   snapshot: PublicHomepageScenesSnapshot | null,
   startCursor: StageCursor,
   maxCount = AUDIO_PREFETCH_AHEAD_CLIPS,
+  options?: { includeStart?: boolean; excludeUrl?: string | null },
 ): string[] {
   if (!snapshot || maxCount <= 0) return [];
   const startResolved = resolveCursorPosition(snapshot, startCursor);
   if (!startResolved.scene || !startResolved.beat) return [];
   const startId = `${startCursor.kind}:${startResolved.safeSceneIndex}:${startResolved.safeBeatIndex}:${startResolved.effectiveSubPhase}`;
-  const currentUrl = clipUrlForSubPhase(startResolved.beat, startResolved.effectiveSubPhase);
+  const startUrl = clipUrlForSubPhase(startResolved.beat, startResolved.effectiveSubPhase);
   const urls: string[] = [];
-  const seen = new Set<string>(currentUrl ? [currentUrl] : []);
+  const seen = new Set<string>(options?.excludeUrl ? [options.excludeUrl] : []);
+
+  if (options?.includeStart) {
+    if (startUrl && !seen.has(startUrl)) {
+      seen.add(startUrl);
+      urls.push(startUrl);
+    }
+  } else if (startUrl) {
+    seen.add(startUrl);
+  }
 
   let cursor = startCursor;
   for (let step = 0; step < 8 && urls.length < maxCount; step += 1) {
@@ -521,7 +531,9 @@ export function HomepageBroadcastStage({
   const audioPlayTokenRef = useRef(0);
   const lastAudioPlayKeyRef = useRef<string | null>(null);
   const loadedAudioClipRef = useRef<{ key: string; url: string; resolvedSrc: string } | null>(null);
-  const audioPrefetchAbortRef = useRef<AbortController | null>(null);
+  const audioPrefetchDesiredRef = useRef<string[]>([]);
+  const audioPrefetchCurrentRef = useRef<{ url: string; controller: AbortController } | null>(null);
+  const audioPrefetchWorkerRunningRef = useRef(false);
   const gestureStartedKeyRef = useRef<string | null>(null);
   const audioUnlockedRef = useRef(false);
   const unlockingSilentAudioRef = useRef(false);
@@ -1128,58 +1140,80 @@ export function HomepageBroadcastStage({
   // Release any protected preloaded audio blob URL and abort in-flight audio prefetches on unmount.
   useEffect(
     () => () => {
-      audioPrefetchAbortRef.current?.abort();
-      audioPrefetchAbortRef.current = null;
+      audioPrefetchDesiredRef.current = [];
+      audioPrefetchCurrentRef.current?.controller.abort();
+      audioPrefetchCurrentRef.current = null;
       setActiveHomepageAudioObjectUrl(null);
     },
     [],
   );
 
-  // Abort active audio prefetch controller when audio is muted, tab is hidden, or stage exits.
+  // Maintain one serialized background audio prefetch worker once unmuted:
+  // - Zero audio bytes are prefetched while muted, hidden, exiting, or under Save-Data.
+  // - At most one speculative clip downloads at a time; obsolete in-flight downloads abort
+  //   immediately when the desired queue changes, while still-needed clips stay warm.
+  // - When a pending scene transition is loading images, prioritize the destination's first clip.
   useEffect(() => {
-    if (!audioEnabled || docHidden || transitioning) {
-      audioPrefetchAbortRef.current?.abort();
-      audioPrefetchAbortRef.current = null;
-    }
-  }, [audioEnabled, docHidden, transitioning]);
+    const eligible =
+      audioEnabled
+      && Boolean(snapshot)
+      && isHomepageAudioPreloadingEnabled()
+      && !docHidden
+      && !transitioning
+      && !shouldSkipSpeculativePrefetch();
 
-  // Once unmuted, sequentially prefetch the next 1-3 upcoming audio clips into the bounded
-  // blob-URL cache so transitions start at 0ms without cold fetches or Range-cache misses.
-  // Zero audio bytes are prefetched while muted.
-  useEffect(() => {
-    if (
-      !audioEnabled
-      || !snapshot
-      || !isHomepageAudioPreloadingEnabled()
-      || docHidden
-      || transitioning
-      || shouldSkipSpeculativePrefetch()
-    ) {
+    const nextQueue = eligible
+      ? upcomingAudioUrls(
+          snapshot,
+          pendingTarget ? pendingTarget.cursor : cursor,
+          AUDIO_PREFETCH_AHEAD_CLIPS,
+          {
+            includeStart: Boolean(pendingTarget),
+            excludeUrl: activeAudioUrl,
+          },
+        ).filter((url) => getPreloadedAudioObjectUrl(url) === null)
+      : [];
+
+    audioPrefetchDesiredRef.current = nextQueue;
+
+    const current = audioPrefetchCurrentRef.current;
+    if (current && !nextQueue.includes(current.url)) {
+      current.controller.abort();
+      audioPrefetchCurrentRef.current = null;
+    }
+
+    if (nextQueue.length === 0 || audioPrefetchWorkerRunningRef.current) {
       return;
     }
 
-    const baseCursor = pendingTarget?.cursor ?? cursor;
-    const queue = upcomingAudioUrls(snapshot, baseCursor, AUDIO_PREFETCH_AHEAD_CLIPS).filter(
-      (url) => getPreloadedAudioObjectUrl(url) === null,
-    );
-    if (queue.length === 0) return;
-
-    if (!audioPrefetchAbortRef.current || audioPrefetchAbortRef.current.signal.aborted) {
-      audioPrefetchAbortRef.current = new AbortController();
-    }
-    const signal = audioPrefetchAbortRef.current.signal;
-    let cancelled = false;
+    audioPrefetchWorkerRunningRef.current = true;
     void (async () => {
-      for (const url of queue) {
-        if (cancelled || signal.aborted) return;
-        await preloadAudioUrl(url, { signal });
+      try {
+        while (true) {
+          const nextUrl = audioPrefetchDesiredRef.current.find(
+            (url) => getPreloadedAudioObjectUrl(url) === null,
+          );
+          if (!nextUrl) break;
+          const controller = new AbortController();
+          const item = { url: nextUrl, controller };
+          audioPrefetchCurrentRef.current = item;
+          const result = await preloadAudioUrl(nextUrl, { signal: controller.signal });
+          if (audioPrefetchCurrentRef.current === item) {
+            audioPrefetchCurrentRef.current = null;
+          }
+          // If this clip failed without being aborted, drop it from the current desired queue so
+          // the worker moves on to subsequent clips instead of spinning on a broken URL.
+          if (result.status !== "ready" && !controller.signal.aborted) {
+            audioPrefetchDesiredRef.current = audioPrefetchDesiredRef.current.filter(
+              (url) => url !== nextUrl,
+            );
+          }
+        }
+      } finally {
+        audioPrefetchWorkerRunningRef.current = false;
       }
     })();
-
-    return () => {
-      cancelled = true;
-    };
-  }, [audioEnabled, cursor, docHidden, pendingTarget, snapshot, transitioning]);
+  }, [activeAudioUrl, audioEnabled, cursor, docHidden, pendingTarget, snapshot, transitioning]);
 
   const isAudioElementLoadedFor = useCallback(
     (audio: HTMLAudioElement, subPhaseKey: string | null, canonicalUrl: string | null): boolean => {
@@ -1665,8 +1699,8 @@ export function HomepageBroadcastStage({
       audioPlayTokenRef.current += 1;
       gestureStartedKeyRef.current = null;
       unlockingSilentAudioRef.current = false;
-      loadedAudioClipRef.current = null;
-      setActiveHomepageAudioObjectUrl(null);
+      // Preserve loadedAudioClipRef and active blob protection while paused on the same clip
+      // so unmuting resumes at the existing currentTime without reassigning src or rewinding (F-001).
       audio.pause();
       return;
     }
@@ -2493,6 +2527,7 @@ export function HomepageBroadcastStage({
           if (activeAudioUrl) {
             invalidatePreloadedAudioUrl(activeAudioUrl);
             loadedAudioClipRef.current = null;
+            setActiveHomepageAudioObjectUrl(null);
           }
           if (activeSubPhaseAudioKey) {
             setAudioFailedKey(activeSubPhaseAudioKey);
