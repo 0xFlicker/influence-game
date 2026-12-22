@@ -82,9 +82,10 @@ function WerewolfEntryLoaded({
   const [mediaPollPaused, setMediaPollPaused] = useState(false);
   const [mediaRefreshNonce, setMediaRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
-  const [upgradeOpen, setUpgradeOpen] = useState(false);
-  const { canUpgrade } = useCanUpgradeMedia();
+  const [upgradeOpenOwnerId, setUpgradeOpenOwnerId] = useState<string | null>(null);
+  const { canUpgrade, ownerId } = useCanUpgradeMedia();
   const nextAction = useHouseNextAction();
+  const upgradeOpen = Boolean(ownerId && upgradeOpenOwnerId === ownerId);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
 
@@ -219,7 +220,9 @@ function WerewolfEntryLoaded({
               type="button"
               className="influence-button-secondary"
               data-testid="game-upgrade-trigger"
-              onClick={() => setUpgradeOpen(true)}
+              onClick={() => {
+                if (ownerId) setUpgradeOpenOwnerId(ownerId);
+              }}
             >
               {game.mediaProduction?.active ? "✨ Producing…" : "✨ Add visuals / audio"}
             </button>
@@ -227,12 +230,13 @@ function WerewolfEntryLoaded({
         </>
       }
       information={<p>{game.playerCount} players · {game.modelLabel}</p>} />
-      {upgradeOpen && (
+      {upgradeOpen && ownerId && (
         <ProductionUpgradeModal
+          key={ownerId}
           gameId={game.id}
           gameSlug={game.slug}
           gameTitle={title}
-          onClose={() => setUpgradeOpen(false)}
+          onClose={() => setUpgradeOpenOwnerId(null)}
           onSubmitted={() => void query.refetch()}
           onOpenTasks={nextAction?.openProductionTasks}
         />

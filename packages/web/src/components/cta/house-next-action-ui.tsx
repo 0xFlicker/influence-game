@@ -177,7 +177,7 @@ function HouseNextActionCard({
       );
     }
 
-    // task.status === "failed"
+    // task.status === "failed" (or reconciling)
     return (
       <section
         ref={sectionRef}
@@ -189,9 +189,16 @@ function HouseNextActionCard({
         aria-live="polite"
       >
         <div className={styles.copy}>
-          <p className={styles.eyebrow}>✨ Production incomplete</p>
+          <p className={styles.eyebrow}>
+            {task.reconciling ? "✨ Production reconciling" : "✨ Production incomplete"}
+          </p>
           <h2 className={styles.title}>{task.gameTitle}</h2>
-          <p className={styles.body}>{summaryText} · Unspent credits were refunded.</p>
+          <p className={styles.body}>
+            {summaryText} ·{" "}
+            {task.reconciling
+              ? "Billing settlement is still reconciling — check Billing & Credits for final status."
+              : "Any unused hold releases automatically once billing settles."}
+          </p>
         </div>
         <div className={styles.actions}>
           <button

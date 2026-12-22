@@ -173,18 +173,19 @@ function classifySceneStatus(
   if (summary?.activeJob) return "active";
   if (scene.sceneId && preparingSceneIds.has(scene.sceneId)) return "active";
   if (!scene.sceneId) return "missing";
-  if (scene.originalFailed || summary?.attention) return "stale";
+  if (summary?.attention) return "stale";
 
   const isWerewolfPrivateScene =
     gameKind === "werewolf" && "purpose" in scene && scene.purpose !== "village";
   const effectivePublishedVersion = isWerewolfPrivateScene
     ? (summary?.privatePublishedVersion ?? summary?.publishedVersion ?? null)
     : (summary?.publishedVersion ?? null);
+  if (scene.originalFailed && effectivePublishedVersion === null) return "stale";
   const isAvailable = isWerewolfPrivateScene
     ? effectivePublishedVersion !== null
     : gameKind === "werewolf"
       ? Boolean(summary?.published)
-      : scene.available || Boolean(summary?.published);
+      : scene.available || Boolean(summary?.published) || effectivePublishedVersion !== null;
 
   if (!isAvailable && (summary?.latestVersion === null || summary?.latestVersion === undefined)) {
     return "missing";
@@ -772,6 +773,7 @@ export async function planStudioMedia(
 export interface BatchVisualEnqueueOptions {
   studioSessionId?: string;
   isProducer?: boolean;
+  bypassCreditEnforcement?: boolean;
 }
 
 function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number {
@@ -784,8 +786,9 @@ async function assertOperatorCreditHeadroom(
   db: DrizzleDB,
   operatorId: string,
   requiredMillicredits: number,
-  options: { isProducer?: boolean },
+  options: { isProducer?: boolean; bypassCreditEnforcement?: boolean },
 ): Promise<void> {
+  if (options.bypassCreditEnforcement) return;
   if (requiredMillicredits <= 0) return;
   const [account] = await db
     .select()
@@ -988,6 +991,7 @@ export async function enqueueBatchVisuals(
             studioSessionId: options.studioSessionId,
             autoPublishVerified,
             isProducer: options.isProducer,
+            bypassCreditEnforcement: options.bypassCreditEnforcement,
           },
         );
         if (receipt.accepted && receipt.jobId) {
@@ -1117,7 +1121,7 @@ export async function enqueueStudioMedia(
   gameIdOrSlug: string,
   operatorId: string,
   request: StudioMediaEnqueueRequest,
-  options: { studioSessionId?: string; isProducer?: boolean } = {},
+  options: { studioSessionId?: string; isProducer?: boolean; bypassCreditEnforcement?: boolean } = {},
 ): Promise<StudioMediaEnqueueResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   const currentPlan = await planStudioMedia(db, game.id, {
@@ -1158,6 +1162,7 @@ export async function enqueueStudioMedia(
       geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
       studioSessionId: options.studioSessionId,
       isProducer: options.isProducer,
+      bypassCreditEnforcement: options.bypassCreditEnforcement,
     });
     requiredAudioMillicredits = audioPreflight.hasExactReplayHold
       ? 0
@@ -1219,6 +1224,7 @@ export async function enqueueStudioMedia(
       {
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
       },
     );
     for (const item of batchResult.queued) {
@@ -1253,6 +1259,7 @@ export async function enqueueStudioMedia(
         geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
       });
       audioTrackId = audioResult.trackId;
       audioCoverage = audioResult.coverage;

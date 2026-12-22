@@ -226,9 +226,10 @@ export function EpisodeTrailer({
 
 export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; management?: ReactNode; onJoin?: () => void }) {
   const [preview, setPreview] = useState<EpisodePreview | null>(null);
-  const [upgradeOpen, setUpgradeOpen] = useState(false);
-  const { canUpgrade } = useCanUpgradeMedia();
+  const [upgradeOpenOwnerId, setUpgradeOpenOwnerId] = useState<string | null>(null);
+  const { canUpgrade, ownerId } = useCanUpgradeMedia();
   const nextAction = useHouseNextAction();
+  const upgradeOpen = Boolean(ownerId && upgradeOpenOwnerId === ownerId);
   const request = useRef<Promise<void> | null>(null);
   const title = gameDisplayName(game);
   const load = () => {
@@ -266,7 +267,7 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
           title={upgradeActive ? "Production in progress — view status" : "Add visuals or audio"}
           onClick={(event) => {
             event.stopPropagation();
-            setUpgradeOpen(true);
+            if (ownerId) setUpgradeOpenOwnerId(ownerId);
           }}
         >
           ✨
@@ -288,12 +289,13 @@ export function EpisodeCard({ game, management, onJoin }: { game: LibraryGame; m
       management={management}
       onMouseEnter={() => { if (!waiting && matchMedia("(hover: hover) and (pointer: fine)").matches) load(); }}
       onOpen={waiting ? undefined : () => requestEpisodePlayback(game.slug)} />
-    {upgradeOpen && (
+    {upgradeOpen && ownerId && (
       <ProductionUpgradeModal
+        key={ownerId}
         gameId={game.id}
         gameSlug={game.slug}
         gameTitle={title}
-        onClose={() => setUpgradeOpen(false)}
+        onClose={() => setUpgradeOpenOwnerId(null)}
         onOpenTasks={nextAction?.openProductionTasks}
       />
     )}

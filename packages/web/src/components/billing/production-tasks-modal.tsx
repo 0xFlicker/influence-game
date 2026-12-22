@@ -17,7 +17,11 @@ export function formatProductionTaskSummary(task: UserProductionTaskItem): strin
     if (task.visuals.active > 0) {
       parts.push(`Visuals ${task.visuals.ready}/${task.visuals.total} scenes`);
     } else if (task.visuals.failed > 0) {
-      parts.push(`Visuals ${task.visuals.ready}/${task.visuals.total} (${task.visuals.failed} failed)`);
+      parts.push(
+        task.reconciling
+          ? `Visuals ${task.visuals.ready}/${task.visuals.total} (reconciling)`
+          : `Visuals ${task.visuals.ready}/${task.visuals.total} (${task.visuals.failed} incomplete)`,
+      );
     } else {
       parts.push(`Visuals ready (${task.visuals.ready}/${task.visuals.total})`);
     }
@@ -79,7 +83,7 @@ export function ProductionTasksModal({
             Visuals &amp; audio upgrades
           </h2>
           <p className="mt-1 text-xs text-[#b9aa95]">
-            Active and recent upgrades from the last 7 days. Unspent holds on failed items refund automatically.
+            Active and recent upgrades from the last 7 days. Unused holds release automatically once jobs finish or reconcile; check Billing &amp; Credits for final settlement.
           </p>
         </div>
         <button
@@ -134,7 +138,9 @@ export function ProductionTasksModal({
                       {task.status === "active"
                         ? "Producing…"
                         : task.status === "failed"
-                          ? "Incomplete"
+                          ? task.reconciling
+                            ? "Reconciling"
+                            : "Incomplete"
                           : "Ready ✓"}
                     </span>
                   </div>

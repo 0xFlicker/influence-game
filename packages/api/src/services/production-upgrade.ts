@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, gte, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import type { GameMediaProductionFlags } from "@influence/engine/house-participation";
 import { MILLICREDITS_PER_CREDIT } from "@influence/engine/credit-metering";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -11,7 +11,7 @@ import {
   InsufficientCreditsError,
 } from "./credit-metering.js";
 import { readEpisodePresentations } from "./episode-presentation.js";
-import { ordinaryGameFilter } from "./game-visibility.js";
+import { isViewerGame, ordinaryGameFilter } from "./game-visibility.js";
 import { readHouseCreditWallet } from "./house-credits.js";
 import { buildInfluenceProductionSourceSnapshot } from "./influence-production-source.js";
 import {
@@ -20,14 +20,18 @@ import {
   StudioMediaPlanConflictError,
 } from "./production-media-planner.js";
 import { StudioInputError } from "./production-export-selection.js";
+import { sha256StableJson } from "./stable-hash.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
 
-const PRODUCTION_UPGRADE_LOCK_TTL_MS = 30_000;
+const PRODUCTION_UPGRADE_LOCK_TTL_MS = 120_000;
+const PRODUCTION_UPGRADE_LOCK_HEARTBEAT_MS = 15_000;
 const PRODUCTION_TASKS_RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+const USER_AUDIO_ATTRIBUTION_RETENTION_MS = 14 * 24 * 60 * 60 * 1000;
 const MAX_USER_PRODUCTION_TASK_GAMES = 20;
 
 export type ProductionUpgradeErrorCode =
   | "invalid_request"
+  | "request_conflict"
   | "game_not_found"
   | "game_not_completed"
   | "already_complete"
@@ -126,6 +130,7 @@ export interface UserProductionTaskItem {
   gameKind: "influence" | "werewolf";
   gameTitle: string;
   status: "active" | "ready" | "failed";
+  reconciling: boolean;
   visuals: {
     total: number;
     ready: number;
@@ -143,6 +148,37 @@ export interface UserProductionTasksResponse {
   activeCount: number;
 }
 
+interface StoredUpgradeReceipt {
+  gameId: string;
+  userId: string;
+  requestId: string;
+  fingerprint: string;
+  response: Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet">;
+  createdAt: string;
+}
+
+interface StoredVisualTargetMarker {
+  expectedScenes: number;
+  updatedAt: string;
+}
+
+interface StoredFullAudioMarker {
+  trackId: string;
+  updatedAt: string;
+}
+
+interface StoredAudioOwnerMarker {
+  payerUserId: string;
+  gameId: string;
+  updatedAt: string;
+}
+
+interface StoredUserAudioEntry {
+  trackId: string;
+  gameId: string;
+  updatedAt: string;
+}
+
 function millicreditsToWholeCreditsCeil(millicredits: number): number {
   if (!Number.isFinite(millicredits) || millicredits <= 0) return 0;
   return Math.ceil(millicredits / MILLICREDITS_PER_CREDIT);
@@ -150,6 +186,108 @@ function millicreditsToWholeCreditsCeil(millicredits: number): number {
 
 function lockKeyForGame(gameId: string): string {
   return `production_upgrade_lock:${gameId}`;
+}
+
+function receiptKey(gameId: string, userId: string, requestId: string): string {
+  const digest = sha256StableJson({ gameId, userId, requestId }).replace(/^sha256:/, "");
+  return `production_upgrade_receipt:${digest}`;
+}
+
+function visualTargetKey(gameId: string): string {
+  return `production_upgrade_visual_target:${gameId}`;
+}
+
+function fullAudioKey(gameId: string): string {
+  return `production_upgrade_audio_full:${gameId}`;
+}
+
+function audioOwnerKey(trackId: string): string {
+  return `production_upgrade_audio_owner:${trackId}`;
+}
+
+function userAudioListKey(userId: string): string {
+  return `production_upgrade_user_audio:${userId}`;
+}
+
+function safeParseJson<T>(raw: string | undefined): T | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function upsertAppSetting(
+  db: Pick<DrizzleDB, "insert">,
+  key: string,
+  value: unknown,
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const payload = JSON.stringify(value);
+  await db
+    .insert(schema.appSettings)
+    .values({ key, value: payload, updatedAt: nowIso })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value: payload, updatedAt: nowIso },
+    });
+}
+
+async function readUpgradeReceipt(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  userId: string,
+  requestId: string,
+): Promise<StoredUpgradeReceipt | null> {
+  const key = receiptKey(gameId, userId, requestId);
+  const [row] = await db
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, key))
+    .limit(1);
+  return safeParseJson<StoredUpgradeReceipt>(row?.value);
+}
+
+async function recordAudioPayerAttribution(
+  db: DrizzleDB,
+  params: { userId: string; gameId: string; trackId: string },
+): Promise<void> {
+  const nowIso = new Date().toISOString();
+  const cutoffMs = Date.now() - USER_AUDIO_ATTRIBUTION_RETENTION_MS;
+  await upsertAppSetting(db, audioOwnerKey(params.trackId), {
+    payerUserId: params.userId,
+    gameId: params.gameId,
+    updatedAt: nowIso,
+  } satisfies StoredAudioOwnerMarker);
+
+  const listKey = userAudioListKey(params.userId);
+  await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select({ value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(eq(schema.appSettings.key, listKey))
+      .for("update");
+    const parsed = safeParseJson<StoredUserAudioEntry[]>(existing?.value);
+    const retained = (Array.isArray(parsed) ? parsed : []).filter(
+      (entry) =>
+        entry.trackId !== params.trackId &&
+        Date.parse(entry.updatedAt) >= cutoffMs,
+    );
+    retained.unshift({
+      trackId: params.trackId,
+      gameId: params.gameId,
+      updatedAt: nowIso,
+    });
+    const nextValue = JSON.stringify(retained.slice(0, 100));
+    await tx
+      .insert(schema.appSettings)
+      .values({ key: listKey, value: nextValue, updatedAt: nowIso })
+      .onConflictDoUpdate({
+        target: schema.appSettings.key,
+        set: { value: nextValue, updatedAt: nowIso },
+      });
+  });
 }
 
 async function acquireGameProductionLock(
@@ -174,6 +312,31 @@ async function acquireGameProductionLock(
     .returning({ key: schema.appSettings.key });
 
   return acquired.length > 0 ? token : null;
+}
+
+async function renewGameProductionLock(
+  db: DrizzleDB,
+  gameId: string,
+  token: string,
+): Promise<boolean> {
+  const key = lockKeyForGame(gameId);
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const expiresAtIso = new Date(now.getTime() + PRODUCTION_UPGRADE_LOCK_TTL_MS).toISOString();
+  const payload = JSON.stringify({ token, expiresAt: expiresAtIso });
+
+  const updated = await db
+    .update(schema.appSettings)
+    .set({ value: payload, updatedAt: nowIso })
+    .where(
+      and(
+        eq(schema.appSettings.key, key),
+        sql`((${schema.appSettings.value})::jsonb->>'token') = ${token}`,
+      ),
+    )
+    .returning({ key: schema.appSettings.key });
+
+  return updated.length > 0;
 }
 
 async function releaseGameProductionLock(
@@ -207,7 +370,11 @@ async function resolveOrdinaryCompletedGame(
     )
     .limit(1);
 
-  if (!game || (game.gameKind !== "influence" && game.gameKind !== "werewolf")) {
+  if (
+    !game ||
+    !isViewerGame(game) ||
+    (game.gameKind !== "influence" && game.gameKind !== "werewolf")
+  ) {
     throw new ProductionUpgradeError("Game not found.", 404, "game_not_found");
   }
   if (game.status !== "completed") {
@@ -286,6 +453,16 @@ function normalizeAudioTrackStatus(
   return null;
 }
 
+function parseVisualModeFromConfig(rawConfig: string | null | undefined): boolean {
+  if (!rawConfig) return false;
+  try {
+    const parsed = JSON.parse(rawConfig) as Record<string, unknown>;
+    return parsed.visualMode === true;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Fast, zero-S3 batched media production flags for completed Influence & Werewolf games.
  * Used on `/games` cards and Dashboard history so `✨` only appears on completed games
@@ -293,41 +470,70 @@ function normalizeAudioTrackStatus(
  */
 export async function readGamesMediaProductionFlags(
   db: Pick<DrizzleDB, "select">,
-  games: readonly { id: string; status: string; gameKind?: string | null }[],
+  games: readonly {
+    id: string;
+    status: string;
+    gameKind?: string | null;
+    config?: string | null;
+  }[],
 ): Promise<Map<string, GameMediaProductionFlags>> {
-  const completedIds = games
-    .filter(
-      (game) =>
-        game.status === "completed" &&
-        (game.gameKind === undefined ||
-          game.gameKind === null ||
-          game.gameKind === "influence" ||
-          game.gameKind === "werewolf"),
-    )
-    .map((game) => game.id);
+  const completedGames = games.filter(
+    (game) =>
+      game.status === "completed" &&
+      (game.gameKind === undefined ||
+        game.gameKind === null ||
+        game.gameKind === "influence" ||
+        game.gameKind === "werewolf"),
+  );
 
   const result = new Map<string, GameMediaProductionFlags>();
-  if (completedIds.length === 0) return result;
+  if (completedGames.length === 0) return result;
 
-  const uniqueIds = Array.from(new Set(completedIds));
-  const [sceneRows, pubRows, repairRows, audioRows] = await Promise.all([
+  const uniqueIds = Array.from(new Set(completedGames.map((g) => g.id)));
+  const configByGame = new Map<string, string>();
+  const idsMissingConfig: string[] = [];
+  for (const game of completedGames) {
+    if (typeof game.config === "string") {
+      configByGame.set(game.id, game.config);
+    } else if (!configByGame.has(game.id)) {
+      idsMissingConfig.push(game.id);
+    }
+  }
+
+  const markerKeys = uniqueIds.flatMap((id) => [visualTargetKey(id), fullAudioKey(id)]);
+
+  const [sceneRows, repairRows, audioRows, markerRows, fetchedConfigs] = await Promise.all([
     db
       .select({
         gameId: schema.visualScenes.gameId,
         totalScenes: sql<number>`count(*)::int`,
-        readyScenes: sql<number>`count(*) FILTER (WHERE ${schema.visualScenes.status} = 'ready')::int`,
+        effectiveReadyScenes: sql<number>`count(*) FILTER (
+          WHERE (
+            "visual_scenes"."status" = 'ready'
+            OR EXISTS (
+              SELECT 1 FROM visual_media_publications vmp
+              WHERE vmp.scene_id = "visual_scenes"."id"
+            )
+          )
+          AND NOT EXISTS (
+            SELECT 1 FROM visual_repair_jobs vrj
+            WHERE vrj.scene_id = "visual_scenes"."id"
+              AND vrj.status IN ('queued', 'rendering', 'verifying', 'failed', 'needs_reconciliation')
+              AND vrj.version > COALESCE(
+                (
+                  SELECT MAX(vmv.version)
+                  FROM visual_media_publications vmp2
+                  INNER JOIN visual_media_versions vmv ON vmv.id = vmp2.version_id
+                  WHERE vmp2.scene_id = "visual_scenes"."id"
+                ),
+                0
+              )
+          )
+        )::int`,
       })
       .from(schema.visualScenes)
       .where(inArray(schema.visualScenes.gameId, uniqueIds))
       .groupBy(schema.visualScenes.gameId),
-    db
-      .select({
-        gameId: schema.visualMediaPublications.gameId,
-        publishedScenes: sql<number>`count(distinct ${schema.visualMediaPublications.sceneId})::int`,
-      })
-      .from(schema.visualMediaPublications)
-      .where(inArray(schema.visualMediaPublications.gameId, uniqueIds))
-      .groupBy(schema.visualMediaPublications.gameId),
     db
       .select({
         gameId: schema.visualRepairJobs.gameId,
@@ -338,41 +544,93 @@ export async function readGamesMediaProductionFlags(
       .groupBy(schema.visualRepairJobs.gameId),
     db
       .select({
+        id: schema.gameAudioTracks.id,
         gameId: schema.gameAudioTracks.gameId,
+        coverage: schema.gameAudioTracks.coverage,
         status: schema.gameAudioTracks.status,
         active: schema.gameAudioTracks.active,
       })
       .from(schema.gameAudioTracks)
       .where(inArray(schema.gameAudioTracks.gameId, uniqueIds))
       .orderBy(desc(schema.gameAudioTracks.active), desc(schema.gameAudioTracks.createdAt)),
+    db
+      .select({
+        key: schema.appSettings.key,
+        value: schema.appSettings.value,
+      })
+      .from(schema.appSettings)
+      .where(inArray(schema.appSettings.key, markerKeys)),
+    idsMissingConfig.length > 0
+      ? db
+          .select({
+            id: schema.games.id,
+            config: schema.games.config,
+          })
+          .from(schema.games)
+          .where(inArray(schema.games.id, Array.from(new Set(idsMissingConfig))))
+      : Promise.resolve([]),
   ]);
 
+  for (const row of fetchedConfigs) {
+    configByGame.set(row.id, row.config);
+  }
+
+  const markerMap = new Map(markerRows.map((row) => [row.key, row.value]));
   const scenesByGame = new Map(sceneRows.map((row) => [row.gameId, row]));
-  const pubsByGame = new Map(pubRows.map((row) => [row.gameId, row.publishedScenes]));
   const activeVisualByGame = new Map(repairRows.map((row) => [row.gameId, row.activeJobs > 0]));
-  const audioByGame = new Map<string, { ready: boolean; active: boolean }>();
+  const audioByGame = new Map<
+    string,
+    { activeReadyTrackId: string | null; activeReadyCoverage: "full" | "partial" | null; active: boolean }
+  >();
   for (const row of audioRows) {
-    const existing = audioByGame.get(row.gameId) ?? { ready: false, active: false };
-    if (row.active && row.status === "ready") existing.ready = true;
-    if (row.status === "queued" || row.status === "running") existing.active = true;
+    const existing = audioByGame.get(row.gameId) ?? {
+      activeReadyTrackId: null,
+      activeReadyCoverage: null,
+      active: false,
+    };
+    if (row.active && row.status === "ready" && existing.activeReadyTrackId === null) {
+      existing.activeReadyTrackId = row.id;
+      existing.activeReadyCoverage = row.coverage;
+    }
+    if (row.status === "queued" || row.status === "running") {
+      existing.active = true;
+    }
     audioByGame.set(row.gameId, existing);
   }
 
   for (const gameId of uniqueIds) {
     const sceneInfo = scenesByGame.get(gameId);
-    const publishedCount = pubsByGame.get(gameId) ?? 0;
     const visualsActive = activeVisualByGame.get(gameId) ?? false;
-    // A completed game is considered visually complete when it has ready/published scenes
-    // and all created scene slots are ready (with no active generation still running).
+    const visualModeEnabled = parseVisualModeFromConfig(configByGame.get(gameId));
+    const visualTarget = safeParseJson<StoredVisualTargetMarker>(
+      markerMap.get(visualTargetKey(gameId)),
+    );
+    const expectedFromUpgrade =
+      visualTarget && typeof visualTarget.expectedScenes === "number" && visualTarget.expectedScenes > 0
+        ? visualTarget.expectedScenes
+        : null;
+
+    // Require either runtime visualMode (all room scenes materialized) OR a full-game
+    // upgrade target count so a single partial Studio render never hides `✨`.
     const visualsReady =
       !visualsActive &&
-      ((sceneInfo !== undefined &&
-        sceneInfo.totalScenes > 0 &&
-        sceneInfo.readyScenes >= sceneInfo.totalScenes) ||
-        (publishedCount > 0 && (sceneInfo === undefined || sceneInfo.readyScenes >= sceneInfo.totalScenes)));
+      sceneInfo !== undefined &&
+      sceneInfo.totalScenes > 0 &&
+      sceneInfo.effectiveReadyScenes >= sceneInfo.totalScenes &&
+      (visualModeEnabled ||
+        (expectedFromUpgrade !== null && sceneInfo.effectiveReadyScenes >= expectedFromUpgrade));
+
     const audioInfo = audioByGame.get(gameId);
-    const audioReady = Boolean(audioInfo?.ready && !audioInfo.active);
     const audioActive = Boolean(audioInfo?.active);
+    const fullAudioMarker = safeParseJson<StoredFullAudioMarker>(
+      markerMap.get(fullAudioKey(gameId)),
+    );
+    const audioReady = Boolean(
+      !audioActive &&
+        audioInfo?.activeReadyTrackId &&
+        (audioInfo.activeReadyCoverage === "full" ||
+          (fullAudioMarker !== null && fullAudioMarker.trackId === audioInfo.activeReadyTrackId)),
+    );
 
     result.set(gameId, {
       visualsReady,
@@ -491,8 +749,8 @@ export async function quoteGameProductionUpgrade(
 
 /**
  * Enqueues a player-funded post-game Visuals and/or Audio upgrade under a
- * cross-process per-game Postgres mutex so concurrent viewers can never split
- * batches or double-bill a game.
+ * renewable, ownership-fenced cross-process per-game Postgres mutex so
+ * concurrent viewers can never split batches or double-bill a game.
  */
 export async function enqueueGameProductionUpgrade(
   db: DrizzleDB,
@@ -521,6 +779,33 @@ export async function enqueueGameProductionUpgrade(
   }
 
   const game = await resolveOrdinaryCompletedGame(db, gameIdOrSlug);
+  const fingerprint = sha256StableJson({
+    includeVisuals: input.includeVisuals,
+    includeAudio: input.includeAudio,
+  });
+
+  // Fast-path exact idempotent replay check before taking the per-game lock.
+  const preLockReceipt = await readUpgradeReceipt(db, game.id, userId, requestId);
+  if (preLockReceipt) {
+    if (preLockReceipt.fingerprint !== fingerprint) {
+      throw new ProductionUpgradeError(
+        "Request ID was already used with different upgrade options.",
+        409,
+        "request_conflict",
+      );
+    }
+    const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
+    return {
+      ok: true,
+      ...preLockReceipt.response,
+      wallet: {
+        totalCredits: wallet.totalCredits,
+        monthlyBalance: wallet.monthlyBalance,
+        purchasedGrant: wallet.purchasedGrant,
+      },
+    };
+  }
+
   const lockToken = await acquireGameProductionLock(db, game.id);
   if (!lockToken) {
     throw new ProductionUpgradeError(
@@ -530,29 +815,47 @@ export async function enqueueGameProductionUpgrade(
     );
   }
 
+  let leaseLost = false;
+  const heartbeat = setInterval(() => {
+    void renewGameProductionLock(db, game.id, lockToken)
+      .then((stillOwned) => {
+        if (!stillOwned) leaseLost = true;
+      })
+      .catch(() => {
+        leaseLost = true;
+      });
+  }, PRODUCTION_UPGRADE_LOCK_HEARTBEAT_MS);
+
   try {
+    // Re-check exact idempotent receipt inside the lock in case a sibling request finished just before us.
+    const lockedReceipt = await readUpgradeReceipt(db, game.id, userId, requestId);
+    if (lockedReceipt) {
+      if (lockedReceipt.fingerprint !== fingerprint) {
+        throw new ProductionUpgradeError(
+          "Request ID was already used with different upgrade options.",
+          409,
+          "request_conflict",
+        );
+      }
+      const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
+      return {
+        ok: true,
+        ...lockedReceipt.response,
+        wallet: {
+          totalCredits: wallet.totalCredits,
+          monthlyBalance: wallet.monthlyBalance,
+          purchasedGrant: wallet.purchasedGrant,
+        },
+      };
+    }
+
     const [{ audience, momentIds }, isProducer, activeState] = await Promise.all([
       resolveFullGameMomentIds(db, game),
       userHasAnyRole(db, userId, ["admin", "sysop", "producer"]),
       readActiveGameProductionState(db, game.id),
     ]);
 
-    // Check whether this exact (gameId, userId, requestId) was already accepted so safe retries
-    // don't trip the cross-user already_in_progress guard.
-    const existingVisualReplay = await db
-      .select({ id: schema.visualMediaRequests.id })
-      .from(schema.visualMediaRequests)
-      .where(
-        and(
-          eq(schema.visualMediaRequests.gameId, game.id),
-          eq(schema.visualMediaRequests.operatorId, userId),
-          sql`${schema.visualMediaRequests.requestId} LIKE ${`${requestId}:%`}`,
-        ),
-      )
-      .limit(1);
-    const isVisualReplay = existingVisualReplay.length > 0;
-
-    if (input.includeVisuals && activeState.activeVisualJobCount > 0 && !isVisualReplay) {
+    if (input.includeVisuals && activeState.activeVisualJobCount > 0) {
       throw new ProductionUpgradeError(
         "Visual scenes are already being produced for this game.",
         409,
@@ -612,6 +915,15 @@ export async function enqueueGameProductionUpgrade(
             autoPublishVerified: true,
           });
 
+    // Fencing check: renew and confirm lease ownership right before dispatching paid jobs.
+    if (leaseLost || !(await renewGameProductionLock(db, game.id, lockToken))) {
+      throw new ProductionUpgradeError(
+        "Production lock expired before dispatch. Refresh to review live state and try again.",
+        409,
+        "already_in_progress",
+      );
+    }
+
     let enqueued;
     try {
       enqueued = await enqueueStudioMedia(
@@ -629,7 +941,10 @@ export async function enqueueGameProductionUpgrade(
           includeStaleVisuals: input.includeVisuals,
           autoPublishVerified: true,
         },
-        { isProducer },
+        {
+          isProducer,
+          bypassCreditEnforcement: isProducer,
+        },
       );
     } catch (error) {
       if (error instanceof InsufficientCreditsError) {
@@ -660,9 +975,13 @@ export async function enqueueGameProductionUpgrade(
       throw error;
     }
 
-    const updatedWallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
-    return {
-      ok: true,
+    const totalCatalogScenes =
+      freshFullPlan.visuals.missingScenes.length +
+      freshFullPlan.visuals.staleScenes.length +
+      freshFullPlan.visuals.activeScenes.length +
+      freshFullPlan.visuals.readyScenes.length;
+
+    const responseBody: Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet"> = {
       gameId: game.id,
       gameSlug: game.slug,
       queuedVisualCount: enqueued.queuedVisualJobs.length,
@@ -677,6 +996,48 @@ export async function enqueueGameProductionUpgrade(
             },
           }
         : {}),
+    };
+
+    const metadataWrites: Promise<void>[] = [
+      upsertAppSetting(db, receiptKey(game.id, userId, requestId), {
+        gameId: game.id,
+        userId,
+        requestId,
+        fingerprint,
+        response: responseBody,
+        createdAt: new Date().toISOString(),
+      } satisfies StoredUpgradeReceipt),
+    ];
+
+    if (input.includeVisuals && totalCatalogScenes > 0) {
+      metadataWrites.push(
+        upsertAppSetting(db, visualTargetKey(game.id), {
+          expectedScenes: totalCatalogScenes,
+          updatedAt: new Date().toISOString(),
+        } satisfies StoredVisualTargetMarker),
+      );
+    }
+
+    if (input.includeAudio && enqueued.audioTrackId && !enqueued.audioError) {
+      metadataWrites.push(
+        upsertAppSetting(db, fullAudioKey(game.id), {
+          trackId: enqueued.audioTrackId,
+          updatedAt: new Date().toISOString(),
+        } satisfies StoredFullAudioMarker),
+        recordAudioPayerAttribution(db, {
+          userId,
+          gameId: game.id,
+          trackId: enqueued.audioTrackId,
+        }),
+      );
+    }
+
+    await Promise.all(metadataWrites);
+
+    const updatedWallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
+    return {
+      ok: true,
+      ...responseBody,
       wallet: {
         totalCredits: updatedWallet.totalCredits,
         monthlyBalance: updatedWallet.monthlyBalance,
@@ -684,54 +1045,99 @@ export async function enqueueGameProductionUpgrade(
       },
     };
   } finally {
-    await releaseGameProductionLock(db, game.id, lockToken).catch(() => {});
+    clearInterval(heartbeat);
+    try {
+      await releaseGameProductionLock(db, game.id, lockToken);
+    } catch (releaseErr) {
+      console.error(
+        `[production-upgrade] Failed to release mutex lock for game ${game.id}:`,
+        releaseErr instanceof Error ? releaseErr.message : releaseErr,
+      );
+    }
   }
 }
 
+interface VisualTaskAggregateRow {
+  game_id: string;
+  game_slug: string;
+  game_kind: string;
+  game_config: string;
+  game_status: string;
+  season_id: string | null;
+  total: number;
+  ready: number;
+  active: number;
+  failed: number;
+  reconciling: number;
+  updated_at: string;
+}
+
 /**
- * Zero-S3 indexed SQL read of the signed-in user's active and recent (7-day)
- * post-game production upgrade tasks, grouped cleanly by game for the CTA area
- * and task list modal.
+ * Zero-S3 SQL-aggregated read of the signed-in user's active and recent (7-day)
+ * post-game production upgrade tasks, deduplicated per scene in SQL before limiting,
+ * attributing audio extensions to the actual paying user, and excluding hidden games.
  */
 export async function readUserProductionTasks(
-  db: Pick<DrizzleDB, "select" | "selectDistinctOn">,
+  db: DrizzleDB,
   userId: string,
 ): Promise<UserProductionTasksResponse> {
   const cutoffDate = new Date(Date.now() - PRODUCTION_TASKS_RECENT_WINDOW_MS);
   const cutoffIso = cutoffDate.toISOString();
 
-  const [visualRows, audioRows] = await Promise.all([
-    db
-      .select({
-        jobId: schema.visualRepairJobs.id,
-        sceneId: schema.visualRepairJobs.sceneId,
-        version: schema.visualRepairJobs.version,
-        gameId: schema.visualRepairJobs.gameId,
-        status: schema.visualRepairJobs.status,
-        createdAt: schema.visualRepairJobs.createdAt,
-        finishedAt: schema.visualRepairJobs.finishedAt,
-        gameSlug: schema.games.slug,
-        gameKind: schema.games.gameKind,
-        gameConfig: schema.games.config,
-        gameStatus: schema.games.status,
-        seasonId: schema.games.seasonId,
-      })
-      .from(schema.visualRepairJobs)
-      .innerJoin(schema.games, eq(schema.games.id, schema.visualRepairJobs.gameId))
-      .where(
-        and(
-          eq(schema.visualRepairJobs.operatorId, userId),
-          ordinaryGameFilter(),
-          or(
-            inArray(schema.visualRepairJobs.status, ["queued", "rendering", "verifying"]),
-            gte(schema.visualRepairJobs.createdAt, cutoffIso),
-          ),
-        ),
+  // First load payer-attributed audio track IDs via exact PK lookup on app_settings.
+  const [userAudioSettingRow] = await db
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, userAudioListKey(userId)))
+    .limit(1);
+  const payerAudioEntries = safeParseJson<StoredUserAudioEntry[]>(userAudioSettingRow?.value) ?? [];
+  const payerAudioTrackIds = Array.from(
+    new Set(
+      payerAudioEntries
+        .filter((entry) => typeof entry.trackId === "string" && entry.trackId.length > 0)
+        .map((entry) => entry.trackId),
+    ),
+  );
+
+  // Deduplicate visual repair jobs per (game_id, scene_id) in SQL so active work can never
+  // be truncated by historical attempts and successful retries clear older failed jobs.
+  const [visualAggResult, audioRows] = await Promise.all([
+    db.execute(sql`
+      WITH latest_scene_jobs AS (
+        SELECT DISTINCT ON (vrj.game_id, COALESCE(vrj.scene_id, vrj.id))
+          vrj.game_id,
+          vrj.status,
+          COALESCE(vrj.finished_at, vrj.created_at) AS event_at,
+          vrj.created_at
+        FROM visual_repair_jobs vrj
+        INNER JOIN games g ON g.id = vrj.game_id
+        WHERE vrj.operator_id = ${userId}
+          AND g.game_kind IN ('influence', 'werewolf')
+          AND g.hidden_at IS NULL
+        ORDER BY vrj.game_id, COALESCE(vrj.scene_id, vrj.id), vrj.version DESC, vrj.created_at DESC
       )
-      .orderBy(desc(schema.visualRepairJobs.version), desc(schema.visualRepairJobs.createdAt))
-      .limit(400),
+      SELECT
+        lsj.game_id,
+        g.slug AS game_slug,
+        g.game_kind,
+        g.config AS game_config,
+        g.status AS game_status,
+        g.season_id,
+        COUNT(*)::int AS total,
+        COUNT(*) FILTER (WHERE lsj.status = 'ready')::int AS ready,
+        COUNT(*) FILTER (WHERE lsj.status IN ('queued', 'rendering', 'verifying'))::int AS active,
+        COUNT(*) FILTER (WHERE lsj.status IN ('failed', 'needs_reconciliation'))::int AS failed,
+        COUNT(*) FILTER (WHERE lsj.status = 'needs_reconciliation')::int AS reconciling,
+        MAX(lsj.event_at) AS updated_at
+      FROM latest_scene_jobs lsj
+      INNER JOIN games g ON g.id = lsj.game_id
+      WHERE lsj.status IN ('queued', 'rendering', 'verifying')
+         OR lsj.created_at >= ${cutoffIso}
+      GROUP BY lsj.game_id, g.slug, g.game_kind, g.config, g.status, g.season_id
+    `),
     db
       .select({
+        trackId: schema.gameAudioTracks.id,
         gameId: schema.gameAudioTracks.gameId,
         status: schema.gameAudioTracks.status,
         createdAt: schema.gameAudioTracks.createdAt,
@@ -746,17 +1152,37 @@ export async function readUserProductionTasks(
       .innerJoin(schema.games, eq(schema.games.id, schema.gameAudioTracks.gameId))
       .where(
         and(
-          eq(schema.gameAudioTracks.createdById, userId),
+          payerAudioTrackIds.length > 0
+            ? or(
+                eq(schema.gameAudioTracks.createdById, userId),
+                inArray(schema.gameAudioTracks.id, payerAudioTrackIds),
+              )
+            : eq(schema.gameAudioTracks.createdById, userId),
           ordinaryGameFilter(),
+          isNull(schema.games.hiddenAt),
           or(
             inArray(schema.gameAudioTracks.status, ["queued", "running"]),
             gte(schema.gameAudioTracks.updatedAt, cutoffDate),
           ),
         ),
       )
-      .orderBy(desc(schema.gameAudioTracks.updatedAt))
-      .limit(100),
+      .orderBy(desc(schema.gameAudioTracks.updatedAt)),
   ]);
+
+  // Check payer ownership overrides on matched audio tracks so a track creator does not see
+  // another viewer's later funded extension on that track.
+  const audioOwnerMap = new Map<string, StoredAudioOwnerMarker>();
+  if (audioRows.length > 0) {
+    const ownerKeys = Array.from(new Set(audioRows.map((row) => audioOwnerKey(row.trackId))));
+    const ownerSettingRows = await db
+      .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(inArray(schema.appSettings.key, ownerKeys));
+    for (const row of ownerSettingRows) {
+      const parsed = safeParseJson<StoredAudioOwnerMarker>(row.value);
+      if (parsed) audioOwnerMap.set(row.key, parsed);
+    }
+  }
 
   type Bucket = {
     gameId: string;
@@ -765,55 +1191,50 @@ export async function readUserProductionTasks(
     gameConfig: string;
     gameStatus: string;
     seasonId: string | null;
+    reconciling: boolean;
     visuals: { total: number; ready: number; active: number; failed: number } | null;
     audio: { status: "queued" | "running" | "ready" | "failed" } | null;
     updatedAt: string;
   };
 
   const buckets = new Map<string, Bucket>();
-  const seenVisualScenes = new Set<string>();
 
-  for (const row of visualRows) {
-    if (row.gameKind !== "influence" && row.gameKind !== "werewolf") continue;
-    // Rows are ordered by version DESC, createdAt DESC so we keep only the latest
-    // attempt per (gameId, sceneId) — successful retries clear earlier failed jobs.
-    const sceneDedupKey = row.sceneId
-      ? `${row.gameId}:${row.sceneId}`
-      : `${row.gameId}:job:${row.jobId}`;
-    if (seenVisualScenes.has(sceneDedupKey)) continue;
-    seenVisualScenes.add(sceneDedupKey);
-
-    const rowTime = row.finishedAt ?? row.createdAt;
-    let bucket = buckets.get(row.gameId);
-    if (!bucket) {
-      bucket = {
-        gameId: row.gameId,
-        gameSlug: row.gameSlug,
-        gameKind: row.gameKind,
-        gameConfig: row.gameConfig,
-        gameStatus: row.gameStatus,
-        seasonId: row.seasonId,
-        visuals: { total: 0, ready: 0, active: 0, failed: 0 },
-        audio: null,
-        updatedAt: rowTime,
-      };
-      buckets.set(row.gameId, bucket);
+  const visualAggRows = Array.from(visualAggResult) as unknown as VisualTaskAggregateRow[];
+  for (const row of visualAggRows) {
+    if (row.game_kind !== "influence" && row.game_kind !== "werewolf") continue;
+    if (!isViewerGame({ id: row.game_id, hiddenAt: null, config: row.game_config, gameKind: row.game_kind })) {
+      continue;
     }
-    if (!bucket.visuals) {
-      bucket.visuals = { total: 0, ready: 0, active: 0, failed: 0 };
-    }
-    bucket.visuals.total += 1;
-    if (row.status === "ready") bucket.visuals.ready += 1;
-    else if (row.status === "queued" || row.status === "rendering" || row.status === "verifying") {
-      bucket.visuals.active += 1;
-    } else {
-      bucket.visuals.failed += 1;
-    }
-    if (rowTime > bucket.updatedAt) bucket.updatedAt = rowTime;
+    buckets.set(row.game_id, {
+      gameId: row.game_id,
+      gameSlug: row.game_slug,
+      gameKind: row.game_kind,
+      gameConfig: row.game_config,
+      gameStatus: row.game_status,
+      seasonId: row.season_id,
+      reconciling: Number(row.reconciling) > 0,
+      visuals: {
+        total: Number(row.total),
+        ready: Number(row.ready),
+        active: Number(row.active),
+        failed: Number(row.failed),
+      },
+      audio: null,
+      updatedAt: String(row.updated_at),
+    });
   }
 
   for (const row of audioRows) {
     if (row.gameKind !== "influence" && row.gameKind !== "werewolf") continue;
+    if (!isViewerGame({ id: row.gameId, hiddenAt: null, config: row.gameConfig, gameKind: row.gameKind })) {
+      continue;
+    }
+    const ownerOverride = audioOwnerMap.get(audioOwnerKey(row.trackId));
+    if (ownerOverride && ownerOverride.payerUserId !== userId) {
+      // Another viewer funded the latest upgrade on this track; do not attribute it to the original creator.
+      continue;
+    }
+
     const rowTime =
       row.updatedAt instanceof Date
         ? row.updatedAt.toISOString()
@@ -827,6 +1248,7 @@ export async function readUserProductionTasks(
         gameConfig: row.gameConfig,
         gameStatus: row.gameStatus,
         seasonId: row.seasonId,
+        reconciling: false,
         visuals: null,
         audio: { status: row.status },
         updatedAt: rowTime,
@@ -843,24 +1265,32 @@ export async function readUserProductionTasks(
     return { tasks: [], activeCount: 0 };
   }
 
-  const orderedBuckets = Array.from(buckets.values())
-    .sort((a, b) => {
-      const aActive =
-        (a.visuals?.active ?? 0) > 0 ||
-        a.audio?.status === "queued" ||
-        a.audio?.status === "running";
-      const bActive =
-        (b.visuals?.active ?? 0) > 0 ||
-        b.audio?.status === "queued" ||
-        b.audio?.status === "running";
-      if (aActive !== bActive) return aActive ? -1 : 1;
-      return b.updatedAt.localeCompare(a.updatedAt);
-    })
-    .slice(0, MAX_USER_PRODUCTION_TASK_GAMES);
+  const allSortedBuckets = Array.from(buckets.values()).sort((a, b) => {
+    const aActive =
+      (a.visuals?.active ?? 0) > 0 ||
+      a.audio?.status === "queued" ||
+      a.audio?.status === "running";
+    const bActive =
+      (b.visuals?.active ?? 0) > 0 ||
+      b.audio?.status === "queued" ||
+      b.audio?.status === "running";
+    if (aActive !== bActive) return aActive ? -1 : 1;
+    return b.updatedAt.localeCompare(a.updatedAt);
+  });
+
+  // Compute activeCount over the COMPLETE eligible set before slicing for UI display.
+  const totalActiveCount = allSortedBuckets.filter(
+    (bucket) =>
+      (bucket.visuals?.active ?? 0) > 0 ||
+      bucket.audio?.status === "queued" ||
+      bucket.audio?.status === "running",
+  ).length;
+
+  const displayedBuckets = allSortedBuckets.slice(0, MAX_USER_PRODUCTION_TASK_GAMES);
 
   const episodes = await readEpisodePresentations(
     db,
-    orderedBuckets.map((b) => ({
+    displayedBuckets.map((b) => ({
       id: b.gameId,
       slug: b.gameSlug,
       gameKind: b.gameKind,
@@ -871,7 +1301,7 @@ export async function readUserProductionTasks(
     { includeEpisodeNumbers: false },
   );
 
-  const tasks: UserProductionTaskItem[] = orderedBuckets.map((bucket) => {
+  const tasks: UserProductionTaskItem[] = displayedBuckets.map((bucket) => {
     const isActive =
       (bucket.visuals?.active ?? 0) > 0 ||
       bucket.audio?.status === "queued" ||
@@ -889,6 +1319,7 @@ export async function readUserProductionTasks(
       gameKind: bucket.gameKind,
       gameTitle: episodes.get(bucket.gameId)?.title ?? bucket.gameSlug,
       status,
+      reconciling: bucket.reconciling,
       visuals: bucket.visuals,
       audio: bucket.audio,
       updatedAt: bucket.updatedAt,
@@ -897,6 +1328,6 @@ export async function readUserProductionTasks(
 
   return {
     tasks,
-    activeCount: tasks.filter((t) => t.status === "active").length,
+    activeCount: totalActiveCount,
   };
 }

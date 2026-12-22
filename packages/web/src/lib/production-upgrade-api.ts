@@ -95,6 +95,7 @@ export interface UserProductionTaskItem {
   gameKind: "influence" | "werewolf";
   gameTitle: string;
   status: "active" | "ready" | "failed";
+  reconciling?: boolean;
   visuals: {
     total: number;
     ready: number;

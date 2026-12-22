@@ -95,9 +95,10 @@ export function EpisodeLanding({
   const [previewPollPaused, setPreviewPollPaused] = useState(false);
   const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
-  const [upgradeOpen, setUpgradeOpen] = useState(false);
-  const { canUpgrade } = useCanUpgradeMedia();
+  const [upgradeOpenOwnerId, setUpgradeOpenOwnerId] = useState<string | null>(null);
+  const { canUpgrade, ownerId } = useCanUpgradeMedia();
   const nextAction = useHouseNextAction();
+  const upgradeOpen = Boolean(ownerId && upgradeOpenOwnerId === ownerId);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
 
@@ -244,7 +245,9 @@ export function EpisodeLanding({
                 type="button"
                 className="influence-button-secondary"
                 data-testid="game-upgrade-trigger"
-                onClick={() => setUpgradeOpen(true)}
+                onClick={() => {
+                if (ownerId) setUpgradeOpenOwnerId(ownerId);
+              }}
               >
                 {game.mediaProduction?.active ? "✨ Producing…" : "✨ Add visuals / audio"}
               </button>
@@ -257,12 +260,13 @@ export function EpisodeLanding({
           </p>
         }
       />
-      {upgradeOpen && (
+      {upgradeOpen && ownerId && (
         <ProductionUpgradeModal
+          key={ownerId}
           gameId={game.id}
           gameSlug={game.slug}
           gameTitle={title}
-          onClose={() => setUpgradeOpen(false)}
+          onClose={() => setUpgradeOpenOwnerId(null)}
           onSubmitted={() => setAttempt((value) => value + 1)}
           onOpenTasks={nextAction?.openProductionTasks}
         />

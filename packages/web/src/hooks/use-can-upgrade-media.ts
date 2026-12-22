@@ -91,6 +91,7 @@ export function useCanUpgradeMedia(): {
   canUpgrade: boolean;
   walletCredits: number | null;
   isOperator: boolean;
+  ownerId: string | null;
 } {
   const auth = useContext(InfluenceAuthContext);
   const authenticated = Boolean(auth?.authenticated);
@@ -150,5 +151,5 @@ export function useCanUpgradeMedia(): {
     authenticated && accountId && (isOperator || (walletCredits !== null && walletCredits > 0)),
   );
 
-  return { canUpgrade, walletCredits, isOperator };
+  return { canUpgrade, walletCredits, isOperator, ownerId: accountId };
 }

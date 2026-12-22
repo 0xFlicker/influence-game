@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useId, useRef, useState } from "react";
+import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { ApiError } from "@/lib/api";
 import { gameReplayHref } from "@/lib/game-links";
 import {
@@ -35,6 +36,14 @@ export function ProductionUpgradeModal({
   onSubmitted,
   onOpenTasks,
 }: ProductionUpgradeModalProps) {
+  const auth = useContext(InfluenceAuthContext);
+  const currentOwnerId = auth?.authenticated
+    ? (auth.account?.id ?? auth.tokenClaims?.userId ?? null)
+    : null;
+  const initialOwnerIdRef = useRef<string | null>(currentOwnerId);
+  const currentOwnerIdRef = useRef<string | null>(currentOwnerId);
+  currentOwnerIdRef.current = currentOwnerId;
+
   const dialogRef = useRef<HTMLDialogElement>(null);
   const titleId = useId();
   const [quote, setQuote] = useState<ProductionUpgradeQuoteResponse | null>(null);
@@ -45,6 +54,7 @@ export function ProductionUpgradeModal({
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [staleNotice, setStaleNotice] = useState<string | null>(null);
+  const [awaitingFirstActiveRefresh, setAwaitingFirstActiveRefresh] = useState(false);
   const [justQueued, setJustQueued] = useState<{
     queuedVisualCount: number;
     queuedAudioClipCount: number;
@@ -53,6 +63,16 @@ export function ProductionUpgradeModal({
   const initializedSelectionRef = useRef(false);
   const requestIdRef = useRef<string>(generateRequestId());
   const loadEpochRef = useRef(0);
+  const pollInFlightRef = useRef(false);
+
+  // Immediately close and invalidate pending state if the user signs out or switches accounts.
+  useEffect(() => {
+    if (auth && currentOwnerId !== initialOwnerIdRef.current) {
+      loadEpochRef.current += 1;
+      setQuote(null);
+      onClose();
+    }
+  }, [auth, currentOwnerId, onClose]);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -73,7 +93,8 @@ export function ProductionUpgradeModal({
   }, []);
 
   const loadQuote = useCallback(
-    async (opts?: { silent?: boolean }) => {
+    async (opts?: { silent?: boolean }): Promise<boolean> => {
+      const ownerAtStart = currentOwnerIdRef.current;
       const epoch = ++loadEpochRef.current;
       if (!opts?.silent) {
         setLoading(true);
@@ -81,9 +102,12 @@ export function ProductionUpgradeModal({
       }
       try {
         const next = await getProductionUpgradeQuote(gameId);
-        if (epoch !== loadEpochRef.current) return;
+        if (epoch !== loadEpochRef.current || currentOwnerIdRef.current !== ownerAtStart) {
+          return false;
+        }
         setQuote(next);
         setLoadError(null);
+        setAwaitingFirstActiveRefresh(false);
         if (!initializedSelectionRef.current) {
           initializedSelectionRef.current = true;
           const canSelectAudio = !next.audio.alreadyComplete && !next.audio.inProgress;
@@ -94,13 +118,18 @@ export function ProductionUpgradeModal({
           if (next.audio.alreadyComplete || next.audio.inProgress) setIncludeAudio(false);
           if (next.visuals.alreadyComplete || next.visuals.inProgress) setIncludeVisuals(false);
         }
+        return true;
       } catch (err) {
-        if (epoch !== loadEpochRef.current) return;
+        if (epoch !== loadEpochRef.current || currentOwnerIdRef.current !== ownerAtStart) {
+          return false;
+        }
         if (!opts?.silent) {
           setLoadError(
             err instanceof Error ? err.message : "Could not load production quote.",
           );
         }
+        setAwaitingFirstActiveRefresh(false);
+        return false;
       } finally {
         if (epoch === loadEpochRef.current && !opts?.silent) {
           setLoading(false);
@@ -114,23 +143,30 @@ export function ProductionUpgradeModal({
     void loadQuote();
   }, [loadQuote]);
 
-  // Bounded live poll only while production is actively running and tab is visible.
-  const anyActive = Boolean(quote?.anyActive || justQueued);
+  // Bounded live poll ONLY while production is actively running (or awaiting the first
+  // authoritative refresh immediately after submit) and the tab is visible; never overlaps requests.
+  const shouldPoll = Boolean(
+    (awaitingFirstActiveRefresh || quote?.anyActive) && !quote?.alreadyComplete,
+  );
   useEffect(() => {
-    if (!anyActive || quote?.alreadyComplete) return;
+    if (!shouldPoll) return;
     let active = true;
     const poll = () => {
-      if (!active || document.hidden) return;
-      void loadQuote({ silent: true });
+      if (!active || document.hidden || pollInFlightRef.current) return;
+      pollInFlightRef.current = true;
+      void loadQuote({ silent: true }).finally(() => {
+        pollInFlightRef.current = false;
+      });
     };
     const timer = window.setInterval(poll, 5_000);
     document.addEventListener("visibilitychange", poll);
     return () => {
       active = false;
+      pollInFlightRef.current = false;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [anyActive, loadQuote, quote?.alreadyComplete]);
+  }, [shouldPoll, loadQuote]);
 
   const canSelectAudio = Boolean(quote && !quote.audio.alreadyComplete && !quote.audio.inProgress);
   const canSelectVisuals = Boolean(
@@ -165,6 +201,10 @@ export function ProductionUpgradeModal({
   async function handleSubmit() {
     if (!quote || submitting || (!effectiveAudio && !effectiveVisuals)) return;
     if (insufficientBalance || accountPaused) return;
+    if (auth && currentOwnerId !== initialOwnerIdRef.current) {
+      onClose();
+      return;
+    }
     setSubmitting(true);
     setSubmitError(null);
     setStaleNotice(null);
@@ -180,6 +220,7 @@ export function ProductionUpgradeModal({
         queuedAudioClipCount: response.queuedAudioClipCount,
         audioError: response.audioError?.message,
       });
+      setAwaitingFirstActiveRefresh(true);
       // Fresh requestId for any subsequent separate upgrade action
       requestIdRef.current = generateRequestId();
       dispatchHouseProductionUpgradeChanged({
@@ -190,16 +231,19 @@ export function ProductionUpgradeModal({
       void loadQuote({ silent: true });
     } catch (err) {
       if (err instanceof ApiError) {
-        if (err.code === "stale_plan") {
-          setStaleNotice("Media state changed — updated quote loaded below.");
+        if (err.code === "stale_plan" || err.code === "already_in_progress") {
+          const messageAfterRefresh =
+            err.code === "stale_plan"
+              ? "Media state changed — updated quote loaded below."
+              : "Production is already running for this game.";
+          // Invalidate the rejected quote immediately so it can never be submitted again if refresh fails.
+          setQuote(null);
+          setStaleNotice(null);
           requestIdRef.current = generateRequestId();
-          await loadQuote();
-          return;
-        }
-        if (err.code === "already_in_progress") {
-          setStaleNotice("Production is already running for this game.");
-          requestIdRef.current = generateRequestId();
-          await loadQuote();
+          const refreshed = await loadQuote();
+          if (refreshed) {
+            setStaleNotice(messageAfterRefresh);
+          }
           return;
         }
         if (err.code === "insufficient_credits") {
@@ -258,7 +302,8 @@ export function ProductionUpgradeModal({
         </button>
       </div>
 
-      <div className="mt-5 space-y-4">
+      {/* Protect the entire billing/quote body from analytics session capture */}
+      <div className="ph-no-capture mt-5 space-y-4" data-analytics-private>
         {loading && !quote && (
           <p role="status" className="py-6 text-center text-sm text-[#c8bba8]">
             Calculating live production quote…
@@ -285,7 +330,11 @@ export function ProductionUpgradeModal({
         )}
 
         {submitError && (
-          <p role="alert" className="rounded-lg border border-red-400/30 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-200">
+          <p
+            role="alert"
+            className="ph-no-capture rounded-lg border border-red-400/30 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-200"
+            data-analytics-private
+          >
             {submitError}
           </p>
         )}
@@ -443,7 +492,8 @@ export function ProductionUpgradeModal({
                 {insufficientBalance && (
                   <div
                     role="alert"
-                    className="rounded-xl border border-amber-400/40 bg-amber-950/30 p-3.5 space-y-2"
+                    className="ph-no-capture rounded-xl border border-amber-400/40 bg-amber-950/30 p-3.5 space-y-2"
+                    data-analytics-private
                   >
                     <p className="text-xs text-amber-100">
                       This selection requires up to{" "}
@@ -463,7 +513,7 @@ export function ProductionUpgradeModal({
                 )}
 
                 <p className="text-[11px] text-[#9b8d79]">
-                  Unspent or failed scene/clip holds are automatically refunded to your balance.
+                  Unused holds release automatically once jobs finish or reconcile; see Billing &amp; Credits for final charges.
                 </p>
               </div>
             )}

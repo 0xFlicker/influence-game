@@ -98,7 +98,14 @@ export function DashboardContent() {
   const invalidateDataRequest = useCallback(() => { dataRequest.current++; }, []);
   const [joinTarget, setJoinTarget] = useState<GameSummary | null>(null);
   const [joinError, setJoinError] = useState<string | null>(null);
-  const [upgradeTarget, setUpgradeTarget] = useState<HouseParticipation | null>(null);
+  const [upgradeTargetState, setUpgradeTargetState] = useState<{
+    ownerId: string;
+    entry: HouseParticipation;
+  } | null>(null);
+  const upgradeTarget =
+    authenticated && accountId && upgradeTargetState?.ownerId === accountId
+      ? upgradeTargetState.entry
+      : null;
 
   const fetchData = useCallback(() => {
     if (!authenticated || !accountId || !getAuthToken()) return;
@@ -121,7 +128,7 @@ export function DashboardContent() {
   }, [accountId, authenticated]);
   const reloadHistory = history.reload;
   useEffect(() => {
-    const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setUpgradeTarget(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
+    const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setUpgradeTargetState(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
     const onUpgradeChanged = () => {
       fetchData();
       reloadHistory();
@@ -226,7 +233,9 @@ export function DashboardContent() {
           page={history.page}
           hasNext={history.nextCursor !== null}
           canUpgrade={canUpgradeHistory}
-          onUpgradeGame={(entry) => setUpgradeTarget(entry)}
+          onUpgradeGame={(entry) => {
+            if (accountId) setUpgradeTargetState({ ownerId: accountId, entry });
+          }}
           onKindChange={history.setKind}
           onPrevious={history.previous}
           onNext={history.next}
@@ -237,12 +246,13 @@ export function DashboardContent() {
     </div>
     <McpSetupCard hasHistory={history.hasAnyHistory} />
     {settingsOpen && <SettingsDialog onClose={closeSettings} initialSection={settingsSection} />}
-    {upgradeTarget && (
+    {upgradeTarget && accountId && (
       <ProductionUpgradeModal
+        key={accountId}
         gameId={upgradeTarget.gameId}
         gameSlug={upgradeTarget.gameSlug}
         gameTitle={upgradeTarget.gameTitle}
-        onClose={() => setUpgradeTarget(null)}
+        onClose={() => setUpgradeTargetState(null)}
         onSubmitted={() => {
           fetchData();
           history.reload();

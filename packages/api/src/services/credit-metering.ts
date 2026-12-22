@@ -243,6 +243,11 @@ export interface ReserveCreditHoldInput {
    * existing `credit_enforced` account (evaluated atomically under the account row lock).
    */
   preserveExistingBillingMode?: boolean;
+  /**
+   * When true, bypasses credit balance/pause enforcement and settles as `admin_telemetry`
+   * with 0 billed millicredits without mutating the account's `billingMode`.
+   */
+  bypassCreditEnforcement?: boolean;
   /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on billable `credit_enforced` holds. */
   enforceMinBillable?: boolean;
 }
@@ -261,8 +266,9 @@ export async function assertOperatorCreditHeadroom(
   db: Pick<DrizzleDB, "select">,
   userId: string,
   requiredMillicredits: number,
-  options: { isProducer?: boolean; enforceMinBillable?: boolean } = {},
+  options: { isProducer?: boolean; enforceMinBillable?: boolean; bypassCreditEnforcement?: boolean } = {},
 ): Promise<void> {
+  if (options.bypassCreditEnforcement) return;
   const requested = assertNonNegativeSafeInt(requiredMillicredits, "requiredMillicredits");
   if (requested <= 0) return;
   const effectiveRequired = options.enforceMinBillable === false
@@ -315,7 +321,12 @@ export async function reserveCreditHold(
   dbOrTx: CreditMeteringDb,
   input: ReserveCreditHoldInput,
 ): Promise<ReserveCreditHoldResult> {
-  const idempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
+  const rawIdempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
+  const bypassCreditEnforcement = Boolean(input.bypassCreditEnforcement);
+  const idempotencyKey =
+    bypassCreditEnforcement && !rawIdempotencyKey.startsWith("opexempt:")
+      ? `opexempt:${rawIdempotencyKey}`
+      : rawIdempotencyKey;
   const userId = assertNonEmptyString(input.userId, "userId", 200);
   const targetId = assertNonEmptyString(input.targetId, "targetId", 256);
   const requestedHold = assertNonNegativeSafeInt(input.holdMillicredits, "holdMillicredits");
@@ -329,7 +340,7 @@ export async function reserveCreditHold(
     const account = await ensureCreditAccount(tx, userId, {
       isProducer: input.isProducer,
       lockForUpdate: true,
-      preserveExistingBillingMode: input.preserveExistingBillingMode,
+      preserveExistingBillingMode: bypassCreditEnforcement || input.preserveExistingBillingMode,
     });
 
     const [existing] = await tx
@@ -348,8 +359,8 @@ export async function reserveCreditHold(
       return { hold: existing, account, created: false };
     }
 
-    let effectiveHold = requestedHold;
-    if (account.billingMode === "credit_enforced") {
+    let effectiveHold = bypassCreditEnforcement ? 0 : requestedHold;
+    if (account.billingMode === "credit_enforced" && !bypassCreditEnforcement) {
       if (account.paused) {
         throw new CreditAccountPausedError();
       }
@@ -524,7 +535,8 @@ export async function settleCreditHold(
       (account.protectedExpiredGrantCutoffAt === null ||
         hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime());
 
-    if (account.billingMode === "credit_enforced") {
+    const operatorExemptHold = hold.idempotencyKey.startsWith("opexempt:");
+    if (account.billingMode === "credit_enforced" && !operatorExemptHold) {
       entryType = "debit";
       const minApplied = rawBilled > 0 && input.enforceMinBillable !== false
         ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)

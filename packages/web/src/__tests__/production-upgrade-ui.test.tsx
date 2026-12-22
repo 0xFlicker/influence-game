@@ -181,12 +181,25 @@ describe("Post-game production upgrade UI & CTA model", () => {
       audio: { status: "failed" },
     });
     expect(formatProductionTaskSummary(failedTask)).toBe(
-      "Visuals 6/8 (2 failed) · Audio failed",
+      "Visuals 6/8 (2 incomplete) · Audio failed",
+    );
+
+    const reconcilingTask = makeTask({
+      gameId: "game-3",
+      gameSlug: "velvet-clock-vault",
+      gameTitle: "Velvet Clock Vault",
+      status: "failed",
+      reconciling: true,
+      visuals: { total: 4, ready: 3, active: 0, failed: 1 },
+      audio: null,
+    });
+    expect(formatProductionTaskSummary(reconcilingTask)).toBe(
+      "Visuals 3/4 (reconciling)",
     );
 
     const modalHtml = renderToStaticMarkup(
       <ProductionTasksModal
-        tasks={[activeTask, failedTask]}
+        tasks={[activeTask, failedTask, reconcilingTask]}
         onClose={() => {}}
         onUpgradeGame={() => {}}
       />,
@@ -195,6 +208,9 @@ describe("Post-game production upgrade UI & CTA model", () => {
     expect(modalHtml).toContain('role="progressbar"');
     expect(modalHtml).toContain("Amber Dusk Gate");
     expect(modalHtml).toContain("Retry remaining ✨");
+    expect(modalHtml).toContain("Velvet Clock Vault");
+    expect(modalHtml).toContain("Reconciling");
+    expect(modalHtml).not.toContain("Unspent credits were refunded");
     expect(modalHtml).toContain("/games/crimson-iron-bell/replay");
   });
 

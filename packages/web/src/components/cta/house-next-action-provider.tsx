@@ -155,7 +155,14 @@ export function HouseNextActionProvider({
   );
 
   const fetchEpoch = useRef(0);
-  const productionPollEpoch = useRef(0);
+  const productionTasksEpoch = useRef(0);
+  const productionPollInFlight = useRef(false);
+
+  // Invalidate any in-flight production task fetches when account ownership changes.
+  useEffect(() => {
+    productionTasksEpoch.current += 1;
+    productionPollInFlight.current = false;
+  }, [accountId, authenticated]);
 
   // Capture ?notif_src=<category> click-through on landing without adding extra DB traffic.
   useEffect(() => {
@@ -169,6 +176,26 @@ export function HouseNextActionProvider({
     setCurrentBrowserSubscribed(Boolean(endpoint));
   }, []);
 
+  const refreshProductionTasksOnly = useCallback(() => {
+    if (!authenticated || !accountId || !getAuthToken()) {
+      return;
+    }
+    const targetOwnerId = accountId;
+    const tasksEpoch = ++productionTasksEpoch.current;
+    productionPollInFlight.current = true;
+    void getUserProductionTasks()
+      .then((nextProductionTasks) => {
+        if (tasksEpoch !== productionTasksEpoch.current) return;
+        setProductionTasksState({ ownerId: targetOwnerId, data: nextProductionTasks });
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (tasksEpoch === productionTasksEpoch.current) {
+          productionPollInFlight.current = false;
+        }
+      });
+  }, [accountId, authenticated]);
+
   const refreshAccountSignals = useCallback(() => {
     if (!authenticated || !accountId || !getAuthToken()) {
       return;
@@ -178,30 +205,13 @@ export function HouseNextActionProvider({
     void Promise.all([
       getAccountNextActions().catch(() => null),
       getOwnerLearningEligibleInputs().catch(() => null),
-      getUserProductionTasks().catch(() => null),
-    ]).then(([nextSummary, nextEligible, nextProductionTasks]) => {
+    ]).then(([nextSummary, nextEligible]) => {
       if (epoch !== fetchEpoch.current) return;
       if (nextSummary) setSummaryState({ ownerId: targetOwnerId, data: nextSummary });
       if (nextEligible) setEligibleReviewState({ ownerId: targetOwnerId, data: nextEligible });
-      if (nextProductionTasks) {
-        setProductionTasksState({ ownerId: targetOwnerId, data: nextProductionTasks });
-      }
     });
-  }, [accountId, authenticated]);
-
-  const refreshProductionTasksOnly = useCallback(() => {
-    if (!authenticated || !accountId || !getAuthToken()) {
-      return;
-    }
-    const targetOwnerId = accountId;
-    const pollEpoch = ++productionPollEpoch.current;
-    void getUserProductionTasks()
-      .then((nextProductionTasks) => {
-        if (pollEpoch !== productionPollEpoch.current) return;
-        setProductionTasksState({ ownerId: targetOwnerId, data: nextProductionTasks });
-      })
-      .catch(() => {});
-  }, [accountId, authenticated]);
+    refreshProductionTasksOnly();
+  }, [accountId, authenticated, refreshProductionTasksOnly]);
 
   useEffect(() => {
     let active = true;
@@ -262,7 +272,7 @@ export function HouseNextActionProvider({
     if (!authenticated || !accountId || activeProductionCount <= 0) return;
     if (isCtaSuppressedRoute(pathname) && !tasksModalOpen) return;
     const poll = () => {
-      if (document.hidden) return;
+      if (document.hidden || productionPollInFlight.current) return;
       refreshProductionTasksOnly();
     };
     const timer = window.setInterval(poll, 5_000);

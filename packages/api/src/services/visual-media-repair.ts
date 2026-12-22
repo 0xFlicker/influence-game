@@ -55,6 +55,7 @@ export interface ControlVisualMediaOptions {
   studioSessionId?: string;
   isProducer?: boolean;
   autoPublishVerified?: boolean;
+  bypassCreditEnforcement?: boolean;
 }
 
 /** A receipt survives retries and all authorized rejections, without touching game execution. */
@@ -209,6 +210,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           holdMillicredits: quote.maxHoldMillicredits,
           isProducer: options.isProducer ?? true,
           preserveExistingBillingMode: true,
+          bypassCreditEnforcement: options.bypassCreditEnforcement,
         });
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };
       }
