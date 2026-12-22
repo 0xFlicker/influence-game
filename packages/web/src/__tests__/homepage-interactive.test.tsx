@@ -1191,6 +1191,18 @@ describe("HomepageBroadcastStage", () => {
       // Subsequent timeupdate at the sought position keeps page 2 active cleanly.
       fireEvent.timeUpdate(audioEl);
       expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+
+      // Reverse ordering (F-011): metadata arrives BEFORE Play is pressed (finite duration with downward IEEE-754 rounding).
+      clickStageSide(view.container, "left");
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`1/${totalPages}`);
+      durationVal = Number.NaN;
+      clickStageSide(view.container, "right");
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
+      durationVal = 20;
+      fireEvent.loadedMetadata(audioEl);
+      fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+      fireEvent.timeUpdate(audioEl);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(`2/${totalPages}`);
     } finally {
       window.matchMedia = prevMatchMedia;
     }

@@ -2198,7 +2198,7 @@ export function HomepageBroadcastStage({
                         if (Number.isFinite(audio.duration) && audio.duration > 0) {
                           pendingAudioPageSeekRef.current = null;
                           try {
-                            audio.currentTime = fraction * audio.duration;
+                            audio.currentTime = seekTimeForPageFraction(fraction, audio.duration);
                           } catch {
                             // Synthetic test elements may not support seeking before metadata.
                           }
