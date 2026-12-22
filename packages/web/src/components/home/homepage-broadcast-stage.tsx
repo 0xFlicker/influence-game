@@ -1186,6 +1186,7 @@ export function HomepageBroadcastStage({
       && current
       && activeAudioUrl
       && audioFailedKey !== activeSubPhaseAudioKey
+      && audioHoldPageKey !== activeSubPhaseAudioKey
       && current.url === activeAudioUrl,
     );
     const shouldPreemptCurrent = Boolean(
@@ -1235,6 +1236,7 @@ export function HomepageBroadcastStage({
     activeSubPhaseAudioKey,
     audioEnabled,
     audioFailedKey,
+    audioHoldPageKey,
     cursor,
     docHidden,
     pendingTarget,
@@ -1767,10 +1769,24 @@ export function HomepageBroadcastStage({
       adoptionTimer = window.setTimeout(() => {
         adoptionTimer = null;
         if (cancelled || audioPlayTokenRef.current !== token) return;
-        // When auto-advance is active, the stall watchdog handles failure + timed progression;
-        // when paused or under reduced-motion, abort the hung prefetch and recover via canonical
-        // playback without advancing the scene (F-003).
-        if (autoAdvanceAllowedRef.current) return;
+        if (pendingTargetRef.current !== null || transitioningRef.current) {
+          adoptionHandled = true;
+          supersededAdoptionKeyRef.current = activeSubPhaseAudioKey;
+          return;
+        }
+        // Always release a hung adopted download at the deadline regardless of Pause/Play/reduced-motion
+        // toggles (F-003): fail over to timed progression when auto-advance is active, or recover via
+        // canonical playback without advancing when paused or under reduced-motion.
+        if (autoAdvanceAllowedRef.current) {
+          adoptionHandled = true;
+          if (audioPrefetchCurrentRef.current?.url === activeAudioUrl) {
+            audioPrefetchCurrentRef.current.controller.abort();
+            audioPrefetchCurrentRef.current = null;
+          }
+          invalidatePreloadedAudioUrl(activeAudioUrl);
+          setAudioFailedKey(activeSubPhaseAudioKey);
+          return;
+        }
         finishAdoption(true);
       }, AUDIO_START_STALL_TIMEOUT_MS);
       void inFlight.then(() => {

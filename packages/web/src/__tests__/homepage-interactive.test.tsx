@@ -3746,14 +3746,16 @@ describe("HomepageBroadcastStage", () => {
       audioEl.play = () => Promise.resolve();
       audioEl.pause = () => {};
 
-      // Unmute on Beat 1 -> prefetch for Beat 2 starts in-flight.
+      // Unmute on Beat 1 -> prefetch for Beat 2 starts in-flight; simulate loaded finite metadata on outgoing Beat 1 (F-007).
       fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      durationVal = 20;
       await waitFor(() => {
         expect(resolvers.has("/api/games/inf-1/audio/f001-2?audience=public&thinking=on")).toBe(true);
       });
 
-      // Advance to Beat 2 while f001-2 is still in-flight (outgoing Beat 1 still has finite duration=20!).
+      // Advance to Beat 2 while f001-2 is still in-flight (outgoing Beat 1 genuinely has finite duration=20!).
       fireEvent.ended(audioEl);
+      expect(audioEl.duration).toBe(20);
       const totalPages = Number(view.container.querySelector("[data-bubble-page-indicator]")!.textContent!.split("/")[1]);
       expect(totalPages).toBeGreaterThanOrEqual(2);
 
@@ -4066,6 +4068,113 @@ describe("HomepageBroadcastStage", () => {
       expect(signals.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")?.aborted).toBe(true);
       expect(rmPlayed.at(-1)).toBe("/api/games/inf-1/audio/f003-2?audience=public&thinking=on");
       expect(rmView.getByText("Clip two hung while paused.")).toBeTruthy();
+
+      // 4. Pause -> Play -> Pause across the 6s adoption deadline still enforces the deadline cleanly (F-003).
+      rmView.unmount();
+      resetHomepageScenePreloaderForTests();
+      requested.length = 0;
+      signals.clear();
+      resolvers.clear();
+      setHomepageAudioLoaderForTests(
+        (url, signal) =>
+          new Promise((resolve) => {
+            requested.push(url);
+            signals.set(url, signal);
+            resolvers.set(url, resolve);
+          }),
+      );
+      window.matchMedia = prevMatchMedia;
+
+      const toggleView = render(<HomepageBroadcastStage initialScenes={snap} />);
+      const toggleAudio = toggleView.container.querySelector("audio")!;
+      toggleAudio.play = () => Promise.resolve();
+      toggleAudio.pause = () => {};
+      fireEvent.click(toggleView.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(requested).toEqual(["/api/games/inf-1/audio/f003-2?audience=public&thinking=on"]);
+      });
+      fireEvent.ended(toggleAudio);
+      expect(toggleView.getByText("Clip two hung while paused.")).toBeTruthy();
+      timers.advanceBy(2000);
+      fireEvent.click(toggleView.getByRole("button", { name: "Pause scenes" }));
+      timers.advanceBy(1000);
+      fireEvent.click(toggleView.getByRole("button", { name: "Play scenes" }));
+      // At t=6000ms (while playing after resume), the original adoption deadline MUST still fire,
+      // abort the hung prefetch, and fail Beat 2 cleanly (never stranded if paused again at t=7000ms)!
+      timers.advanceBy(3000);
+      expect(signals.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")?.aborted).toBe(true);
+
+      // 5. Paused manual page flip during an adopted download aborts the held prefetch and releases the worker (F-006).
+      toggleView.unmount();
+      resetHomepageScenePreloaderForTests();
+      requested.length = 0;
+      signals.clear();
+      resolvers.clear();
+      setHomepageAudioLoaderForTests(
+        (url, signal) =>
+          new Promise((resolve) => {
+            requested.push(url);
+            signals.set(url, signal);
+            resolvers.set(url, resolve);
+          }),
+      );
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longHoldSpeech =
+        "Paused hold paragraph one opens the multi-page speech across compact mobile screens tonight. "
+        + "Paused hold paragraph two lays out the full alliance count and hidden vote split across council. "
+        + "Paused hold paragraph three pushes the remaining copy squarely onto page two on compact mobile. "
+        + "Paused hold paragraph four carries the second half that must stay held cleanly while paused. "
+        + "Paused hold paragraph five details the fallback plan if a swing voter breaks rank before close. "
+        + "Paused hold paragraph six finishes the closing statement with unmistakable clarity tonight.";
+
+      const holdSnap: PublicHomepageScenesSnapshot = {
+        ...snap,
+        influence: [
+          {
+            ...snap.influence[0]!,
+            beats: [
+              snap.influence[0]!.beats[0]!,
+              { ...snap.influence[0]!.beats[1]!, speech: longHoldSpeech },
+              snap.influence[0]!.beats[2]!,
+            ],
+          },
+        ],
+      };
+
+      const holdView = render(<HomepageBroadcastStage initialScenes={holdSnap} />);
+      const holdAudio = holdView.container.querySelector("audio")!;
+      const holdPlayed: string[] = [];
+      holdAudio.play = () => {
+        holdPlayed.push(holdAudio.getAttribute("src") ?? holdAudio.src);
+        return Promise.resolve();
+      };
+      holdAudio.pause = () => {};
+
+      fireEvent.click(holdView.getByRole("button", { name: "Unmute scene audio" }));
+      await waitFor(() => {
+        expect(requested).toEqual(["/api/games/inf-1/audio/f003-2?audience=public&thinking=on"]);
+      });
+      fireEvent.click(holdView.getByRole("button", { name: "Pause scenes" }));
+      clickStageSide(holdView.container, "right");
+      expect(signals.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")?.aborted).toBe(false);
+
+      // Flip to page 2 while paused -> sets audioHoldPageKey -> aborts hung f003-2 and releases worker to f003-3 without playing!
+      clickStageSide(holdView.container, "right");
+      expect(signals.get("/api/games/inf-1/audio/f003-2?audience=public&thinking=on")?.aborted).toBe(true);
+      await waitFor(() => {
+        expect(requested).toContain("/api/games/inf-1/audio/f003-3?audience=public&thinking=on");
+      });
+      expect(holdPlayed).toEqual(["/api/games/inf-1/audio/f003-1?audience=public&thinking=on"]);
     } finally {
       timers.restore();
       window.matchMedia = prevMatchMedia;
