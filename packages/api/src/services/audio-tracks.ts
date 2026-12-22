@@ -93,13 +93,15 @@ async function finalizeAudioTrackMetering(
   const attemptCount = agg?.attemptCount ?? 0;
   const billedAttemptCount = agg?.billedAttemptCount ?? 0;
   const pricedCount = agg?.pricedCount ?? 0;
+  const hasUnpricedAttempts = pricedCount < attemptCount;
   const totalCost = pricedCount > 0 ? Number(agg?.totalCost ?? 0) : null;
   const isFixedPlayerHold = activeHold.idempotencyKey.startsWith("fixed:");
   if (outcome === "failed" && (isFixedPlayerHold || attemptCount === 0 || billedAttemptCount === 0)) {
     const cogsRecord =
-      isFixedPlayerHold && attemptCount > 0 && billedAttemptCount > 0
+      isFixedPlayerHold && attemptCount > 0 && (billedAttemptCount > 0 || hasUnpricedAttempts)
         ? {
             providerCostMicrousd: totalCost,
+            unpriced: hasUnpricedAttempts,
             pricingSource: "audio-provider-rates-2027-01",
           }
         : undefined;
@@ -1931,13 +1933,18 @@ export async function runAudioTrack(
     }
 
     if (isPlayerAutoRecoverable && providerStoppedDuringThisPickup.size > 0) {
+      // Query persisted pending clip IDs so completed/failed clips from this pickup never look pending.
+      const pendingRows = await db
+        .select({ id: clips.id })
+        .from(clips)
+        .where(and(eq(clips.trackId, track.id), eq(clips.status, "pending"), sql`${clips.attempts} < 3`));
+      const persistedPendingIds = new Set(pendingRows.map((row) => row.id));
       for (const providerKey of providerStoppedDuringThisPickup) {
         if (providerStoppedPermanent.has(providerKey)) continue;
         const hasRemainingPendingForProvider = syncQueue.some(
           ({ clip, recipe }) =>
             (recipe.voice.provider === "xai" ? "xai" : "google") === providerKey
-            && clip.status === "pending"
-            && (clip.attempts ?? 0) < 3,
+            && persistedPendingIds.has(clip.id),
         );
         if (hasRemainingPendingForProvider) {
           deferredProviderDelays.set(providerKey, Math.max(deferredProviderDelays.get(providerKey) ?? 0, 30));

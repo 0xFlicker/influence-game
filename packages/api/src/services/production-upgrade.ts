@@ -136,6 +136,8 @@ export interface UserProductionTaskItem {
   gameTitle: string;
   status: "active" | "ready" | "failed";
   reconciling: boolean;
+  /** True ONLY when every failed modality on this task had a released fixed-price hold (100% refunded). */
+  refundedAutomatically?: boolean;
   visuals: {
     total: number;
     ready: number;
@@ -1437,6 +1439,7 @@ interface VisualTaskAggregateRow {
   active: number;
   failed: number;
   reconciling: number;
+  non_refunded_failed: number;
   updated_at: string;
 }
 
@@ -1445,6 +1448,8 @@ interface AudioTaskRow {
   status: "queued" | "running" | "ready" | "failed";
   ready_clips: number;
   total_clips: number;
+  hold_state: string | null;
+  hold_key: string | null;
   updated_at: string | Date;
   game_slug: string;
   game_kind: string;
@@ -1473,6 +1478,7 @@ export async function readUserProductionTasks(
     db.execute(sql`
       WITH latest_scene_jobs AS (
         SELECT DISTINCT ON (vrj.game_id, COALESCE(vrj.scene_id, vrj.id))
+          vrj.id AS job_id,
           vrj.game_id,
           vrj.status,
           COALESCE(vrj.finished_at, vrj.created_at) AS event_at,
@@ -1483,6 +1489,15 @@ export async function readUserProductionTasks(
           AND g.game_kind IN ('influence', 'werewolf')
           AND g.hidden_at IS NULL
         ORDER BY vrj.game_id, COALESCE(vrj.scene_id, vrj.id), vrj.version DESC, vrj.created_at DESC
+      ),
+      latest_visual_hold AS (
+        SELECT DISTINCT ON (ch.target_id)
+          ch.target_id,
+          ch.state,
+          ch.idempotency_key
+        FROM credit_holds ch
+        WHERE ch.operation_kind = 'visual_scene'
+        ORDER BY ch.target_id, ch.created_at DESC, ch.id DESC
       )
       SELECT
         lsj.game_id,
@@ -1496,9 +1511,17 @@ export async function readUserProductionTasks(
         COUNT(*) FILTER (WHERE lsj.status IN ('queued', 'rendering', 'verifying'))::int AS active,
         COUNT(*) FILTER (WHERE lsj.status IN ('failed', 'needs_reconciliation'))::int AS failed,
         COUNT(*) FILTER (WHERE lsj.status = 'needs_reconciliation')::int AS reconciling,
+        COUNT(*) FILTER (
+          WHERE lsj.status IN ('failed', 'needs_reconciliation')
+            AND (
+              lvh.state IS DISTINCT FROM 'released'
+              OR COALESCE(lvh.idempotency_key, '') NOT LIKE 'fixed:%'
+            )
+        )::int AS non_refunded_failed,
         MAX(lsj.event_at) AS updated_at
       FROM latest_scene_jobs lsj
       INNER JOIN games g ON g.id = lsj.game_id
+      LEFT JOIN latest_visual_hold lvh ON lvh.target_id = lsj.job_id
       WHERE lsj.status IN ('queued', 'rendering', 'verifying')
          OR lsj.created_at >= ${cutoffIso}
       GROUP BY lsj.game_id, g.slug, g.game_kind, g.config, g.status, g.season_id
@@ -1507,7 +1530,9 @@ export async function readUserProductionTasks(
       WITH latest_audio_hold AS (
         SELECT DISTINCT ON (ch.target_id)
           ch.target_id,
-          ch.user_id
+          ch.user_id,
+          ch.state,
+          ch.idempotency_key
         FROM credit_holds ch
         WHERE ch.operation_kind = 'audio_track'
         ORDER BY ch.target_id, ch.created_at DESC, ch.id DESC
@@ -1525,6 +1550,8 @@ export async function readUserProductionTasks(
           FROM game_audio_clips gac
           WHERE gac.track_id = gat.id
         ) AS total_clips,
+        lah.state AS hold_state,
+        lah.idempotency_key AS hold_key,
         gat.updated_at,
         g.slug AS game_slug,
         g.game_kind,
@@ -1553,6 +1580,8 @@ export async function readUserProductionTasks(
     gameStatus: string;
     seasonId: string | null;
     reconciling: boolean;
+    visualFailedAllRefunded: boolean;
+    audioFailedRefunded: boolean;
     visuals: { total: number; ready: number; active: number; failed: number } | null;
     audio: { status: "queued" | "running" | "ready" | "failed"; readyClips: number; totalClips: number } | null;
     updatedAt: string;
@@ -1566,6 +1595,8 @@ export async function readUserProductionTasks(
     if (!isViewerGame({ id: row.game_id, hiddenAt: null, config: row.game_config, gameKind: row.game_kind })) {
       continue;
     }
+    const failedCount = Number(row.failed);
+    const nonRefundedFailed = Number(row.non_refunded_failed ?? 0);
     buckets.set(row.game_id, {
       gameId: row.game_id,
       gameSlug: row.game_slug,
@@ -1574,11 +1605,13 @@ export async function readUserProductionTasks(
       gameStatus: row.game_status,
       seasonId: row.season_id,
       reconciling: Number(row.reconciling) > 0,
+      visualFailedAllRefunded: failedCount === 0 || nonRefundedFailed === 0,
+      audioFailedRefunded: true,
       visuals: {
         total: Number(row.total),
         ready: Number(row.ready),
         active: Number(row.active),
-        failed: Number(row.failed),
+        failed: failedCount,
       },
       audio: null,
       updatedAt: String(row.updated_at),
@@ -1600,6 +1633,9 @@ export async function readUserProductionTasks(
       readyClips: Number(row.ready_clips ?? 0),
       totalClips: Number(row.total_clips ?? 0),
     };
+    const audioFailedRefunded =
+      row.status !== "failed"
+      || (row.hold_state === "released" && (row.hold_key ?? "").startsWith("fixed:"));
     let bucket = buckets.get(row.game_id);
     if (!bucket) {
       bucket = {
@@ -1610,6 +1646,8 @@ export async function readUserProductionTasks(
         gameStatus: row.game_status,
         seasonId: row.season_id,
         reconciling: false,
+        visualFailedAllRefunded: true,
+        audioFailedRefunded,
         visuals: null,
         audio: audioProgress,
         updatedAt: rowTime,
@@ -1617,6 +1655,7 @@ export async function readUserProductionTasks(
       buckets.set(row.game_id, bucket);
     } else if (!bucket.audio) {
       bucket.audio = audioProgress;
+      bucket.audioFailedRefunded = audioFailedRefunded;
     }
     if (rowTime > bucket.updatedAt) bucket.updatedAt = rowTime;
   }
@@ -1673,6 +1712,11 @@ export async function readUserProductionTasks(
       : hasFailure
         ? "failed"
         : "ready";
+    const refundedAutomatically =
+      status === "failed"
+      && !bucket.reconciling
+      && bucket.visualFailedAllRefunded
+      && bucket.audioFailedRefunded;
     return {
       gameId: bucket.gameId,
       gameSlug: bucket.gameSlug,
@@ -1680,6 +1724,7 @@ export async function readUserProductionTasks(
       gameTitle: episodes.get(bucket.gameId)?.title ?? bucket.gameSlug,
       status,
       reconciling: bucket.reconciling,
+      ...(refundedAutomatically ? { refundedAutomatically: true } : {}),
       visuals: bucket.visuals,
       audio: bucket.audio,
       updatedAt: bucket.updatedAt,

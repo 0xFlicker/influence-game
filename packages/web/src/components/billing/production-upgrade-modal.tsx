@@ -806,21 +806,10 @@ export function ProductionUpgradeModal({
                         </div>
                       );
                     }
-                    if (accountPaused) {
-                      return (
-                        <div
-                          role="alert"
-                          data-testid="production-modal-status-slot"
-                          className="flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
-                        >
-                          <span className="line-clamp-2 leading-4">
-                            Your credit account is currently paused.
-                          </span>
-                        </div>
-                      );
-                    }
                     if (justQueued?.audioError) {
-                      const audioErrText = `Audio could not be queued: ${justQueued.audioError}`;
+                      const audioErrText = accountPaused
+                        ? `Audio could not be queued: ${justQueued.audioError} (Account paused.)`
+                        : `Audio could not be queued: ${justQueued.audioError}`;
                       return (
                         <div
                           role="alert"
@@ -840,6 +829,19 @@ export function ProductionUpgradeModal({
                               Buy Credits
                             </Link>
                           )}
+                        </div>
+                      );
+                    }
+                    if (accountPaused) {
+                      return (
+                        <div
+                          role="alert"
+                          data-testid="production-modal-status-slot"
+                          className="flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
+                        >
+                          <span className="line-clamp-2 leading-4">
+                            Your credit account is currently paused.
+                          </span>
                         </div>
                       );
                     }

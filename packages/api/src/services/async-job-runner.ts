@@ -630,16 +630,28 @@ export async function executeAsyncJob(
         await enqueueAsyncJobIfConfigured("visual_repair", activeLease.id, { delaySeconds });
       } else {
         const [remaining] = await db
-          .select({ id: schema.visualRepairJobs.id })
+          .select({
+            id: schema.visualRepairJobs.id,
+            status: schema.visualRepairJobs.status,
+            leaseUntil: schema.visualRepairJobs.leaseUntil,
+          })
           .from(schema.visualRepairJobs)
           .where(
             sql`${schema.visualRepairJobs.status} = 'queued' OR (${schema.visualRepairJobs.status} IN ('rendering', 'verifying') AND (${schema.visualRepairJobs.leaseUntil} IS NULL OR ${schema.visualRepairJobs.leaseUntil}::timestamptz <= now()))`,
           )
-          .orderBy(asc(schema.visualRepairJobs.createdAt), asc(schema.visualRepairJobs.id))
+          .orderBy(
+            sql`CASE WHEN ${schema.visualRepairJobs.status} = 'queued' AND ${schema.visualRepairJobs.leaseUntil} IS NOT NULL AND ${schema.visualRepairJobs.leaseUntil}::timestamptz > now() THEN 1 ELSE 0 END ASC`,
+            sql`CASE WHEN ${schema.visualRepairJobs.status} = 'queued' AND ${schema.visualRepairJobs.leaseUntil} IS NOT NULL AND ${schema.visualRepairJobs.leaseUntil}::timestamptz > now() THEN ${schema.visualRepairJobs.leaseUntil}::timestamptz ELSE ${schema.visualRepairJobs.createdAt}::timestamptz END ASC`,
+            asc(schema.visualRepairJobs.id),
+          )
           .limit(1);
         if (remaining) {
+          const deferredDelay =
+            remaining.status === "queued" && remaining.leaseUntil
+              ? leaseFollowUpDelaySeconds(remaining.leaseUntil)
+              : null;
           await enqueueAsyncJobIfConfigured("visual_repair", remaining.id, {
-            delaySeconds: job ? 1 : 2,
+            delaySeconds: deferredDelay ?? (job ? 1 : 2),
           });
         }
       }

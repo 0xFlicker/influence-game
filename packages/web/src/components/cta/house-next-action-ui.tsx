@@ -18,7 +18,7 @@ import styles from "./house-next-action.module.css";
 
 type OptInPhase = "idle" | "priming" | "quiet_blocked" | "subscribed" | "denied" | "ios_steps" | "error";
 
-function HouseNextActionCard({
+export function HouseNextActionCard({
   action,
   placement,
   onOpenSettings,
@@ -197,7 +197,9 @@ function HouseNextActionCard({
             {summaryText} ·{" "}
             {task.reconciling
               ? "Checking final status."
-              : "Credits refunded automatically."}
+              : task.refundedAutomatically
+                ? "Credits refunded automatically."
+                : "Open tasks to inspect or retry."}
           </p>
         </div>
         <div className={styles.actions}>

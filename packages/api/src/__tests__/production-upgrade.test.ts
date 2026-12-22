@@ -2337,32 +2337,36 @@ describe("Post-game player-funded production upgrades", () => {
       throw new Error("Output contract rejected");
     };
 
-    // Attempt 1 (gen 1) -> fails & auto-requeues as 1/2, advancing operation to gen 2
+    // Attempt 1 (gen 1) -> fails & auto-requeues as 1/2 with 15s cooldown fence, advancing operation to gen 2
     const claimed1 = await claimVisualMediaJob(db, "worker-1");
     expect(claimed1?.id).toBe(visJobId);
     await executeVisualMediaJob(db, claimed1!, new AbortController().signal, journalBackedFailingRender, noOpResolveVariants);
     const [after1] = await db
-      .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
+      .select({
+        status: schema.visualRepairJobs.status,
+        step: schema.visualRepairJobs.step,
+        leaseUntil: schema.visualRepairJobs.leaseUntil,
+      })
       .from(schema.visualRepairJobs)
       .where(eq(schema.visualRepairJobs.id, visJobId))
       .limit(1);
     expect(after1?.status).toBe("queued");
     expect(after1?.step).toBe("retrying automatically (1/2)");
+    expect(after1?.leaseUntil).not.toBeNull();
     expect(await findActiveCreditHoldForTarget(db, "visual_scene", visJobId)).toBeTruthy();
 
-    // F-006 check: preparing retry again while attempt 1 already has definitive 61_500 cost never alters it
-    const claimed2 = await claimVisualMediaJob(db, "worker-2");
-    const lateReceiptCheck = await preparePlayerVisualJobRetry(db, {
-      jobId: visJobId,
-      gameId: fixture.influence.id,
-      owner: "worker-2",
-      conservativeCostMicrousd: 999_999,
-      maxFailedGenerations: 3,
-      advanceGeneration: false,
-    });
-    expect(lateReceiptCheck.hasUnresolvedCurrentAttempt).toBe(false);
+    // F-014: Early claim during cooldown MUST NOT acquire the deferred job!
+    expect(await claimVisualMediaJob(db, "too-early-worker")).toBeNull();
 
-    // Attempt 2 (gen 2) -> fails & auto-requeues as 2/2, advancing operation to gen 3
+    // Expire cooldown so worker-2 can claim
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ leaseUntil: new Date(Date.now() - 1000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, visJobId));
+
+    // Attempt 2 (gen 2) -> fails & auto-requeues as 2/2 with cooldown, advancing operation to gen 3
+    const claimed2 = await claimVisualMediaJob(db, "worker-2");
+    expect(claimed2?.id).toBe(visJobId);
     await executeVisualMediaJob(db, claimed2!, new AbortController().signal, journalBackedFailingRender, noOpResolveVariants);
     const [after2] = await db
       .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
@@ -2371,9 +2375,16 @@ describe("Post-game player-funded production upgrades", () => {
       .limit(1);
     expect(after2?.status).toBe("queued");
     expect(after2?.step).toBe("retrying automatically (2/2)");
+    expect(await claimVisualMediaJob(db, "too-early-worker-2")).toBeNull();
+
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ leaseUntil: new Date(Date.now() - 1000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, visJobId));
 
     // Attempt 3 (gen 3) -> EXHAUSTS 3-attempt ceiling -> status="failed", 100% refunded, COGS preserved
     const claimed3 = await claimVisualMediaJob(db, "worker-3");
+    expect(claimed3?.id).toBe(visJobId);
     await executeVisualMediaJob(db, claimed3!, new AbortController().signal, journalBackedFailingRender, noOpResolveVariants);
 
     expect(exhaustProviderCalls).toBe(3);
@@ -2411,5 +2422,517 @@ describe("Post-game player-funded production upgrades", () => {
     expect(visCogsRow).toBeTruthy();
     expect(visCogsRow!.billedMillicredits).toBe(0);
     expect(visCogsRow!.providerCostMicrousd).toBe(184_500);
+    expect(visCogsRow!.unpriced).toBe(false);
+  });
+
+  test("Codex R2 regressions (F-004, F-005, F-006, F-013, F-016, F-017, F-018): mixed crash+zero-dispatch ceiling, unpriced COGS, concurrent+late finish, fallback reconciliation, CTA refund flag, and 5-clip audio termination", async () => {
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: viewerId,
+        credits: 4000,
+        ledgerId: `seed-r2-reg-${randomUUID()}`,
+        description: "R2 regression pack",
+      });
+    });
+    const noOpResolveVariants = async (
+      _db: DrizzleDB,
+      _gameId: string,
+      plan: Parameters<typeof executeVisualMediaJob>[1]["plan"],
+    ) => plan;
+    const sampleImageBytes = new Uint8Array(
+      await sharp({
+        create: { width: 16, height: 16, channels: 4, background: { r: 80, g: 90, b: 100, alpha: 1 } },
+      })
+        .png()
+        .toBuffer(),
+    );
+    const sampleImageArtifactId = await storeVisualArtifact(db, fixture.influence.id, sampleImageBytes);
+
+    // 1. F-013: Primary 503 (chargeUncertain=true) + successful fallback in SAME generation
+    //    auto-reconciles the uncertain primary and publishes on Pickup 1 without another image dispatch!
+    const fallbackReceipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      viewerId,
+      {
+        requestId: `r2-f013-${randomUUID()}`,
+        sceneId: fixture.influence.sceneId,
+        expectedVersion: 0,
+        action: "regenerate",
+      },
+      { isProducer: false, fixedPrice: true, autoPublishVerified: true },
+    );
+    expect(fallbackReceipt.accepted).toBe(true);
+    const fallbackJobId = fallbackReceipt.jobId!;
+    const claimedFallback = await claimVisualMediaJob(db, "worker-f013");
+    expect(claimedFallback?.id).toBe(fallbackJobId);
+
+    let fallbackRenderCalls = 0;
+    await executeVisualMediaJob(
+      db,
+      claimedFallback!,
+      new AbortController().signal,
+      async (innerDb, scene, _sig, guard, opts) => {
+        fallbackRenderCalls += 1;
+        const op = await reserveVisualRender(
+          innerDb,
+          scene.gameId,
+          `${opts!.operationPrefix}:scene`,
+          {
+            operation: "create",
+            background: "opaque",
+            imageModel: "google:gemini-nano-banana-3",
+            prompt: "Fallback test scene",
+            width: 1024,
+            height: 1024,
+            references: [],
+          },
+          scene.id,
+          opts!.jobId,
+        );
+        const journal = visualImageJournal(innerDb, op, guard, {
+          model: "openai:gpt-image-2.6",
+          trigger: "availability_only",
+        });
+        // Primary Google 503 (chargeUncertain = true)
+        await journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "hash-p503" });
+        await journal.finish({
+          provider: "google",
+          model: "gemini-nano-banana-3",
+          requestHash: "hash-p503",
+          requestId: "req-p503",
+          status: 503,
+          elapsedMs: 250,
+          usage: null,
+          chargeUncertain: true,
+          availabilityFailure: true,
+          failure: { kind: "http", name: "VisualImageFailure", message: "Google 503" },
+        });
+        // Fallback OpenAI succeeds in the SAME generation!
+        await journal.begin({ provider: "openai", model: "gpt-image-2.6-flare", requestHash: "hash-fb200" });
+        await journal.finish(
+          {
+            provider: "openai",
+            model: "gpt-image-2.6-flare",
+            requestHash: "hash-fb200",
+            requestId: "req-fb200",
+            status: 200,
+            elapsedMs: 400,
+            usage: {
+              input_tokens: 1000,
+              output_tokens: 1000,
+              input_tokens_details: { text_tokens: 1000, image_tokens: 0, cached_tokens: 0 },
+            },
+            chargeUncertain: false,
+          },
+          sampleImageBytes,
+        );
+        return {
+          imageArtifactId: sampleImageArtifactId,
+          localization: {
+            count: scene.plan.cast.length,
+            anchors: [],
+            verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+          },
+        };
+      },
+      noOpResolveVariants,
+    );
+    expect(fallbackRenderCalls).toBe(1);
+    const [fbJobAfter] = await db
+      .select({ status: schema.visualRepairJobs.status })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, fallbackJobId))
+      .limit(1);
+    expect(fbJobAfter?.status).toBe("ready");
+
+    // 2. F-004 & F-005: Crashed gen-1 dispatch followed by TWO zero-dispatch failures (with onStep overwriting job.step)
+    //    MUST terminate on pickup 3 (no 4th pickup!) and record unpriced=true COGS even when known subtotal is 0!
+    const f004Receipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      viewerId,
+      {
+        requestId: `r2-f004-${randomUUID()}`,
+        sceneId: fixture.influence.sceneId,
+        expectedVersion: 1,
+        action: "regenerate",
+      },
+      { isProducer: false, fixedPrice: true, autoPublishVerified: true },
+    );
+    expect(f004Receipt.accepted).toBe(true);
+    const f004JobId = f004Receipt.jobId!;
+    const f004Hold = await findActiveCreditHoldForTarget(db, "visual_scene", f004JobId);
+    const f004Op = await reserveVisualRender(
+      db,
+      fixture.influence.id,
+      `media:${f004JobId}:scene`,
+      {
+        operation: "create",
+        background: "opaque",
+        imageModel: "google:gemini-nano-banana-3",
+        prompt: "F004 crashed scene",
+        width: 1024,
+        height: 1024,
+        references: [],
+      },
+      fixture.influence.sceneId,
+      f004JobId,
+    );
+    // Attempt 1 crashed mid-dispatch -> unresolved gen-1 attempt + expired lease
+    await db.insert(schema.visualRenderAttempts).values({
+      id: randomUUID(),
+      operationId: f004Op.id,
+      generation: 1,
+      provider: "google",
+      model: "gemini-nano-banana-3",
+      requestHash: "hash-f004-crash",
+      costMicrousd: null,
+      receipt: null,
+      createdAt: new Date().toISOString(),
+      finishedAt: null,
+    });
+    await db
+      .update(schema.visualRepairJobs)
+      .set({
+        status: "rendering",
+        owner: "crashed-w1",
+        leaseUntil: new Date(Date.now() - 60_000).toISOString(),
+      })
+      .where(eq(schema.visualRepairJobs.id, f004JobId));
+
+    // Pickup 2: reclaims crashed attempt 1 (counts failure #1 & advances gen 1->2), overwrites job.step via onStep,
+    // then fails BEFORE reserving an attempt -> counts failure #2 & requeues as (2/2)!
+    const f004Claim2 = await claimVisualMediaJob(db, "worker-f004-2");
+    expect(f004Claim2?.id).toBe(f004JobId);
+    await executeVisualMediaJob(
+      db,
+      f004Claim2!,
+      new AbortController().signal,
+      async (_innerDb, _scene, _sig, _guard, opts) => {
+        await opts?.onStep?.("rendering:scene");
+        throw new Error("Zero-dispatch failure on pickup 2");
+      },
+      noOpResolveVariants,
+    );
+    const [f004After2] = await db
+      .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, f004JobId))
+      .limit(1);
+    expect(f004After2?.status).toBe("queued");
+    expect(f004After2?.step).toBe("retrying automatically (2/2)");
+
+    // Expire cooldown, seed a 0-cost attempt + an unpriced attempt (mixed 0 + null COGS -> F-005!)
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ leaseUntil: new Date(Date.now() - 1000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, f004JobId));
+
+    // Pickup 3: fails BEFORE reserving -> counts failure #3 -> MUST terminate as "failed" (NO 4th pickup!)
+    const f004Claim3 = await claimVisualMediaJob(db, "worker-f004-3");
+    expect(f004Claim3?.id).toBe(f004JobId);
+    // Insert a 0-cost attempt and a null-cost attempt on a second op to prove F-005 mixed (0 + null) telemetry
+    const f005MixOp = await reserveVisualRender(
+      db,
+      fixture.influence.id,
+      `media:${f004JobId}:mix`,
+      {
+        operation: "create",
+        background: "opaque",
+        imageModel: "google:gemini-nano-banana-3",
+        prompt: "F005 mixed zero+null",
+        width: 1024,
+        height: 1024,
+        references: [],
+      },
+      fixture.influence.sceneId,
+      f004JobId,
+    );
+    await db.insert(schema.visualRenderAttempts).values([
+      {
+        id: randomUUID(),
+        operationId: f005MixOp.id,
+        generation: 1,
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: "hash-f005-zero",
+        costMicrousd: 0,
+        receipt: {
+          provider: "google",
+          model: "gemini-nano-banana-3",
+          requestHash: "hash-f005-zero",
+          requestId: "req-zero",
+          status: 500,
+          elapsedMs: 100,
+          usage: null,
+          chargeUncertain: false,
+          failure: { kind: "http", name: "VisualImageFailure", message: "HTTP 500" },
+        },
+        createdAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+      },
+      {
+        id: randomUUID(),
+        operationId: f005MixOp.id,
+        generation: 2,
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: "hash-f005-null",
+        costMicrousd: null,
+        receipt: null,
+        createdAt: new Date().toISOString(),
+        finishedAt: null,
+      },
+    ]);
+    // Clear f004Op reconciled cost to 0 so total known subtotal across ALL job attempts is strictly 0 while 1 attempt is unpriced!
+    await db
+      .update(schema.visualRenderAttempts)
+      .set({ costMicrousd: 0 })
+      .where(eq(schema.visualRenderAttempts.operationId, f004Op.id));
+
+    await executeVisualMediaJob(
+      db,
+      f004Claim3!,
+      new AbortController().signal,
+      async () => {
+        throw new Error("Zero-dispatch failure on pickup 3");
+      },
+      noOpResolveVariants,
+    );
+    const [f004After3] = await db
+      .select({ status: schema.visualRepairJobs.status })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, f004JobId))
+      .limit(1);
+    expect(f004After3?.status).toBe("failed");
+    expect(await claimVisualMediaJob(db, "worker-f004-4")).toBeNull();
+
+    // F-005: Even though known subtotal === 0, unpriced attempt forces admin_telemetry ledger entry with unpriced: true!
+    const [f005Cogs] = await db
+      .select()
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.holdId, f004Hold!.id),
+          eq(schema.creditLedgerEntries.entryType, "admin_telemetry"),
+        ),
+      )
+      .limit(1);
+    expect(f005Cogs).toBeTruthy();
+    expect(f005Cogs!.billedMillicredits).toBe(0);
+    expect(f005Cogs!.unpriced).toBe(true);
+
+    // 3. F-006 & F-017: True concurrent overlap between journal.finish() and preparePlayerVisualJobRetry()
+    //    produces zero deadlocks, AND a delayed gen-1 receipt arriving AFTER generation advancement completes cleanly!
+    const f006Receipt = await controlVisualMedia(
+      db,
+      fixture.influence.id,
+      viewerId,
+      {
+        requestId: `r2-f006-${randomUUID()}`,
+        sceneId: fixture.influence.sceneId,
+        expectedVersion: 2,
+        action: "regenerate",
+      },
+      { isProducer: false, fixedPrice: true, autoPublishVerified: true },
+    );
+    expect(f006Receipt.accepted).toBe(true);
+    const f006JobId = f006Receipt.jobId!;
+    const f006Claim = await claimVisualMediaJob(db, "worker-f006");
+    expect(f006Claim?.id).toBe(f006JobId);
+
+    const f006Op = await reserveVisualRender(
+      db,
+      fixture.influence.id,
+      `media:${f006JobId}:scene`,
+      {
+        operation: "create",
+        background: "opaque",
+        imageModel: "google:gemini-nano-banana-3",
+        prompt: "F006 concurrent race scene",
+        width: 1024,
+        height: 1024,
+        references: [],
+      },
+      fixture.influence.sceneId,
+      f006JobId,
+    );
+    const gen1Journal = visualImageJournal(db, f006Op);
+    await gen1Journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "hash-f006-race" });
+
+    // Launch finish() and preparePlayerVisualJobRetry() concurrently (strict job->op lock order prevents deadlock!)
+    const raceReceipt = {
+      provider: "google" as const,
+      model: "gemini-nano-banana-3",
+      requestHash: "hash-f006-race",
+      requestId: "req-f006-race",
+      status: 200,
+      elapsedMs: 300,
+      usage: {
+        total_input_tokens: 1000,
+        output_tokens_by_modality: [{ modality: "image", tokens: 2000 }],
+      },
+      chargeUncertain: false,
+    };
+    await Promise.all([
+      gen1Journal.finish(raceReceipt, sampleImageBytes),
+      preparePlayerVisualJobRetry(db, {
+        jobId: f006JobId,
+        gameId: fixture.influence.id,
+        owner: "worker-f006",
+        conservativeCostMicrousd: 999_999,
+        maxFailedGenerations: 3,
+        advanceGeneration: true,
+      }),
+    ]);
+
+    // Also exercise delayed gen-1 finish arriving AFTER generation has already advanced to gen 2:
+    const lateOp = await reserveVisualRender(
+      db,
+      fixture.influence.id,
+      `media:${f006JobId}:delayed`,
+      {
+        operation: "create",
+        background: "opaque",
+        imageModel: "google:gemini-nano-banana-3",
+        prompt: "F017 delayed arrival",
+        width: 1024,
+        height: 1024,
+        references: [],
+      },
+      fixture.influence.sceneId,
+      f006JobId,
+    );
+    const delayedGen1Journal = visualImageJournal(db, lateOp);
+    await delayedGen1Journal.begin({ provider: "google", model: "gemini-nano-banana-3", requestHash: "hash-f017-late" });
+    // Advance generation 1 -> 2 BEFORE delayed receipt arrives
+    const advancedRes = await preparePlayerVisualJobRetry(db, {
+      jobId: f006JobId,
+      gameId: fixture.influence.id,
+      owner: "worker-f006",
+      conservativeCostMicrousd: 75_000,
+      maxFailedGenerations: 3,
+      advanceGeneration: true,
+    });
+    expect(advancedRes.advancedOperationIds).toContain(lateOp.id);
+    // Now deliver late gen-1 receipt AFTER advancement -> succeeds cleanly without losing reconciliation or breaking gen 2!
+    await delayedGen1Journal.finish(
+      {
+        provider: "google",
+        model: "gemini-nano-banana-3",
+        requestHash: "hash-f017-late",
+        requestId: "req-f017-late",
+        status: 200,
+        elapsedMs: 1200,
+        usage: {
+          total_input_tokens: 1000,
+          output_tokens_by_modality: [{ modality: "image", tokens: 2000 }],
+        },
+        chargeUncertain: false,
+      },
+      sampleImageBytes,
+    );
+    const [delayedAttempt] = await db
+      .select({
+        costMicrousd: schema.visualRenderAttempts.costMicrousd,
+        reconciliation: schema.visualRenderAttempts.reconciliation,
+        finishedAt: schema.visualRenderAttempts.finishedAt,
+      })
+      .from(schema.visualRenderAttempts)
+      .where(eq(schema.visualRenderAttempts.operationId, lateOp.id))
+      .limit(1);
+    expect(delayedAttempt?.finishedAt).not.toBeNull();
+    expect(delayedAttempt?.reconciliation).not.toBeNull();
+    expect(delayedAttempt?.costMicrousd).toBe(75_000);
+
+    // Release f006 job cleanly so queue is empty
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", owner: null, leaseUntil: null })
+      .where(eq(schema.visualRepairJobs.id, f006JobId));
+
+    // 4. F-018 & F-016: Exactly 5 same-provider audio clips failing 503 terminate IMMEDIATELY on Pickup 1
+    //    (no pointless 30s cooldown), and readUserProductionTasks sets refundedAutomatically=true for fixed
+    //    failed tracks and omits it for metered Studio failed tracks!
+    const q5Res = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    const q5 = (await q5Res.json()) as { planHash: string };
+    const enq5Res = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: q5.planHash,
+          requestId: `r2-f018-5clips-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(enq5Res.status).toBe(202);
+    const { audioTrackId: track5Id } = (await enq5Res.json()) as { audioTrackId: string };
+    const existing5 = await db
+      .select()
+      .from(schema.gameAudioClips)
+      .where(eq(schema.gameAudioClips.trackId, track5Id));
+    // Normalize track5Id to EXACTLY 5 clips sharing clip 0's provider
+    await db.delete(schema.gameAudioClips).where(eq(schema.gameAudioClips.trackId, track5Id));
+    const baseClip = existing5[0]!;
+    for (let i = 0; i < 5; i++) {
+      await db.insert(schema.gameAudioClips).values({
+        id: randomUUID(),
+        trackId: track5Id,
+        momentId: `${baseClip.momentId}:exact5-${i}`,
+        sourceHash: `${baseClip.sourceHash}-exact5-${i}`,
+        recipeHash: `${baseClip.recipeHash}-exact5-${i}`,
+        recipe: baseClip.recipe,
+        status: "pending",
+        attempts: 0,
+      });
+    }
+    const fail503: AudioProvider = async () => {
+      throw new AudioProviderFailure("Upstream 503", false, { status: 503 }, { status: 503 });
+    };
+    expect(await runAudioTrack(db, fail503, undefined, track5Id)).toBe(true);
+    const [track5After] = await db
+      .select({ status: schema.gameAudioTracks.status, retryAfterAt: schema.gameAudioTracks.retryAfterAt })
+      .from(schema.gameAudioTracks)
+      .where(eq(schema.gameAudioTracks.id, track5Id))
+      .limit(1);
+    expect(track5After?.status).toBe("failed");
+    expect(track5After?.retryAfterAt).toBeNull();
+
+    // F-016: Fixed failed audio track -> refundedAutomatically === true
+    const fixedTasks = await readUserProductionTasks(db, viewerId);
+    const fixedWwTask = fixedTasks.tasks.find((t) => t.gameId === fixture.werewolf.id);
+    expect(fixedWwTask?.status).toBe("failed");
+    expect(fixedWwTask?.refundedAutomatically).toBe(true);
+
+    // F-016: Metered Studio failed audio track (non-fixed hold settled with billed attempt) -> refundedAutomatically is NOT true
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: secondViewerId,
+        credits: 500,
+        ledgerId: `seed-r2-f016-metered-${randomUUID()}`,
+        description: "Metered test credits",
+      });
+    });
+    const meteredTrack = await queueSparseAudioGenerate(db, fixture.influence.id, secondViewerId, {
+      requestId: `r2-f016-metered-${randomUUID()}`,
+      coverage: "partial",
+      momentIds: [fixture.influence.speechId],
+      audience: "public",
+      thinking: true,
+      isProducer: false,
+    });
+    expect(await runAudioTrack(db, fail503, undefined, meteredTrack.trackId)).toBe(true);
+    const meteredTasks = await readUserProductionTasks(db, secondViewerId);
+    const meteredInfTask = meteredTasks.tasks.find((t) => t.gameId === fixture.influence.id);
+    expect(meteredInfTask?.status).toBe("failed");
+    expect(meteredInfTask?.refundedAutomatically).toBeUndefined();
   });
 });

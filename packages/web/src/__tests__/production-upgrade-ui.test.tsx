@@ -18,6 +18,7 @@ import {
   ProductionTasksModal,
   resolveTaskRetrySelection,
 } from "@/components/billing/production-tasks-modal";
+import { HouseNextActionCard } from "@/components/cta/house-next-action-ui";
 import { DashboardHistory } from "@/app/dashboard/dashboard-history";
 import { EpisodeCard } from "@/app/games/episode-preview";
 import type { GameSummary } from "@/lib/api";
@@ -235,6 +236,36 @@ describe("Post-game production upgrade UI & CTA model", () => {
     ).toEqual({ audio: false, visuals: true });
     expect(resolveTaskRetrySelection(failedTask)).toEqual({ audio: true, visuals: true });
     expect(resolveTaskRetrySelection({ ...activeTask, status: "ready" })).toBeUndefined();
+
+    // F-016: Failed-task CTA promises automatic refund ONLY when refundedAutomatically is true
+    const fixedFailedAction = selectHouseNextAction(
+      makeBaseCtaInput({
+        productionTasks: {
+          tasks: [{ ...failedTask, refundedAutomatically: true }],
+          activeCount: 0,
+        },
+      }),
+    );
+    expect(fixedFailedAction?.kind).toBe("production_tasks");
+    const fixedCtaHtml = renderToStaticMarkup(
+      <HouseNextActionCard action={fixedFailedAction!} placement="dock" />,
+    );
+    expect(fixedCtaHtml).toContain("Credits refunded automatically.");
+
+    const meteredFailedAction = selectHouseNextAction(
+      makeBaseCtaInput({
+        productionTasks: {
+          tasks: [{ ...failedTask, refundedAutomatically: undefined }],
+          activeCount: 0,
+        },
+      }),
+    );
+    expect(meteredFailedAction?.kind).toBe("production_tasks");
+    const meteredCtaHtml = renderToStaticMarkup(
+      <HouseNextActionCard action={meteredFailedAction!} placement="dock" />,
+    );
+    expect(meteredCtaHtml).not.toContain("Credits refunded automatically.");
+    expect(meteredCtaHtml).toContain("Open tasks to inspect or retry.");
   });
 
   test("EpisodeCard shows ✨ trigger only for authorized users on upgradeable completed games", () => {
@@ -884,6 +915,70 @@ describe("Post-game production upgrade UI & CTA model", () => {
           });
           assert.equal(partialView.getAllByTestId("production-modal-status-slot").length, 1);
           assert.ok(partialView.getByTestId("production-modal-status-slot").className.includes("h-[56px]"));
+          partialView.unmount();
+
+          // 5c. F-015: Refreshed paused wallet after partial visual enqueue + account_paused audioError
+          //     shows the partial audio failure message AND keeps Buy Credits hidden while paused!
+          let pausedRefreshStep = 0;
+          quoteHandler = async () => {
+            pausedRefreshStep += 1;
+            return makeRetryQuote({
+              wallet: {
+                totalCredits: pausedRefreshStep === 1 ? 500 : 15,
+                monthlyBalance: 0,
+                purchasedGrant: pausedRefreshStep === 1 ? 500 : 15,
+                paused: pausedRefreshStep > 1,
+              },
+              visuals: {
+                credits: pausedRefreshStep === 1 ? 210 : 0,
+                missingScenes: pausedRefreshStep === 1 ? 7 : 0,
+                readyScenes: 0,
+                totalScenes: 7,
+                activeScenes: pausedRefreshStep === 1 ? 0 : 7,
+                alreadyComplete: false,
+                inProgress: pausedRefreshStep > 1,
+              },
+            });
+          };
+          enqueueHandler = async () => ({
+            ok: true,
+            gameId: "g-2",
+            gameSlug: "whispers",
+            queuedVisualCount: 7,
+            skippedVisualCount: 0,
+            queuedAudioClipCount: 0,
+            audioTrackId: null,
+            audioError: {
+              code: "account_paused",
+              message: "Audio was skipped because your credit account was paused.",
+            },
+            wallet: { totalCredits: 15, monthlyBalance: 0, purchasedGrant: 15 },
+          });
+          const pausedPartialView = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(ProductionUpgradeModal, {
+                gameId: "g-2",
+                gameSlug: "whispers",
+                gameTitle: "Whispers, Wrenches, and Warnings",
+                onClose: () => {},
+              }),
+            ),
+          );
+          const submitPausedBothBtn = await waitFor(() =>
+            pausedPartialView.getByText(/Produce both \\(431 cr\\)/i),
+          );
+          fireEvent.click(submitPausedBothBtn);
+          await waitFor(() => {
+            const slotText =
+              pausedPartialView.getByTestId("production-modal-status-slot").textContent ?? "";
+            assert.ok(
+              slotText.includes("Audio was skipped because your credit account was paused."),
+            );
+            assert.ok(slotText.includes("Account paused."));
+            assert.equal(slotText.includes("Buy Credits"), false);
+          });
           cleanup();
         `,
       ],

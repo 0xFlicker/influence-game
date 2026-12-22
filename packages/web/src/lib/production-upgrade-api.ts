@@ -98,6 +98,7 @@ export interface UserProductionTaskItem {
   gameTitle: string;
   status: "active" | "ready" | "failed";
   reconciling?: boolean;
+  refundedAutomatically?: boolean;
   visuals: {
     total: number;
     ready: number;

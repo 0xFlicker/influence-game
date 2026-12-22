@@ -50,6 +50,7 @@ async function finalizeVisualRepairJobMetering(
   if (outcome === "failed") {
     const activeHold = await findActiveCreditHoldForTarget(tx, "visual_scene", jobId);
     const isFixedPlayerHold = Boolean(activeHold?.idempotencyKey.startsWith("fixed:"));
+    const hasUnpricedAttempts = rollup.pricedCount < rollup.attemptCount;
     if (
       isFixedPlayerHold
       || rollup.attemptCount === 0
@@ -59,6 +60,7 @@ async function finalizeVisualRepairJobMetering(
         isFixedPlayerHold && rollup.attemptCount > 0
           ? {
               providerCostMicrousd: rollup.costMicrousd,
+              unpriced: hasUnpricedAttempts,
               pricingSource: "visual-render-journal",
             }
           : undefined;
@@ -92,7 +94,7 @@ export async function claimVisualMediaJob(db: DrizzleDB, owner: string): Promise
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext('visual-media-worker'))`);
     const [live] = await tx.select({ id: jobs.id }).from(jobs).where(sql`${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz > now()`).limit(1);
     if (live) return null;
-    const [job] = await tx.select({ id: jobs.id, startedAt: jobs.startedAt }).from(jobs).where(sql`${jobs.status} = 'queued' OR (${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz <= now())`).orderBy(asc(jobs.createdAt), asc(jobs.id)).limit(1).for("update", { skipLocked: true });
+    const [job] = await tx.select({ id: jobs.id, startedAt: jobs.startedAt }).from(jobs).where(sql`(${jobs.status} = 'queued' AND (${jobs.leaseUntil} IS NULL OR ${jobs.leaseUntil}::timestamptz <= now())) OR (${jobs.status} IN ('rendering','verifying') AND ${jobs.leaseUntil}::timestamptz <= now())`).orderBy(asc(jobs.createdAt), asc(jobs.id)).limit(1).for("update", { skipLocked: true });
     if (!job) return null;
     const [claimed] = await loadPayloads(tx.update(jobs).set({ owner, leaseUntil: expiry(), status: "rendering", startedAt: job.startedAt ?? now() }).where(eq(jobs.id, job.id)).returning());
     return claimed!;
@@ -139,19 +141,20 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     // Player-funded fixed-price/exempt upgrades atomically reconcile and advance any failed/abandoned
     // journal generation from a prior crashed lease while reusing all completed operations.
     const autoRecoverableBeforeRender = await isPlayerAutoRecoverableVisualJob(db, job.id);
+    const conservativeSceneCostMicrousd = estimateVisualSceneQuote({
+      imageModel,
+      sceneCount: 1,
+      mode: "regenerate",
+    }).estimatedProviderCostMicrousd;
     if (autoRecoverableBeforeRender && job.owner) {
-      const conservativeCostMicrousd = estimateVisualSceneQuote({
-        imageModel,
-        sceneCount: 1,
-        mode: "regenerate",
-      }).estimatedProviderCostMicrousd;
       await preparePlayerVisualJobRetry(db, {
         jobId: job.id,
         gameId: job.gameId,
         owner: job.owner,
-        conservativeCostMicrousd,
+        conservativeCostMicrousd: conservativeSceneCostMicrousd,
         maxFailedGenerations: MAX_PLAYER_VISUAL_AUTO_ATTEMPTS,
         advanceGeneration: true,
+        recordAbandonedPickup: true,
       });
     }
     const result = await render(db, scene, signal, guard, { jobId: job.id, renderContext: job.renderContext, operationPrefix: `media:${job.id}`, reusePrefix: job.reusePrefix ?? undefined,
@@ -159,7 +162,25 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       onStep,
       onImage: async candidateArtifactId => { await db.transaction(async tx => { await guard(tx); await tx.update(jobs).set({ candidateArtifactId }).where(eq(jobs.id, job.id)); }); },
     });
-    const receipts = await mediaAttempts(db, `media:${job.id}`, job.gameId);
+    let receipts = await mediaAttempts(db, `media:${job.id}`, job.gameId);
+    if (
+      autoRecoverableBeforeRender
+      && job.owner
+      && receipts.some(({ attempt: a }) => !a.reconciliation && (!a.receipt || a.receipt.chargeUncertain))
+    ) {
+      // If a primary 5xx was charge-uncertain and fallback succeeded in the same generation,
+      // auto-reconcile that uncertain primary attempt without advancing or repeating the image!
+      await preparePlayerVisualJobRetry(db, {
+        jobId: job.id,
+        gameId: job.gameId,
+        owner: job.owner,
+        conservativeCostMicrousd: conservativeSceneCostMicrousd,
+        maxFailedGenerations: MAX_PLAYER_VISUAL_AUTO_ATTEMPTS,
+        advanceGeneration: false,
+        reconcileCompletedUnresolved: true,
+      });
+      receipts = await mediaAttempts(db, `media:${job.id}`, job.gameId);
+    }
     if (receipts.some(({ attempt: a }) => !a.reconciliation && (!a.receipt || a.receipt.chargeUncertain))) throw new Error("Reconcile the uncertain provider attempt before continuing this repair");
     const ids = plan.cast.map(m => m.id);
     const verified = result.localization.verifiedParticipantIds;
@@ -230,8 +251,6 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       || errorMessage === "Wolf-form repair is no longer current"
       || errorMessage === "Saved harmonization panels are unavailable"
       || errorMessage === "Media job lease lost";
-    const priorAutoRetryMatch = job.step.match(/^retrying automatically \((\d+)\/(\d+)\)$/);
-    const priorAutoRetries = priorAutoRetryMatch ? Number(priorAutoRetryMatch[1]) : 0;
     const startedAtMs = job.startedAt ? Date.parse(job.startedAt) : Date.now();
     const withinRetryWindow = !Number.isFinite(startedAtMs) || Date.now() - startedAtMs < 15 * 60_000;
     if (autoRecoverable && !isPermanentStructuralError && withinRetryWindow && job.owner) {
@@ -240,9 +259,9 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         sceneCount: 1,
         mode: "regenerate",
       }).estimatedProviderCostMicrousd;
-      // Inspect journal under operation locks first: a clean SIGTERM abort with no unresolved
-      // in-flight attempt requeues immediately without consuming retry allowance or repeating
-      // already-completed operations.
+      // Inspect journal under strict job -> operation locks first: a clean SIGTERM abort with
+      // no unresolved in-flight attempt requeues after a short 5s backoff without consuming
+      // retry allowance or repeating already-completed operations.
       const inspection = await preparePlayerVisualJobRetry(db, {
         jobId: job.id,
         gameId: job.gameId,
@@ -261,7 +280,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
             step: job.step,
             failure: null,
             owner: null,
-            leaseUntil: null,
+            leaseUntil: new Date(Date.now() + 5_000).toISOString(),
           })
             .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
             .returning({ id: jobs.id });
@@ -272,11 +291,10 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
           return;
         }
       }
-      // Count failed journal generations (never completed operations) plus zero-attempt retries.
-      // Every non-abort failure increments at least priorAutoRetries + 1 so mixed attempt/zero-attempt
-      // failures always terminate after MAX_PLAYER_VISUAL_AUTO_ATTEMPTS (1 initial + 2 retries = 3 total).
-      const effectiveFailures = Math.max(inspection.failedGenerationCount, priorAutoRetries + 1);
-      if (!inspection.nonRetryable && effectiveFailures < MAX_PLAYER_VISUAL_AUTO_ATTEMPTS) {
+      // Durable retry accounting in visual_operation_events (independent of job.step) enforces
+      // strictly MAX_PLAYER_VISUAL_AUTO_ATTEMPTS (1 initial + 2 retries = 3 total) across any mix
+      // of crashed dispatches, priced failures, and zero-dispatch failures, with a 15s cooldown fence.
+      if (!inspection.nonRetryable) {
         const prepared = await preparePlayerVisualJobRetry(db, {
           jobId: job.id,
           gameId: job.gameId,
@@ -284,7 +302,8 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
           conservativeCostMicrousd,
           maxFailedGenerations: MAX_PLAYER_VISUAL_AUTO_ATTEMPTS,
           advanceGeneration: true,
-          requeueStep: `retrying automatically (${effectiveFailures}/${MAX_PLAYER_VISUAL_AUTO_ATTEMPTS - 1})`,
+          recordFailedPickup: true,
+          requeueDelaySeconds: 15,
         });
         if (prepared.owned && prepared.eligible) {
           fireAndForgetAsyncJob("visual_repair", job.id, { delaySeconds: 15 });

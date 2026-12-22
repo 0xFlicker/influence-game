@@ -753,6 +753,8 @@ export type ReleaseCreditHoldInput = HoldLookup & {
    */
   cogsRecord?: {
     providerCostMicrousd: number | null;
+    /** Explicit pricing incompleteness flag (true whenever any attempt lacked a known cost). */
+    unpriced?: boolean;
     pricingSource: string;
   };
 };
@@ -878,7 +880,8 @@ export async function releaseCreditHold(
       const cogsMicrousd = input.cogsRecord.providerCostMicrousd === null
         ? null
         : assertNonNegativeSafeInt(input.cogsRecord.providerCostMicrousd, "providerCostMicrousd");
-      if (cogsMicrousd === null || cogsMicrousd > 0) {
+      const isUnpriced = input.cogsRecord.unpriced ?? (cogsMicrousd === null);
+      if (isUnpriced || cogsMicrousd === null || cogsMicrousd > 0) {
         await tx.insert(schema.creditLedgerEntries).values({
           userId: hold.userId,
           studioSessionId: hold.studioSessionId,
@@ -889,7 +892,7 @@ export async function releaseCreditHold(
           entryType: "admin_telemetry",
           providerCostMicrousd: cogsMicrousd,
           billedMillicredits: 0,
-          unpriced: cogsMicrousd === null,
+          unpriced: isUnpriced,
           pricingSource: assertNonEmptyString(input.cogsRecord.pricingSource, "pricingSource", 128),
           idempotencyKey: `hold-release-cogs:${hold.id}`,
           description: "Refunded failed fixed-price upgrade (provider COGS recorded)",
