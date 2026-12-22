@@ -654,8 +654,9 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         .where(eq(schema.games.id, GAME_UUID));
       const wolf = await createCompletedPublicWerewolfGame();
 
-      // Strip personaKey & avatarUrl on one opening Werewolf player to exercise negative
-      // (portrait: null, body: null) character slot pre-warming during backfill.
+      // Give one opening Werewolf player an owned agentProfileId with no frozen revision
+      // to exercise negative (portrait: null, body: null) character slot pre-warming,
+      // while keeping the remaining bundled house bots intact to verify positive 200 hits.
       const wolfStartRows = await db
         .select()
         .from(schema.werewolfEvents)
@@ -663,12 +664,22 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       const wolfStartEvent = wolfStartRows[0]!.event;
       if (wolfStartEvent.type !== "werewolf.started") throw new Error("Expected werewolf.started");
       const nullArtPlayer = wolfStartEvent.payload.players[0]!;
+      const bundledArtPlayer = wolfStartEvent.payload.players[1]!;
       const strippedStartEvent = {
         ...wolfStartEvent,
         payload: {
           ...wolfStartEvent.payload,
           players: wolfStartEvent.payload.players.map((p, idx) =>
-            idx === 0 ? { ...p, personaKey: undefined, avatarUrl: null } : p,
+            idx === 0
+              ? {
+                  ...p,
+                  agentProfileId: "00000000-0000-4000-8000-000000000099",
+                  contentRevisionId: undefined,
+                  personaKey: undefined,
+                  avatarUrl: null,
+                  fullBodyReferenceUrl: undefined,
+                }
+              : p,
           ),
         },
       };
@@ -676,6 +687,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         .update(schema.werewolfEvents)
         .set({ event: strippedStartEvent })
         .where(and(eq(schema.werewolfEvents.gameId, wolf.id), eq(schema.werewolfEvents.sequence, 1)));
+      // Clear any character projection auto-warmed before the synthetic event mutation above.
+      await store.delete(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-characters"));
 
       const summary = await runBackfillPublicProjections(db, { store });
       expect(summary.core.updatedKeys).toBeGreaterThan(0);
@@ -766,6 +779,10 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/decisions?audience=omniscient&cursor=${sampleCue.cursor}&actorId=${encodeURIComponent(sampleActorId)}`, 200],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}`, 404],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}?image=body`, 404],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(bundledArtPlayer.id)}`, 200],
+        ...(bundledArtPlayer.fullBodyReferenceUrl
+          ? [[createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(bundledArtPlayer.id)}?image=body`, 200] as const]
+          : []),
         [createHouseShareRoutes(zeroDb, wakeOpts), "/api/share-links/G2kM9pQ3rT", 200],
         [createAgentProfileRoutes(zeroDb, wakeOpts), `/api/agent-profiles/images/${publicRef.sha256}`, 200],
       ] as const) {

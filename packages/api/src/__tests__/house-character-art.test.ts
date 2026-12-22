@@ -9,12 +9,17 @@ import { startWerewolf, werewolfConfig } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { createWerewolfHousePlayers } from "../services/werewolf-games.js";
-import { readVisualProfileImage } from "../services/visual-game-assets.js";
+import { readVisualProfileImage, visualProfileImageSource } from "../services/visual-game-assets.js";
 import { freezeWerewolfReferences, werewolfReferenceMetadata } from "../services/werewolf-production.js";
 import { readWerewolfCharacter, readWerewolfWatch } from "../services/werewolf-presentation.js";
 import { payloadHash, readPayload } from "../services/payload-storage.js";
 import { createVisualRoutes } from "../routes/visual.js";
+import { createWerewolfRoutes } from "../routes/werewolf.js";
+import { createMemoryPublicProjectionStore, mergeCompletedGameViewMapProjection, readCompletedGameViewProjection } from "../services/public-read-projections.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
 import { storeVisualArtifact } from "../services/visual-scene-store.js";
+import { pathToFileURL } from "node:url";
 
 let db: DrizzleDB, directory: string | undefined;
 const envKeys = ["INFLUENCE_PERSONA_ASSET_DIR", "CHARACTER_CUTOUT_MODE", "CUTOUT_API_URL", "INFLUENCE_DEPLOYMENT_ENVIRONMENT"] as const;
@@ -97,4 +102,100 @@ test("Influence playback exposes bundled bodies and does not requeue background 
   expect(visual.fullBodies[playerId]).toBe(`/api/games/${gameId}/visual/artifacts/${artifact}`);
   expect(await db.select().from(schema.characterCutoutDemands)).toHaveLength(0);
   expect(bundledHouseBody(fullBodyReferenceUrl)).not.toBeNull();
+});
+
+test("completed Werewolf bundled character cache survives JSON serialization and heals legacy file:// and stale paths", async () => {
+  const gameId = "house-art-completed-cache";
+  const cast = createWerewolfHousePlayers([], 6);
+  const event = startWerewolf(gameId, cast, werewolfConfig("one_wolf"), "house-art-cache");
+  await db.insert(schema.games).values({
+    id: gameId,
+    slug: gameId,
+    gameKind: "werewolf",
+    status: "completed",
+    startedAt: new Date().toISOString(),
+    endedAt: new Date().toISOString(),
+    config: JSON.stringify({ visibility: "public" }),
+  });
+  await db.insert(schema.werewolfEvents).values({ gameId, sequence: event.sequence, event });
+
+  const player = cast[0]!;
+  // Without INFLUENCE_PERSONA_ASSET_DIR, visualProfileImageSource must return plain filesystem paths (not URL instances).
+  const bodySource = visualProfileImageSource(player.fullBodyReferenceUrl ?? null, { name: player.name, personaKey: player.personaKey ?? "" });
+  const portraitSource = visualProfileImageSource(null, { name: player.name, personaKey: player.personaKey ?? "" });
+  expect(bodySource.kind).toBe("bundled");
+  expect(portraitSource.kind).toBe("bundled");
+  if (bodySource.kind === "bundled") {
+    expect(typeof bodySource.file).toBe("string");
+    expect(bodySource.file.startsWith("file://")).toBe(false);
+  }
+  if (portraitSource.kind === "bundled") {
+    expect(typeof portraitSource.file).toBe("string");
+    expect(portraitSource.file.startsWith("file://")).toBe(false);
+  }
+
+  const store = createMemoryPublicProjectionStore();
+  const routes = createWerewolfRoutes(db, { store });
+  const throwingDb = new Proxy({} as DrizzleDB, {
+    get() {
+      throw new Error("Unexpected DB access on projection cache hit");
+    },
+  });
+  const zeroDbRoutes = createWerewolfRoutes(throwingDb, { store });
+
+  for (const query of ["audience=omniscient&cursor=1&image=body", "audience=omniscient&cursor=1"]) {
+    const url = `http://localhost/api/werewolf/${gameId}/characters/${player.id}?${query}`;
+    const first = await routes.request(url);
+    expect(first.status).toBe(200);
+    expect(first.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const firstBytes = new Uint8Array(await first.arrayBuffer());
+    expect(firstBytes.byteLength).toBeGreaterThan(0);
+
+    // Repeat GET and HEAD must succeed with zero DB hits from the JSON-serialized cache.
+    const second = await zeroDbRoutes.request(url);
+    expect(second.status).toBe(200);
+    expect(second.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(second.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(new Uint8Array(await second.arrayBuffer())).toEqual(firstBytes);
+
+    const head = await zeroDbRoutes.request(url, { method: "HEAD" });
+    expect(head.status).toBe(200);
+    expect(head.headers.get(PROJECTION_HEADER)).toBe("hit");
+  }
+
+  // Legacy poisoned cache containing a serialized "file:///..." URL string must still serve 200 OK with zero DB hits.
+  const validPath = bodySource.kind === "bundled" ? bodySource.file : "";
+  const gameRow = { id: gameId, slug: gameId, gameKind: "werewolf" as const, status: "completed" as const, hiddenAt: null, config: JSON.stringify({ visibility: "public" }) };
+  await mergeCompletedGameViewMapProjection(db, gameRow, "werewolf-characters", () => ({
+    [player.id]: {
+      body: {
+        kind: "bundled",
+        file: pathToFileURL(validPath).href,
+        contentType: "image/webp",
+        sha256: bodySource.kind === "bundled" ? bodySource.sha256 : undefined,
+      },
+    },
+  }), { store });
+
+  const legacyHit = await zeroDbRoutes.request(`http://localhost/api/werewolf/${gameId}/characters/${player.id}?audience=omniscient&cursor=1&image=body`);
+  expect(legacyHit.status).toBe(200);
+  expect(legacyHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+  expect(legacyHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+  // Stale bundled path from another host/worktree falls through to DB, serves 200 OK, and heals the cached path.
+  await mergeCompletedGameViewMapProjection(db, gameRow, "werewolf-characters", () => ({
+    [player.id]: {
+      body: {
+        kind: "bundled",
+        file: "file:///nonexistent-worktree/packages/web/public/avatars/personas/full-body-v1/paranoid.webp",
+        contentType: "image/webp",
+      },
+    },
+  }), { store });
+
+  const healed = await routes.request(`http://localhost/api/werewolf/${gameId}/characters/${player.id}?audience=omniscient&cursor=1&image=body`);
+  expect(healed.status).toBe(200);
+  expect(healed.headers.get(PROJECTION_HEADER)).toBe("miss");
+  const healedCache = await readCompletedGameViewProjection<Record<string, { body?: { kind: string; file: string } }>>(gameId, "werewolf-characters", { store });
+  expect(healedCache?.payload[player.id]?.body?.file).toBe(validPath);
 });

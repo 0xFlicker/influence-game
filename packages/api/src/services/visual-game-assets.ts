@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { validHeadRectangle } from "@influence/engine/character-portrait";
 import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-boundary.js";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { and, eq } from "drizzle-orm";
 import { resolveVisualFallbackConfig, resolveVisualRoomBackground, VISUAL_HOUSE_STYLE, VISUAL_ROOMS, visualRoomBackgroundKey, visualRoomDefinition, type FrozenVisualProfile, type VisualImageModelId } from "@influence/engine/visual-mode";
@@ -54,14 +55,14 @@ export function visualProfileImageSource(url: string | null, profile: VisualProf
   const bundled = bundledHouseBody(url);
   if (bundled) {
     const relative = bundled.url.slice("/avatars/personas/".length);
-    const file = directory ? join(directory, relative) : new URL(`../../../web/public/avatars/personas/${relative}`, import.meta.url);
+    const file = directory ? join(directory, relative) : fileURLToPath(new URL(`../../../web/public/avatars/personas/${relative}`, import.meta.url));
     return { kind: "bundled", file, contentType: "image/webp", sha256: bundled.sha256 } as const;
   }
   // Match the exact bundled allowlist for explicit URLs.
   const portraitKey = HOUSE_PORTRAIT_KEYS.find(key => url === `/avatars/personas/${key}.png`);
   if (!url || portraitKey) {
     const key = portraitKey ?? getHousePortraitKey(profile.name, profile.personaKey);
-    const file = directory ? join(directory, `${key}.png`) : new URL(`../../../web/public/avatars/personas/${key}.png`, import.meta.url);
+    const file = directory ? join(directory, `${key}.png`) : fileURLToPath(new URL(`../../../web/public/avatars/personas/${key}.png`, import.meta.url));
     return { kind: "bundled", file, contentType: "image/png", sha256: undefined } as const;
   }
   const parsed = new URL(url, "http://visual.invalid");

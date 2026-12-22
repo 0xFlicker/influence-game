@@ -30,10 +30,10 @@ function NightVictim({victim, compact, settled, opacity, strokes}: {victim: {id:
     {/* eslint-disable-next-line @next/next/no-img-element -- original victim art, available in the public dawn outcome */}
     {source && failed !== source && <img src={source} alt={victim.name} onError={event => void characterImageError(event, () => setFailed(source))} className={`h-full w-full object-contain ${isFullBody ? "object-bottom drop-shadow-[0_12px_12px_rgba(0,0,0,0.5)]" : ""}`} style={{filter: settled ? "grayscale(1) brightness(.55)" : "none"}} />}
     <svg aria-hidden="true" data-night-claw className="pointer-events-none absolute inset-0 h-full w-full" viewBox="0 0 300 400" style={{opacity}}>
-      {strokes.map((progress, index) => <g key={index} transform={`translate(${index * 45 - 45} 0)`}>
+      {strokes.map((progress, index) => progress > 0 ? <g key={index} transform={`translate(${index * 45 - 45} 0)`}>
         <path d="M 225 105 Q 165 205 80 295" fill="none" stroke="#ad2838" strokeWidth="14" strokeLinecap="round" pathLength="1" strokeDasharray="1" strokeDashoffset={1 - progress} />
         <path d="M 225 105 Q 165 205 80 295" fill="none" stroke="#fff3e9" strokeWidth="4" strokeLinecap="round" pathLength="1" strokeDasharray="1" strokeDashoffset={1 - progress} />
-      </g>)}
+      </g> : null)}
     </svg>
   </div>;
 }

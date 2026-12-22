@@ -829,7 +829,17 @@ export async function warmCompletedGameProjections(
                 if (!Object.hasOwn(nextEntry, imageKind)) continue;
                 const value = nextEntry[imageKind];
                 if (Object.hasOwn(current, imageKind)) {
-                  if (current[imageKind] !== null || value === null) continue;
+                  const existingEntry = current[imageKind];
+                  const needsBundledHeal =
+                    existingEntry !== null
+                    && typeof existingEntry === "object"
+                    && "kind" in existingEntry
+                    && (existingEntry as { kind?: unknown }).kind === "bundled"
+                    && "file" in existingEntry
+                    && typeof (existingEntry as { file?: unknown }).file === "string"
+                    && ((existingEntry as { file: string }).file.startsWith("file://")
+                      || (value !== null && typeof value === "object" && "file" in value && (existingEntry as { file: string }).file !== (value as { file?: unknown }).file));
+                  if (!needsBundledHeal && (current[imageKind] !== null || value === null)) continue;
                 }
                 if (value === null) {
                   try {
