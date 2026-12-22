@@ -4,7 +4,7 @@ import type { GameMediaProductionFlags } from "@influence/engine/house-participa
 import { MILLICREDITS_PER_CREDIT } from "@influence/engine/credit-metering";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
-import { AudioTrackConflict } from "./audio-tracks.js";
+import { AudioTrackConflict, preflightSparseAudioGenerate } from "./audio-tracks.js";
 import {
   CreditAccountPausedError,
   estimateVisualSceneQuote,
@@ -117,7 +117,7 @@ export interface EnqueueProductionUpgradeResponse {
   queuedAudioClipCount: number;
   audioTrackId: string | null;
   audioError?: {
-    code: "insufficient_credits" | "account_paused" | "conflict";
+    code: "insufficient_credits" | "account_paused" | "conflict" | "interrupted";
     message: string;
   };
   wallet: {
@@ -167,6 +167,7 @@ type StoredUpgradeReceipt =
       willQueueAudio: boolean;
       totalCatalogScenes: number;
       expectedAudioClipCount: number;
+      expectedAudioHoldSuffix: string | null;
       targetSceneRequestIds: string[];
       createdAt: string;
     }
@@ -277,6 +278,30 @@ async function readUpgradeReceipt(
   return parsed as unknown as StoredUpgradeReceipt;
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function assertLeaseOwnedInTx(
+  tx: Pick<DrizzleDB, "select">,
+  leaseFence: { key: string; token: string },
+): Promise<void> {
+  const [row] = await tx
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, leaseFence.key))
+    .for("update");
+  const parsed = safeParseJson<{ token?: string; expiresAt?: string }>(row?.value);
+  const expiresAtMs = parsed?.expiresAt ? Date.parse(parsed.expiresAt) : Number.NaN;
+  if (!parsed || parsed.token !== leaseFence.token || !Number.isFinite(expiresAtMs) || expiresAtMs < Date.now()) {
+    throw new ProductionUpgradeError(
+      "Production lock expired during dispatch. Refresh to review live state and try again.",
+      409,
+      "already_in_progress",
+    );
+  }
+}
+
 /**
  * Recovers an interrupted (`pending`) upgrade receipt directly from durable
  * `visual_media_requests` and `credit_holds` rows so a crash between job
@@ -285,9 +310,12 @@ async function readUpgradeReceipt(
 async function tryRecoverPendingReceipt(
   db: DrizzleDB,
   pending: Extract<StoredUpgradeReceipt, { status: "pending" }>,
+  leaseFence: { key: string; token: string },
 ): Promise<Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet"> | null> {
-  const requestIdDigest = sha256StableJson(pending.requestId).replace(/^sha256:/, "").slice(0, 32);
-  const audioReqPattern = new RegExp(`^(?:opexempt:)?audio_track:[^:]+:req:${requestIdDigest}#[0-9a-f]{16}$`);
+  const expectedAudioPattern =
+    pending.willQueueAudio && pending.expectedAudioHoldSuffix
+      ? new RegExp(`^(?:opexempt:)?audio_track:[^:]+:${escapeRegExp(pending.expectedAudioHoldSuffix)}$`)
+      : null;
 
   const [visualReqs, audioHolds] = await Promise.all([
     pending.targetSceneRequestIds.length > 0
@@ -304,7 +332,7 @@ async function tryRecoverPendingReceipt(
             ),
         )
       : Promise.resolve([]),
-    pending.includeAudio
+    expectedAudioPattern
       ? db
           .select({
             targetId: schema.creditHolds.targetId,
@@ -321,19 +349,23 @@ async function tryRecoverPendingReceipt(
       : Promise.resolve([]),
   ]);
 
-  const matchedAudioHold = audioHolds.find((hold) => audioReqPattern.test(hold.idempotencyKey));
+  const matchedAudioHold = expectedAudioPattern
+    ? audioHolds.find((hold) => expectedAudioPattern.test(hold.idempotencyKey))
+    : undefined;
   const acceptedVisualReqs = visualReqs.filter((row) => row.receipt.accepted && row.receipt.jobId);
-  // Only recover when at least one durable visual job or audio hold was actually admitted;
-  // rejected-only rows must not be promoted into an accepted receipt.
+  // Only recover when at least one durable visual job or exact-selection audio hold was admitted;
+  // rejected-only rows or unrelated audio selections must not be promoted into an accepted receipt.
   if (acceptedVisualReqs.length === 0 && !matchedAudioHold) {
     return null;
   }
 
   const queuedVisualCount = acceptedVisualReqs.length;
-  const skippedVisualCount = visualReqs.length - queuedVisualCount;
-  const audioTrackId = matchedAudioHold?.targetId ?? null;
+  const plannedVisualCount = pending.willQueueVisuals ? pending.targetSceneRequestIds.length : 0;
+  const skippedVisualCount = Math.max(0, plannedVisualCount - queuedVisualCount);
+  const audioTrackId = pending.willQueueAudio ? (matchedAudioHold?.targetId ?? null) : null;
   const queuedAudioClipCount =
     audioTrackId !== null ? Math.max(0, pending.expectedAudioClipCount ?? 0) : 0;
+  const audioInterrupted = pending.willQueueAudio && !matchedAudioHold;
 
   const recovered: Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet"> = {
     gameId: pending.gameId,
@@ -342,12 +374,35 @@ async function tryRecoverPendingReceipt(
     skippedVisualCount,
     queuedAudioClipCount,
     audioTrackId,
+    ...(audioInterrupted
+      ? {
+          audioError: {
+            code: "interrupted",
+            message:
+              "Voice audio did not finish queueing before interruption. Retry to add voice audio.",
+          },
+        }
+      : {}),
   };
 
-  // Atomically finalize the recovered accepted receipt and completion markers together.
+  // Atomically verify lease ownership, ensure we never overwrite an already-accepted receipt,
+  // and finalize the recovered accepted receipt + completion markers together.
   const nowIso = new Date().toISOString();
-  await db.transaction(async (tx) => {
-    await upsertAppSetting(tx, receiptKey(pending.gameId, pending.userId, pending.requestId), {
+  const rKey = receiptKey(pending.gameId, pending.userId, pending.requestId);
+  return db.transaction(async (tx) => {
+    await assertLeaseOwnedInTx(tx, leaseFence);
+
+    const [existingRow] = await tx
+      .select({ value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(eq(schema.appSettings.key, rKey))
+      .for("update");
+    const existingParsed = safeParseJson<StoredUpgradeReceipt>(existingRow?.value);
+    if (existingParsed && existingParsed.status === "accepted") {
+      return existingParsed.response;
+    }
+
+    await upsertAppSetting(tx, rKey, {
       status: "accepted",
       gameId: pending.gameId,
       gameSlug: pending.gameSlug,
@@ -365,15 +420,15 @@ async function tryRecoverPendingReceipt(
       } satisfies StoredVisualTargetMarker);
     }
 
-    if (pending.willQueueAudio && audioTrackId) {
+    if (pending.willQueueAudio && audioTrackId && !audioInterrupted) {
       await upsertAppSetting(tx, fullAudioKey(pending.gameId), {
         trackId: audioTrackId,
         updatedAt: nowIso,
       } satisfies StoredFullAudioMarker);
     }
-  });
 
-  return recovered;
+    return recovered;
+  });
 }
 
 async function acquireGameProductionLock(
@@ -937,6 +992,7 @@ export async function enqueueGameProductionUpgrade(
 
   const handleExistingReceipt = async (
     existing: StoredUpgradeReceipt,
+    leaseFence: { key: string; token: string },
   ): Promise<EnqueueProductionUpgradeResponse | null> => {
     if (existing.fingerprint !== fingerprint) {
       throw new ProductionUpgradeError(
@@ -957,7 +1013,7 @@ export async function enqueueGameProductionUpgrade(
         },
       };
     }
-    const recovered = await tryRecoverPendingReceipt(db, existing);
+    const recovered = await tryRecoverPendingReceipt(db, existing, leaseFence);
     if (recovered) {
       const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
       return {
@@ -1029,11 +1085,13 @@ export async function enqueueGameProductionUpgrade(
     }
   };
 
+  const leaseFence = { key: lockKeyForGame(game.id), token: lockToken };
+
   try {
     // Re-check exact idempotent receipt inside the lock in case a sibling request finished just before us.
     const lockedReceipt = await readUpgradeReceipt(db, game.id, userId, requestId);
     if (lockedReceipt) {
-      const replayed = await handleExistingReceipt(lockedReceipt);
+      const replayed = await handleExistingReceipt(lockedReceipt, leaseFence);
       if (replayed) return replayed;
     }
 
@@ -1119,28 +1177,91 @@ export async function enqueueGameProductionUpgrade(
       ? freshFullPlan.audio.unvoicedMomentIds.length
       : 0;
 
+    // Preflight sparse audio BEFORE writing the durable pending receipt so a reused requestId
+    // from an earlier partial Studio operation fails closed immediately and recovery binds to
+    // the exact selection-hashed audio hold identity.
+    let expectedAudioHoldSuffix: string | null = null;
+    if (willQueueAudio) {
+      try {
+        const audioPreflight = await preflightSparseAudioGenerate(db, game.id, userId, {
+          requestId,
+          coverage: "partial",
+          momentIds: freshFullPlan.audio.unvoicedMomentIds,
+          audience,
+          thinking: true,
+          geminiDeliveryMode: "standard",
+        });
+        expectedAudioHoldSuffix = audioPreflight.expectedHoldSuffix;
+      } catch (error) {
+        if (error instanceof AudioTrackConflict) {
+          throw new ProductionUpgradeError(error.message, 409, "already_in_progress");
+        }
+        if (error instanceof StudioInputError) {
+          throw new ProductionUpgradeError(error.message, 400, "invalid_request");
+        }
+        throw error;
+      }
+    }
+
+    // Transactionally verify lease ownership and persist durable pending receipt BEFORE any paid
+    // admission, refusing to downgrade an already-accepted receipt back to pending.
     await assertLeaseOwned();
     const pendingCreatedAt = new Date().toISOString();
-    await upsertAppSetting(db, receiptKey(game.id, userId, requestId), {
-      status: "pending",
-      gameId: game.id,
-      gameSlug: game.slug,
-      userId,
-      requestId,
-      fingerprint,
-      includeVisuals: input.includeVisuals,
-      includeAudio: input.includeAudio,
-      willQueueVisuals,
-      willQueueAudio,
-      totalCatalogScenes,
-      expectedAudioClipCount,
-      targetSceneRequestIds: targetVisualScenes.map(
-        (scene) => `${requestId}:${scene.key.slice(0, 32)}`,
-      ),
-      createdAt: pendingCreatedAt,
-    } satisfies StoredUpgradeReceipt);
+    const rKey = receiptKey(game.id, userId, requestId);
+    const alreadyAcceptedResponse = await db.transaction(async (tx) => {
+      await assertLeaseOwnedInTx(tx, leaseFence);
+      const [existingRow] = await tx
+        .select({ value: schema.appSettings.value })
+        .from(schema.appSettings)
+        .where(eq(schema.appSettings.key, rKey))
+        .for("update");
+      const existingParsed = safeParseJson<StoredUpgradeReceipt>(existingRow?.value);
+      if (existingParsed) {
+        if (existingParsed.fingerprint !== fingerprint) {
+          throw new ProductionUpgradeError(
+            "Request ID was already used with different upgrade options.",
+            409,
+            "request_conflict",
+          );
+        }
+        if (existingParsed.status === "accepted") {
+          return existingParsed.response;
+        }
+      }
+      await upsertAppSetting(tx, rKey, {
+        status: "pending",
+        gameId: game.id,
+        gameSlug: game.slug,
+        userId,
+        requestId,
+        fingerprint,
+        includeVisuals: input.includeVisuals,
+        includeAudio: input.includeAudio,
+        willQueueVisuals,
+        willQueueAudio,
+        totalCatalogScenes,
+        expectedAudioClipCount,
+        expectedAudioHoldSuffix,
+        targetSceneRequestIds: targetVisualScenes.map(
+          (scene) => `${requestId}:${scene.key.slice(0, 32)}`,
+        ),
+        createdAt: pendingCreatedAt,
+      } satisfies StoredUpgradeReceipt);
+      return null;
+    });
+    if (alreadyAcceptedResponse) {
+      const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
+      return {
+        ok: true,
+        ...alreadyAcceptedResponse,
+        wallet: {
+          totalCredits: wallet.totalCredits,
+          monthlyBalance: wallet.monthlyBalance,
+          purchasedGrant: wallet.purchasedGrant,
+        },
+      };
+    }
 
-    const leaseFence = { key: lockKeyForGame(game.id), token: lockToken };
     let enqueued;
     try {
       enqueued = await enqueueStudioMedia(
@@ -1217,10 +1338,11 @@ export async function enqueueGameProductionUpgrade(
         : {}),
     };
 
-    // Atomically finalize accepted receipt and completion markers together inside a transaction.
+    // Atomically verify lease ownership and finalize accepted receipt + completion markers together.
     const finalizedAtIso = new Date().toISOString();
     await db.transaction(async (tx) => {
-      await upsertAppSetting(tx, receiptKey(game.id, userId, requestId), {
+      await assertLeaseOwnedInTx(tx, leaseFence);
+      await upsertAppSetting(tx, rKey, {
         status: "accepted",
         gameId: game.id,
         gameSlug: game.slug,

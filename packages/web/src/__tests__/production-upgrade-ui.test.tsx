@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { resolve } from "node:path";
 import { renderToStaticMarkup } from "react-dom/server";
 import type { HouseParticipation } from "@influence/engine/house-participation";
 import { InfluenceAuthContext, type InfluenceAuthState } from "@/hooks/use-auth";
@@ -344,5 +345,234 @@ describe("Post-game production upgrade UI & CTA model", () => {
     const matches = fundedHtml.match(/dashboard-history-upgrade/g) ?? [];
     expect(matches).toHaveLength(1);
     expect(fundedHtml).toContain("✨ Upgrade");
+  });
+
+  test("Codex R4 UI regressions (F-016, F-023, F-024): superseded wallet lookup, storage listener teardown, and non-overlapping modal post-submit refresh", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import assert from "node:assert/strict";
+          import { mock } from "bun:test";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/games" });
+          for (const name of [
+            "window",
+            "document",
+            "navigator",
+            "HTMLElement",
+            "HTMLButtonElement",
+            "HTMLDialogElement",
+            "Element",
+            "Node",
+            "Event",
+            "CustomEvent",
+            "StorageEvent",
+          ]) {
+            Object.defineProperty(globalThis, name, {
+              configurable: true,
+              value: name === "window" ? dom : dom[name],
+            });
+          }
+
+          const { createElement } = await import("react");
+          const { render, fireEvent, waitFor, cleanup } = await import("@testing-library/react");
+
+          let walletCalls = 0;
+          const pendingWalletResolvers = [];
+          const realApi = await import("@/lib/api");
+          mock.module("@/lib/api", () => ({
+            ...realApi,
+            getAuthToken: () => "opaque-test-token",
+          }));
+          const realBilling = await import("@/lib/billing-api");
+          mock.module("@/lib/billing-api", () => ({
+            ...realBilling,
+            getUserBillingWallet: () => {
+              walletCalls += 1;
+              return new Promise((resolve) => {
+                pendingWalletResolvers.push(resolve);
+              });
+            },
+          }));
+
+          let quoteCalls = 0;
+          const pendingQuoteResolvers = [];
+          const realUpgradeApi = await import("@/lib/production-upgrade-api");
+          mock.module("@/lib/production-upgrade-api", () => ({
+            ...realUpgradeApi,
+            getProductionUpgradeQuote: () => {
+              quoteCalls += 1;
+              return new Promise((resolve) => {
+                pendingQuoteResolvers.push(resolve);
+              });
+            },
+            enqueueProductionUpgrade: async () => ({
+              ok: true,
+              gameId: "g-1",
+              gameSlug: "test-game",
+              queuedVisualCount: 0,
+              skippedVisualCount: 0,
+              queuedAudioClipCount: 12,
+              audioTrackId: "track-1",
+              wallet: { totalCredits: 400, monthlyBalance: 0, purchasedGrant: 400 },
+            }),
+          }));
+
+          const { InfluenceAuthContext } = await import("@/hooks/use-auth");
+          const { useCanUpgradeMedia, resetCanUpgradeMediaCacheForTests } = await import(
+            "@/hooks/use-can-upgrade-media"
+          );
+          const { ProductionUpgradeModal } = await import(
+            "@/components/billing/production-upgrade-modal"
+          );
+
+          // 1. F-023 + F-024: superseded lookup cannot erase newer funded balance,
+          //    unrelated storage writes do not fetch, and teardown detaches listeners.
+          resetCanUpgradeMediaCacheForTests();
+          const userAuth = {
+            authenticated: true,
+            ready: true,
+            account: { id: "user-1", roles: ["user"], permissions: [] },
+            tokenClaims: null,
+          };
+          function WalletProbe() {
+            const { canUpgrade, walletCredits } = useCanUpgradeMedia();
+            return createElement("div", { "data-testid": "probe" }, canUpgrade ? "yes:" + walletCredits : "no");
+          }
+
+          const view = render(
+            createElement(InfluenceAuthContext.Provider, { value: userAuth }, createElement(WalletProbe)),
+          );
+          await waitFor(() => assert.equal(walletCalls, 1));
+
+          // Trigger a global refresh while lookup #1 is still in flight
+          window.dispatchEvent(new Event("auth:session-ready"));
+          await waitFor(() => assert.equal(walletCalls, 2));
+
+          // Resolve newer lookup #2 FIRST with funded balance (500 cr)
+          pendingWalletResolvers[1]({
+            wallet: { totalCredits: 500, monthlyBalance: 0, purchasedGrant: 500 },
+          });
+          await waitFor(() => assert.equal(view.getByTestId("probe").textContent, "yes:500"));
+
+          // Now resolve superseded lookup #1 LAST -> must NOT erase 500 cr!
+          pendingWalletResolvers[0]({
+            wallet: { totalCredits: 0, monthlyBalance: 0, purchasedGrant: 0 },
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          assert.equal(view.getByTestId("probe").textContent, "yes:500");
+
+          // F-024: Unrelated storage write must NOT trigger wallet fetch
+          const callsBeforeUnrelated = walletCalls;
+          window.dispatchEvent(new StorageEvent("storage", { key: "some_unrelated_setting" }));
+          await new Promise((r) => setTimeout(r, 20));
+          assert.equal(walletCalls, callsBeforeUnrelated);
+
+          // F-024: Unmount final subscriber -> auth storage event must NOT trigger wallet fetch
+          view.unmount();
+          window.dispatchEvent(new StorageEvent("storage", { key: realApi.AUTH_TOKEN_KEY }));
+          await new Promise((r) => setTimeout(r, 20));
+          assert.equal(walletCalls, callsBeforeUnrelated);
+
+          // 2. F-016: Submitting audio while visuals are already active must NOT let
+          //    visibilitychange overlap or invalidate the immediate post-submit refresh.
+          const modalView = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(ProductionUpgradeModal, {
+                gameId: "g-1",
+                gameSlug: "test-game",
+                gameTitle: "Test Game",
+                onClose: () => {},
+              }),
+            ),
+          );
+          await waitFor(() => assert.equal(quoteCalls, 1));
+          pendingQuoteResolvers[0]({
+            gameId: "g-1",
+            gameSlug: "test-game",
+            gameKind: "werewolf",
+            gameTitle: "Test Game",
+            planHash: "plan-1",
+            operatorExempt: false,
+            alreadyComplete: false,
+            anyActive: true,
+            wallet: { totalCredits: 500, monthlyBalance: 0, purchasedGrant: 500, paused: false },
+            visuals: {
+              credits: 0,
+              sceneCount: 0,
+              readyScenes: 1,
+              totalScenes: 4,
+              alreadyComplete: false,
+              inProgress: true,
+              eligible: false,
+            },
+            audio: {
+              credits: 100,
+              clipCount: 12,
+              readyClips: 0,
+              totalClips: 12,
+              alreadyComplete: false,
+              inProgress: false,
+              eligible: true,
+            },
+          });
+
+          const submitBtn = await waitFor(() => modalView.getByText(/Produce audio/i));
+          fireEvent.click(submitBtn);
+          // Immediate post-submit quote refresh starts (quoteCalls === 2)
+          await waitFor(() => assert.equal(quoteCalls, 2));
+
+          // Fire visibilitychange while post-submit refresh is still pending -> MUST NOT start a 3rd request!
+          document.dispatchEvent(new Event("visibilitychange"));
+          await new Promise((r) => setTimeout(r, 20));
+          assert.equal(quoteCalls, 2);
+
+          // Resolve the single post-submit refresh -> modal updates cleanly
+          pendingQuoteResolvers[1]({
+            gameId: "g-1",
+            gameSlug: "test-game",
+            gameKind: "werewolf",
+            gameTitle: "Test Game",
+            planHash: "plan-2",
+            operatorExempt: false,
+            alreadyComplete: false,
+            anyActive: true,
+            wallet: { totalCredits: 400, monthlyBalance: 0, purchasedGrant: 400, paused: false },
+            visuals: {
+              credits: 0,
+              sceneCount: 0,
+              readyScenes: 2,
+              totalScenes: 4,
+              alreadyComplete: false,
+              inProgress: true,
+              eligible: false,
+            },
+            audio: {
+              credits: 0,
+              clipCount: 0,
+              readyClips: 3,
+              totalClips: 12,
+              alreadyComplete: false,
+              inProgress: true,
+              eligible: false,
+            },
+          });
+          await waitFor(() => assert.ok(modalView.queryByText(/Generating \\(3\\/12\\)/i)));
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Codex R4 UI regression subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
   });
 });

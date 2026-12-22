@@ -10,7 +10,7 @@ import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher.j
 import { ensureCreditAccount, findActiveCreditHoldForTarget, settleCreditHold } from "../services/credit-metering.js";
 import { grantPurchasedCredits } from "../services/house-credits.js";
 import { setPayloadObjectStoreForTests, storeJson } from "../services/payload-storage.js";
-import { queueSparseAudioGenerate } from "../services/audio-tracks.js";
+import { AudioTrackConflict, queueSparseAudioGenerate } from "../services/audio-tracks.js";
 import { controlVisualMedia, VisualLeaseLostError } from "../services/visual-media-repair.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 import {
@@ -910,12 +910,25 @@ describe("Post-game player-funded production upgrades", () => {
     expect(tasksWithClips.tasks[0]?.audio?.totalClips).toBeGreaterThan(0);
     expect(tasksWithClips.tasks[0]?.audio?.readyClips).toBe(0);
 
+    const [audioHoldRow] = await db
+      .select({ idempotencyKey: schema.creditHolds.idempotencyKey })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.targetId, bodyA.audioTrackId))
+      .limit(1);
+    expect(audioHoldRow).toBeTruthy();
+    const holdSuffixMatch = audioHoldRow!.idempotencyKey.match(/(req:[0-9a-f]{32}#[0-9a-f]{16})$/);
+    expect(holdSuffixMatch).toBeTruthy();
+    const exactAudioHoldSuffix = holdSuffixMatch![1]!;
+
     const recDigest = sha256StableJson({
       gameId: fixture.influence.id,
       userId: viewerId,
       requestId: reqId,
     }).replace(/^sha256:/, "");
     const recKey = `production_upgrade_receipt:${recDigest}`;
+    const fullAudioMarkerKey = `production_upgrade_audio_full:${fixture.influence.id}`;
+    // Delete the full-audio completion marker to prove recovery restores it atomically.
+    await db.delete(schema.appSettings).where(eq(schema.appSettings.key, fullAudioMarkerKey));
     await db
       .update(schema.appSettings)
       .set({
@@ -928,6 +941,11 @@ describe("Post-game player-funded production upgrades", () => {
           fingerprint: sha256StableJson({ includeVisuals: false, includeAudio: true }),
           includeVisuals: false,
           includeAudio: true,
+          willQueueVisuals: false,
+          willQueueAudio: true,
+          totalCatalogScenes: 1,
+          expectedAudioClipCount: bodyA.queuedAudioClipCount,
+          expectedAudioHoldSuffix: exactAudioHoldSuffix,
           targetSceneRequestIds: [],
           createdAt: new Date().toISOString(),
         }),
@@ -948,8 +966,144 @@ describe("Post-game player-funded production upgrades", () => {
       },
     );
     expect(recovered.status).toBe(202);
-    const recoveredBody = await recovered.json() as { audioTrackId: string };
+    const recoveredBody = await recovered.json() as {
+      audioTrackId: string;
+      queuedAudioClipCount: number;
+    };
     expect(recoveredBody.audioTrackId).toBe(bodyA.audioTrackId);
+    expect(recoveredBody.queuedAudioClipCount).toBe(bodyA.queuedAudioClipCount);
+    const [restoredMarker] = await db
+      .select({ value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(eq(schema.appSettings.key, fullAudioMarkerKey))
+      .limit(1);
+    expect(restoredMarker).toBeTruthy();
+
+    // F-004: mismatched sparse-selection hash on a pending receipt must NOT match an unrelated audio hold
+    // and must NOT write a full-audio completion marker.
+    await db.delete(schema.appSettings).where(eq(schema.appSettings.key, fullAudioMarkerKey));
+    await db
+      .update(schema.appSettings)
+      .set({
+        value: JSON.stringify({
+          status: "pending",
+          gameId: fixture.influence.id,
+          gameSlug: fixture.influence.slug,
+          userId: viewerId,
+          requestId: reqId,
+          fingerprint: sha256StableJson({ includeVisuals: false, includeAudio: true }),
+          includeVisuals: false,
+          includeAudio: true,
+          willQueueVisuals: false,
+          willQueueAudio: true,
+          totalCatalogScenes: 1,
+          expectedAudioClipCount: bodyA.queuedAudioClipCount,
+          expectedAudioHoldSuffix: `${exactAudioHoldSuffix.slice(0, -16)}0000000000000000`,
+          targetSceneRequestIds: [],
+          createdAt: new Date().toISOString(),
+        }),
+      })
+      .where(eq(schema.appSettings.key, recKey));
+    const mismatchedRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: quoteA.planHash,
+          requestId: reqId,
+        }),
+      },
+    );
+    // Does not falsely promote the unrelated audio hold (falls through to active-audio conflict 409)
+    expect(mismatchedRes.status).toBe(409);
+    const [markerAfterMismatch] = await db
+      .select({ value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(eq(schema.appSettings.key, fullAudioMarkerKey))
+      .limit(1);
+    expect(markerAfterMismatch).toBeUndefined();
+
+    // F-004: interrupted combined dispatch (1 of 2 planned visual scenes admitted, audio never started)
+    // accurately reports skippedVisualCount=1, audioTrackId=null, audioError.code="interrupted", and omits fullAudioKey.
+    const partialReqId = `interrupted-combined-${randomUUID()}`;
+    const partialVisualReqIdA = `${partialReqId}:scene-a`;
+    const partialVisualReqIdB = `${partialReqId}:scene-b`;
+    await db.insert(schema.visualMediaRequests).values({
+      id: `vmr-partial-${randomUUID().slice(0, 8)}`,
+      gameId: fixture.influence.id,
+      sceneId: fixture.influence.sceneId,
+      operatorId: viewerId,
+      requestId: partialVisualReqIdA,
+      action: "regenerate",
+      inputHash: "fp-partial-a",
+      input: await storeJson({ action: "regenerate" }),
+      receipt: {
+        accepted: true,
+        code: "queued",
+        message: "Queued",
+        jobId: `job-${randomUUID().slice(0, 8)}`,
+      },
+      createdAt: new Date().toISOString(),
+    });
+    const partialDigest = sha256StableJson({
+      gameId: fixture.influence.id,
+      userId: viewerId,
+      requestId: partialReqId,
+    }).replace(/^sha256:/, "");
+    await db.insert(schema.appSettings).values({
+      key: `production_upgrade_receipt:${partialDigest}`,
+      value: JSON.stringify({
+        status: "pending",
+        gameId: fixture.influence.id,
+        gameSlug: fixture.influence.slug,
+        userId: viewerId,
+        requestId: partialReqId,
+        fingerprint: sha256StableJson({ includeVisuals: true, includeAudio: true }),
+        includeVisuals: true,
+        includeAudio: true,
+        willQueueVisuals: true,
+        willQueueAudio: true,
+        totalCatalogScenes: 2,
+        expectedAudioClipCount: 4,
+        expectedAudioHoldSuffix: "req:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa#bbbbbbbbbbbbbbbb",
+        targetSceneRequestIds: [partialVisualReqIdA, partialVisualReqIdB],
+        createdAt: new Date().toISOString(),
+      }),
+      updatedAt: new Date().toISOString(),
+    });
+    const partialRecovered = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(viewerToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: true,
+          planHash: quoteA.planHash,
+          requestId: partialReqId,
+        }),
+      },
+    );
+    expect(partialRecovered.status).toBe(202);
+    const partialBody = await partialRecovered.json() as {
+      queuedVisualCount: number;
+      skippedVisualCount: number;
+      audioTrackId: string | null;
+      audioError?: { code: string; message: string };
+    };
+    expect(partialBody.queuedVisualCount).toBe(1);
+    expect(partialBody.skippedVisualCount).toBe(1);
+    expect(partialBody.audioTrackId).toBeNull();
+    expect(partialBody.audioError?.code).toBe("interrupted");
+    const [markerAfterInterrupted] = await db
+      .select({ value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(eq(schema.appSettings.key, fullAudioMarkerKey))
+      .limit(1);
+    expect(markerAfterInterrupted).toBeUndefined();
 
     // F-008: published v1 + newer unpublished v2 marks visualsReady=false (matching planner)
     const [scene] = await db
@@ -1135,6 +1289,20 @@ describe("Post-game player-funded production upgrades", () => {
       ),
     ).rejects.toBeInstanceOf(VisualLeaseLostError);
 
+    // F-002: Audio admission transactional leaseFence rejects superseded token with AudioTrackConflict
+    await expect(
+      queueSparseAudioGenerate(db, fixture.influence.id, fixture.producer.userId, {
+        requestId: `stale-lease-audio-${randomUUID()}`,
+        coverage: "partial",
+        momentIds: [fixture.influence.speechId],
+        audience: "public",
+        thinking: true,
+        isProducer: true,
+        bypassCreditEnforcement: true,
+        leaseFence: { key: fenceKey, token: "superseded-old-token" },
+      }),
+    ).rejects.toBeInstanceOf(AudioTrackConflict);
+
     // 3. F-005: Existing scene regeneration with bypassCreditEnforcement succeeds on paused 0-balance credit_enforced operator
     await ensureCreditAccount(db, fixture.producer.userId, { isProducer: false });
     await db
@@ -1195,5 +1363,17 @@ describe("Post-game player-funded production upgrades", () => {
       },
     ]);
     expect(unpubV1Flags.get(fixture.influence.id)?.visualsReady).toBe(true);
+    // Parity check: quote on the exact same unpublished-v1 fixture also reports visuals alreadyComplete
+    const unpubV1QuoteRes = await app.request(
+      `/api/games/${fixture.influence.id}/production-upgrade/quote`,
+      { headers: authHeaders(viewerToken) },
+    );
+    expect(unpubV1QuoteRes.status).toBe(200);
+    const unpubV1Quote = (await unpubV1QuoteRes.json()) as {
+      visuals: { alreadyComplete: boolean; missingScenes: number; credits: number };
+    };
+    expect(unpubV1Quote.visuals.alreadyComplete).toBe(true);
+    expect(unpubV1Quote.visuals.missingScenes).toBe(0);
+    expect(unpubV1Quote.visuals.credits).toBe(0);
   });
 });

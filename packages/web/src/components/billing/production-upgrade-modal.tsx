@@ -52,12 +52,14 @@ export function ProductionUpgradeModal({
     : null;
   const initialOwnerIdRef = useRef<string | null>(currentOwnerId);
   const currentOwnerIdRef = useRef<string | null>(currentOwnerId);
+  const hasAuthContextRef = useRef<boolean>(Boolean(auth));
   const onCloseRef = useRef(onClose);
   const mountedRef = useRef(true);
 
   useEffect(() => {
     currentOwnerIdRef.current = currentOwnerId;
-  }, [currentOwnerId]);
+    hasAuthContextRef.current = Boolean(auth);
+  }, [auth, currentOwnerId]);
 
   useEffect(() => {
     onCloseRef.current = onClose;
@@ -82,11 +84,17 @@ export function ProductionUpgradeModal({
   const initializedSelectionRef = useRef(false);
   const requestIdRef = useRef<string>(generateRequestId());
   const loadEpochRef = useRef(0);
-  const pollInFlightRef = useRef(false);
+  const refreshTokenSeqRef = useRef(0);
+  const inflightRefreshTokenRef = useRef<number | null>(null);
+  const awaitingFirstActiveRefreshRef = useRef(false);
   const postSubmitFailuresRef = useRef(0);
 
+  useEffect(() => {
+    awaitingFirstActiveRefreshRef.current = awaitingFirstActiveRefresh;
+  }, [awaitingFirstActiveRefresh]);
+
   const hasOwnerDrift = useCallback((): boolean => {
-    if (auth && currentOwnerIdRef.current !== initialOwnerIdRef.current) {
+    if (hasAuthContextRef.current && currentOwnerIdRef.current !== initialOwnerIdRef.current) {
       return true;
     }
     const tokenUser = browserTokenOwnerId();
@@ -94,7 +102,7 @@ export function ProductionUpgradeModal({
       return true;
     }
     return false;
-  }, [auth]);
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -157,6 +165,8 @@ export function ProductionUpgradeModal({
       }
       const ownerAtStart = currentOwnerIdRef.current;
       const epoch = ++loadEpochRef.current;
+      const refreshToken = ++refreshTokenSeqRef.current;
+      inflightRefreshTokenRef.current = refreshToken;
       if (!opts?.silent) {
         setLoading(true);
         setLoadError(null);
@@ -211,6 +221,9 @@ export function ProductionUpgradeModal({
         }
         return false;
       } finally {
+        if (inflightRefreshTokenRef.current === refreshToken) {
+          inflightRefreshTokenRef.current = null;
+        }
         if (mountedRef.current && epoch === loadEpochRef.current && !opts?.silent) {
           setLoading(false);
         }
@@ -232,24 +245,21 @@ export function ProductionUpgradeModal({
     if (!shouldPoll) return;
     let active = true;
     const poll = () => {
-      if (!active || document.hidden || pollInFlightRef.current) return;
-      pollInFlightRef.current = true;
+      if (!active || document.hidden || inflightRefreshTokenRef.current !== null) return;
+      const isPostSubmit = awaitingFirstActiveRefreshRef.current;
       void loadQuote({
-        silent: !awaitingFirstActiveRefresh,
-        isPostSubmit: awaitingFirstActiveRefresh,
-      }).finally(() => {
-        pollInFlightRef.current = false;
+        silent: !isPostSubmit,
+        isPostSubmit,
       });
     };
     const timer = window.setInterval(poll, 5_000);
     document.addEventListener("visibilitychange", poll);
     return () => {
       active = false;
-      pollInFlightRef.current = false;
       window.clearInterval(timer);
       document.removeEventListener("visibilitychange", poll);
     };
-  }, [awaitingFirstActiveRefresh, shouldPoll, loadQuote]);
+  }, [shouldPoll, loadQuote]);
 
   const canSelectAudio = Boolean(quote && !quote.audio.alreadyComplete && !quote.audio.inProgress);
   const canSelectVisuals = Boolean(
@@ -316,17 +326,16 @@ export function ProductionUpgradeModal({
         audioError: response.audioError?.message,
       });
       setAwaitingFirstActiveRefresh(true);
+      awaitingFirstActiveRefreshRef.current = true;
       requestIdRef.current = generateRequestId();
       dispatchHouseProductionUpgradeChanged({
         gameId: response.gameId,
         gameSlug: response.gameSlug,
       });
       onSubmitted?.();
-      // Serialize the immediate post-submit refresh with subsequent 5s polls.
-      pollInFlightRef.current = true;
-      void loadQuote({ silent: true, isPostSubmit: true }).finally(() => {
-        pollInFlightRef.current = false;
-      });
+      // loadQuote claims inflightRefreshTokenRef synchronously so subsequent polls
+      // and visibility events cannot overlap or invalidate this refresh.
+      void loadQuote({ silent: true, isPostSubmit: true });
     } catch (err) {
       if (!mountedRef.current || currentOwnerIdRef.current !== ownerAtSubmit || hasOwnerDrift()) {
         return;

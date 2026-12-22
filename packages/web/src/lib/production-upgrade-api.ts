@@ -81,7 +81,7 @@ export interface EnqueueProductionUpgradeResponse {
   queuedAudioClipCount: number;
   audioTrackId: string | null;
   audioError?: {
-    code: "insufficient_credits" | "account_paused" | "conflict";
+    code: "insufficient_credits" | "account_paused" | "conflict" | "interrupted";
     message: string;
   };
   wallet: {

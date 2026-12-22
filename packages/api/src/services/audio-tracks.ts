@@ -382,7 +382,11 @@ export async function preflightSparseAudioGenerate(
   gameId: string,
   userId: string,
   options: QueueSparseAudioOptions,
-): Promise<{ hasExactReplayHold: boolean; requiredRawHoldMillicredits: number }> {
+): Promise<{
+  hasExactReplayHold: boolean;
+  requiredRawHoldMillicredits: number;
+  expectedHoldSuffix: string;
+}> {
   const deliveryMode: GeminiAudioDeliveryMode = options.geminiDeliveryMode ?? "flex";
   if (!isGeminiAudioDeliveryMode(deliveryMode)) {
     throw new StudioInputError("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
@@ -479,7 +483,11 @@ export async function preflightSparseAudioGenerate(
       });
     }
     const quote = estimateAudioClipsQuote({ clips: billableLines });
-    return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
+    return {
+      hasExactReplayHold: false,
+      requiredRawHoldMillicredits: quote.maxHoldMillicredits,
+      expectedHoldSuffix: `req:${identity.requestIdDigest}#${identity.sparseRequestHash}`,
+    };
   }
 
   const keys = identity.keysForTrack(targetTrack.id);
@@ -502,7 +510,11 @@ export async function preflightSparseAudioGenerate(
     ) {
       throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
     }
-    return { hasExactReplayHold: true, requiredRawHoldMillicredits: 0 };
+    return {
+      hasExactReplayHold: true,
+      requiredRawHoldMillicredits: 0,
+      expectedHoldSuffix: `req:${identity.requestIdDigest}#${identity.sparseRequestHash}`,
+    };
   }
 
   const hasUnexpiredRunningLease =
@@ -554,7 +566,11 @@ export async function preflightSparseAudioGenerate(
     });
   }
   const quote = estimateAudioClipsQuote({ clips: billableLines });
-  return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
+  return {
+    hasExactReplayHold: false,
+    requiredRawHoldMillicredits: quote.maxHoldMillicredits,
+    expectedHoldSuffix: `req:${identity.requestIdDigest}#${identity.sparseRequestHash}`,
+  };
 }
 
 /**
