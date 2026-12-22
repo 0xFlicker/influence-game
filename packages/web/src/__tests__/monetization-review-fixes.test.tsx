@@ -1175,13 +1175,31 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           }));
           mock.module("@/app/dashboard/use-dashboard-history", () => ({
             useDashboardHistory: () => ({
-              entries: [],
+              entries: [
+                {
+                  gameId: "g-hist-1",
+                  slug: "g-hist-1",
+                  gameKind: "werewolf",
+                  status: "completed",
+                  title: "Moonlit Village",
+                  episodeNumber: 1,
+                  playedAt: "2026-12-22T00:00:00.000Z",
+                  agentName: "Lyra",
+                  placement: "winner",
+                  mediaProduction: {
+                    visualsReady: false,
+                    visualsActive: false,
+                    audioReady: false,
+                    audioActive: false,
+                  },
+                },
+              ],
               loading: false,
               error: null,
               kind: "all",
               page: 0,
               nextCursor: null,
-              hasAnyHistory: false,
+              hasAnyHistory: true,
               setKind: () => {},
               previous: () => {},
               next: () => {},
@@ -1227,6 +1245,28 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           const privateContainer = oneCreditEl.closest("p");
           assert.ok(privateContainer?.className.includes("ph-no-capture"));
           assert.equal(privateContainer?.hasAttribute("data-analytics-private"), true);
+          // 1 whole spendable credit DOES allow upgrading completed incomplete history entries
+          assert.ok(view.queryByRole("button", { name: /upgrade/i }));
+
+          // 2b. F-016: Fractional legacy balance (600 mCr -> displays "1 credit", but spendable totalCredits === 0)
+          //     MUST show "1 credit" in the masthead while withholding the Upgrade action!
+          currentAccount = { id: "acct-frac-600", roles: ["user"] };
+          walletHandler = async () => ({
+            wallet: {
+              totalCredits: 0,
+              monthlyBalance: 0,
+              purchasedGrant: 0,
+              grantMillicredits: 600,
+              purchasedMillicredits: 0,
+              heldMillicredits: 0,
+              protectedExpiredGrantMillicredits: 0,
+              availableMillicredits: 600,
+            },
+            entitlements: { gameMasterActive: false, planId: "free" },
+          });
+          view.rerender(createElement(DashboardContent));
+          await waitFor(() => assert.ok(view.queryByText(/^1 credit$/i)));
+          assert.equal(view.queryByRole("button", { name: /upgrade/i }), null);
 
           // 3. Independent branch B: 0 credits WITH active Game Master Pass (NOT a link)
           currentAccount = { id: "acct-pass-zero", roles: ["user"] };

@@ -59,6 +59,58 @@ export class VisualLeaseLostError extends Error {
   }
 }
 
+export interface VisualWolfFundingRecord {
+  gameId: string;
+  wolfIds: string[];
+  perWolfMillicredits: number;
+}
+
+export function visualWolfFundingKey(jobId: string): string {
+  return `visual-wolf-funding:v1:${jobId}`;
+}
+
+export function parseVisualWolfFunding(raw: string | null | undefined): VisualWolfFundingRecord | null {
+  if (!raw) return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const rec = parsed as Record<string, unknown>;
+    if (
+      typeof rec.gameId !== "string"
+      || !Array.isArray(rec.wolfIds)
+      || !rec.wolfIds.every((id) => typeof id === "string")
+      || typeof rec.perWolfMillicredits !== "number"
+      || !Number.isSafeInteger(rec.perWolfMillicredits)
+      || rec.perWolfMillicredits < 0
+    ) {
+      return null;
+    }
+    return {
+      gameId: rec.gameId,
+      wolfIds: [...new Set(rec.wolfIds)],
+      perWolfMillicredits: rec.perWolfMillicredits,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export async function upsertVisualWolfFunding(
+  dbOrTx: Pick<DrizzleDB, "insert">,
+  jobId: string,
+  record: VisualWolfFundingRecord,
+): Promise<void> {
+  const key = visualWolfFundingKey(jobId);
+  const value = JSON.stringify(record);
+  await dbOrTx
+    .insert(schema.appSettings)
+    .values({ key, value, updatedAt: new Date().toISOString() })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value, updatedAt: new Date().toISOString() },
+    });
+}
+
 export interface ControlVisualMediaOptions {
   oneAtATime?: boolean;
   studioSessionId?: string;
@@ -69,6 +121,8 @@ export interface ControlVisualMediaOptions {
   fixedPrice?: boolean;
   /** Optional batch-allocated uncached wolf-form count so sibling wolf scenes in one batch do not double-charge. */
   uncachedWolfFormsOverride?: number;
+  /** Optional batch-allocated wolf player IDs funded by this job's reservation (for funding tracking & transfer). */
+  fundedWolfPlayerIdsOverride?: readonly string[];
   leaseFence?: { key: string; token: string };
 }
 
@@ -234,12 +288,25 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
               ? "verify"
               : "regenerate";
         const panelCount = visualScenePanelCount(plan.cast.length);
+        const unresolvedWolfIds = plan.cast
+          .filter(member => Boolean(member.variant && !member.variant.resolved))
+          .map(member => member.id);
+        const fundedWolfPlayerIds =
+          effectivePricingMode === "verify" || effectivePricingMode === "harmonize"
+            ? []
+            : options.fundedWolfPlayerIdsOverride !== undefined
+              ? [...new Set(options.fundedWolfPlayerIdsOverride)]
+              : options.uncachedWolfFormsOverride !== undefined
+                ? unresolvedWolfIds.slice(0, options.uncachedWolfFormsOverride)
+                : unresolvedWolfIds;
         const uncachedWolfForms =
           effectivePricingMode === "verify" || effectivePricingMode === "harmonize"
             ? 0
-            : options.uncachedWolfFormsOverride !== undefined
-              ? options.uncachedWolfFormsOverride
-              : plan.cast.filter(member => Boolean(member.variant && !member.variant.resolved)).length;
+            : options.fundedWolfPlayerIdsOverride !== undefined
+              ? fundedWolfPlayerIds.length
+              : options.uncachedWolfFormsOverride !== undefined
+                ? options.uncachedWolfFormsOverride
+                : unresolvedWolfIds.length;
         const quote = estimateVisualSceneQuote({
           imageModel: renderContext.imageModel,
           sceneCount: 1,
@@ -269,6 +336,26 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           forceCreditEnforcement: options.forceCreditEnforcement,
           fixedPrice: options.fixedPrice,
         });
+        if (unresolvedWolfIds.length > 0 && effectivePricingMode === "regenerate") {
+          const perWolfMillicredits = options.fixedPrice
+            ? computeFixedVisualSceneMillicredits({
+                imageModel: renderContext.imageModel,
+                panelCount: 1,
+                uncachedWolfForms: 1,
+                mode: "forms",
+              })
+            : estimateVisualSceneQuote({
+                imageModel: renderContext.imageModel,
+                sceneCount: 0,
+                uncachedWolfForms: 1,
+                mode: "forms",
+              }).maxHoldMillicredits;
+          await upsertVisualWolfFunding(tx, id, {
+            gameId,
+            wolfIds: fundedWolfPlayerIds,
+            perWolfMillicredits,
+          });
+        }
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };
       }
     } catch (error) {

@@ -53,7 +53,12 @@ import { loadPayloads, readJson } from "./payload-storage.js";
 import { StudioInputError } from "./production-export-selection.js";
 import { replayHuddleForDialogue, replayHuddleSchedules } from "./replay-huddle-staging.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { controlVisualMedia, readVisualSceneSummaries } from "./visual-media-repair.js";
+import {
+  controlVisualMedia,
+  parseVisualWolfFunding,
+  readVisualSceneSummaries,
+  visualWolfFundingKey,
+} from "./visual-media-repair.js";
 import {
   readReplayVisualSceneCatalog,
   renderMissingReplayScene,
@@ -79,6 +84,17 @@ function catalogSceneWolfIds(scene: CatalogScene): readonly string[] {
   return "wolfIds" in scene && Array.isArray(scene.wolfIds) ? scene.wolfIds : [];
 }
 
+function matchesCatalogScene(
+  sceneInput: { key: string; previewHash: string; sceneId?: string | null },
+  catalogScene: CatalogScene | undefined,
+): catalogScene is CatalogScene {
+  if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) return false;
+  if (sceneInput.sceneId !== undefined && sceneInput.sceneId !== null) {
+    return catalogScene.sceneId === sceneInput.sceneId;
+  }
+  return true;
+}
+
 async function readActiveGameWolfFormPlayerIds(
   db: Pick<DrizzleDB, "select">,
   game: { id: string; gameKind: string; status: string },
@@ -88,6 +104,7 @@ async function readActiveGameWolfFormPlayerIds(
   const [activeJobs, preparingScenes] = await Promise.all([
     db
       .select({
+        id: schema.visualRepairJobs.id,
         sceneId: schema.visualRepairJobs.sceneId,
         plan: schema.visualRepairJobs.plan,
       })
@@ -110,20 +127,55 @@ async function readActiveGameWolfFormPlayerIds(
           )
       : Promise.resolve([]),
   ]);
-  const activeSceneIds = new Set<string>();
+
   const activeWolfIds = new Set<string>();
-  for (const job of activeJobs) {
-    if (job.sceneId) activeSceneIds.add(job.sceneId);
-    for (const member of job.plan?.cast ?? []) {
-      if (member.variant && !member.variant.resolved) {
-        activeWolfIds.add(member.id);
+  if (activeJobs.length > 0) {
+    const jobIds = activeJobs.map((j) => j.id);
+    const fundingKeys = jobIds.map((id) => visualWolfFundingKey(id));
+    const [fundingRows, openHolds] = await Promise.all([
+      db
+        .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+        .from(schema.appSettings)
+        .where(inArray(schema.appSettings.key, fundingKeys)),
+      db
+        .select({ targetId: schema.creditHolds.targetId })
+        .from(schema.creditHolds)
+        .where(
+          and(
+            eq(schema.creditHolds.operationKind, "visual_scene"),
+            inArray(schema.creditHolds.targetId, jobIds),
+            inArray(schema.creditHolds.state, ["held", "uncertain"]),
+          ),
+        ),
+    ]);
+    const fundingByKey = new Map(
+      fundingRows.map((row) => [row.key, parseVisualWolfFunding(row.value)]),
+    );
+    const openHoldTargets = new Set(openHolds.map((h) => h.targetId));
+
+    for (const job of activeJobs) {
+      const funding = fundingByKey.get(visualWolfFundingKey(job.id));
+      if (funding) {
+        // Only count explicitly funded wolf IDs whose hold is still open; an unfunded sibling
+        // (`wolfIds: []`) or a job whose hold was released must NEVER suppress wolf charges.
+        if (openHoldTargets.has(job.id)) {
+          for (const wolfId of funding.wolfIds) activeWolfIds.add(wolfId);
+        }
+        continue;
+      }
+      // Legacy active jobs without a funding record fall back to unresolved cast variants.
+      for (const member of job.plan?.cast ?? []) {
+        if (member.variant && !member.variant.resolved) {
+          activeWolfIds.add(member.id);
+        }
       }
     }
   }
-  for (const row of preparingScenes) activeSceneIds.add(row.id);
-  if (activeSceneIds.size > 0) {
+
+  const preparingSceneIds = new Set(preparingScenes.map((row) => row.id));
+  if (preparingSceneIds.size > 0) {
     for (const scene of catalog.scenes) {
-      if (scene.sceneId && activeSceneIds.has(scene.sceneId)) {
+      if (scene.sceneId && preparingSceneIds.has(scene.sceneId)) {
         for (const wolfId of catalogSceneWolfIds(scene)) activeWolfIds.add(wolfId);
       }
     }
@@ -707,10 +759,6 @@ export async function planStudioMedia(
           ])
         : [new Set<string>(), new Set<string>()];
     const billedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
-    // Also include any active scenes classified above (e.g. pending original scenes).
-    for (const scene of activeRaw) {
-      for (const id of catalogSceneWolfIds(scene)) billedWolfIds.add(id);
-    }
 
     const buildBillableSceneItem = (
       scene: CatalogScene,
@@ -1036,9 +1084,8 @@ export async function enqueueBatchVisuals(
     const sceneRequestId = sceneRequestIds[i]!;
     if (priorByRequestId.has(sceneRequestId)) continue;
     const catalogScene = catalogByKey.get(sceneInput.key);
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
-    if (effectiveSceneId) candidateSceneIds.add(effectiveSceneId);
+    if (!matchesCatalogScene(sceneInput, catalogScene)) continue;
+    if (catalogScene.sceneId) candidateSceneIds.add(catalogScene.sceneId);
   }
   const pendingSceneIds = new Set<string>();
   if (candidateSceneIds.size > 0) {
@@ -1091,10 +1138,9 @@ export async function enqueueBatchVisuals(
       // terminal prior receipts whose jobs failed and released holds must NOT suppress wolf charges.
       continue;
     }
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    if (!matchesCatalogScene(sceneInput, catalogScene)) continue;
+    const effectiveSceneId = catalogScene.sceneId;
     if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
-      for (const id of catalogSceneWolfIds(catalogScene)) headroomWolfIds.add(id);
       continue;
     }
 
@@ -1122,20 +1168,9 @@ export async function enqueueBatchVisuals(
     await assertOperatorCreditHeadroom(db, operatorId, requiredBatchMillicredits, options);
   }
 
-  // Track wolf forms actually funded by cached variants, currently active jobs, or newly
-  // accepted dispatches in this loop (never trusting terminal prior receipts whose holds released).
+  // Track wolf forms actually funded by cached variants, currently active funded jobs, or newly
+  // accepted dispatches in this loop (never trusting terminal or unfunded sibling jobs).
   const dispatchedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
-  for (let i = 0; i < request.scenes.length; i++) {
-    const sceneInput = request.scenes[i]!;
-    const sceneRequestId = sceneRequestIds[i]!;
-    if (priorByRequestId.has(sceneRequestId)) continue;
-    const catalogScene = catalogByKey.get(sceneInput.key);
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
-    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
-      for (const id of catalogSceneWolfIds(catalogScene)) dispatchedWolfIds.add(id);
-    }
-  }
 
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
@@ -1175,7 +1210,7 @@ export async function enqueueBatchVisuals(
       continue;
     }
 
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) {
+    if (!matchesCatalogScene(sceneInput, catalogScene)) {
       skipped.push({
         sceneKey: sceneInput.key,
         code: "stale_preview",
@@ -1184,7 +1219,7 @@ export async function enqueueBatchVisuals(
       continue;
     }
 
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    const effectiveSceneId = catalogScene.sceneId;
     const sceneNewWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !dispatchedWolfIds.has(id));
     if (options.onBeforeUnitDispatch) {
       await options.onBeforeUnitDispatch();
@@ -1209,6 +1244,7 @@ export async function enqueueBatchVisuals(
             forceCreditEnforcement: options.forceCreditEnforcement,
             fixedPrice: options.fixedPrice,
             uncachedWolfFormsOverride: sceneNewWolfIds.length,
+            fundedWolfPlayerIdsOverride: sceneNewWolfIds,
             leaseFence: options.leaseFence,
           },
         );
@@ -1290,6 +1326,7 @@ export async function enqueueBatchVisuals(
           forceCreditEnforcement: options.forceCreditEnforcement,
           fixedPrice: options.fixedPrice,
           uncachedWolfFormsOverride: sceneNewWolfIds.length,
+          fundedWolfPlayerIdsOverride: sceneNewWolfIds,
           leaseFence: options.leaseFence,
         },
       );

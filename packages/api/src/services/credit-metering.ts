@@ -1,4 +1,4 @@
-import { and, desc, eq, inArray, lte, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, lte, ne, sql } from "drizzle-orm";
 import {
   computeRenderCostMicrousd,
   emptyStudioSessionSpendSummary,
@@ -1042,6 +1042,66 @@ export async function releaseActiveCreditHoldForTarget(
   return releaseCreditHold(dbOrTx, {
     holdId: active.id,
     ...(options?.cogsRecord ? { cogsRecord: options.cogsRecord } : {}),
+  });
+}
+
+/**
+ * Atomically transfers a portion of `held_millicredits` from one open hold to another open hold
+ * owned by the same user (leaving `credit_accounts.held_millicredits` invariant). Used when a
+ * fixed-price visual scene holding shared wolf-form funding fails terminally while an active
+ * sibling scene in the same batch still needs those wolf forms.
+ */
+export async function transferCreditHoldPortion(
+  dbOrTx: CreditMeteringDb,
+  input: {
+    fromHoldId: string;
+    toHoldId: string;
+    transferMillicredits: number;
+  },
+): Promise<{ transferredMillicredits: number }> {
+  const requested = assertNonNegativeSafeInt(input.transferMillicredits, "transferMillicredits");
+  if (requested === 0 || input.fromHoldId === input.toHoldId) {
+    return { transferredMillicredits: 0 };
+  }
+  return dbOrTx.transaction(async (tx) => {
+    const [peekFrom] = await tx
+      .select({ userId: schema.creditHolds.userId })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, input.fromHoldId));
+    if (!peekFrom) return { transferredMillicredits: 0 };
+
+    // Strict global lock order: credit_accounts -> credit_holds (ordered by ascending id).
+    await ensureCreditAccount(tx, peekFrom.userId, { lockForUpdate: true });
+    const orderedIds = [input.fromHoldId, input.toHoldId].sort();
+    const lockedHolds = await tx
+      .select()
+      .from(schema.creditHolds)
+      .where(inArray(schema.creditHolds.id, orderedIds))
+      .orderBy(asc(schema.creditHolds.id))
+      .for("update");
+    const fromHold = lockedHolds.find((h) => h.id === input.fromHoldId);
+    const toHold = lockedHolds.find((h) => h.id === input.toHoldId);
+    if (
+      !fromHold
+      || !toHold
+      || fromHold.userId !== toHold.userId
+      || (fromHold.state !== "held" && fromHold.state !== "uncertain")
+      || toHold.state !== "held"
+    ) {
+      return { transferredMillicredits: 0 };
+    }
+    const transferMc = Math.min(requested, fromHold.heldMillicredits);
+    if (transferMc <= 0) return { transferredMillicredits: 0 };
+
+    await tx
+      .update(schema.creditHolds)
+      .set({ heldMillicredits: fromHold.heldMillicredits - transferMc })
+      .where(eq(schema.creditHolds.id, fromHold.id));
+    await tx
+      .update(schema.creditHolds)
+      .set({ heldMillicredits: toHold.heldMillicredits + transferMc })
+      .where(eq(schema.creditHolds.id, toHold.id));
+    return { transferredMillicredits: transferMc };
   });
 }
 

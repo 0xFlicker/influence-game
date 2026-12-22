@@ -2,14 +2,21 @@ import { operationalError } from "@influence/engine/operational-errors";
 import { Hydrated, loadPayloads } from "./payload-storage.js";
 import { resolveCharacterVariants } from "./visual-character-variants.js";
 import { randomUUID } from "node:crypto";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { assertVisualAnchors, assertVisualShot } from "@influence/engine/visual-mode";
 import { annotateVisualScene } from "./visual-scene-localization.js";
 import { readVisualArtifact, storeVisualArtifact, type StoredVisualScene } from "./visual-scene-store.js";
 import { readGameVisualImageModel } from "./visual-policy.js";
 import { renderVisualCandidate } from "./visual-scene-renderer.js";
-import { mediaAttempts, VISUAL_LOCALIZATION_VERSION } from "./visual-media-repair.js";
+import {
+  mediaAttempts,
+  parseVisualWolfFunding,
+  upsertVisualWolfFunding,
+  VISUAL_LOCALIZATION_VERSION,
+  visualWolfFundingKey,
+} from "./visual-media-repair.js";
+import { WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { preparePlayerVisualJobRetry, rollupVisualRepairJobCost } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -20,6 +27,7 @@ import {
   markActiveCreditHoldUncertainForTarget,
   releaseActiveCreditHoldForTarget,
   settleActiveCreditHoldForTarget,
+  transferCreditHoldPortion,
   visualScenePanelCount,
   type CreditMeteringTx,
 } from "./credit-metering.js";
@@ -36,6 +44,94 @@ async function isPlayerAutoRecoverableVisualJob(
     && (activeHold.idempotencyKey.startsWith("fixed:")
       || activeHold.idempotencyKey.startsWith("opexempt:")),
   );
+}
+
+async function transferFundedWolfHoldToActiveSiblings(
+  tx: CreditMeteringTx,
+  failedJobId: string,
+  failedHold: { id: string; userId: string; gameId: string | null; heldMillicredits: number },
+): Promise<void> {
+  if (!failedHold.gameId) return;
+  const [fundingRow] = await tx
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, visualWolfFundingKey(failedJobId)))
+    .for("update");
+  const funding = parseVisualWolfFunding(fundingRow?.value);
+  if (!funding || funding.wolfIds.length === 0 || funding.perWolfMillicredits <= 0) return;
+
+  const activeSiblings = await tx
+    .select({
+      id: schema.visualRepairJobs.id,
+      plan: schema.visualRepairJobs.plan,
+    })
+    .from(schema.visualRepairJobs)
+    .where(
+      and(
+        eq(schema.visualRepairJobs.gameId, failedHold.gameId),
+        eq(schema.visualRepairJobs.operatorId, failedHold.userId),
+        ne(schema.visualRepairJobs.id, failedJobId),
+        inArray(schema.visualRepairJobs.status, ["queued", "rendering", "verifying"]),
+      ),
+    )
+    .orderBy(asc(schema.visualRepairJobs.createdAt), asc(schema.visualRepairJobs.id));
+  if (activeSiblings.length === 0) return;
+
+  const remainingWolfIds = new Set(funding.wolfIds);
+  for (const sibling of activeSiblings) {
+    if (remainingWolfIds.size === 0) break;
+    const siblingNeededWolfIds = (sibling.plan?.cast ?? [])
+      .filter((member) => Boolean(member.variant && !member.variant.resolved))
+      .map((member) => member.id);
+    if (siblingNeededWolfIds.length === 0) continue;
+
+    const siblingHold = await findActiveCreditHoldForTarget(tx, "visual_scene", sibling.id);
+    if (
+      !siblingHold
+      || siblingHold.state !== "held"
+      || siblingHold.userId !== failedHold.userId
+      || !siblingHold.idempotencyKey.startsWith("fixed:")
+    ) {
+      continue;
+    }
+
+    const [siblingFundingRow] = await tx
+      .select({ value: schema.appSettings.value })
+      .from(schema.appSettings)
+      .where(eq(schema.appSettings.key, visualWolfFundingKey(sibling.id)))
+      .for("update");
+    const siblingFunding = parseVisualWolfFunding(siblingFundingRow?.value) ?? {
+      gameId: failedHold.gameId,
+      wolfIds: [],
+      perWolfMillicredits: funding.perWolfMillicredits,
+    };
+    const transferWolfIds = siblingNeededWolfIds.filter(
+      (id) => remainingWolfIds.has(id) && !siblingFunding.wolfIds.includes(id),
+    );
+    if (transferWolfIds.length === 0) continue;
+
+    const transferMc = transferWolfIds.length * funding.perWolfMillicredits;
+    const { transferredMillicredits } = await transferCreditHoldPortion(tx, {
+      fromHoldId: failedHold.id,
+      toHoldId: siblingHold.id,
+      transferMillicredits: transferMc,
+    });
+    if (transferredMillicredits <= 0) continue;
+
+    for (const id of transferWolfIds) remainingWolfIds.delete(id);
+    await upsertVisualWolfFunding(tx, sibling.id, {
+      gameId: failedHold.gameId,
+      wolfIds: [...siblingFunding.wolfIds, ...transferWolfIds],
+      perWolfMillicredits: siblingFunding.perWolfMillicredits || funding.perWolfMillicredits,
+    });
+  }
+
+  if (remainingWolfIds.size !== funding.wolfIds.length) {
+    await upsertVisualWolfFunding(tx, failedJobId, {
+      ...funding,
+      wolfIds: Array.from(remainingWolfIds),
+    });
+  }
 }
 
 async function finalizeVisualRepairJobMetering(
@@ -57,6 +153,12 @@ async function finalizeVisualRepairJobMetering(
       || rollup.attemptCount === 0
       || (rollup.pricedCount === rollup.attemptCount && (rollup.costMicrousd ?? 0) === 0)
     ) {
+      // If a failed fixed-price scene was holding shared wolf-form funding for active siblings
+      // in the same batch, atomically transfer that wolf-form funding before releasing the
+      // failed scene's remaining base hold so exactly one funded form charge survives.
+      if (isFixedPlayerHold && activeHold) {
+        await transferFundedWolfHoldToActiveSiblings(tx, jobId, activeHold);
+      }
       const cogsRecord =
         isFixedPlayerHold && rollup.attemptCount > 0
           ? {
@@ -171,6 +273,143 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     if ((job.mode === "harmonize" || job.sourceVersionId) && (!source?.shots || source.shots.mode === "portraits" || source.shots.groups.length < 2)) throw new Error("Saved harmonization panels are unavailable");
     const onStep = async (step: string) => { await db.transaction(async tx => { await guard(tx); await tx.update(jobs).set({ step, status: step.startsWith("verifying") ? "verifying" : "rendering" }).where(eq(jobs.id, job.id)); }); };
     signal.throwIfAborted();
+    // Before generating any uncached wolf forms on a fixed-price sibling job, verify that this
+    // job either owns their funding or waits cleanly while the funded sibling completes/transfers.
+    if (!source) {
+      const unresolvedWolves = job.plan.cast.filter(
+        (member) => Boolean(member.variant && !member.variant.resolved),
+      );
+      if (unresolvedWolves.length > 0) {
+        const [activeHold, fundingRow, cachedVariants] = await Promise.all([
+          findActiveCreditHoldForTarget(db, "visual_scene", job.id),
+          db
+            .select({ value: schema.appSettings.value })
+            .from(schema.appSettings)
+            .where(eq(schema.appSettings.key, visualWolfFundingKey(job.id)))
+            .limit(1),
+          db
+            .select({
+              playerId: schema.visualCharacterVariants.playerId,
+              sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+            })
+            .from(schema.visualCharacterVariants)
+            .where(
+              and(
+                eq(schema.visualCharacterVariants.gameId, job.gameId),
+                eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION),
+              ),
+            ),
+        ]);
+        const myFunding = parseVisualWolfFunding(fundingRow[0]?.value);
+        if (activeHold?.idempotencyKey.startsWith("fixed:") && myFunding) {
+          const cachedSet = new Set(
+            cachedVariants.map((v) => `${v.playerId}:${v.sourceArtifactId}`),
+          );
+          const unfundedUncached = unresolvedWolves
+            .filter(
+              (m) =>
+                !cachedSet.has(`${m.id}:${m.variant!.sourceArtifactId}`)
+                && !myFunding.wolfIds.includes(m.id),
+            )
+            .map((m) => m.id);
+          if (unfundedUncached.length > 0) {
+            const activeSiblings = await db
+              .select({ id: jobs.id })
+              .from(jobs)
+              .where(
+                and(
+                  eq(jobs.gameId, job.gameId),
+                  ne(jobs.id, job.id),
+                  inArray(jobs.status, ["queued", "rendering", "verifying"]),
+                ),
+              );
+            const siblingIds = activeSiblings.map((s) => s.id);
+            const [siblingFundingRows, siblingOpenHolds] = siblingIds.length > 0
+              ? await Promise.all([
+                  db
+                    .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+                    .from(schema.appSettings)
+                    .where(inArray(schema.appSettings.key, siblingIds.map((id) => visualWolfFundingKey(id)))),
+                  db
+                    .select({ targetId: schema.creditHolds.targetId })
+                    .from(schema.creditHolds)
+                    .where(
+                      and(
+                        eq(schema.creditHolds.operationKind, "visual_scene"),
+                        inArray(schema.creditHolds.targetId, siblingIds),
+                        inArray(schema.creditHolds.state, ["held", "uncertain"]),
+                      ),
+                    ),
+                ])
+              : [[], []];
+            const siblingOpenSet = new Set(siblingOpenHolds.map((h) => h.targetId));
+            const siblingFundedSet = new Set<string>();
+            for (const row of siblingFundingRows) {
+              const jobIdMatch = siblingIds.find((id) => visualWolfFundingKey(id) === row.key);
+              if (!jobIdMatch || !siblingOpenSet.has(jobIdMatch)) continue;
+              const parsed = parseVisualWolfFunding(row.value);
+              if (parsed) {
+                for (const id of parsed.wolfIds) siblingFundedSet.add(id);
+              }
+            }
+            const coveredByActiveSibling = unfundedUncached.every((id) => siblingFundedSet.has(id));
+            if (coveredByActiveSibling && job.owner) {
+              const requeued = await db.transaction(async (tx) => {
+                const [updated] = await tx
+                  .update(jobs)
+                  .set({
+                    status: "queued",
+                    step: "waiting for character forms",
+                    failure: null,
+                    owner: null,
+                    leaseUntil: new Date(Date.now() + 5_000).toISOString(),
+                  })
+                  .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
+                  .returning({ id: jobs.id });
+                return Boolean(updated);
+              });
+              if (requeued) {
+                fireAndForgetAsyncJob("visual_repair", job.id, { delaySeconds: 5 });
+                return;
+              }
+            }
+            // Re-check our own funding and cached variants once in case a sibling just transferred
+            // funding or finished caching variants between our initial read and sibling lookup.
+            const [freshFundingRow, freshCached] = await Promise.all([
+              db
+                .select({ value: schema.appSettings.value })
+                .from(schema.appSettings)
+                .where(eq(schema.appSettings.key, visualWolfFundingKey(job.id)))
+                .limit(1),
+              db
+                .select({
+                  playerId: schema.visualCharacterVariants.playerId,
+                  sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+                })
+                .from(schema.visualCharacterVariants)
+                .where(
+                  and(
+                    eq(schema.visualCharacterVariants.gameId, job.gameId),
+                    eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION),
+                  ),
+                ),
+            ]);
+            const freshFunding = parseVisualWolfFunding(freshFundingRow[0]?.value);
+            const freshCachedSet = new Set(
+              freshCached.map((v) => `${v.playerId}:${v.sourceArtifactId}`),
+            );
+            const stillUnfunded = unresolvedWolves.some(
+              (m) =>
+                !freshCachedSet.has(`${m.id}:${m.variant!.sourceArtifactId}`)
+                && !(freshFunding?.wolfIds.includes(m.id) ?? false),
+            );
+            if (stillUnfunded) {
+              throw new Error("Wolf-form funding is unavailable");
+            }
+          }
+        }
+      }
+    }
     const plan = source ? job.plan : await resolveVariants(db, job.gameId, job.plan, { signal, guard, sceneId, jobId: job.id, onStep, imageModel });
     signal.throwIfAborted();
     const scene: StoredVisualScene = { ...original, plan, status: "preparing", candidateArtifactId: job.sourceImageId, repairMode: job.sourceImageId ? "verify" : "regenerate" };
@@ -266,6 +505,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       errorMessage === "Scene missing"
       || errorMessage === "Scene repair requires a scene"
       || errorMessage === "Wolf-form repair is no longer current"
+      || errorMessage === "Wolf-form funding is unavailable"
       || errorMessage === "Saved harmonization panels are unavailable"
       || errorMessage === "Media job lease lost"
       || errorMessage === "Visual upgrade exhausted automatic retry allowance"

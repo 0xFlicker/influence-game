@@ -90,7 +90,8 @@ export function DashboardContent() {
   const [agentsError, setAgentsError] = useState<string | null>(null);
   const [walletSummary, setWalletSummary] = useState<{
     ownerId: string;
-    totalCredits: number;
+    displayTotalCredits: number;
+    spendableCredits: number;
     gameMasterActive: boolean;
   } | null>(null);
   const [dataOwner, setDataOwner] = useState<string | null>(null);
@@ -117,7 +118,8 @@ export function DashboardContent() {
         if (request === dataRequest.current) {
           setWalletSummary({
             ownerId: accountId,
-            totalCredits: resolveWalletDisplayBalances(summary.wallet).totalCredits,
+            displayTotalCredits: resolveWalletDisplayBalances(summary.wallet).totalCredits,
+            spendableCredits: summary.wallet.totalCredits,
             gameMasterActive: Boolean(summary.entitlements?.gameMasterActive),
           });
         }
@@ -162,14 +164,14 @@ export function DashboardContent() {
       ? walletSummary
       : null;
   const showCreditReadout = Boolean(
-    visibleWallet && (visibleWallet.totalCredits > 0 || visibleWallet.gameMasterActive),
+    visibleWallet && (visibleWallet.displayTotalCredits > 0 || visibleWallet.gameMasterActive),
   );
   const isOperator = Boolean(
     authenticated &&
       account?.roles?.some((role) => role === "admin" || role === "sysop" || role === "producer"),
   );
   const canUpgradeHistory = Boolean(
-    authenticated && accountId && (isOperator || (visibleWallet && visibleWallet.totalCredits > 0)),
+    authenticated && accountId && (isOperator || (visibleWallet && visibleWallet.spendableCredits > 0)),
   );
   const dashboardLoading = dataOwner !== accountId || agentsLoading || history.loading;
   const wakeStage = useColdStartStage(dashboardLoading);
@@ -210,8 +212,8 @@ export function DashboardContent() {
         {showCreditReadout && visibleWallet && (
           <p className={`${styles.mastheadWallet} ph-no-capture`} data-analytics-private>
             <span className={styles.mastheadWalletAmount}>
-              {visibleWallet.totalCredits.toLocaleString()}{" "}
-              {visibleWallet.totalCredits === 1 ? "credit" : "credits"}
+              {visibleWallet.displayTotalCredits.toLocaleString()}{" "}
+              {visibleWallet.displayTotalCredits === 1 ? "credit" : "credits"}
             </span>
             {visibleWallet.gameMasterActive && (
               <>

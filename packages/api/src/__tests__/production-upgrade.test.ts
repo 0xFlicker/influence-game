@@ -4749,4 +4749,206 @@ describe("Post-game player-funded production upgrades", () => {
       }),
     );
   }, 15_000);
+
+  test("Codex R3 regressions (F-014, F-015): mismatched batch sceneId is rejected without job/hold, and already-queued sibling receives transferred wolf-form funding when primary wolf job fails", async () => {
+    const catalog = await readReplayVisualSceneCatalog(db, fixture.werewolf.id);
+    const wolfScenes = catalog.scenes.filter(
+      (s) => "wolfIds" in s && Array.isArray(s.wolfIds) && s.wolfIds.length > 0,
+    );
+    expect(wolfScenes.length).toBeGreaterThanOrEqual(2);
+    const [w0, w1] = [wolfScenes[0]!, wolfScenes[1]!];
+    const w0WolfCount = "wolfIds" in w0 && Array.isArray(w0.wolfIds) ? w0.wolfIds.length : 0;
+    const w1WolfCount = "wolfIds" in w1 && Array.isArray(w1.wolfIds) ? w1.wolfIds.length : 0;
+    expect(w0WolfCount).toBeGreaterThan(0);
+    expect(w1WolfCount).toBe(w0WolfCount);
+
+    // 1. F-014: Pairing a missing catalog preview (sceneId === null) with another stored scene's sceneId
+    //    must reject as stale_preview with zero jobs created and zero credit holds reserved!
+    expect(w0.sceneId).toBeNull();
+    await ensureCreditAccount(db, viewerId, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    const mismatched = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f014-mismatch-${randomUUID()}`,
+        scenes: [
+          {
+            key: w0.key,
+            previewHash: w0.previewHash,
+            sceneId: fixture.influence.sceneId,
+          },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(mismatched.queued).toHaveLength(0);
+    expect(mismatched.skipped).toEqual([
+      expect.objectContaining({ sceneKey: w0.key, code: "stale_preview" }),
+    ]);
+    const mismatchHolds = await db
+      .select()
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.userId, viewerId));
+    expect(mismatchHolds).toHaveLength(0);
+
+    // 2. F-015: Two fixed-price wolf scenes queued together (w0 funded with wolf forms, w1 base-only).
+    const w0ExpectedHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w0.participants.length),
+      uncachedWolfForms: w0WolfCount,
+    });
+    const w1BaseHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w1.participants.length),
+      uncachedWolfForms: 0,
+    });
+    const w1WithWolvesHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w1.participants.length),
+      uncachedWolfForms: w1WolfCount,
+    });
+
+    const batch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f015-siblings-${randomUUID()}`,
+        scenes: [
+          { key: w0.key, previewHash: w0.previewHash },
+          { key: w1.key, previewHash: w1.previewHash },
+        ],
+      },
+      { isProducer: false, forceCreditEnforcement: true, fixedPrice: true },
+    );
+    expect(batch.queued).toHaveLength(2);
+    const w0JobId = batch.queued.find((q) => q.sceneKey === w0.key)!.jobId;
+    const w1JobId = batch.queued.find((q) => q.sceneKey === w1.key)!.jobId;
+    expect((await findActiveCreditHoldForTarget(db, "visual_scene", w0JobId))?.heldMillicredits).toBe(w0ExpectedHold);
+    expect((await findActiveCreditHoldForTarget(db, "visual_scene", w1JobId))?.heldMillicredits).toBe(w1BaseHold);
+
+    // (a) If unfunded sibling w1 is claimed BEFORE funded w0 runs, w1 waits cleanly (requeues without calling resolveVariants!)
+    const w1Owner = `worker-w1-early-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: w1Owner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    const [w1ClaimedEarly] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    let variantCalls = 0;
+    await executeVisualMediaJob(
+      db,
+      { ...w1ClaimedEarly!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async () => { throw new Error("render should not run while waiting for wolf forms"); },
+      async (_db, _gid, plan) => {
+        variantCalls += 1;
+        return plan;
+      },
+    );
+    expect(variantCalls).toBe(0);
+    const [w1AfterWait] = await db
+      .select({ status: schema.visualRepairJobs.status, step: schema.visualRepairJobs.step })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    expect(w1AfterWait?.status).toBe("queued");
+    expect(w1AfterWait?.step).toBe("waiting for character forms");
+
+    // (b) Now w0 fails terminally BEFORE generating variants -> w0 atomically transfers wolf-form funding to w1
+    //     and refunds w0's base hold!
+    const w0Owner = `worker-w0-fail-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: w0Owner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, w0JobId));
+    const [w0Claimed] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w0JobId));
+    await executeVisualMediaJob(
+      db,
+      { ...w0Claimed!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+      new AbortController().signal,
+      async () => { throw new Error("Scene missing"); },
+      async () => { throw new Error("Scene missing"); },
+    );
+
+    const [w0Final] = await db
+      .select({ status: schema.visualRepairJobs.status })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w0JobId));
+    expect(w0Final?.status).toBe("failed");
+
+    // w0's hold is released (only w0's base scene fee refunded); w1's hold grew by exact wolf-form funding!
+    const [w0HoldRow] = await db
+      .select({ state: schema.creditHolds.state, heldMillicredits: schema.creditHolds.heldMillicredits })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.targetId, w0JobId));
+    expect(w0HoldRow?.state).toBe("released");
+    const w1TransferredHold = await findActiveCreditHoldForTarget(db, "visual_scene", w1JobId);
+    expect(w1TransferredHold?.heldMillicredits).toBe(w1WithWolvesHold);
+    const [acctAfterTransfer] = await db
+      .select({ heldMillicredits: schema.creditAccounts.heldMillicredits })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, viewerId));
+    expect(acctAfterTransfer?.heldMillicredits).toBe(w1WithWolvesHold);
+
+    // (c) Now w1 runs under its transferred funded hold and succeeds -> exactly ONE funded wolf-form charge settles!
+    const w1Owner2 = `worker-w1-ok-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: w1Owner2, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    const [w1Claimed] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, w1JobId));
+    const tinyPng = await sharp({
+      create: { width: 64, height: 64, channels: 4, background: { r: 20, g: 20, b: 20, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const okArtifactId = await storeVisualArtifact(db, fixture.werewolf.id, tinyPng);
+    await executeVisualMediaJob(
+      db,
+      { ...w1Claimed!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async (_db, scene) => ({
+        imageArtifactId: okArtifactId,
+        localization: {
+          count: scene.plan.cast.length,
+          anchors: scene.plan.cast.map((m, idx) => ({
+            playerId: m.id,
+            label: idx + 1,
+            confidence: "clear" as const,
+            head: { x: 0.2 + idx * 0.2, y: 0.2, width: 0.1, height: 0.1 },
+          })),
+          verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+        },
+      }),
+      async (_db, _gid, plan) => {
+        variantCalls += 1;
+        return plan;
+      },
+    );
+    expect(variantCalls).toBe(1);
+    const [w1Ledger] = await db
+      .select({ billedMillicredits: schema.creditLedgerEntries.billedMillicredits })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.targetId, w1JobId),
+          eq(schema.creditLedgerEntries.entryType, "debit"),
+        ),
+      );
+    expect(w1Ledger?.billedMillicredits).toBe(w1WithWolvesHold);
+    const walletEnd = await readHouseCreditWallet(db, viewerId, { ledgerLimit: 5 });
+    expect(walletEnd.purchasedMillicredits).toBe(500_000 - w1WithWolvesHold);
+    expect(walletEnd.heldMillicredits).toBe(0);
+  }, 15_000);
 });
