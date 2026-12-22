@@ -1325,4 +1325,34 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       `/api/games/${gameId}/audio/${versionsByMoment.get("m-11-speech")}?audience=public&thinking=on`,
     );
   });
+
+  test("preserves full unclipped thinking and speech text beyond legacy 200/240 char caps", async () => {
+    const gameId = "inf-unclipped-1";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug: "full-unclipped-speech",
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    const longThinking =
+      "I saw the exit coming the moment Lyra framed it as a clean count, and I tried to split that trust before it hardened. "
+      + "With no stage left for me, I want my last line to sound gracious while making every remaining player question whether they are next on the chopping block tonight.";
+    const longSpeech =
+      "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+      + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
+    expect(longThinking.length).toBeGreaterThan(260);
+    expect(longSpeech.length).toBeGreaterThan(290);
+
+    await db
+      .update(schema.transcripts)
+      .set({ thinking: `  ${longThinking}  `, text: `${longSpeech}\n` })
+      .where(eq(schema.transcripts.gameId, gameId));
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    const beat = snap.data.influence[0]?.beats[0];
+    expect(beat?.thinking).toBe(longThinking);
+    expect(beat?.speech).toBe(longSpeech);
+    expect(beat?.thinking?.endsWith("…")).toBe(false);
+    expect(beat?.speech.endsWith("…")).toBe(false);
+  });
 });

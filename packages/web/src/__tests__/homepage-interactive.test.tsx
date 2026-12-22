@@ -741,9 +741,13 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
-  test("renders full 200-char thinking and 240-char speech with dense fitting instead of clipping", () => {
-    const longThinking = "A".repeat(165) + " decisive final thought clause.";
-    const longSpeech = "B".repeat(205) + " decisive final speech clause.";
+  test("renders full unclipped long messages in a wider desktop bubble and paginates overflow cleanly across timed, audio-synced, and manual navigation", () => {
+    const mediumThinking =
+      "I saw the exit coming the moment Lyra framed it as a clean count, and I tried to split that trust before it hardened. "
+      + "With no stage left for me, I want my last line to sound gracious while making every remaining player question whether they are next on the chopping block tonight.";
+    const mediumSpeech =
+      "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+      + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
     const longSnapshot: PublicHomepageScenesSnapshot = {
       ...SAMPLE_SCENES,
       influence: [
@@ -752,8 +756,8 @@ describe("HomepageBroadcastStage", () => {
           beats: [
             {
               ...SAMPLE_SCENES.influence[0]!.beats[0]!,
-              thinking: longThinking,
-              speech: longSpeech,
+              thinking: mediumThinking,
+              speech: mediumSpeech,
             },
           ],
         },
@@ -761,12 +765,116 @@ describe("HomepageBroadcastStage", () => {
     };
 
     const view = render(<HomepageBroadcastStage initialScenes={longSnapshot} />);
-    const thoughtP = view.getByText(longThinking);
+    const thoughtP = view.getByText(mediumThinking);
     expect(thoughtP.getAttribute("data-dense")).toBe("true");
+    // Comfortably fits on a single desktop page without ellipsis clipping or pagination counter.
+    expect(view.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
 
     clickStageSide(view.container, "right");
-    const speechP = view.getByText(longSpeech);
+    const speechP = view.getByText(mediumSpeech);
     expect(speechP.getAttribute("data-dense")).toBe("true");
+    expect(view.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
+    view.unmount();
+
+    // Very long message on compact mobile viewport falls back to clean sentence-boundary pagination
+    // (zero clipping, zero scrollbars) synced to timers, audio progress, and manual stepping.
+    const prevMatchMedia = window.matchMedia;
+    const timers = installFakeWindowTimers();
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const sentenceA = "First sentence lays out the alliance math clearly for every listener in the room.";
+      const sentenceB = "Second sentence explains why the swing vote cannot trust the center trio after round two.";
+      const sentenceC = "Third sentence reveals the quiet deal made in the hallway before the bell rang.";
+      const sentenceD = "Fourth sentence warns that waiting one more round hands the crown away immediately.";
+      const sentenceE = "Fifth sentence seals the closing pitch with an unmistakable final call to action.";
+      const veryLongSpeech = `${sentenceA} ${sentenceB} ${sentenceC} ${sentenceD} ${sentenceE} ${sentenceA} ${sentenceB} ${sentenceE}`;
+
+      const paginatedSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: veryLongSpeech,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/long-speech?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const mobileView = render(<HomepageBroadcastStage initialScenes={paginatedSnapshot} />);
+      const indicator = mobileView.container.querySelector("[data-bubble-page-indicator]");
+      expect(indicator).toBeTruthy();
+      expect(indicator!.textContent).toMatch(/^1\/[2-9]\d*$/);
+      const totalPages = Number(indicator!.textContent!.split("/")[1]);
+      expect(totalPages).toBeGreaterThanOrEqual(2);
+
+      // Timed playback advances automatically through pages without clipping any text.
+      const seenPages: string[] = [];
+      const readCurrentPage = () =>
+        mobileView.container.querySelector("blockquote p")?.textContent ?? "";
+      seenPages.push(readCurrentPage());
+      for (let i = 1; i < totalPages; i++) {
+        timers.advanceBy(15000);
+        expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+          `${i + 1}/${totalPages}`,
+        );
+        seenPages.push(readCurrentPage());
+      }
+      // Joining all pages reproduces the full unclipped message with zero "..." truncation.
+      expect(seenPages.join("").replace(/\s+/g, " ").trim()).toBe(veryLongSpeech);
+
+      // Wrapping on a single-beat stage returns cleanly to page 1.
+      timers.advanceBy(15000);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `1/${totalPages}`,
+      );
+
+      // Audio-synced pagination updates page index as audio.currentTime advances across audio.duration.
+      const audioEl = mobileView.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => Promise.resolve();
+      audioEl.pause = () => {};
+      fireEvent.click(mobileView.getByRole("button", { name: "Unmute scene audio" }));
+      currentTimeVal = 19;
+      fireEvent.timeUpdate(audioEl);
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages}/${totalPages}`,
+      );
+
+      // Manual left-side click steps backward a page and seeks audio cleanly.
+      clickStageSide(mobileView.container, "left");
+      expect(mobileView.container.querySelector("[data-bubble-page-indicator]")?.textContent).toBe(
+        `${totalPages - 1}/${totalPages}`,
+      );
+      expect(currentTimeVal).toBeLessThan(19);
+    } finally {
+      timers.restore();
+      window.matchMedia = prevMatchMedia;
+    }
   });
 
   test("falls back from cutout to avatar to monogram initials without infinite retry loops (F-003)", () => {

@@ -23,8 +23,6 @@ const MAX_SCENES_PER_KIND = 12;
 const MAX_CUTS_PER_GAME = 2;
 const MAX_BEATS_PER_SCENE = 4;
 const MAX_ACTORS_PER_SCENE = 4;
-const MAX_SPEECH_CHARS = 240;
-const MAX_THINKING_CHARS = 200;
 
 const INFLUENCE_ROOM_PLATES = {
   lobby: "/visual/influence/rooms-v1/lobby.jpg",
@@ -260,15 +258,10 @@ export function isHomepageScenesSnapshot(value: unknown): value is PublicHomepag
   );
 }
 
-function clampCopy(raw: string | null | undefined, maxChars: number): string | null {
+function normalizeCopy(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const normalized = raw.replace(/\s+/g, " ").trim();
-  if (!normalized) return null;
-  if (normalized.length <= maxChars) return normalized;
-  const sliced = normalized.slice(0, maxChars - 1);
-  const lastSpace = sliced.lastIndexOf(" ");
-  const cut = lastSpace > maxChars * 0.65 ? sliced.slice(0, lastSpace) : sliced;
-  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+  return normalized || null;
 }
 
 function formatInfluencePhaseLabel(round: number, phase: string): string {
@@ -544,7 +537,7 @@ async function hydrateInfluenceGameScenes(
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
       const tr = transcriptBySeq.get(seq);
       if (!tr || !tr.speakerPlayerId) continue;
-      const speech = clampCopy(tr.text, MAX_SPEECH_CHARS);
+      const speech = normalizeCopy(tr.text);
       if (!speech) continue;
       if (!firstTranscript) {
         firstTranscript = tr;
@@ -553,7 +546,7 @@ async function hydrateInfluenceGameScenes(
         actorById.get(tr.speakerPlayerId)?.name
         ?? cut.participants.find((p) => p.id === tr.speakerPlayerId)?.name
         ?? "Contestant";
-      const thinking = clampCopy(tr.thinking, MAX_THINKING_CHARS);
+      const thinking = normalizeCopy(tr.thinking);
       beats.push({
         id: `i:dialogue:${seq}`,
         speakerId: tr.speakerPlayerId,
@@ -568,7 +561,7 @@ async function hydrateInfluenceGameScenes(
     // Fallback to published canonical quotes when transcript refs did not resolve
     if (beats.length === 0) {
       for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
-        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        const speech = normalizeCopy(quote.text);
         if (!speech) continue;
         const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
         beats.push({
@@ -718,7 +711,7 @@ async function hydrateWerewolfGameScenes(
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
       const entry = mysteryDialogueByCursor.get(cursor);
       if (!entry) continue;
-      const speech = clampCopy(entry.text, MAX_SPEECH_CHARS);
+      const speech = normalizeCopy(entry.text);
       if (!speech) continue;
       if (firstDay === null) firstDay = entry.day;
       const speakerName =
@@ -739,7 +732,7 @@ async function hydrateWerewolfGameScenes(
 
     if (beats.length === 0) {
       for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
-        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        const speech = normalizeCopy(quote.text);
         if (!speech) continue;
         const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
         beats.push({

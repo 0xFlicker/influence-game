@@ -1,7 +1,8 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { paginateSpeech, speechPageIndex, speechPageStarts } from "@/app/games/[slug]/components/speech-pages";
 import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import { HouseSpeechFrame } from "@/components/watch/house-speech-frame";
 import { thoughtTail } from "@/components/watch/thought-tail";
@@ -58,10 +59,12 @@ function clipUrlForSubPhase(
 function readingDurationMs(subPhase: BeatSubPhase, text: string): number {
   const length = text.trim().length;
   if (subPhase === "thinking") {
-    return clamp(1800 + length * 22, THINKING_DURATION_MS, 6400);
+    return clamp(1800 + length * 22, THINKING_DURATION_MS, 12000);
   }
-  return clamp(2200 + length * 24, SPEAKING_DURATION_MS, 7600);
+  return clamp(2200 + length * 24, SPEAKING_DURATION_MS, 14000);
 }
+
+const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffect : useEffect;
 
 // Mirrors composed-room.tsx default head box and active foreground CSS framing in homepage.module.css.
 const DEFAULT_CUTOUT_HEAD: HomepageHeadRectangle = { x: 0.39, y: 0.03, width: 0.22, height: 0.14 };
@@ -71,6 +74,57 @@ const ACTIVE_ACTOR_TRANSLATE_Y = -4;
 const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.2;
 const ACTOR_IMG_HEIGHT_RATIO = 1.48;
 const MIN_BESIDE_BUBBLE_WIDTH = 220;
+const DESKTOP_BUBBLE_MAX_WIDTH = 580;
+const DESKTOP_TOP_BUBBLE_MAX_WIDTH = 720;
+const MOBILE_BUBBLE_MAX_HEIGHT = 220;
+const BUBBLE_MIN_HEIGHT = 180;
+
+/**
+ * Deterministic word-wrapped text height fallback for SSR and headless DOM tests where
+ * layout geometry is unavailable. Real browsers refine pagination with an offscreen DOM probe.
+ */
+function estimateWrappedHeight(
+  text: string,
+  contentWidth: number,
+  fontSize: number,
+  lineHeight: number,
+): number {
+  const safeWidth = Math.max(40, contentWidth);
+  const charsPerLine = Math.max(8, Math.floor(safeWidth / (fontSize * 0.56)));
+  const paragraphs = text.split(/\r?\n/);
+  let lines = 0;
+  for (const para of paragraphs) {
+    const trimmed = para.trim();
+    if (!trimmed) {
+      lines += 1;
+      continue;
+    }
+    const words = trimmed.split(/\s+/);
+    let currentLen = 0;
+    let paraLines = 1;
+    for (const word of words) {
+      if (word.length > charsPerLine) {
+        if (currentLen > 0) {
+          paraLines += 1;
+          currentLen = 0;
+        }
+        paraLines += Math.ceil(word.length / charsPerLine) - 1;
+        currentLen = word.length % charsPerLine || charsPerLine;
+        continue;
+      }
+      if (currentLen === 0) {
+        currentLen = word.length;
+      } else if (currentLen + 1 + word.length <= charsPerLine) {
+        currentLen += 1 + word.length;
+      } else {
+        paraLines += 1;
+        currentLen = word.length;
+      }
+    }
+    lines += paraLines;
+  }
+  return Math.ceil(lines * fontSize * lineHeight);
+}
 
 interface MeasuredHeadAnchor {
   headX: number;
@@ -366,6 +420,12 @@ export function HomepageBroadcastStage({
   const [audioEnabled, setAudioEnabled] = useState(false);
   const [audioEndedKey, setAudioEndedKey] = useState<string | null>(null);
   const [audioFailedKey, setAudioFailedKey] = useState<string | null>(null);
+  const [pageIndex, setPageIndex] = useState(0);
+  const [measuredPagination, setMeasuredPagination] = useState<{
+    key: string;
+    pages: string[];
+    tallestTextHeight: number;
+  } | null>(null);
   const [compactViewport, setCompactViewport] = useState(false);
   const [measuredHead, setMeasuredHead] = useState<MeasuredHeadAnchor | null>(null);
   const [imageDimsByActor, setImageDimsByActor] = useState<
@@ -497,8 +557,194 @@ export function HomepageBroadcastStage({
     effectiveSubPhase,
   } = useMemo(() => resolveCursorPosition(snapshot, cursor), [snapshot, cursor]);
 
-  const hasMultipleSteps =
+  const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
+  const activeAudioUrl = clipUrlForSubPhase(activeBeat, effectiveSubPhase);
+  const activeSubPhaseAudioKey =
+    activeBeatKey && activeAudioUrl ? `${activeBeatKey}:${effectiveSubPhase}` : null;
+  const activeAudioPlayable =
+    Boolean(audioEnabled && activeAudioUrl && activeSubPhaseAudioKey && audioFailedKey !== activeSubPhaseAudioKey);
+
+  const isThinkingSubPhase = effectiveSubPhase === "thinking" && Boolean(activeBeat?.thinking);
+  const activeFullText =
+    isThinkingSubPhase && activeBeat?.thinking
+      ? activeBeat.thinking
+      : (activeBeat?.speech ?? "");
+
+  // Pick the side with the most horizontal clearance from the speaker's head/ears.
+  // Use the beat's widest required gap (thinking if present) for the beside-vs-top decision
+  // so cramped desktop actors never jump height between thinking and speaking (F-028).
+  const desktopBubbleGeometry = useMemo(() => {
+    if (compactViewport || !measuredHead) return null;
+    const margin = 12;
+    const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
+    const worstRoomRight =
+      measuredHead.anchorWidth - (measuredHead.besideHeadX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
+    const worstRoomLeft =
+      measuredHead.besideHeadX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
+    if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
+      return null;
+    }
+    const gap = effectiveSubPhase === "thinking" ? 80 : 26;
+    const rightStart = measuredHead.headX + measuredHead.headRadius + gap;
+    const leftEnd = measuredHead.headX - measuredHead.headRadius - gap;
+    const roomRight = measuredHead.anchorWidth - rightStart - margin;
+    const roomLeft = leftEnd - margin;
+    const side: "left" | "right" = roomRight >= roomLeft ? "right" : "left";
+    const availableRoom = side === "right" ? roomRight : roomLeft;
+    const width = Math.min(DESKTOP_BUBBLE_MAX_WIDTH, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
+    const left = side === "right" ? rightStart : leftEnd - width;
+    const maxHeight = Math.max(BUBBLE_MIN_HEIGHT, Math.floor(measuredHead.anchorHeight - 16));
+    return { side, left, width, maxHeight };
+  }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
+
+  const bubbleBudget = useMemo(() => {
+    const isDense = activeFullText.length > DENSE_EXCERPT_CHARS;
+    const fontSize = compactViewport
+      ? (isDense ? 12.25 : 13)
+      : (isDense ? 13.5 : (isThinkingSubPhase ? 14.5 : 15));
+    const lineHeight = compactViewport
+      ? (isDense ? 1.36 : 1.4)
+      : (isDense ? 1.4 : 1.44);
+    const paddingX = compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18);
+    const paddingY = compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14);
+    const headerHeight = 26;
+    const width = desktopBubbleGeometry
+      ? desktopBubbleGeometry.width
+      : !compactViewport
+        ? Math.min(DESKTOP_TOP_BUBBLE_MAX_WIDTH, Math.max(260, Math.floor(measuredHead?.anchorWidth ?? 640)))
+        : Math.max(240, Math.floor(measuredHead?.anchorWidth ?? 358));
+    const maxHeight = desktopBubbleGeometry
+      ? desktopBubbleGeometry.maxHeight
+      : !compactViewport
+        ? Math.max(BUBBLE_MIN_HEIGHT, Math.floor((measuredHead?.anchorHeight ?? 380) * 0.58))
+        : MOBILE_BUBBLE_MAX_HEIGHT;
+    const contentWidth = Math.max(120, width - paddingX * 2 - 4);
+    const chromeHeight = paddingY * 2 + 4 + headerHeight;
+    const maxTextHeight = Math.max(60, maxHeight - chromeHeight);
+    return { fontSize, lineHeight, contentWidth, chromeHeight, maxHeight, maxTextHeight };
+  }, [
+    activeFullText.length,
+    compactViewport,
+    desktopBubbleGeometry,
+    isThinkingSubPhase,
+    measuredHead?.anchorHeight,
+    measuredHead?.anchorWidth,
+  ]);
+
+  const estimatedPagination = useMemo(() => {
+    if (!activeFullText) {
+      return { pages: [""], tallestTextHeight: 0 };
+    }
+    const measure = (candidate: string) =>
+      estimateWrappedHeight(candidate, bubbleBudget.contentWidth, bubbleBudget.fontSize, bubbleBudget.lineHeight);
+    const pages = paginateSpeech(activeFullText, (candidate) => measure(candidate) <= bubbleBudget.maxTextHeight);
+    const tallestTextHeight = Math.max(...pages.map((page) => measure(page)));
+    return { pages, tallestTextHeight };
+  }, [activeFullText, bubbleBudget]);
+
+  const paginationKey = useMemo(
+    () =>
+      JSON.stringify([
+        activeFullText,
+        bubbleBudget.contentWidth,
+        bubbleBudget.maxTextHeight,
+        bubbleBudget.fontSize,
+        bubbleBudget.lineHeight,
+      ]),
+    [
+      activeFullText,
+      bubbleBudget.contentWidth,
+      bubbleBudget.fontSize,
+      bubbleBudget.lineHeight,
+      bubbleBudget.maxTextHeight,
+    ],
+  );
+
+  // Refine pagination with a real offscreen DOM probe in real browsers so unusual glyphs/fonts
+  // never overflow the bubble frame; headless DOM environments (height === 0) keep estimatedPagination.
+  useIsomorphicLayoutEffect(() => {
+    if (!activeFullText || typeof document === "undefined" || !document.body) return;
+    const anchorEl = bubbleAnchorRef.current;
+    if (!anchorEl) return;
+    let active = true;
+    const runProbe = () => {
+      if (!active || !document.body) return;
+      const probe = document.createElement("div");
+      probe.setAttribute("aria-hidden", "true");
+      const fontFamily =
+        typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle(anchorEl).fontFamily
+          : "";
+      Object.assign(probe.style, {
+        position: "fixed",
+        left: "-10000px",
+        top: "0",
+        visibility: "hidden",
+        pointerEvents: "none",
+        whiteSpace: "normal",
+        overflowWrap: "anywhere",
+        fontFamily,
+        fontWeight: "400",
+        fontSize: `${bubbleBudget.fontSize}px`,
+        lineHeight: String(bubbleBudget.lineHeight),
+        width: `${bubbleBudget.contentWidth}px`,
+      });
+      document.body.append(probe);
+      try {
+        const measure = (candidate: string) => {
+          probe.textContent = candidate || " ";
+          return probe.getBoundingClientRect().height;
+        };
+        const fullHeight = measure(activeFullText);
+        if (fullHeight <= 0) return;
+        const pages =
+          fullHeight <= bubbleBudget.maxTextHeight
+            ? [activeFullText]
+            : paginateSpeech(activeFullText, (candidate) => measure(candidate) <= bubbleBudget.maxTextHeight);
+        const tallestTextHeight = Math.ceil(Math.max(...pages.map((page) => measure(page))));
+        setMeasuredPagination((prev) => {
+          if (
+            prev
+            && prev.key === paginationKey
+            && prev.tallestTextHeight === tallestTextHeight
+            && prev.pages.length === pages.length
+            && prev.pages.every((page, idx) => page === pages[idx])
+          ) {
+            return prev;
+          }
+          return { key: paginationKey, pages, tallestTextHeight };
+        });
+      } finally {
+        probe.remove();
+      }
+    };
+    runProbe();
+    const fontsReady = document.fonts?.ready;
+    if (fontsReady && typeof fontsReady.then === "function") {
+      void fontsReady.then(runProbe);
+    }
+    return () => {
+      active = false;
+    };
+  }, [activeFullText, bubbleBudget, paginationKey]);
+
+  const activePages =
+    measuredPagination?.key === paginationKey
+      ? measuredPagination.pages
+      : estimatedPagination.pages;
+  const effectiveBubbleHeight = Math.min(
+    bubbleBudget.maxHeight,
+    bubbleBudget.chromeHeight
+      + (measuredPagination?.key === paginationKey
+        ? measuredPagination.tallestTextHeight
+        : estimatedPagination.tallestTextHeight),
+  );
+  const safePageIndex = clamp(pageIndex, 0, Math.max(0, activePages.length - 1));
+  const activePageText = activePages[safePageIndex] ?? activeFullText;
+
+  const hasMultipleCursorSteps =
     scenes.length > 1 || beats.length > 1 || Boolean(activeBeat?.thinking);
+  const hasMultipleSteps = hasMultipleCursorSteps || activePages.length > 1;
 
   // Track when the very first visible scene's backdrop + cast images finish settling so
   // speculative background preloads never compete with initial homepage LCP/first-load assets.
@@ -554,6 +800,7 @@ export function HomepageBroadcastStage({
       if (positionChanged) {
         setAudioEndedKey(null);
         setAudioFailedKey(null);
+        setPageIndex(0);
       }
       setCursor(next);
       setPendingTarget(null);
@@ -733,6 +980,29 @@ export function HomepageBroadcastStage({
   );
 
   const stepPrevious = useCallback(() => {
+    if (pendingTargetRef.current === null && activePages.length > 1) {
+      if (safePageIndex > 0 || !hasMultipleCursorSteps) {
+        const nextPage =
+          safePageIndex > 0
+            ? safePageIndex - 1
+            : activePages.length - 1;
+        setUserInteracted(true);
+        setPaused(true);
+        setFocusOverridePlay(false);
+        setHoverOverridePlay(false);
+        setPageIndex(nextPage);
+        const audio = audioRef.current;
+        if (audio && activeAudioPlayable && Number.isFinite(audio.duration) && audio.duration > 0) {
+          const starts = speechPageStarts(activePages);
+          try {
+            audio.currentTime = (starts[nextPage] ?? 0) * audio.duration;
+          } catch {
+            // Synthetic test elements may not support seeking before metadata.
+          }
+        }
+        return;
+      }
+    }
     const base = pendingTargetRef.current?.cursor ?? cursorRef.current;
     const prev = computeBackwardCursor(snapshot, base);
     if (!prev) return;
@@ -741,16 +1011,54 @@ export function HomepageBroadcastStage({
     setFocusOverridePlay(false);
     setHoverOverridePlay(false);
     requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
-  }, [requestTransition, snapshot]);
+  }, [
+    activeAudioPlayable,
+    activePages,
+    hasMultipleCursorSteps,
+    requestTransition,
+    safePageIndex,
+    snapshot,
+  ]);
 
   const stepNext = useCallback(() => {
     if (!activeScene || scenes.length === 0) return;
+    if (pendingTargetRef.current === null && activePages.length > 1) {
+      if (safePageIndex < activePages.length - 1 || !hasMultipleCursorSteps) {
+        const nextPage =
+          safePageIndex < activePages.length - 1
+            ? safePageIndex + 1
+            : 0;
+        setUserInteracted(true);
+        setPaused(true);
+        setFocusOverridePlay(false);
+        setHoverOverridePlay(false);
+        setPageIndex(nextPage);
+        const audio = audioRef.current;
+        if (audio && activeAudioPlayable && Number.isFinite(audio.duration) && audio.duration > 0) {
+          const starts = speechPageStarts(activePages);
+          try {
+            audio.currentTime = (starts[nextPage] ?? 0) * audio.duration;
+          } catch {
+            // Synthetic test elements may not support seeking before metadata.
+          }
+        }
+        return;
+      }
+    }
     setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
     setHoverOverridePlay(false);
     advanceStep(true);
-  }, [activeScene, advanceStep, scenes.length]);
+  }, [
+    activeAudioPlayable,
+    activePages,
+    activeScene,
+    advanceStep,
+    hasMultipleCursorSteps,
+    safePageIndex,
+    scenes.length,
+  ]);
 
   const hoverSuspended = hovered && !hoverOverridePlay;
   const focusSuspended = focused && !focusOverridePlay;
@@ -775,18 +1083,16 @@ export function HomepageBroadcastStage({
     }
   }, [autoPlayEligible, pendingTarget]);
 
-  const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
-  const activeAudioUrl = clipUrlForSubPhase(activeBeat, effectiveSubPhase);
-  const activeSubPhaseAudioKey =
-    activeBeatKey && activeAudioUrl ? `${activeBeatKey}:${effectiveSubPhase}` : null;
-  const activeAudioPlayable =
-    Boolean(audioEnabled && activeAudioUrl && activeSubPhaseAudioKey && audioFailedKey !== activeSubPhaseAudioKey);
-
   // Reset stale audio completion/failure whenever the active beat, sub-phase, or mute setting changes.
   useEffect(() => {
     setAudioEndedKey(null);
     setAudioFailedKey(null);
   }, [activeBeatKey, audioEnabled, effectiveSubPhase]);
+
+  // Reset bubble pagination when moving to a new beat or sub-phase (preserving current page on mute toggle).
+  useEffect(() => {
+    setPageIndex(0);
+  }, [activeBeatKey, effectiveSubPhase]);
 
   // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
   useEffect(() => {
@@ -795,7 +1101,9 @@ export function HomepageBroadcastStage({
     }
     if (activeAudioPlayable && activeSubPhaseAudioKey) {
       if (audioEndedKey === activeSubPhaseAudioKey) {
-        advanceStep();
+        if (hasMultipleCursorSteps) {
+          advanceStep();
+        }
         return;
       }
       // Safety net in real browsers: if an audio stream stalls before starting playback
@@ -834,26 +1142,30 @@ export function HomepageBroadcastStage({
         window.clearTimeout(stallTimer);
       };
     }
-    const activeText =
-      effectiveSubPhase === "thinking" && activeBeat?.thinking
-        ? activeBeat.thinking
-        : (activeBeat?.speech ?? "");
-    const duration = readingDurationMs(effectiveSubPhase, activeText);
+    const duration = readingDurationMs(effectiveSubPhase, activePageText);
     const timer = window.setTimeout(() => {
-      advanceStep();
+      if (safePageIndex < activePages.length - 1) {
+        setPageIndex(safePageIndex + 1);
+      } else if (hasMultipleCursorSteps) {
+        advanceStep();
+      } else if (activePages.length > 1) {
+        setPageIndex(0);
+      }
     }, duration);
     return () => window.clearTimeout(timer);
   }, [
     activeAudioPlayable,
     activeAudioUrl,
-    activeBeat?.speech,
-    activeBeat?.thinking,
     activeBeatKey,
+    activePageText,
+    activePages.length,
     activeSubPhaseAudioKey,
     advanceStep,
     audioEndedKey,
     autoAdvanceAllowed,
     effectiveSubPhase,
+    hasMultipleCursorSteps,
+    safePageIndex,
   ]);
 
   const handleAudioPlayRejection = useCallback(
@@ -1280,32 +1592,17 @@ export function HomepageBroadcastStage({
     return () => observer.disconnect();
   }, [activeActor, activeActorDims, activeScene, compactViewport, spotX]);
 
-  // Pick the side with the most horizontal clearance from the speaker's head/ears.
-  // Use the beat's widest required gap (thinking if present) for the beside-vs-top decision
-  // so cramped desktop actors never jump height between thinking and speaking (F-028).
+  // Anchor the desktop beside-head bubble near the speaker's head while shifting taller
+  // unclipped bubbles gently upward so they stay clear of the footer controls.
   const desktopBubbleBox = useMemo(() => {
-    if (compactViewport || !measuredHead) return null;
-    const margin = 12;
-    const beatNeedsTopCheckGap = activeBeat?.thinking ? 80 : 26;
-    const worstRoomRight =
-      measuredHead.anchorWidth - (measuredHead.besideHeadX + measuredHead.besideHeadRadius + beatNeedsTopCheckGap) - margin;
-    const worstRoomLeft =
-      measuredHead.besideHeadX - measuredHead.besideHeadRadius - beatNeedsTopCheckGap - margin;
-    if (Math.max(worstRoomRight, worstRoomLeft) < MIN_BESIDE_BUBBLE_WIDTH) {
-      return null;
-    }
-    const gap = effectiveSubPhase === "thinking" ? 80 : 26;
-    const rightStart = measuredHead.headX + measuredHead.headRadius + gap;
-    const leftEnd = measuredHead.headX - measuredHead.headRadius - gap;
-    const roomRight = measuredHead.anchorWidth - rightStart - margin;
-    const roomLeft = leftEnd - margin;
-    const side: "left" | "right" = roomRight >= roomLeft ? "right" : "left";
-    const availableRoom = side === "right" ? roomRight : roomLeft;
-    const width = Math.min(420, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
-    const left = side === "right" ? rightStart : leftEnd - width;
-    const top = clamp(measuredHead.headY - 56, 8, Math.max(8, measuredHead.anchorHeight - 236));
+    if (!desktopBubbleGeometry || !measuredHead) return null;
+    const { side, left, width } = desktopBubbleGeometry;
+    const bubbleHeight = Math.max(96, effectiveBubbleHeight);
+    const maxTop = Math.max(8, measuredHead.anchorHeight - bubbleHeight - 8);
+    const top = clamp(measuredHead.headY - 56, 8, maxTop);
     // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
-    const tailTop = clamp(measuredHead.headY - top - 10, 20, 116);
+    const maxTailTop = Math.max(20, Math.min(bubbleHeight - 36, 280));
+    const tailTop = clamp(measuredHead.headY - top - 10, 20, maxTailTop);
     const thoughtCircles =
       effectiveSubPhase === "thinking"
         ? thoughtTail(
@@ -1315,13 +1612,13 @@ export function HomepageBroadcastStage({
             },
             {
               x: side === "right" ? left : left + width,
-              y: clamp(measuredHead.headY, top + 28, top + 104),
+              y: clamp(measuredHead.headY, top + 28, top + Math.max(28, bubbleHeight - 28)),
             },
             0.7,
           )
         : [];
     return { side, left, top, width, tailTop, thoughtCircles };
-  }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
+  }, [desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
 
   const bubbleSide: "left" | "right" | "top" = compactViewport
     ? "top"
@@ -1416,16 +1713,23 @@ export function HomepageBroadcastStage({
                 className={styles.thoughtBubble}
               >
                 <div className={styles.thoughtBubbleHeader}>
-                  <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
-                  <span>{activeBeat.speakerName} thinks</span>
+                  <span className={styles.thoughtBubbleTitle}>
+                    <span className={styles.thoughtEllipsis} aria-hidden="true">••• </span>
+                    <span>{activeBeat.speakerName} thinks</span>
+                  </span>
+                  {activePages.length > 1 && (
+                    <span className={styles.bubblePageIndicator} data-bubble-page-indicator>
+                      {safePageIndex + 1}/{activePages.length}
+                    </span>
+                  )}
                 </div>
                 <p
                   className={styles.thoughtBubbleText}
                   data-dense={
-                    (activeBeat.thinking?.length ?? 0) > DENSE_EXCERPT_CHARS ? "true" : undefined
+                    activeFullText.length > DENSE_EXCERPT_CHARS ? "true" : undefined
                   }
                 >
-                  {activeBeat.thinking}
+                  {activePageText}
                 </p>
               </aside>
             </div>
@@ -1441,14 +1745,19 @@ export function HomepageBroadcastStage({
             >
               <div className={styles.speechBubbleHeader}>
                 <span data-speaker-name>{activeBeat.speakerName}</span>
+                {activePages.length > 1 && (
+                  <span className={styles.bubblePageIndicator} data-bubble-page-indicator>
+                    {safePageIndex + 1}/{activePages.length}
+                  </span>
+                )}
               </div>
               <blockquote className={styles.speechBubbleQuote}>
                 <p
                   data-dense={
-                    activeBeat.speech.length > DENSE_EXCERPT_CHARS ? "true" : undefined
+                    activeFullText.length > DENSE_EXCERPT_CHARS ? "true" : undefined
                   }
                 >
-                  {activeBeat.speech}
+                  {activePageText}
                 </p>
               </blockquote>
             </HouseSpeechFrame>
@@ -1741,11 +2050,23 @@ export function HomepageBroadcastStage({
       <audio
         ref={audioRef}
         preload="none"
+        onTimeUpdate={(event) => {
+          if (unlockingSilentAudioRef.current) return;
+          if (paused || !activeAudioPlayable || activePages.length <= 1) return;
+          const audio = event.currentTarget;
+          const durationSec =
+            Number.isFinite(audio.duration) && audio.duration > 0
+              ? audio.duration
+              : readingDurationMs(effectiveSubPhase, activeFullText) / 1000;
+          if (durationSec <= 0) return;
+          const nextPage = speechPageIndex(activePages, audio.currentTime / durationSec);
+          setPageIndex((prev) => (prev === nextPage ? prev : nextPage));
+        }}
         onEnded={() => {
           if (unlockingSilentAudioRef.current) return;
           if (!audioEnabled || !activeSubPhaseAudioKey) return;
           setAudioEndedKey(activeSubPhaseAudioKey);
-          if (autoAdvanceAllowed) {
+          if (autoAdvanceAllowed && hasMultipleCursorSteps) {
             advanceStep();
           }
         }}
