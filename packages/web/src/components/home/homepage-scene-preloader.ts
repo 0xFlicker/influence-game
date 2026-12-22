@@ -8,6 +8,13 @@ export interface PreloadedImageResult {
 
 export type HomepageImageLoader = (url: string) => Promise<PreloadedImageResult>;
 
+export interface PreloadedAudioResult {
+  readonly status: "ready" | "error";
+  readonly objectUrl: string | null;
+}
+
+export type HomepageAudioLoader = (url: string, signal?: AbortSignal) => Promise<PreloadedAudioResult>;
+
 interface CacheEntry {
   status: "loading" | "ready" | "error";
   width: number;
@@ -17,9 +24,22 @@ interface CacheEntry {
   image?: HTMLImageElement;
 }
 
+interface AudioCacheEntry {
+  status: "loading" | "ready";
+  objectUrl: string | null;
+  abortController: AbortController | null;
+  promise: Promise<PreloadedAudioResult>;
+}
+
 const MAX_CACHE_ENTRIES = 128;
+const MAX_AUDIO_CACHE_ENTRIES = 16;
 const imageCache = new Map<string, CacheEntry>();
+const audioCache = new Map<string, AudioCacheEntry>();
+const pendingRevokeObjectUrls = new Set<string>();
+let activeProtectedAudioObjectUrl: string | null = null;
+let audioCacheGeneration = 0;
 let customLoaderForTests: HomepageImageLoader | null = null;
+let customAudioLoaderForTests: HomepageAudioLoader | null = null;
 
 function defaultBrowserPreloadAvailable(): boolean {
   if (typeof window === "undefined" || typeof document === "undefined" || typeof Image === "undefined") {
@@ -34,6 +54,11 @@ function defaultBrowserPreloadAvailable(): boolean {
 /** True when real browser image preloading (or an injected test loader) is active. */
 export function isHomepagePreloadingEnabled(): boolean {
   return customLoaderForTests !== null || defaultBrowserPreloadAvailable();
+}
+
+/** True when real browser audio preloading (or an injected test audio loader) is active. */
+export function isHomepageAudioPreloadingEnabled(): boolean {
+  return customAudioLoaderForTests !== null || defaultBrowserPreloadAvailable();
 }
 
 /** Respect Data Saver / extremely slow 2G hints for speculative background prefetch (explicit clicks still preload). */
@@ -298,12 +323,229 @@ export async function preloadSceneAssets(
   });
 }
 
-/** Test-only hooks for deterministic image preload, debounce, and fallback verification. */
+function revokeObjectUrlSafely(objectUrl: string | null): void {
+  if (!objectUrl) return;
+  if (typeof URL !== "undefined" && typeof URL.revokeObjectURL === "function") {
+    try {
+      URL.revokeObjectURL(objectUrl);
+    } catch {
+      // Ignore synthetic or already-revoked object URLs.
+    }
+  }
+}
+
+function flushPendingRevocations(): void {
+  for (const url of [...pendingRevokeObjectUrls]) {
+    if (url === activeProtectedAudioObjectUrl) continue;
+    pendingRevokeObjectUrls.delete(url);
+    revokeObjectUrlSafely(url);
+  }
+}
+
+function releaseAudioObjectUrl(objectUrl: string | null): void {
+  if (!objectUrl) return;
+  if (objectUrl === activeProtectedAudioObjectUrl) {
+    pendingRevokeObjectUrls.add(objectUrl);
+    return;
+  }
+  revokeObjectUrlSafely(objectUrl);
+}
+
+function touchAudioCacheEntry(url: string, entry: AudioCacheEntry): void {
+  audioCache.delete(url);
+  audioCache.set(url, entry);
+  while (audioCache.size > MAX_AUDIO_CACHE_ENTRIES) {
+    // Evict the oldest entry that is not currently protected by active playback.
+    let evictKey: string | undefined;
+    for (const [candidateKey, candidateEntry] of audioCache.entries()) {
+      if (candidateEntry.objectUrl && candidateEntry.objectUrl === activeProtectedAudioObjectUrl) {
+        continue;
+      }
+      evictKey = candidateKey;
+      break;
+    }
+    if (evictKey === undefined) break;
+    const evicted = audioCache.get(evictKey);
+    audioCache.delete(evictKey);
+    if (evicted?.status === "loading") {
+      evicted.abortController?.abort();
+    }
+    if (evicted?.objectUrl) {
+      releaseAudioObjectUrl(evicted.objectUrl);
+    }
+  }
+}
+
+async function loadViaBrowserAudio(url: string, signal?: AbortSignal): Promise<PreloadedAudioResult> {
+  if (typeof fetch !== "function" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+    return { status: "error", objectUrl: null };
+  }
+  try {
+    const response = await fetch(url, { credentials: "same-origin", signal });
+    if (!response.ok) return { status: "error", objectUrl: null };
+    const blob = await response.blob();
+    if (signal?.aborted || blob.size <= 0) {
+      return { status: "error", objectUrl: null };
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    return { status: "ready", objectUrl };
+  } catch {
+    return { status: "error", objectUrl: null };
+  }
+}
+
+/**
+ * Protects a preloaded blob URL while <audio> is actively playing it and flushes any
+ * previously evicted blob URLs that are no longer in use.
+ */
+export function setActiveHomepageAudioObjectUrl(objectUrl: string | null): void {
+  activeProtectedAudioObjectUrl = objectUrl;
+  flushPendingRevocations();
+}
+
+/** Synchronous lookup for a preloaded audio blob URL (returns null if not yet warm). */
+export function getPreloadedAudioObjectUrl(url: string | null | undefined): string | null {
+  if (!url || !isHomepageAudioPreloadingEnabled()) return null;
+  const entry = audioCache.get(url);
+  if (!entry || entry.status !== "ready" || !entry.objectUrl) return null;
+  touchAudioCacheEntry(url, entry);
+  return entry.objectUrl;
+}
+
+/** Evict a cached audio URL (e.g. if playback reports a media error) so a retry fetches fresh bytes. */
+export function invalidatePreloadedAudioUrl(url: string | null | undefined): void {
+  if (!url) return;
+  const entry = audioCache.get(url);
+  if (!entry) return;
+  audioCache.delete(url);
+  if (entry.status === "loading") {
+    entry.abortController?.abort();
+  }
+  if (entry.objectUrl) {
+    releaseAudioObjectUrl(entry.objectUrl);
+  }
+}
+
+/**
+ * Prefetch a single homepage voice clip into a bounded in-memory blob URL cache so the next
+ * beat starts at 0ms across Chrome, Safari/WebKit, and Firefox without Range-cache misses.
+ * Transient failures and aborted prefetches are removed synchronously and never cached as errors.
+ */
+export function preloadAudioUrl(
+  url: string,
+  options?: { signal?: AbortSignal },
+): Promise<PreloadedAudioResult> {
+  if (!url || !isHomepageAudioPreloadingEnabled() || options?.signal?.aborted) {
+    return Promise.resolve({ status: "error", objectUrl: null });
+  }
+  const existing = audioCache.get(url);
+  if (existing) {
+    if (existing.status === "loading" && existing.abortController?.signal.aborted) {
+      audioCache.delete(url);
+    } else {
+      touchAudioCacheEntry(url, existing);
+      return existing.promise;
+    }
+  }
+
+  const generation = audioCacheGeneration;
+  const entryController = new AbortController();
+  const loader = customAudioLoaderForTests ?? loadViaBrowserAudio;
+
+  const entry: AudioCacheEntry = {
+    status: "loading",
+    objectUrl: null,
+    abortController: entryController,
+    promise: Promise.resolve({ status: "error", objectUrl: null }),
+  };
+  const callerSignal = options?.signal;
+  const onCallerAbort = () => {
+    entryController.abort();
+    if (audioCache.get(url) === entry && entry.status === "loading") {
+      audioCache.delete(url);
+    }
+  };
+  if (callerSignal) {
+    callerSignal.addEventListener("abort", onCallerAbort, { once: true });
+  }
+
+  const rawPromise = loader(url, entryController.signal).catch(
+    (): PreloadedAudioResult => ({ status: "error", objectUrl: null }),
+  );
+
+  entry.promise = new Promise<PreloadedAudioResult>((resolve) => {
+    let settled = false;
+    const finish = (result: PreloadedAudioResult) => {
+      if (settled) return;
+      settled = true;
+      resolve(result);
+    };
+    const onEntryAbort = () => {
+      if (callerSignal) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
+      if (audioCache.get(url) === entry && entry.status === "loading") {
+        audioCache.delete(url);
+      }
+      finish({ status: "error", objectUrl: null });
+    };
+    entryController.signal.addEventListener("abort", onEntryAbort, { once: true });
+
+    void rawPromise.then((result) => {
+      entryController.signal.removeEventListener("abort", onEntryAbort);
+      if (callerSignal) {
+        callerSignal.removeEventListener("abort", onCallerAbort);
+      }
+      const stillCurrent =
+        audioCacheGeneration === generation
+        && audioCache.get(url) === entry
+        && !entryController.signal.aborted;
+      if (!stillCurrent || result.status !== "ready" || !result.objectUrl) {
+        if (audioCache.get(url) === entry) {
+          audioCache.delete(url);
+        }
+        if (result.objectUrl) {
+          releaseAudioObjectUrl(result.objectUrl);
+        }
+        finish({ status: "error", objectUrl: null });
+        return;
+      }
+      entry.status = "ready";
+      entry.objectUrl = result.objectUrl;
+      entry.abortController = null;
+      touchAudioCacheEntry(url, entry);
+      finish(result);
+    });
+  });
+
+  touchAudioCacheEntry(url, entry);
+  return entry.promise;
+}
+
+/** Test-only hooks for deterministic image & audio preload, debounce, and fallback verification. */
 export function setHomepageImageLoaderForTests(loader: HomepageImageLoader | null): void {
   customLoaderForTests = loader;
+}
+
+export function setHomepageAudioLoaderForTests(loader: HomepageAudioLoader | null): void {
+  customAudioLoaderForTests = loader;
 }
 
 export function resetHomepageScenePreloaderForTests(): void {
   imageCache.clear();
   customLoaderForTests = null;
+  audioCacheGeneration += 1;
+  activeProtectedAudioObjectUrl = null;
+  for (const entry of audioCache.values()) {
+    if (entry.status === "loading") {
+      entry.abortController?.abort();
+    }
+    revokeObjectUrlSafely(entry.objectUrl);
+  }
+  audioCache.clear();
+  for (const url of pendingRevokeObjectUrls) {
+    revokeObjectUrlSafely(url);
+  }
+  pendingRevokeObjectUrls.clear();
+  customAudioLoaderForTests = null;
 }

@@ -19,12 +19,17 @@ import {
   getActorImageCandidates,
   getPreferredActorImageSrc,
   getPreloadedActorDimensions,
+  getPreloadedAudioObjectUrl,
+  invalidatePreloadedAudioUrl,
+  isHomepageAudioPreloadingEnabled,
   isHomepagePreloadingEnabled,
   isImageUrlReady,
   isSceneAssetsReady,
+  preloadAudioUrl,
   preloadSceneAssets,
   recordErroredImageUrl,
   recordLoadedImageUrl,
+  setActiveHomepageAudioObjectUrl,
   shouldSkipSpeculativePrefetch,
 } from "./homepage-scene-preloader";
 import styles from "./homepage.module.css";
@@ -39,6 +44,7 @@ const SPECULATIVE_PRELOAD_TIMEOUT_MS = 2000;
 const LOADING_HINT_DELAY_MS = 180;
 const INITIAL_PREFETCH_FALLBACK_MS = 1400;
 const AUDIO_START_STALL_TIMEOUT_MS = 6000;
+const AUDIO_PREFETCH_AHEAD_CLIPS = 3;
 const TOUCH_HOVER_GUARD_MS = 800;
 // Tiny 1-sample silent PCM WAV used only to unlock <audio> synchronously during an Unmute click
 // when the current sub-phase has no clip yet so subsequent clips are allowed under Safari/Chrome autoplay policies.
@@ -250,6 +256,51 @@ function computeForwardCursor(
     },
     wrappedToFirstScene: nextSceneIdx === 0,
   };
+}
+
+function resolveAudioHref(src: string): string {
+  return new URL(src, window.location.origin).href;
+}
+
+function upcomingAudioUrls(
+  snapshot: PublicHomepageScenesSnapshot | null,
+  startCursor: StageCursor,
+  maxCount = AUDIO_PREFETCH_AHEAD_CLIPS,
+  options?: { includeStart?: boolean; excludeUrl?: string | null },
+): string[] {
+  if (!snapshot || maxCount <= 0) return [];
+  const startResolved = resolveCursorPosition(snapshot, startCursor);
+  if (!startResolved.scene || !startResolved.beat) return [];
+  const startId = `${startCursor.kind}:${startResolved.safeSceneIndex}:${startResolved.safeBeatIndex}:${startResolved.effectiveSubPhase}`;
+  const startUrl = clipUrlForSubPhase(startResolved.beat, startResolved.effectiveSubPhase);
+  const urls: string[] = [];
+  const seen = new Set<string>(options?.excludeUrl ? [options.excludeUrl] : []);
+
+  if (options?.includeStart) {
+    if (startUrl && !seen.has(startUrl)) {
+      seen.add(startUrl);
+      urls.push(startUrl);
+    }
+  } else if (startUrl) {
+    seen.add(startUrl);
+  }
+
+  let cursor = startCursor;
+  for (let step = 0; step < 8 && urls.length < maxCount; step += 1) {
+    const forward = computeForwardCursor(snapshot, cursor);
+    if (!forward) break;
+    cursor = forward.next;
+    const resolved = resolveCursorPosition(snapshot, cursor);
+    if (!resolved.scene || !resolved.beat) break;
+    const stepId = `${cursor.kind}:${resolved.safeSceneIndex}:${resolved.safeBeatIndex}:${resolved.effectiveSubPhase}`;
+    if (stepId === startId) break;
+    const url = clipUrlForSubPhase(resolved.beat, resolved.effectiveSubPhase);
+    if (url && !seen.has(url)) {
+      seen.add(url);
+      urls.push(url);
+    }
+  }
+  return urls;
 }
 
 function computeBackwardCursor(
@@ -479,6 +530,10 @@ export function HomepageBroadcastStage({
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const audioPlayTokenRef = useRef(0);
   const lastAudioPlayKeyRef = useRef<string | null>(null);
+  const loadedAudioClipRef = useRef<{ key: string; url: string; resolvedSrc: string } | null>(null);
+  const audioPrefetchDesiredRef = useRef<string[]>([]);
+  const audioPrefetchCurrentRef = useRef<{ url: string; controller: AbortController } | null>(null);
+  const audioPrefetchWorkerRunningRef = useRef(false);
   const gestureStartedKeyRef = useRef<string | null>(null);
   const audioUnlockedRef = useRef(false);
   const unlockingSilentAudioRef = useRef(false);
@@ -1082,6 +1137,125 @@ export function HomepageBroadcastStage({
     userInteracted,
   ]);
 
+  // Release any protected preloaded audio blob URL and abort in-flight audio prefetches on unmount.
+  useEffect(
+    () => () => {
+      audioPrefetchDesiredRef.current = [];
+      audioPrefetchCurrentRef.current?.controller.abort();
+      audioPrefetchCurrentRef.current = null;
+      setActiveHomepageAudioObjectUrl(null);
+    },
+    [],
+  );
+
+  // Maintain one serialized background audio prefetch worker once unmuted:
+  // - Zero audio bytes are prefetched while muted, hidden, exiting, or under Save-Data.
+  // - At most one speculative clip downloads at a time; obsolete in-flight downloads abort
+  //   immediately when the desired queue changes, while still-needed clips stay warm.
+  // - When a pending scene transition is loading images, prioritize the destination's first clip.
+  useEffect(() => {
+    const eligible =
+      audioEnabled
+      && Boolean(snapshot)
+      && isHomepageAudioPreloadingEnabled()
+      && !docHidden
+      && !transitioning
+      && !shouldSkipSpeculativePrefetch();
+
+    const nextQueue = eligible
+      ? upcomingAudioUrls(
+          snapshot,
+          pendingTarget ? pendingTarget.cursor : cursor,
+          AUDIO_PREFETCH_AHEAD_CLIPS,
+          {
+            includeStart: Boolean(pendingTarget),
+            excludeUrl: activeAudioUrl,
+          },
+        ).filter((url) => getPreloadedAudioObjectUrl(url) === null)
+      : [];
+
+    audioPrefetchDesiredRef.current = nextQueue;
+
+    const current = audioPrefetchCurrentRef.current;
+    const pendingPriorityUrl = pendingTarget ? nextQueue[0] : undefined;
+    const shouldPreemptCurrent = Boolean(
+      current
+      && (!nextQueue.includes(current.url)
+        || (pendingPriorityUrl !== undefined && current.url !== pendingPriorityUrl)),
+    );
+    if (current && shouldPreemptCurrent) {
+      current.controller.abort();
+      audioPrefetchCurrentRef.current = null;
+    }
+
+    if (nextQueue.length === 0 || audioPrefetchWorkerRunningRef.current) {
+      return;
+    }
+
+    audioPrefetchWorkerRunningRef.current = true;
+    void (async () => {
+      try {
+        while (true) {
+          const nextUrl = audioPrefetchDesiredRef.current.find(
+            (url) => getPreloadedAudioObjectUrl(url) === null,
+          );
+          if (!nextUrl) break;
+          const controller = new AbortController();
+          const item = { url: nextUrl, controller };
+          audioPrefetchCurrentRef.current = item;
+          const result = await preloadAudioUrl(nextUrl, { signal: controller.signal });
+          if (audioPrefetchCurrentRef.current === item) {
+            audioPrefetchCurrentRef.current = null;
+          }
+          // If this clip failed without being aborted, drop it from the current desired queue so
+          // the worker moves on to subsequent clips instead of spinning on a broken URL.
+          if (result.status !== "ready" && !controller.signal.aborted) {
+            audioPrefetchDesiredRef.current = audioPrefetchDesiredRef.current.filter(
+              (url) => url !== nextUrl,
+            );
+          }
+        }
+      } finally {
+        audioPrefetchWorkerRunningRef.current = false;
+      }
+    })();
+  }, [activeAudioUrl, audioEnabled, cursor, docHidden, pendingTarget, snapshot, transitioning]);
+
+  const isAudioElementLoadedFor = useCallback(
+    (audio: HTMLAudioElement, subPhaseKey: string | null, canonicalUrl: string | null): boolean => {
+      if (!subPhaseKey || !canonicalUrl || lastAudioPlayKeyRef.current !== subPhaseKey) {
+        return false;
+      }
+      const loaded = loadedAudioClipRef.current;
+      return Boolean(
+        loaded
+        && loaded.key === subPhaseKey
+        && loaded.url === canonicalUrl
+        && audio.src === loaded.resolvedSrc,
+      );
+    },
+    [],
+  );
+
+  const loadClipOntoAudio = useCallback(
+    (audio: HTMLAudioElement, subPhaseKey: string, canonicalUrl: string): boolean => {
+      if (isAudioElementLoadedFor(audio, subPhaseKey, canonicalUrl)) {
+        return false;
+      }
+      const preloadedObjectUrl = getPreloadedAudioObjectUrl(canonicalUrl);
+      const playbackSrc = preloadedObjectUrl ?? canonicalUrl;
+      setActiveHomepageAudioObjectUrl(preloadedObjectUrl);
+      audio.src = playbackSrc;
+      loadedAudioClipRef.current = {
+        key: subPhaseKey,
+        url: canonicalUrl,
+        resolvedSrc: resolveAudioHref(playbackSrc),
+      };
+      return true;
+    },
+    [isAudioElementLoadedFor],
+  );
+
   const advanceStep = useCallback(
     (manual = false) => {
       const base = pendingTargetRef.current?.cursor ?? cursorRef.current;
@@ -1244,11 +1418,8 @@ export function HomepageBroadcastStage({
       if (!pending || !activeSubPhaseAudioKey || pending.key !== activeSubPhaseAudioKey) {
         return false;
       }
-      if (activeAudioUrl) {
-        const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
-        if (audio.src && audio.src !== resolvedHref) {
-          return true;
-        }
+      if (activeAudioUrl && audio.src && !isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)) {
+        return true;
       }
       if (Number.isFinite(audio.duration) && audio.duration > 0) {
         pendingAudioPageSeekRef.current = null;
@@ -1262,7 +1433,7 @@ export function HomepageBroadcastStage({
       // Still awaiting usable duration metadata: preserve the selected page instead of snapping back to page 1.
       return true;
     },
-    [activeAudioUrl, activeSubPhaseAudioKey],
+    [activeAudioUrl, activeSubPhaseAudioKey, isAudioElementLoadedFor],
   );
 
   // Reset bubble pagination when moving to a new beat or sub-phase (preserving reading position on mute toggle or resize).
@@ -1279,9 +1450,7 @@ export function HomepageBroadcastStage({
     if (audioHoldPageKey === activeSubPhaseAudioKey) return;
     const audio = audioRef.current;
     if (!audio || audio.ended || audio.currentTime <= 0) return;
-    if (lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
-    const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
-    if (audio.src !== resolvedHref) return;
+    if (!isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)) return;
     if (applyPendingAudioPageSeek(audio)) return;
     const durationSec =
       Number.isFinite(audio.duration) && audio.duration > 0
@@ -1302,6 +1471,7 @@ export function HomepageBroadcastStage({
     audioHoldPageKey,
     docHidden,
     effectiveSubPhase,
+    isAudioElementLoadedFor,
   ]);
 
   // Step through thinking -> speaking -> next beat -> next scene automatically while active and visible.
@@ -1334,10 +1504,8 @@ export function HomepageBroadcastStage({
         return;
       }
       const audio = audioRef.current;
-      const resolvedHref =
-        audio && activeAudioUrl ? new URL(activeAudioUrl, window.location.origin).href : null;
       let lastObservedTime =
-        audio && resolvedHref && audio.src === resolvedHref && !audio.ended
+        audio && isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl) && !audio.ended
           ? audio.currentTime
           : 0;
       let stallTimer: number | null = null;
@@ -1396,6 +1564,7 @@ export function HomepageBroadcastStage({
     autoAdvanceAllowed,
     effectiveSubPhase,
     hasMultipleCursorSteps,
+    isAudioElementLoadedFor,
     safePageIndex,
   ]);
 
@@ -1430,6 +1599,10 @@ export function HomepageBroadcastStage({
     if (!activeAudioUrl || !activeSubPhaseAudioKey) {
       gestureStartedKeyRef.current = null;
       if (!unlockingSilentAudioRef.current) {
+        audioPlayTokenRef.current += 1;
+        // Preserve loadedAudioClipRef and active blob protection while the previous src remains
+        // attached so delayed media errors on silent subphases still attribute & invalidate the
+        // retained clip cleanly and LRU eviction never revokes an attached blob (F-007).
         audio.pause();
         try {
           audio.currentTime = 0;
@@ -1477,10 +1650,7 @@ export function HomepageBroadcastStage({
     unlockingSilentAudioRef.current = false;
     audio.muted = false;
 
-    const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
-    if (audio.src !== resolvedHref) {
-      audio.src = activeAudioUrl;
-    }
+    loadClipOntoAudio(audio, activeSubPhaseAudioKey, activeAudioUrl);
 
     const playPromise = audio.play();
     if (playPromise && typeof playPromise.then === "function") {
@@ -1509,6 +1679,7 @@ export function HomepageBroadcastStage({
     audioHoldPageKey,
     docHidden,
     handleAudioPlayRejection,
+    loadClipOntoAudio,
   ]);
 
   const handleToggleAudio = () => {
@@ -1516,6 +1687,9 @@ export function HomepageBroadcastStage({
     setAudioFailedKey(null);
     setAudioHoldPageKey(null);
     const nextEnabled = !audioEnabled;
+    if (nextEnabled) {
+      setUserInteracted(true);
+    }
     // Clicking Mute/Unmute should never suspend auto-progression via button focus or desktop hover.
     if (!paused) {
       setFocusOverridePlay(true);
@@ -1530,6 +1704,8 @@ export function HomepageBroadcastStage({
       audioPlayTokenRef.current += 1;
       gestureStartedKeyRef.current = null;
       unlockingSilentAudioRef.current = false;
+      // Preserve loadedAudioClipRef and active blob protection while paused on the same clip
+      // so unmuting resumes at the existing currentTime without reassigning src or rewinding (F-001).
       audio.pause();
       return;
     }
@@ -1542,16 +1718,15 @@ export function HomepageBroadcastStage({
       const token = ++audioPlayTokenRef.current;
       unlockingSilentAudioRef.current = false;
       audio.muted = false;
-      const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
-      if (audio.src !== resolvedHref) {
-        audio.src = activeAudioUrl;
+      lastAudioPlayKeyRef.current = activeSubPhaseAudioKey;
+      const changedSrc = loadClipOntoAudio(audio, activeSubPhaseAudioKey, activeAudioUrl);
+      if (changedSrc) {
         try {
           audio.currentTime = 0;
         } catch {
           // Synthetic test elements may not support seeking before metadata.
         }
       }
-      lastAudioPlayKeyRef.current = activeSubPhaseAudioKey;
       gestureStartedKeyRef.current = activeSubPhaseAudioKey;
       const playPromise = audio.play();
       if (playPromise && typeof playPromise.then === "function") {
@@ -1569,6 +1744,8 @@ export function HomepageBroadcastStage({
     } else if (!audioUnlockedRef.current && isHomepagePreloadingEnabled()) {
       const token = ++audioPlayTokenRef.current;
       unlockingSilentAudioRef.current = true;
+      loadedAudioClipRef.current = null;
+      setActiveHomepageAudioObjectUrl(null);
       audio.muted = true;
       audio.src = SILENT_AUDIO_UNLOCK_URI;
       const unlockPromise = audio.play();
@@ -2299,7 +2476,7 @@ export function HomepageBroadcastStage({
 
       <audio
         ref={audioRef}
-        preload="none"
+        preload={audioEnabled ? "auto" : "none"}
         onLoadedMetadata={(event) => {
           if (unlockingSilentAudioRef.current) return;
           applyPendingAudioPageSeek(event.currentTarget);
@@ -2309,9 +2486,7 @@ export function HomepageBroadcastStage({
           if (docHidden || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
           if (audioHoldPageKey === activeSubPhaseAudioKey) return;
           const audio = event.currentTarget;
-          if (audio.ended || lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
-          const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
-          if (audio.src !== resolvedHref) return;
+          if (audio.ended || !isAudioElementLoadedFor(audio, activeSubPhaseAudioKey, activeAudioUrl)) return;
           if (applyPendingAudioPageSeek(audio)) return;
           const durationSec =
             Number.isFinite(audio.duration) && audio.duration > 0
@@ -2351,8 +2526,28 @@ export function HomepageBroadcastStage({
             advanceStep();
           }
         }}
-        onError={() => {
+        onError={(event) => {
           if (unlockingSilentAudioRef.current) return;
+          const audio = event.currentTarget;
+          const loaded = loadedAudioClipRef.current;
+          const matchesLoaded = Boolean(loaded && audio.src === loaded.resolvedSrc);
+          const belongsToActiveBeat = isAudioElementLoadedFor(
+            audio,
+            activeSubPhaseAudioKey,
+            activeAudioUrl,
+          );
+          if (matchesLoaded && loaded) {
+            invalidatePreloadedAudioUrl(loaded.url);
+            loadedAudioClipRef.current = null;
+            setActiveHomepageAudioObjectUrl(null);
+          } else if (belongsToActiveBeat && activeAudioUrl) {
+            invalidatePreloadedAudioUrl(activeAudioUrl);
+            loadedAudioClipRef.current = null;
+            setActiveHomepageAudioObjectUrl(null);
+          }
+          if (!belongsToActiveBeat) {
+            return;
+          }
           setAudioEndedKey(null);
           if (activeSubPhaseAudioKey) {
             setAudioFailedKey(activeSubPhaseAudioKey);
