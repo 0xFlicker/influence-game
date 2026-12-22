@@ -1228,11 +1228,16 @@ export function HomepageBroadcastStage({
   }, [activeBeatKey, effectiveSubPhase]);
 
   // When actively playing audio and page boundaries shift (resize/font settlement), derive the page from playback progress.
+  // Verify the shared <audio> element already belongs to the active clip so transitions to a new beat never inherit
+  // the outgoing clip's currentTime before the playback effect installs and rewinds the new source (F-007).
   useEffect(() => {
-    if (paused || !activeAudioPlayable || activePages.length <= 1) return;
+    if (paused || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
     if (audioHoldPageKey === activeSubPhaseAudioKey) return;
     const audio = audioRef.current;
-    if (!audio || audio.currentTime <= 0) return;
+    if (!audio || audio.ended || audio.currentTime <= 0) return;
+    if (lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
+    const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+    if (audio.src !== resolvedHref) return;
     const durationSec =
       Number.isFinite(audio.duration) && audio.duration > 0
         ? audio.duration
@@ -1243,6 +1248,7 @@ export function HomepageBroadcastStage({
     setPageCharOffset((prev) => (prev === nextOffset ? prev : nextOffset));
   }, [
     activeAudioPlayable,
+    activeAudioUrl,
     activeFullText,
     activePageStarts,
     activePages,
@@ -2245,9 +2251,12 @@ export function HomepageBroadcastStage({
         preload="none"
         onTimeUpdate={(event) => {
           if (unlockingSilentAudioRef.current) return;
-          if (paused || !activeAudioPlayable || activePages.length <= 1) return;
+          if (paused || !activeAudioPlayable || !activeAudioUrl || !activeSubPhaseAudioKey || activePages.length <= 1) return;
           if (audioHoldPageKey === activeSubPhaseAudioKey) return;
           const audio = event.currentTarget;
+          if (audio.ended || lastAudioPlayKeyRef.current !== activeSubPhaseAudioKey) return;
+          const resolvedHref = new URL(activeAudioUrl, window.location.origin).href;
+          if (audio.src !== resolvedHref) return;
           const durationSec =
             Number.isFinite(audio.duration) && audio.duration > 0
               ? audio.duration

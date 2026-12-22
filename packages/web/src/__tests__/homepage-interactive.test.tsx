@@ -1021,6 +1021,98 @@ describe("HomepageBroadcastStage", () => {
     }
   });
 
+  test("starts a newly transitioned paginated clip on page 1 without inheriting the outgoing clip's currentTime (F-007)", () => {
+    const prevMatchMedia = window.matchMedia;
+    try {
+      window.matchMedia = ((query: string) => ({
+        matches: query.includes("max-width: 720px"),
+        media: query,
+        onchange: null,
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as typeof window.matchMedia;
+
+      const longBeat1 =
+        "Outgoing beat paragraph one sets the stage for the first half of the vote debate across the house. "
+        + "Outgoing beat paragraph two expands on the trust split across the alliance table before council. "
+        + "Outgoing beat paragraph three adds more reasoning so compact mobile splits multiple pages cleanly. "
+        + "Outgoing beat paragraph four warns every swing voter about the looming tiebreaker tonight. "
+        + "Outgoing beat paragraph five finishes the first player's full argument before the transition.";
+      const longBeat2 =
+        "Incoming beat paragraph one MUST appear immediately on page one after the transition completes. "
+        + "Incoming beat paragraph two adds context about the rival alliance meeting in the courtyard. "
+        + "Incoming beat paragraph three continues explaining why the second speaker cannot fold yet. "
+        + "Incoming beat paragraph four lays out the counter-offer for the remaining players in the room. "
+        + "Incoming beat paragraph five closes the second speaker's speech cleanly on the final page.";
+
+      const twoPaginatedSnapshot: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            beats: [
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                thinking: null,
+                speech: longBeat1,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/pag-1?audience=public&thinking=on",
+              },
+              {
+                ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+                thinking: null,
+                speech: longBeat2,
+                thinkingAudioUrl: null,
+                audioUrl: "/api/games/inf-1/audio/pag-2?audience=public&thinking=on",
+              },
+            ],
+          },
+        ],
+      };
+
+      const view = render(<HomepageBroadcastStage initialScenes={twoPaginatedSnapshot} />);
+      const audioEl = view.container.querySelector("audio")!;
+      let currentTimeVal = 0;
+      let endedVal = false;
+      Object.defineProperty(audioEl, "duration", { configurable: true, get: () => 20 });
+      Object.defineProperty(audioEl, "ended", { configurable: true, get: () => endedVal });
+      Object.defineProperty(audioEl, "currentTime", {
+        configurable: true,
+        get: () => currentTimeVal,
+        set: (v: number) => {
+          currentTimeVal = v;
+        },
+      });
+      audioEl.play = () => {
+        const src = audioEl.getAttribute("src") ?? audioEl.src;
+        // Simulate delayed playback start/buffering on beat 2 (no immediate timeupdate).
+        if (src.includes("pag-2")) {
+          return new Promise<void>(() => {});
+        }
+        return Promise.resolve();
+      };
+      audioEl.pause = () => {};
+
+      fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+      currentTimeVal = 19.5;
+      fireEvent.timeUpdate(audioEl);
+      const beat1Indicator = view.container.querySelector("[data-bubble-page-indicator]")!.textContent!;
+      expect(beat1Indicator).toMatch(/^([2-9]\d*)\/\1$/);
+
+      // End Beat 1 while currentTime is near the end -> Beat 2 must start on page 1 (NOT inherit Beat 1's final page).
+      endedVal = true;
+      fireEvent.ended(audioEl);
+      const beat2Indicator = view.container.querySelector("[data-bubble-page-indicator]")!.textContent!;
+      expect(beat2Indicator).toMatch(/^1\/[2-9]\d*$/);
+      expect(view.container.querySelector("blockquote p")?.textContent).toContain("Incoming beat paragraph one");
+    } finally {
+      window.matchMedia = prevMatchMedia;
+    }
+  });
+
   test("preserves unread reading position across viewport repagination and measures real DOM probes including wrapped headers and font settlement (F-003, F-004, F-006)", async () => {
     const prevMatchMedia = window.matchMedia;
     const prevGetRect = Element.prototype.getBoundingClientRect;
@@ -1086,6 +1178,7 @@ describe("HomepageBroadcastStage", () => {
       const midAnchor = "CRITICAL_UNREAD_MARKER_AT_MIDPOINT explains the hidden tiebreaker.";
       const longCopy =
         `${page1Lead} Additional context fills the upper lines of the mobile bubble cleanly so a page split happens right before the midpoint. `
+        + `Extra hallway recap details fill out the remainder of the opening page so every line on compact mobile is occupied cleanly. `
         + `More background detail about yesterday's huddle pushes the marker cleanly onto page two on compact mobile screens. `
         + `${midAnchor} Final sentences close out the pitch with unmistakable clarity for every remaining player in the house.`;
 
@@ -1114,10 +1207,18 @@ describe("HomepageBroadcastStage", () => {
       const compactTotal = Number(initialIndicator.textContent!.split("/")[1]);
       expect(compactTotal).toBeGreaterThanOrEqual(2);
 
-      // Step forward until the midpoint marker is on screen on compact mobile.
-      while (!(view.container.querySelector("blockquote p")?.textContent ?? "").includes("CRITICAL_UNREAD_MARKER_AT_MIDPOINT")) {
+      // Step forward cleanly with a bounded loop until the midpoint marker is on screen on compact mobile (F-009).
+      let foundMarker = (view.container.querySelector("blockquote p")?.textContent ?? "").includes(
+        "CRITICAL_UNREAD_MARKER_AT_MIDPOINT",
+      );
+      for (let step = 0; !foundMarker && step < compactTotal; step++) {
         clickStageSide(view.container, "right");
+        foundMarker = (view.container.querySelector("blockquote p")?.textContent ?? "").includes(
+          "CRITICAL_UNREAD_MARKER_AT_MIDPOINT",
+        );
       }
+      expect(foundMarker).toBe(true);
+      expect(view.container.querySelector("[data-bubble-page-indicator]")?.textContent).not.toMatch(/^1\//);
       const mobilePageText = view.container.querySelector("blockquote p")!.textContent!;
       expect(mobilePageText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
 
@@ -1129,20 +1230,28 @@ describe("HomepageBroadcastStage", () => {
       const widenedText = view.container.querySelector("blockquote p")!.textContent!;
       expect(widenedText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
 
-      // Simulate webfont settlement increasing glyph width slightly -> probe re-measures cleanly on document.fonts.ready (F-006).
+      // Return to compact mobile and settle viewport BEFORE changing fontScale so only document.fonts.ready triggers re-measurement (F-008).
       compact = true;
-      fontScale = 1.25;
       act(() => {
         for (const cb of compactListeners) cb();
       });
+      const preFontIndicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      const preFontTotal = Number(preFontIndicator.textContent!.split("/")[1]);
+      const preFontPageText = view.container.querySelector("blockquote p")!.textContent!;
+      const preFontLeadingWords = preFontPageText.trim().split(/\s+/).slice(0, 4).join(" ");
+      expect(preFontPageText).toContain("CRITICAL_UNREAD_MARKER_AT_MIDPOINT");
+
+      // Now increase fontScale with viewport fixed and resolve fonts.ready -> strictly increases page count
+      // while preserving the reader's current starting reading offset without skipping unread text.
+      fontScale = 1.4;
       await act(async () => {
         resolveFonts();
         await fontsReadyPromise;
       });
-      const postFontIndicator = view.container.querySelector("[data-bubble-page-indicator]");
-      expect(postFontIndicator).toBeTruthy();
-      const postFontTotal = Number(postFontIndicator!.textContent!.split("/")[1]);
-      expect(postFontTotal).toBeGreaterThanOrEqual(compactTotal);
+      const postFontIndicator = view.container.querySelector("[data-bubble-page-indicator]")!;
+      const postFontTotal = Number(postFontIndicator.textContent!.split("/")[1]);
+      expect(postFontTotal).toBeGreaterThan(preFontTotal);
+      expect(view.container.querySelector("blockquote p")?.textContent).toContain(preFontLeadingWords);
     } finally {
       Element.prototype.getBoundingClientRect = prevGetRect;
       window.matchMedia = prevMatchMedia;
