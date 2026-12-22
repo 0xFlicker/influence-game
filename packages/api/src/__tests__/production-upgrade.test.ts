@@ -5224,15 +5224,60 @@ describe("Post-game player-funded production upgrades", () => {
     expect(w1SettledLedger?.billedMillicredits).toBe(w1WithWolvesHold);
 
     // 3. F-018: Cached variant from a DIFFERENT generation does NOT pass the funding guard!
-    //    Enqueue a base-only sibling pinned to "initial" BEFORE any variant exists, then populate
-    //    ONLY a producer-only generation ("req-different-producer-gen") while the sibling is queued ->
-    //    worker MUST fail closed with ZERO resolveVariants provider calls!
+    //    First verify uncovered `fundedWolfPlayerIdsOverride: []` without any active sibling or
+    //    authorized batch reallocation is rejected cleanly at admission (`stale_preview`) with
+    //    zero job/hold created. Then seed a real active funded sibling (owned by viewerId),
+    //    admit secondViewerId's base-only job pinned to "initial", fail viewerId's sibling (no
+    //    cross-user hold transfer), populate ONLY a producer-only generation
+    //    ("req-different-producer-gen"), and assert secondViewerId's worker fails closed with
+    //    ZERO resolveVariants calls!
     await db.delete(schema.visualCharacterVariants).where(eq(schema.visualCharacterVariants.gameId, fixture.werewolf.id));
     await ensureCreditAccount(db, secondViewerId, { isProducer: false });
     await db
       .update(schema.creditAccounts)
       .set({ billingMode: "credit_enforced", purchasedMillicredits: 500_000, heldMillicredits: 0 })
       .where(eq(schema.creditAccounts.userId, secondViewerId));
+
+    const uncoveredReject = await controlVisualMedia(
+      db,
+      fixture.werewolf.id,
+      secondViewerId,
+      {
+        requestId: `f015-uncovered-reject-${randomUUID()}`,
+        sceneId: w1OkClaim!.sceneId!,
+        expectedVersion: 1,
+        action: "regenerate",
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+        fundedWolfPlayerIdsOverride: [],
+      },
+    );
+    expect(uncoveredReject.accepted).toBe(false);
+    expect(uncoveredReject.code).toBe("stale_preview");
+
+    // ViewerId admits an active funded wolf job on w0 so secondViewerId's base-only admission on w1 succeeds.
+    const f018Sponsor = await controlVisualMedia(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f018-sponsor-${randomUUID()}`,
+        sceneId: w0Row!.sceneId!,
+        expectedVersion: 1,
+        action: "regenerate",
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+      },
+    );
+    expect(f018Sponsor.accepted).toBe(true);
+    const f018SponsorJobId = f018Sponsor.jobId!;
+
     const f018Receipt = await controlVisualMedia(
       db,
       fixture.werewolf.id,
@@ -5252,6 +5297,24 @@ describe("Post-game player-funded production upgrades", () => {
     );
     expect(f018Receipt.accepted).toBe(true);
     const f018JobId = f018Receipt.jobId!;
+
+    // Sponsor job fails terminally (different user -> no cross-user hold transfer!).
+    const f018SponsorOwner = `worker-f018-sponsor-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: f018SponsorOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, f018SponsorJobId));
+    const [f018SponsorClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, f018SponsorJobId));
+    await executeVisualMediaJob(
+      db,
+      { ...f018SponsorClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+      new AbortController().signal,
+      async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+      async (_db, _gid, plan) => plan,
+    );
 
     // Now a producer regeneration populates a DIFFERENT generation while the player job is queued!
     for (const m of w0Row!.plan.cast) {
@@ -5624,26 +5687,42 @@ describe("Post-game player-funded production upgrades", () => {
       await admissionCanCommit;
     });
 
-    await admissionPaused;
     let primaryFailureFinished = false;
-    const primaryFailurePromise = executeVisualMediaJob(
-      db,
-      { ...r6PrimaryClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
-      new AbortController().signal,
-      async () => {
-        throw new Error("Visual upgrade exhausted automatic retry allowance");
-      },
-      async (_db, _gid, plan) => plan,
-    ).then(() => {
-      primaryFailureFinished = true;
-    });
+    let primaryFailurePromise!: Promise<void>;
+    try {
+      await admissionPaused;
+      primaryFailurePromise = executeVisualMediaJob(
+        db,
+        { ...r6PrimaryClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+        new AbortController().signal,
+        async () => {
+          throw new Error("Visual upgrade exhausted automatic retry allowance");
+        },
+        async (_db, _gid, plan) => plan,
+      ).then(() => {
+        primaryFailureFinished = true;
+      });
 
-    // Give primary failure a moment to hit the terminal-failure transaction lock;
-    // it MUST still be blocked behind the uncommitted sibling admission transaction.
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    expect(primaryFailureFinished).toBe(false);
-
-    allowAdmissionCommit();
+      // Positively observe PostgreSQL advisory-lock contention in `pg_locks` with a bounded
+      // timeout so the test genuinely proves primary's terminal failure transaction blocked on
+      // the per-game `visual-media` advisory lock held by sibling admission (F-021).
+      const lockDeadline = Date.now() + 5_000;
+      let observedContention = false;
+      while (Date.now() < lockDeadline) {
+        const contention = await db.execute(
+          sql`SELECT 1 AS blocked FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND classid = hashtext('visual-media') AND objid = hashtext(${fixture.werewolf.id}) LIMIT 1`,
+        );
+        if (contention.length > 0) {
+          observedContention = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(observedContention).toBe(true);
+      expect(primaryFailureFinished).toBe(false);
+    } finally {
+      allowAdmissionCommit();
+    }
     await Promise.all([admissionTxPromise, primaryFailurePromise]);
     expect(primaryFailureFinished).toBe(true);
 
@@ -5658,6 +5737,149 @@ describe("Post-game player-funded production upgrades", () => {
       );
     expect(r6TransferredHold?.state).toBe("held");
     expect(r6TransferredHold?.heldMillicredits).toBe(w1WithWolvesHold);
+
+    // 5b. F-015 (Round 7 reverse-order race): Primary fails terminally WITHOUT caching variants
+    //     inside `onBeforeUnitDispatch` BEFORE the batch's second sibling acquires the per-game
+    //     `visual-media` lock. Sibling admission revalidates under the lock, sees coverage
+    //     disappeared, and reallocates the already-authorized batch wolf funding onto sibling!
+    await db
+      .delete(schema.visualCharacterVariants)
+      .where(eq(schema.visualCharacterVariants.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(
+        and(
+          eq(schema.creditHolds.userId, viewerId),
+          eq(schema.creditHolds.state, "held"),
+        ),
+      );
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: 0,
+        purchasedMillicredits: 500_000,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        protectedExpiredGrantCutoffAt: null,
+      })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    let dispatchCallCount = 0;
+    const reverseOrderBatch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f015-r7-reverse-${randomUUID()}`,
+        scenes: [
+          { key: w0.key, previewHash: w0.previewHash },
+          { key: w1.key, previewHash: w1.previewHash },
+        ],
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+        onBeforeUnitDispatch: async () => {
+          dispatchCallCount += 1;
+          if (dispatchCallCount === 2) {
+            // Primary w0 was just admitted on call 1; fail it terminally (without caching
+            // variants!) BEFORE sibling w1 enters `controlVisualMedia`!
+            const [activePrimary] = await db
+              .select()
+              .from(schema.visualRepairJobs)
+              .where(
+                and(
+                  eq(schema.visualRepairJobs.gameId, fixture.werewolf.id),
+                  eq(schema.visualRepairJobs.status, "queued"),
+                ),
+              )
+              .limit(1);
+            expect(activePrimary).toBeDefined();
+            const revOwner = `worker-r7-rev-${randomUUID().slice(0, 6)}`;
+            await db
+              .update(schema.visualRepairJobs)
+              .set({ status: "rendering", owner: revOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+              .where(eq(schema.visualRepairJobs.id, activePrimary!.id));
+            const [revClaim] = await db
+              .select()
+              .from(schema.visualRepairJobs)
+              .where(eq(schema.visualRepairJobs.id, activePrimary!.id));
+            await executeVisualMediaJob(
+              db,
+              { ...revClaim!, renderContext: { style: "house", roomName: "Pack", roomDirection: "cellar" } },
+              new AbortController().signal,
+              async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+              async () => { throw new Error("Visual upgrade exhausted automatic retry allowance"); },
+            );
+          }
+        },
+      },
+    );
+    expect(reverseOrderBatch.queued).toHaveLength(2);
+    const revSiblingJobId = reverseOrderBatch.queued.find((q) => q.sceneKey === w1.key)!.jobId;
+    const [revSiblingHold] = await db
+      .select({ state: schema.creditHolds.state, heldMillicredits: schema.creditHolds.heldMillicredits })
+      .from(schema.creditHolds)
+      .where(
+        and(
+          eq(schema.creditHolds.operationKind, "visual_scene"),
+          eq(schema.creditHolds.targetId, revSiblingJobId),
+        ),
+      );
+    expect(revSiblingHold?.state).toBe("held");
+    expect(revSiblingHold?.heldMillicredits).toBe(w1WithWolvesHold);
+
+    // Sibling now owns full wolf funding and executes + settles cleanly without failing closed!
+    const revSiblingOwner = `worker-r7-sib-${randomUUID().slice(0, 6)}`;
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "rendering", owner: revSiblingOwner, leaseUntil: new Date(Date.now() + 60_000).toISOString() })
+      .where(eq(schema.visualRepairJobs.id, revSiblingJobId));
+    const [revSiblingClaim] = await db
+      .select()
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, revSiblingJobId));
+    let revResolveVariantsRan = false;
+    await executeVisualMediaJob(
+      db,
+      { ...revSiblingClaim!, renderContext: { style: "house", roomName: "Hunt", roomDirection: "lane" } },
+      new AbortController().signal,
+      async (_db, scene) => ({
+        imageArtifactId: cachedArtId,
+        localization: {
+          count: scene.plan.cast.length,
+          anchors: scene.plan.cast.map((m, idx) => ({
+            playerId: m.id,
+            label: idx + 1,
+            confidence: "clear" as const,
+            head: { x: 0.2 + idx * 0.2, y: 0.2, width: 0.1, height: 0.1 },
+          })),
+          verifiedParticipantIds: scene.plan.cast.map((m) => m.id),
+        },
+      }),
+      async (_db, _gid, plan) => {
+        revResolveVariantsRan = true;
+        return plan;
+      },
+    );
+    expect(revResolveVariantsRan).toBe(true);
+    const [revSiblingLedger] = await db
+      .select({ billedMillicredits: schema.creditLedgerEntries.billedMillicredits })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.targetId, revSiblingJobId),
+          eq(schema.creditLedgerEntries.entryType, "debit"),
+        ),
+      );
+    expect(revSiblingLedger?.billedMillicredits).toBe(w1WithWolvesHold);
 
     // 6. F-020 (Round 6): Subscription expiry between pre-cutoff primary and post-cutoff late
     //    sibling admission with purchased balance sufficient ONLY for sibling base.

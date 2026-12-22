@@ -1171,6 +1171,10 @@ export async function enqueueBatchVisuals(
   // Track wolf forms actually funded by cached variants, currently active funded jobs, or newly
   // accepted dispatches in this loop (never trusting terminal or unfunded sibling jobs).
   const dispatchedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+  // Subset of wolf forms authorized and funded by THIS batch itself; if an earlier scene in
+  // this batch fails terminally and releases its hold before a later scene acquires the
+  // per-game `visual-media` lock, these IDs may be reallocated within the authorized batch price.
+  const batchAuthorizedWolfIds = new Set<string>();
 
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
@@ -1250,11 +1254,15 @@ export async function enqueueBatchVisuals(
             fixedPrice: options.fixedPrice,
             uncachedWolfFormsOverride: sceneNewWolfIds.length,
             fundedWolfPlayerIdsOverride: sceneNewWolfIds,
+            authorizedReallocatableWolfIds: Array.from(batchAuthorizedWolfIds),
             leaseFence: options.leaseFence,
           },
         );
         if (receipt.accepted && receipt.jobId) {
-          for (const id of sceneNewWolfIds) dispatchedWolfIds.add(id);
+          for (const id of sceneNewWolfIds) {
+            dispatchedWolfIds.add(id);
+            batchAuthorizedWolfIds.add(id);
+          }
           const [jobRow] = await db
             .select({ sceneId: schema.visualRepairJobs.sceneId })
             .from(schema.visualRepairJobs)
@@ -1332,11 +1340,15 @@ export async function enqueueBatchVisuals(
           fixedPrice: options.fixedPrice,
           uncachedWolfFormsOverride: sceneNewWolfIds.length,
           fundedWolfPlayerIdsOverride: sceneNewWolfIds,
+          authorizedReallocatableWolfIds: Array.from(batchAuthorizedWolfIds),
           leaseFence: options.leaseFence,
         },
       );
       if (receipt.accepted && receipt.jobId) {
-        for (const id of sceneNewWolfIds) dispatchedWolfIds.add(id);
+        for (const id of sceneNewWolfIds) {
+          dispatchedWolfIds.add(id);
+          batchAuthorizedWolfIds.add(id);
+        }
         queued.push({
           sceneKey: sceneInput.key,
           sceneId: effectiveSceneId,

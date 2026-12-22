@@ -1453,22 +1453,21 @@ describe("render_jobs and visual_repair_jobs SQL cost rollups & metering integra
     expect(releasedH1?.account.protectedExpiredGrantMillicredits).toBe(94_000);
     expect(releasedH1?.account.grantMillicredits).toBe(94_000);
 
-    // Simulate purchased balance dropping to 0 before H2 settles: H2's post-cutoff 27 cr base MUST NOT
-    // consume H3's 50 cr protected expired grant — H2 can collect at most its 44 cr transferred tranche!
-    await db
-      .update(schema.creditAccounts)
-      .set({ purchasedMillicredits: 0 })
-      .where(eq(schema.creditAccounts.userId, userId));
-
+    // Retain all 27 cr purchased credits alongside the 94 cr protected expired grant (44 cr
+    // transferred tranche on H2 + 50 cr on H3). Because `maxProtectedForHoldMc` caps H2's
+    // protected consumption strictly at 44 cr, settling H2 (71 cr) MUST debit exactly 44 cr
+    // from protected expired grant and 27 cr from purchased credits, leaving H3's 50 cr intact!
+    // (Without `maxProtectedForHoldMc`, H2 would greedily consume 71 cr from protected grant.)
     const settledH2 = await settleCreditHold(db, {
       holdId: h2.hold.id,
       providerCostMicrousd: 100_000,
       pricingSource: "visual-render-journal",
     });
-    expect(settledH2.ledgerEntry.billedMillicredits).toBe(44_000);
+    expect(settledH2.ledgerEntry.billedMillicredits).toBe(71_000);
     expect(settledH2.ledgerEntry.monthlyDeltaMillicredits).toBe(-44_000);
-    expect(settledH2.ledgerEntry.purchasedDeltaMillicredits).toBe(0);
+    expect(settledH2.ledgerEntry.purchasedDeltaMillicredits).toBe(-27_000);
     expect(settledH2.account.grantMillicredits).toBe(50_000);
+    expect(settledH2.account.purchasedMillicredits).toBe(0);
     expect(settledH2.account.protectedExpiredGrantMillicredits).toBe(50_000);
 
     // H3's 50 cr protected expired grant remains completely intact and settles in full!

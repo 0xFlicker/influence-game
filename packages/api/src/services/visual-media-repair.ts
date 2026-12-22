@@ -123,6 +123,14 @@ export interface ControlVisualMediaOptions {
   uncachedWolfFormsOverride?: number;
   /** Optional batch-allocated wolf player IDs funded by this job's reservation (for funding tracking & transfer). */
   fundedWolfPlayerIdsOverride?: readonly string[];
+  /**
+   * Wolf player IDs already authorized within the caller's batch price (from an earlier
+   * scene in the same batch). If that earlier scene failed and released its hold before this
+   * admission acquired the per-game `visual-media` lock, these wolf IDs can be reallocated
+   * onto this job within the already-authorized batch budget; any other uncovered wolf ID
+   * fails closed as `stale_preview` before creating a job or credit hold.
+   */
+  authorizedReallocatableWolfIds?: readonly string[];
   leaseFence?: { key: string; token: string };
 }
 
@@ -277,8 +285,6 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
             throw new VisualLeaseLostError();
           }
         }
-        const id = randomUUID(), version = input.expectedVersion + 1;
-        await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
         // Derive effective pricing mode from retained source fields so continuing a failed
         // saved-image verification or saved-panel harmonization prices the actual worker operation.
         const effectivePricingMode: "regenerate" | "harmonize" | "verify" =
@@ -291,10 +297,11 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
         const allWolfIds = plan.cast
           .filter(member => Boolean(member.variant))
           .map(member => member.id);
-        const unresolvedWolfIds = plan.cast
-          .filter(member => Boolean(member.variant && !member.variant.resolved))
-          .map(member => member.id);
-        const fundedWolfPlayerIds =
+        const unresolvedWolfMembers = plan.cast.filter(
+          member => Boolean(member.variant && !member.variant.resolved),
+        );
+        const unresolvedWolfIds = unresolvedWolfMembers.map(member => member.id);
+        let fundedWolfPlayerIds =
           effectivePricingMode === "verify" || effectivePricingMode === "harmonize"
             ? []
             : options.fundedWolfPlayerIdsOverride !== undefined
@@ -302,7 +309,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
               : options.uncachedWolfFormsOverride !== undefined
                 ? unresolvedWolfIds.slice(0, options.uncachedWolfFormsOverride)
                 : unresolvedWolfIds;
-        const uncachedWolfForms =
+        let uncachedWolfForms =
           effectivePricingMode === "verify" || effectivePricingMode === "harmonize"
             ? 0
             : options.fundedWolfPlayerIdsOverride !== undefined
@@ -310,6 +317,115 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
               : options.uncachedWolfFormsOverride !== undefined
                 ? options.uncachedWolfFormsOverride
                 : unresolvedWolfIds.length;
+
+        // Under the per-game `visual-media` advisory lock, revalidate that every unresolved wolf
+        // omitted from `fundedWolfPlayerIds` is genuinely covered by either an exact cached
+        // variant or an active sibling holding an open wolf-form credit hold. If an earlier scene
+        // failed and released its hold before this admission acquired the lock, reallocate within
+        // the batch's already-authorized wolf set or reject as `stale_preview` before creating
+        // any job or credit hold.
+        if (
+          effectivePricingMode === "regenerate"
+          && unresolvedWolfMembers.length > 0
+          && (options.fundedWolfPlayerIdsOverride !== undefined
+            || options.uncachedWolfFormsOverride !== undefined)
+        ) {
+          const uncoveredCandidates = unresolvedWolfMembers.filter(
+            (m) => !fundedWolfPlayerIds.includes(m.id),
+          );
+          if (uncoveredCandidates.length > 0) {
+            const variantKey = (v: {
+              playerId: string;
+              sourceArtifactId: string;
+              revision: string;
+              generation: string;
+            }) => `${v.playerId}:${v.sourceArtifactId}:${v.revision}:${v.generation}`;
+            const [cachedVariants, activeSiblings] = await Promise.all([
+              tx
+                .select({
+                  playerId: schema.visualCharacterVariants.playerId,
+                  sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+                  revision: schema.visualCharacterVariants.revision,
+                  generation: schema.visualCharacterVariants.generation,
+                })
+                .from(schema.visualCharacterVariants)
+                .where(eq(schema.visualCharacterVariants.gameId, gameId)),
+              tx
+                .select({ id: jobs.id })
+                .from(jobs)
+                .where(
+                  and(
+                    eq(jobs.gameId, gameId),
+                    inArray(jobs.status, ["queued", "rendering", "verifying"]),
+                  ),
+                ),
+            ]);
+            const cachedSet = new Set(cachedVariants.map(variantKey));
+            const siblingIds = activeSiblings.map((s) => s.id);
+            const [siblingFundingRows, siblingOpenHolds] = siblingIds.length > 0
+              ? await Promise.all([
+                  tx
+                    .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+                    .from(schema.appSettings)
+                    .where(
+                      inArray(
+                        schema.appSettings.key,
+                        siblingIds.map((sibId) => visualWolfFundingKey(sibId)),
+                      ),
+                    ),
+                  tx
+                    .select({ targetId: schema.creditHolds.targetId })
+                    .from(schema.creditHolds)
+                    .where(
+                      and(
+                        eq(schema.creditHolds.operationKind, "visual_scene"),
+                        inArray(schema.creditHolds.targetId, siblingIds),
+                        inArray(schema.creditHolds.state, ["held", "uncertain"]),
+                      ),
+                    ),
+                ])
+              : [[], []];
+            const siblingOpenSet = new Set(siblingOpenHolds.map((h) => h.targetId));
+            const siblingFundedSet = new Set<string>();
+            for (const row of siblingFundingRows) {
+              const sibMatch = siblingIds.find((sibId) => visualWolfFundingKey(sibId) === row.key);
+              if (!sibMatch || !siblingOpenSet.has(sibMatch)) continue;
+              const parsed = parseVisualWolfFunding(row.value);
+              if (parsed) {
+                for (const wolfId of parsed.wolfIds) siblingFundedSet.add(wolfId);
+              }
+            }
+            const missingCoverage = uncoveredCandidates.filter(
+              (m) =>
+                !siblingFundedSet.has(m.id)
+                && !cachedSet.has(
+                  variantKey({
+                    playerId: m.id,
+                    sourceArtifactId: m.variant!.sourceArtifactId,
+                    revision: m.variant!.revision,
+                    generation: m.variant!.generation,
+                  }),
+                ),
+            );
+            if (missingCoverage.length > 0) {
+              const reallocatableSet = new Set(options.authorizedReallocatableWolfIds ?? []);
+              if (missingCoverage.every((m) => reallocatableSet.has(m.id))) {
+                fundedWolfPlayerIds = [
+                  ...new Set([...fundedWolfPlayerIds, ...missingCoverage.map((m) => m.id)]),
+                ];
+                uncachedWolfForms = fundedWolfPlayerIds.length;
+              } else {
+                return reject(
+                  "stale_preview",
+                  "Character form funding changed before this scene was queued; refresh and try again.",
+                );
+              }
+            }
+          }
+        }
+
+        const id = randomUUID(), version = input.expectedVersion + 1;
+        await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
         const quote = estimateVisualSceneQuote({
           imageModel: renderContext.imageModel,
           sceneCount: 1,
