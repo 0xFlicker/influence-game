@@ -648,6 +648,140 @@ describe("queue enrollment service", () => {
       statusCode: 404,
     } satisfies Partial<QueueEnrollmentError>);
   });
+
+  test("Codex R1 fixes (F-007, F-008): MCP open-game join preserves credit_account_paused, supports useDefaultModel fallback, and stays fail-closed on unconfirmed Frontier", async () => {
+    const { grantPurchasedCredits, readHouseCreditWallet } = await import("../services/house-credits.js");
+    const { MODEL_POLICY_SETTINGS_KEY } = await import("../services/model-policy-settings.js");
+
+    await insertAgent(db, { id: "agent-frontier-mcp", userId: USER_A_ID, name: "MCP Frontier" });
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        modelPreference: { catalogId: "google:gemini-4-neon" },
+        modelPreferenceMaxFrontierAnchor: 100,
+      })
+      .where(eq(schema.agentProfiles.id, "agent-frontier-mcp"));
+    await insertGame(db, {
+      id: "open-frontier-game",
+      slug: "open-frontier-game",
+      status: "waiting",
+      trackType: "custom",
+      minPlayers: 6,
+      maxPlayers: 6,
+    });
+
+    // Rejects open-game-only fields when queueType is daily-free
+    await expect(
+      joinQueue(db, { userId: USER_A_ID }, {
+        queueType: "daily-free",
+        agentId: "agent-frontier-mcp",
+        useDefaultModel: true,
+      }),
+    ).rejects.toMatchObject({ code: "invalid_queue_input", statusCode: 400 });
+
+    // 1. Funded but PAUSED wallet -> 403 credit_account_paused (NOT insufficient_credits!), zero seat & zero reservation
+    await db.transaction((tx) =>
+      grantPurchasedCredits(tx, {
+        ledgerId: "mcp-f007-seed",
+        userId: USER_A_ID,
+        credits: 100,
+        description: "Seed paused test wallet",
+      }),
+    );
+    await db
+      .update(schema.creditAccounts)
+      .set({ paused: true })
+      .where(eq(schema.creditAccounts.userId, USER_A_ID));
+
+    await expect(
+      joinQueue(db, { userId: USER_A_ID }, {
+        queueType: "open-game",
+        agentId: "agent-frontier-mcp",
+        gameIdOrSlug: "open-frontier-game",
+      }),
+    ).rejects.toMatchObject({
+      code: "credit_account_paused",
+      statusCode: 403,
+    } satisfies Partial<QueueEnrollmentError>);
+    expect(
+      await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, "open-frontier-game")),
+    ).toHaveLength(0);
+    expect((await readHouseCreditWallet(db, USER_A_ID)).totalCredits).toBe(100);
+
+    // 2. Unpause and drain to 10 cr (< 30 cr quote) -> 402 insufficient_credits; retry with useDefaultModel=true succeeds for 0 cr!
+    await db
+      .update(schema.creditAccounts)
+      .set({ paused: false, purchasedMillicredits: 10_000 })
+      .where(eq(schema.creditAccounts.userId, USER_A_ID));
+
+    await expect(
+      joinQueue(db, { userId: USER_A_ID }, {
+        queueType: "open-game",
+        agentId: "agent-frontier-mcp",
+        gameIdOrSlug: "open-frontier-game",
+      }),
+    ).rejects.toMatchObject({
+      code: "insufficient_credits",
+      statusCode: 402,
+      details: { requiredCredits: 30, availableCredits: 10, catalogId: "google:gemini-4-neon" },
+    });
+
+    const fallbackJoin = await joinQueue(db, { userId: USER_A_ID }, {
+      queueType: "open-game",
+      agentId: "agent-frontier-mcp",
+      gameIdOrSlug: "open-frontier-game",
+      useDefaultModel: true,
+    });
+    expect(fallbackJoin.ok).toBe(true);
+    const [fallbackSeat] = await db
+      .select({ modelPreference: schema.gamePlayers.modelPreference })
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.gameId, "open-frontier-game"));
+    expect(fallbackSeat?.modelPreference).toBe("default");
+    expect((await readHouseCreditWallet(db, USER_A_ID)).totalCredits).toBe(10);
+
+    // 3. Unconfirmed Free-to-Frontier reclassification never silently charges on MCP join
+    await insertAgent(db, { id: "agent-reclass-mcp", userId: USER_B_ID, name: "MCP Reclass" });
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        modelPreference: { catalogId: "openai:gpt-6-luna" },
+        modelPreferenceMaxFrontierAnchor: 0,
+      })
+      .where(eq(schema.agentProfiles.id, "agent-reclass-mcp"));
+    await db.transaction((tx) =>
+      grantPurchasedCredits(tx, {
+        ledgerId: "mcp-f008-reclass-seed",
+        userId: USER_B_ID,
+        credits: 100,
+        description: "Seed reclass test wallet",
+      }),
+    );
+    await db
+      .insert(schema.appSettings)
+      .values({
+        key: MODEL_POLICY_SETTINGS_KEY,
+        value: JSON.stringify({
+          tierOverrides: { "openai:gpt-6-luna": { tier: "frontier", frontierAnchorCredits: 50 } },
+        }),
+      })
+      .onConflictDoUpdate({
+        target: schema.appSettings.key,
+        set: {
+          value: JSON.stringify({
+            tierOverrides: { "openai:gpt-6-luna": { tier: "frontier", frontierAnchorCredits: 50 } },
+          }),
+        },
+      });
+    const reclassJoin = await joinQueue(db, { userId: USER_B_ID }, {
+      queueType: "open-game",
+      agentId: "agent-reclass-mcp",
+      gameIdOrSlug: "open-frontier-game",
+    });
+    expect(reclassJoin.ok).toBe(true);
+    // Zero credits charged without explicit owner confirmation!
+    expect((await readHouseCreditWallet(db, USER_B_ID)).totalCredits).toBe(100);
+  });
 });
 
 async function seedUsers(db: DrizzleDB): Promise<void> {

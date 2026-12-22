@@ -21,7 +21,11 @@ import {
   admitOwnedSeatInTransaction,
   OwnedSeatProjectionError,
 } from "./owned-seat-projection.js";
-import { FrontierSeatBillingError } from "./frontier-seat-billing.js";
+import {
+  FrontierSeatBillingError,
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+} from "./frontier-seat-billing.js";
 
 export type QueueType = "daily-free" | "open-game";
 
@@ -52,7 +56,8 @@ export type QueueEnrollmentErrorCode =
   | "game_not_joinable"
   | "full_body_required"
   | "portrait_crop_required"
-  | "insufficient_credits";
+  | "insufficient_credits"
+  | "credit_account_paused";
 
 export class QueueEnrollmentError extends Error {
   constructor(
@@ -77,6 +82,8 @@ export interface JoinQueueInput {
   queueType?: unknown;
   agentId?: unknown;
   gameIdOrSlug?: unknown;
+  useDefaultModel?: unknown;
+  acceptedMaxFrontierCredits?: unknown;
 }
 
 export interface LeaveQueueInput {
@@ -276,7 +283,45 @@ export async function joinQueue(
   const agentId = requiredString(input.agentId, "agentId");
 
   if (queueType === "open-game") {
-    return joinOpenGame(db, context, agentId, requiredString(input.gameIdOrSlug, "gameIdOrSlug"));
+    let useDefaultModel: boolean | undefined;
+    if (input.useDefaultModel !== undefined) {
+      if (typeof input.useDefaultModel !== "boolean") {
+        throw new QueueEnrollmentError(
+          "invalid_queue_input",
+          "useDefaultModel must be a boolean.",
+          400,
+        );
+      }
+      useDefaultModel = input.useDefaultModel;
+    }
+    let acceptedMaxFrontierCredits: number | undefined;
+    if (input.acceptedMaxFrontierCredits !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(input.acceptedMaxFrontierCredits)) {
+        throw new QueueEnrollmentError(
+          "invalid_queue_input",
+          `acceptedMaxFrontierCredits must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+          400,
+        );
+      }
+      acceptedMaxFrontierCredits = input.acceptedMaxFrontierCredits;
+    }
+    return joinOpenGame(
+      db,
+      context,
+      agentId,
+      requiredString(input.gameIdOrSlug, "gameIdOrSlug"),
+      {
+        ...(useDefaultModel !== undefined ? { useDefaultModel } : {}),
+        ...(acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : {}),
+      },
+    );
+  }
+  if (input.useDefaultModel !== undefined || input.acceptedMaxFrontierCredits !== undefined) {
+    throw new QueueEnrollmentError(
+      "invalid_queue_input",
+      "useDefaultModel and acceptedMaxFrontierCredits are only supported when queueType is open-game.",
+      400,
+    );
   }
   return joinDailyFreeQueue(db, context, agentId, input.expectedSeasonId);
 }
@@ -474,6 +519,10 @@ async function joinOpenGame(
   context: QueueEnrollmentContext,
   agentId: string,
   gameIdOrSlug: string,
+  options?: {
+    useDefaultModel?: boolean;
+    acceptedMaxFrontierCredits?: number;
+  },
 ): Promise<QueueMutationRead> {
   const agent = (await getOwnedAgent(db, {
     userId: context.userId,
@@ -492,6 +541,12 @@ async function joinOpenGame(
         gameId: game.id,
         userId: context.userId,
         agentProfileId: agentId,
+        ...(options?.useDefaultModel !== undefined
+          ? { useDefaultModel: options.useDefaultModel }
+          : {}),
+        ...(options?.acceptedMaxFrontierCredits !== undefined
+          ? { acceptedMaxFrontierCredits: options.acceptedMaxFrontierCredits }
+          : {}),
       });
       if (admitted.game.hiddenAt || admitted.game.trackType !== "custom") {
         throw new QueueEnrollmentError(
@@ -527,8 +582,12 @@ async function joinOpenGame(
     });
   } catch (error) {
     if (error instanceof FrontierSeatBillingError) {
+      const code: QueueEnrollmentErrorCode =
+        error.code === "credit_account_paused"
+          ? "credit_account_paused"
+          : "insufficient_credits";
       throw new QueueEnrollmentError(
-        "insufficient_credits",
+        code,
         error.message,
         error.status,
         error.details,

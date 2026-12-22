@@ -6,7 +6,7 @@ import { audioReadySequence, isCompletedGameAudioSettled } from "../services/aud
 import { readGamePresentation } from "../services/game-presentation.js";
 import { allianceSessionPresentation } from "@influence/engine/alliance-introductions";
 import { CURRENT_EMPOWER_REVOTE_VERSION, resolveEmpowerRevoteVersion } from "@influence/engine/empower-revote-rules";
-import { creationModelRouting, GameModelRoutingError } from "../services/game-model-routing.js";
+import { creationModelRouting, GameModelRoutingError, stripSeatModelOverrideFromConfig } from "../services/game-model-routing.js";
 import { DEFAULT_CONVERSATION_POLICY } from "@influence/engine";
 import { isSpectatorHuddleSpeech } from "@influence/engine";
 import { HistoryPageUnavailable, parseHistoryCursor, readHouseParticipation, readHouseParticipationPage } from "../services/house-participation.js";
@@ -857,6 +857,13 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
         }
         await tx.delete(schema.gamePlayers)
           .where(and(eq(schema.gamePlayers.gameId, game.id), eq(schema.gamePlayers.id, playerId)));
+        const cleanedConfig = stripSeatModelOverrideFromConfig(game.config, seat.id);
+        if (cleanedConfig !== null) {
+          await tx
+            .update(schema.games)
+            .set({ config: cleanedConfig })
+            .where(eq(schema.games.id, game.id));
+        }
         await refundFrontierSeatOnLeaveInTransaction(tx, {
           gameId: game.id,
           seatId: seat.id,

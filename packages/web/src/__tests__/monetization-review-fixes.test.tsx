@@ -439,10 +439,25 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           assert.equal(selections[0].opts.acceptedMaxFrontierCredits, 35);
           cleanup();
 
-          // 3. AgentSelector: insufficient credits shows warning modal with Buy Credits + Join with room default (0 cr)
+          // 3. AgentSelector: insufficient credits (F-009) uses real ApiError positional args + proves server payload precedence (45 cr / 12 cr vs local 35 cr) + focus/Escape (F-006)
           resolveInventory = null;
           const fallbackSelections = [];
           const { ApiError } = await import("@/lib/api");
+          let walletMockBalance = 100;
+          let holdWalletPromise = null;
+          let resolveDelayedWallet = null;
+          mock.module("@/lib/billing-api", () => ({
+            getUserBillingWallet: async () => {
+              if (holdWalletPromise) {
+                return await new Promise((resolve) => {
+                  resolveDelayedWallet = () =>
+                    resolve({ wallet: { totalCredits: walletMockBalance } });
+                });
+              }
+              return { wallet: { totalCredits: walletMockBalance } };
+            },
+          }));
+          holdWalletPromise = true;
           const brokeView = render(
             createElement(AgentSelector, {
               description: "Pick an agent",
@@ -450,10 +465,13 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
               onClose: () => {},
               onSelect: async (agent, opts) => {
                 if (!opts?.useDefaultModel) {
-                  throw new ApiError(402, "Insufficient credits", {
-                    code: "insufficient_credits",
-                    payload: { requiredCredits: 35, availableCredits: 10 },
-                  });
+                  throw new ApiError(
+                    402,
+                    "Insufficient credits",
+                    "insufficient_credits",
+                    undefined,
+                    { code: "insufficient_credits", requiredCredits: 45, availableCredits: 12 },
+                  );
                 }
                 fallbackSelections.push({ agentId: agent.id, opts });
               },
@@ -468,8 +486,31 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           resolveInventory();
           await waitFor(() => assert.ok(brokeView.queryByText(/35 cr reserved on join/i)));
           fireEvent.click(brokeView.container.querySelector("button.agent-selector-submit"));
-          await waitFor(() => assert.ok(brokeView.queryByText(/Not enough credits for this Frontier model/i)));
-          assert.ok(brokeView.queryByRole("link", { name: /Buy Credits/i }));
+          await waitFor(() => assert.ok(brokeView.queryByRole("alertdialog", { name: /Not enough credits for this Frontier model/i })));
+          // Proves server-provided 45 cr / 12 cr took precedence over local 35 cr / 0 cr (F-009)!
+          const { within } = await import("@testing-library/react");
+          const alertDialog = brokeView.getByRole("alertdialog");
+          assert.ok(within(alertDialog).queryByText(/45 cr/i));
+          assert.ok(within(alertDialog).queryByText(/12 cr/i));
+          assert.ok(within(alertDialog).queryByRole("link", { name: /Buy Credits/i }));
+          // Focus moved into recovery control (F-006)
+          const defaultBtn = brokeView.getByRole("button", { name: /Join with room default/i });
+          assert.equal(document.activeElement, defaultBtn);
+          // Delayed initial wallet response arriving AFTER 402 MUST NOT overwrite 12 cr (F-005)!
+          walletMockBalance = 100;
+          if (resolveDelayedWallet) resolveDelayedWallet();
+          await new Promise((r) => setTimeout(r, 20));
+          assert.ok(within(brokeView.getByRole("alertdialog")).queryByText(/12 cr/i));
+          // Escape dismisses warning without joining (F-006)
+          fireEvent.keyDown(brokeView.getByRole("alertdialog"), { key: "Escape" });
+          await waitFor(() => assert.equal(brokeView.queryByRole("alertdialog"), null));
+          assert.equal(fallbackSelections.length, 0);
+          // Re-trigger via top-up test (F-005): cached wallet is 12 cr, top up to 100 cr without remounting -> retry succeeds!
+          holdWalletPromise = false;
+          walletMockBalance = 100;
+          fireEvent.click(brokeView.container.querySelector("button.agent-selector-submit"));
+          // Server still throws 402 (proving cached 12 cr did NOT block retry after top-up!)
+          await waitFor(() => assert.ok(brokeView.queryByRole("alertdialog")));
           fireEvent.click(brokeView.getByRole("button", { name: /Join with room default/i }));
           await waitFor(() => assert.equal(fallbackSelections.length, 1));
           assert.equal(fallbackSelections[0].opts.useDefaultModel, true);
@@ -835,6 +876,159 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     if (result.exitCode !== 0) {
       throw new Error(
         `PricingContent sign-in subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
+  });
+
+  test("Codex R1 fixes (F-002, F-006): AgentEntryPreparation persists room-default selection across failed retries and provides accessible Cancel/Escape alertdialog", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import assert from "node:assert/strict";
+          import { mock } from "bun:test";
+          import { Window } from "happy-dom";
+
+          const dom = new Window({ url: "http://localhost/dashboard/agents/agent-prep-1/prepare" });
+          for (const name of ["window", "document", "navigator", "HTMLElement", "HTMLButtonElement", "Element", "Node", "Event", "KeyboardEvent", "requestAnimationFrame"]) {
+            Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
+          }
+
+          const { createElement } = await import("react");
+          const { render, fireEvent, waitFor, cleanup, within } = await import("@testing-library/react");
+
+          const joinCalls = [];
+          let joinAttempt = 0;
+
+          mock.module("next/navigation", () => ({
+            useRouter: () => ({ push: () => {}, replace: () => {} }),
+            usePathname: () => "/dashboard/agents/agent-prep-1/prepare",
+            useSearchParams: () => new URLSearchParams(),
+          }));
+          mock.module("next/link", () => ({
+            default: ({ href, children, ...props }) => createElement("a", { href, ...props }, children),
+          }));
+          const realApi = await import("@/lib/api");
+          mock.module("@/lib/api", () => {
+            return {
+              ...realApi,
+              clearAgentEntryIntent: async () => ({}),
+              getAgent: async () => ({
+                id: "agent-prep-1",
+                name: "PrepNeon",
+                personaKey: "strategic",
+                avatarUrl: "/avatars/head.png",
+                fullBodyReferenceUrl: "/avatars/full.png",
+                portraitCropConfirmed: true,
+                modelPreference: { catalogId: "google:gemini-4-neon" },
+                contentRevisionId: "rev-1",
+                ownerContent: { reviewState: "accepted", availability: "active" },
+              }),
+              getGameEntry: async () => ({
+                id: "game-prep-1",
+                slug: "game-prep-1",
+                gameKind: "influence",
+              }),
+              getGame: async () => ({
+                id: "game-prep-1",
+                slug: "game-prep-1",
+                status: "waiting",
+                playerCount: 6,
+                players: [],
+              }),
+              getProviderModels: async () => ({
+                models: [
+                  {
+                    catalogId: "google:gemini-4-neon",
+                    pricingTier: "frontier",
+                    frontierAnchorCredits: 50,
+                  },
+                ],
+                entitlements: { privileged: false },
+              }),
+              joinFreeQueue: async () => ({}),
+              joinGame: async (_gameId, body) => {
+                joinCalls.push(body);
+                joinAttempt += 1;
+                if (!body?.useDefaultModel) {
+                  throw new realApi.ApiError(
+                    402,
+                    "Insufficient credits",
+                    "insufficient_credits",
+                    undefined,
+                    { code: "insufficient_credits", requiredCredits: 30, availableCredits: 5 },
+                  );
+                }
+                if (joinCalls.filter((c) => c?.useDefaultModel).length === 1) {
+                  throw new Error("Temporary network hiccup");
+                }
+                return { playerId: "seat-ok" };
+              },
+              listSeasons: async () => [],
+              updateAgent: async () => ({}),
+            };
+          });
+          mock.module("@/lib/game-entry", () => ({
+            getGameEntry: async () => ({
+              id: "game-prep-1",
+              slug: "game-prep-1",
+              gameKind: "influence",
+            }),
+          }));
+          mock.module("@/lib/werewolf-api", () => ({
+            getWerewolfLobby: async () => { throw new Error("not werewolf"); },
+            joinWerewolfLobby: async () => ({ playerId: "ww-ok" }),
+          }));
+
+          const { AgentEntryPreparation } = await import("@/app/dashboard/agents/agent-entry-preparation");
+          const view = render(
+            createElement(AgentEntryPreparation, {
+              agentId: "agent-prep-1",
+              intent: { flow: "join_game", gameId: "game-prep-1" },
+            }),
+          );
+
+          await waitFor(() => assert.ok(view.queryByRole("button", { name: /Reserve 30 cr & join/i })));
+          // 1. First click triggers 402 -> accessible named alertdialog with focus moved inside (F-006)
+          fireEvent.click(view.getByRole("button", { name: /Reserve 30 cr & join/i }));
+          await waitFor(() =>
+            assert.ok(view.queryByRole("alertdialog", { name: /Not enough credits for this Frontier model/i })),
+          );
+          const prepDialog = view.getByRole("alertdialog");
+          assert.ok(within(prepDialog).queryByText(/30 cr/i));
+          assert.ok(within(prepDialog).queryByText(/5 cr/i));
+          const defaultBtn = within(prepDialog).getByRole("button", { name: /Join with room default/i });
+          assert.equal(document.activeElement, defaultBtn);
+
+          // 2. Cancel button dismisses warning without calling joinGame again (F-006)
+          fireEvent.click(view.getByRole("button", { name: /^Cancel$/i }));
+          await waitFor(() => assert.equal(view.queryByRole("alertdialog"), null));
+          assert.equal(joinCalls.length, 1);
+
+          // 3. Re-trigger 402, choose "Join with room default (0 cr)" -> first default attempt fails transiently
+          fireEvent.click(view.getByRole("button", { name: /Reserve 30 cr & join/i }));
+          await waitFor(() => assert.ok(view.queryByRole("alertdialog")));
+          fireEvent.click(view.getByRole("button", { name: /Join with room default/i }));
+          await waitFor(() => assert.ok(view.queryByText(/We couldn’t confirm entry/i)));
+          assert.equal(joinCalls.length, 3);
+          assert.equal(joinCalls[2].useDefaultModel, true);
+          assert.equal(joinCalls[2].acceptedMaxFrontierCredits, 0);
+
+          // 4. Retrying after failed free-model join MUST KEEP useDefaultModel=true & acceptedMaxFrontierCredits=0 (F-002)!
+          fireEvent.click(view.getByRole("button", { name: /Retry with room default/i }));
+          await waitFor(() => assert.equal(joinCalls.length, 4));
+          assert.equal(joinCalls[3].useDefaultModel, true);
+          assert.equal(joinCalls[3].acceptedMaxFrontierCredits, 0);
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `AgentEntryPreparation subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
       );
     }
     expect(result.exitCode).toBe(0);

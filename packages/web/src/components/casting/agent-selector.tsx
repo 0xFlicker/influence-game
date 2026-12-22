@@ -41,6 +41,9 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
   }, [analyticsEnabled, gameKind]);
   const submitPending = useRef(false);
   const joinStartedAt = useRef<string | null>(null);
+  const walletEpochRef = useRef(0);
+  const submitButtonRef = useRef<HTMLButtonElement | null>(null);
+  const insufficientDefaultBtnRef = useRef<HTMLButtonElement | null>(null);
   const [agents, setAgents] = useState<SavedAgent[]>([]);
   const [loading, setLoading] = useState(true);
   const [fetchError, setFetchError] = useState<string | null>(null);
@@ -93,6 +96,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       .catch(() => {
         if (active) setInventoryStatus("error");
       });
+    const initialWalletEpoch = ++walletEpochRef.current;
     void import("@/lib/billing-api")
       .then((billingModule) =>
         typeof billingModule.getUserBillingWallet === "function"
@@ -100,7 +104,12 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
           : null,
       )
       .then((summary) => {
-        if (active && summary && typeof summary.wallet?.totalCredits === "number") {
+        if (
+          active &&
+          walletEpochRef.current === initialWalletEpoch &&
+          summary &&
+          typeof summary.wallet?.totalCredits === "number"
+        ) {
           setWalletCredits(summary.wallet.totalCredits);
         }
       })
@@ -111,6 +120,22 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       active = false;
     };
   }, [hasCustomModelAgent]);
+
+  useEffect(() => {
+    if (insufficientCreditsPrompt) {
+      insufficientDefaultBtnRef.current?.focus();
+    }
+  }, [insufficientCreditsPrompt]);
+
+  function dismissInsufficientPrompt() {
+    setInsufficientCreditsPrompt(null);
+    const restoreFocus = () => submitButtonRef.current?.focus();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(restoreFocus);
+    } else {
+      queueMicrotask(restoreFocus);
+    }
+  }
 
   function frontierSeatQuoteForAgent(agent: SavedAgent | undefined): number | null {
     if (!agent?.modelPreference || agent.modelPreference === "default") return null;
@@ -205,6 +230,8 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
           typeof payload?.availableCredits === "number"
             ? payload.availableCredits
             : (walletCredits ?? 0);
+        // Bump epoch so any slower initial wallet fetch cannot overwrite this authoritative 402 balance.
+        walletEpochRef.current += 1;
         setWalletCredits(availableCredits);
         setInsufficientCreditsPrompt({
           agent,
@@ -235,13 +262,39 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
       walletCredits !== null &&
       walletCredits < selectedFrontierCredits
     ) {
-      setError(null);
-      setInsufficientCreditsPrompt({
-        agent: selectedAgent,
-        requiredCredits: selectedFrontierCredits,
-        availableCredits: walletCredits,
-      });
-      return;
+      // Re-fetch live wallet balance before blocking so a top-up or refund in another tab
+      // immediately unblocks retries without requiring a remount (F-005). If the refresh
+      // fails, proceed to the authoritative server join endpoint.
+      submitPending.current = true;
+      setSubmitting(true);
+      const refreshEpoch = ++walletEpochRef.current;
+      let freshBalance: number | null = null;
+      try {
+        const billingModule = await import("@/lib/billing-api");
+        if (typeof billingModule.getUserBillingWallet === "function") {
+          const summary = await billingModule.getUserBillingWallet();
+          if (summary && typeof summary.wallet?.totalCredits === "number") {
+            freshBalance = summary.wallet.totalCredits;
+            if (walletEpochRef.current === refreshEpoch) {
+              setWalletCredits(freshBalance);
+            }
+          }
+        }
+      } catch {
+        freshBalance = null;
+      } finally {
+        submitPending.current = false;
+        setSubmitting(false);
+      }
+      if (freshBalance !== null && freshBalance < selectedFrontierCredits) {
+        setError(null);
+        setInsufficientCreditsPrompt({
+          agent: selectedAgent,
+          requiredCredits: selectedFrontierCredits,
+          availableCredits: freshBalance,
+        });
+        return;
+      }
     }
     const acceptedMaxFrontierCredits = selectedHasCustomModel
       ? (selectedFrontierCredits ?? 0)
@@ -286,6 +339,12 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
         <div
           role="alertdialog"
           aria-labelledby="insufficient-credits-title"
+          onKeyDown={(e) => {
+            if (e.key === "Escape" && !submitting) {
+              e.stopPropagation();
+              dismissInsufficientPrompt();
+            }
+          }}
           className="mb-4 rounded-xl border border-amber-400/40 bg-amber-950/30 p-4 space-y-3 text-left"
         >
           <div className="space-y-1">
@@ -308,6 +367,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
               Buy Credits
             </Link>
             <button
+              ref={insufficientDefaultBtnRef}
               type="button"
               disabled={submitting}
               onClick={() =>
@@ -323,7 +383,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
             <button
               type="button"
               disabled={submitting}
-              onClick={() => setInsufficientCreditsPrompt(null)}
+              onClick={dismissInsufficientPrompt}
               className="influence-button-quiet rounded-lg px-3 py-2 text-xs"
             >
               Cancel
@@ -346,7 +406,7 @@ export function AgentSelector({ description, createHref, onClose, onSelect, excl
                           : `Frontier seat: ${selectedFrontierCredits} cr reserved on join (100% refund if you leave or the game doesn’t finish · 50% early-exit rebate).`
                         : null}
         </p>
-        <button type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent || checkingPricing}>
+        <button ref={submitButtonRef} type="submit" className="agent-selector-submit" disabled={loading || !!fetchError || submitting || !selectedAgent || checkingPricing}>
           {submitting ? pendingLabel : checkingPricing ? "Checking pricing…" : selectedAgent
             ? hasEntryReadyAgentArt(selectedAgent) ? `Join with ${selectedAgent.name}` : `Prepare ${selectedAgent.name} & join`
             : submitLabel}

@@ -1247,4 +1247,363 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     // Waiting Influence + Werewolf seats were migrated off neon AND their join-time reservations were refunded 100%!
     expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(55);
   });
+
+  test("Codex R1 fixes (F-001, F-003, F-004): reconciles underfilled Influence reservations & rebates, strips stale seat overrides on self-leave, and avoids refunded reservation ID reuse on Frontier-to-Frontier changes", async () => {
+    const admin = await createUser({ admin: true });
+    const host = await createUser({ credits: 1000 });
+    const player = await createUser({ credits: 200 });
+
+    const { createGameRoutes } = await import("../routes/games.js");
+    const { createWerewolfRoutes } = await import("../routes/werewolf.js");
+    const { acceptTestAgent } = await import("./test-utils.js");
+    const {
+      frontierSeatReservationId,
+      frontierSeatStartReservationId,
+      settleFrontierSeatsOnGameCompleted,
+    } = await import("../services/frontier-seat-billing.js");
+    const customApp = createCustomGameRoutes(db);
+    const gamesApp = createGameRoutes(db);
+    const wolfApp = createWerewolfRoutes(db);
+    const policyApp = createModelPolicyRoutes(db);
+
+    const { profile: neonAgent } = await createOwnedAgentProfile(
+      db,
+      { userId: player.id, bypassRosterLimit: true },
+      {
+        name: "UnderfillNeon",
+        backstory: "Calculated.",
+        personality: "Calm.",
+        strategyStyle: "Sharp.",
+        personaKey: "strategic",
+        gender: "female",
+        modelPreference: { catalogId: "google:gemini-4-neon" },
+        acceptedMaxFrontierAnchor: 120,
+      },
+    );
+    await acceptTestAgent(db, neonAgent.id);
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        avatarUrl: "/avatars/underfill-neon-head.png",
+        fullBodyReferenceUrl: "/avatars/underfill-neon-full.png",
+      })
+      .where(eq(schema.agentProfiles.id, neonAgent.id));
+
+    // --- F-001: 10p Influence lobby (maxPlayers=10, anchor=50 -> reserves 50 cr at join),
+    // admin raises anchor 50 -> 200, then game starts with 6 contestants ->
+    // reconciled charge MUST be 30 cr (20 cr refunded immediately) and Round-1 rebate = 15 cr!
+    const inf10Res = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 10, visibility: "unlisted", modelRule: "all" }),
+    });
+    expect(inf10Res.status).toBe(201);
+    const inf10 = (await inf10Res.json()) as { id: string };
+
+    const joinInf10 = await gamesApp.request(`/api/games/${inf10.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ agentProfileId: neonAgent.id, acceptedMaxFrontierCredits: 50 }),
+    });
+    expect(joinInf10.status).toBe(201);
+    const { playerId: inf10SeatId } = (await joinInf10.json()) as { playerId: string };
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(150);
+
+    // Admin hikes google:gemini-4-neon anchor from 50 -> 200 before start
+    const hikeRes = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${admin.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        tierOverrides: { "google:gemini-4-neon": { tier: "frontier", frontierAnchorCredits: 200 } },
+      }),
+    });
+    expect(hikeRes.status).toBe(200);
+
+    // Seal with 6 actual contestants (underfilled from 10 maxPlayers)
+    const sealed6 = await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: inf10SeatId,
+            agentProfileId: neonAgent.id,
+            modelPreference: { catalogId: "google:gemini-4-neon" },
+            authorizedFrontierCredits: 50,
+          },
+        ],
+        false,
+        {
+          gameId: inf10.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+        },
+      ),
+    );
+    expect(sealed6.modelRouting.contestants?.[inf10SeatId]?.[0]?.catalogId).toBe("google:gemini-4-neon");
+    // 50 cr join hold refunded, 30 cr start hold created -> wallet is 200 - 30 = 170!
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(170);
+
+    // Emit canonical Round-1 elimination for inf10SeatId and settle -> 50% of 30 cr = 15 cr rebate!
+    const elimEpoch = randomUUID();
+    await db.insert(schema.gameRunOwners).values({
+      id: randomUUID(),
+      gameId: inf10.id,
+      ownerEpoch: elimEpoch,
+      processId: "test-worker",
+      status: "active",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+    });
+    await db.insert(schema.gameEvents).values({
+      gameId: inf10.id,
+      sequence: 1,
+      eventType: "player.eliminated",
+      eventHash: `hash-${inf10.id}-1`,
+      ownerEpoch: elimEpoch,
+      visibility: "public",
+      envelope: {
+        gameId: inf10.id,
+        sequence: 1,
+        payloadVersion: 1,
+        type: "player.eliminated",
+        round: 1,
+        phase: "VOTE",
+        timestamp: Date.now(),
+        payload: { playerId: inf10SeatId, eliminatedRound: 1 },
+      },
+    });
+    const settled = await db.transaction((tx) =>
+      settleFrontierSeatsOnGameCompleted(tx, { gameId: inf10.id, gameKind: "influence" }),
+    );
+    expect(settled.settledCount).toBe(1);
+    expect(settled.rebatedCount).toBe(1);
+    expect(settled.totalRebatedCredits).toBe(15);
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(185);
+
+    // Reset tier override for F-003 & F-004
+    await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${admin.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ tierOverrides: {} }),
+    });
+
+    // --- F-003: Stale routing override stripped on self-leave for BOTH Influence & Werewolf
+    const infOverrideRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 6, visibility: "unlisted", modelRule: "all" }),
+    });
+    const infOverride = (await infOverrideRes.json()) as { id: string };
+    const joinInfOvr = await gamesApp.request(`/api/games/${infOverride.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ agentProfileId: neonAgent.id, acceptedMaxFrontierCredits: 30 }),
+    });
+    expect(joinInfOvr.status).toBe(201);
+    const { playerId: infOvrSeatId } = (await joinInfOvr.json()) as { playerId: string };
+
+    // Operator attaches a per-seat routing override on the waiting Influence seat
+    const [infRowBefore] = await db
+      .select({ config: schema.games.config })
+      .from(schema.games)
+      .where(eq(schema.games.id, infOverride.id));
+    const infCfgBefore = JSON.parse(infRowBefore!.config) as Record<string, unknown>;
+    await db
+      .update(schema.games)
+      .set({
+        config: JSON.stringify({
+          ...infCfgBefore,
+          modelRouting: {
+            ...(infCfgBefore.modelRouting as Record<string, unknown>),
+            overrides: { [infOvrSeatId]: { catalogId: "openai:gpt-6-luna" } },
+          },
+        }),
+      })
+      .where(eq(schema.games.id, infOverride.id));
+
+    // Player self-leaves -> override MUST be stripped so sealing with a replacement seat succeeds!
+    const leaveInfOvr = await gamesApp.request(`/api/games/${infOverride.id}/seats/${infOvrSeatId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${player.token}` },
+    });
+    expect(leaveInfOvr.status).toBe(200);
+    const [infRowAfter] = await db
+      .select({ config: schema.games.config })
+      .from(schema.games)
+      .where(eq(schema.games.id, infOverride.id));
+    const infCfgAfter = JSON.parse(infRowAfter!.config) as { modelRouting: { overrides: Record<string, unknown> } };
+    expect(Object.hasOwn(infCfgAfter.modelRouting.overrides, infOvrSeatId)).toBe(false);
+    const replacementSeatId = randomUUID();
+    await expect(
+      db.transaction((tx) =>
+        sealRosterModelRouting(tx, infCfgAfter, [{ id: replacementSeatId, modelPreference: "default" }], false),
+      ),
+    ).resolves.toBeDefined();
+
+    // Same F-003 verification for Werewolf self-leave
+    const wwOverrideRes = await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "werewolf", preset: "two_wolves", visibility: "unlisted", modelRule: "all" }),
+    });
+    const wwOverride = (await wwOverrideRes.json()) as { id: string };
+    const joinWwOvr = await wolfApp.request(`/api/werewolf/${wwOverride.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ agentProfileId: neonAgent.id, acceptedMaxFrontierCredits: 25 }),
+    });
+    expect(joinWwOvr.status).toBe(200);
+    const { playerId: wwOvrSeatId } = (await joinWwOvr.json()) as { playerId: string };
+    const [wwRowBefore] = await db
+      .select({ config: schema.games.config })
+      .from(schema.games)
+      .where(eq(schema.games.id, wwOverride.id));
+    const wwCfgBefore = JSON.parse(wwRowBefore!.config) as Record<string, unknown>;
+    await db
+      .update(schema.games)
+      .set({
+        config: JSON.stringify({
+          ...wwCfgBefore,
+          modelRouting: {
+            ...(wwCfgBefore.modelRouting as Record<string, unknown>),
+            overrides: { [wwOvrSeatId]: { catalogId: "openai:gpt-6-luna" } },
+          },
+        }),
+      })
+      .where(eq(schema.games.id, wwOverride.id));
+    const leaveWwOvr = await wolfApp.request(`/api/werewolf/${wwOverride.id}/seats/${wwOvrSeatId}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${player.token}` },
+    });
+    expect(leaveWwOvr.status).toBe(200);
+    const [wwRowAfter] = await db
+      .select({ config: schema.games.config })
+      .from(schema.games)
+      .where(eq(schema.games.id, wwOverride.id));
+    const wwCfgAfter = JSON.parse(wwRowAfter!.config) as { modelRouting: { overrides: Record<string, unknown> } };
+    expect(Object.hasOwn(wwCfgAfter.modelRouting.overrides, wwOvrSeatId)).toBe(false);
+    await expect(
+      db.transaction((tx) =>
+        sealRosterModelRouting(tx, wwCfgAfter, [{ id: randomUUID(), modelPreference: "default" }], false),
+      ),
+    ).resolves.toBeDefined();
+
+    // --- F-004: Frontier-to-Frontier model change on a waiting seat (unequal AND equal prices)
+    // Case A (unequal price, authorized on profile): neon (30 cr) -> opus (45 cr)
+    const f4GameA = (await (await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 6, visibility: "unlisted", modelRule: "all" }),
+    })).json()) as { id: string };
+    const joinF4A = await gamesApp.request(`/api/games/${f4GameA.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ agentProfileId: neonAgent.id, acceptedMaxFrontierCredits: 30 }),
+    });
+    expect(joinF4A.status).toBe(201);
+    const { playerId: f4SeatA } = (await joinF4A.json()) as { playerId: string };
+    const balAfterJoinA = (await readHouseCreditWallet(db, player.id)).totalCredits;
+    expect(balAfterJoinA).toBe(155); // 185 - 30
+
+    // Profile is explicitly authorized for anthropic:claude-opus-5-5 (anchor 75 -> 6p Influence = 45 cr)
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        modelPreferenceMaxFrontierAnchor: 100,
+      })
+      .where(eq(schema.agentProfiles.id, neonAgent.id));
+
+    const sealedF4A = await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: f4SeatA,
+            agentProfileId: neonAgent.id,
+            modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+            authorizedFrontierCredits: 30,
+          },
+        ],
+        false,
+        {
+          gameId: f4GameA.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+        },
+      ),
+    );
+    expect(sealedF4A.modelRouting.contestants?.[f4SeatA]?.[0]?.catalogId).toBe("anthropic:claude-opus-5-5");
+    // Original 30 cr hold refunded AND distinct 45 cr start hold created!
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(140); // 185 - 45
+    const [oldJoinRowA] = await db
+      .select({ state: schema.creditReservations.state })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, frontierSeatReservationId(f4GameA.id, f4SeatA)));
+    const [newStartRowA] = await db
+      .select({ state: schema.creditReservations.state, totalCredits: schema.creditReservations.totalCredits })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, frontierSeatStartReservationId(f4GameA.id, f4SeatA)));
+    expect(oldJoinRowA?.state).toBe("refunded");
+    expect(newStartRowA).toEqual({ state: "reserved", totalCredits: 45 });
+
+    // Case B (equal price, authorized on profile): opus (75 anchor, 45 cr) -> carbon (75 anchor, 45 cr)
+    const f4GameB = (await (await customApp.request("/api/custom-games", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${host.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ gameKind: "influence", playerCount: 6, visibility: "unlisted", modelRule: "all" }),
+    })).json()) as { id: string };
+    const joinF4B = await gamesApp.request(`/api/games/${f4GameB.id}/join`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${player.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ agentProfileId: neonAgent.id, acceptedMaxFrontierCredits: 45 }),
+    });
+    expect(joinF4B.status).toBe(201);
+    const { playerId: f4SeatB } = (await joinF4B.json()) as { playerId: string };
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(95); // 140 - 45
+
+    await db
+      .update(schema.agentProfiles)
+      .set({
+        modelPreference: { catalogId: "google:gemini-4-carbon" },
+        modelPreferenceMaxFrontierAnchor: 100,
+      })
+      .where(eq(schema.agentProfiles.id, neonAgent.id));
+
+    await db.transaction((tx) =>
+      sealRosterModelRouting(
+        tx,
+        { modelRouting: gameModelPolicy({}) },
+        [
+          {
+            id: f4SeatB,
+            agentProfileId: neonAgent.id,
+            modelPreference: { catalogId: "google:gemini-4-carbon" },
+            authorizedFrontierCredits: 45,
+          },
+        ],
+        false,
+        {
+          gameId: f4GameB.id,
+          gameKind: "influence",
+          playerCount: 6,
+          fallbackUnfundedSeats: true,
+        },
+      ),
+    );
+    expect((await readHouseCreditWallet(db, player.id)).totalCredits).toBe(95);
+    const [oldJoinRowB] = await db
+      .select({ state: schema.creditReservations.state })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, frontierSeatReservationId(f4GameB.id, f4SeatB)));
+    const [newStartRowB] = await db
+      .select({ state: schema.creditReservations.state, totalCredits: schema.creditReservations.totalCredits })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, frontierSeatStartReservationId(f4GameB.id, f4SeatB)));
+    expect(oldJoinRowB?.state).toBe("refunded");
+    expect(newStartRowB).toEqual({ state: "reserved", totalCredits: 45 });
+  });
 });

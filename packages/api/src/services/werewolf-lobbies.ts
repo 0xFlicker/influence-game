@@ -1,5 +1,10 @@
 import {freezeLiveVoices} from "./audio-voices.js";
-import { authorizedModelPreference, sealRosterModelRouting, creationModelRouting } from "./game-model-routing.js";
+import {
+  authorizedModelPreference,
+  sealRosterModelRouting,
+  creationModelRouting,
+  stripSeatModelOverrideFromConfig,
+} from "./game-model-routing.js";
 import { queueEpisodeCopy, readEpisodePresentations } from "./episode-presentation.js";
 import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
 import { parseGameVisibility } from "@influence/engine/game-visibility";
@@ -159,6 +164,13 @@ export async function leaveWerewolfLobby(db: DrizzleDB, id: string, userId: stri
     if (!seat) throw new WerewolfGameError("Cast member not found", 404);
     if (seat.ownerId !== userId && !await userHasAnyRole(tx, userId, ["admin", "sysop", "producer"])) throw new WerewolfGameError("You can only remove your own agent.", 403);
     await tx.delete(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.id, seat.id));
+    const cleanedConfig = stripSeatModelOverrideFromConfig(game.config, seat.id);
+    if (cleanedConfig !== null) {
+      await tx
+        .update(schema.games)
+        .set({ config: cleanedConfig })
+        .where(eq(schema.games.id, game.id));
+    }
     await refundFrontierSeatOnLeaveInTransaction(tx, {
       gameId: game.id,
       seatId: seat.id,

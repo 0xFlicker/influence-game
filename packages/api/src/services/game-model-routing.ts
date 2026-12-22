@@ -170,6 +170,44 @@ export async function sealRosterModelRouting(
   return { ...rest, serviceTier: config.serviceTier ?? "flex", modelRouting };
 }
 
+/**
+ * Removes any per-seat `modelRouting.overrides[seatId]` entry from a waiting game's
+ * serialized JSON config so removing or self-leaving a seat never strands a stale
+ * override UUID that would later block `sealGameModelRouting` at start.
+ */
+export function stripSeatModelOverrideFromConfig(
+  configJson: string,
+  seatId: string,
+): string | null {
+  try {
+    const parsed = JSON.parse(configJson);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const record = parsed as Record<string, unknown>;
+    const routing = record.modelRouting;
+    if (!routing || typeof routing !== "object" || Array.isArray(routing)) return null;
+    const overrides = (routing as Record<string, unknown>).overrides;
+    if (
+      !overrides ||
+      typeof overrides !== "object" ||
+      Array.isArray(overrides) ||
+      !Object.hasOwn(overrides, seatId)
+    ) {
+      return null;
+    }
+    const nextOverrides = { ...(overrides as Record<string, unknown>) };
+    delete nextOverrides[seatId];
+    return JSON.stringify({
+      ...record,
+      modelRouting: {
+        ...(routing as Record<string, unknown>),
+        overrides: nextOverrides,
+      },
+    });
+  } catch {
+    return null;
+  }
+}
+
 export async function readGameModelRouting(db: DrizzleDB, userId: string, gameId: string, update?: unknown) {
   if (!await userHasAnyRole(db, userId, ["admin", "sysop"])) throw new GameModelRoutingError("Game model settings require admin or sysop access", 403);
   return db.transaction(async tx => {

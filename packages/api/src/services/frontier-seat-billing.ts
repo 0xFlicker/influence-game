@@ -44,6 +44,10 @@ export function frontierSeatReservationId(gameId: string, seatId: string): strin
   return `frontier-seat:${gameId}:${seatId}`;
 }
 
+export function frontierSeatStartReservationId(gameId: string, seatId: string): string {
+  return `frontier-seat:${gameId}:${seatId}:start`;
+}
+
 export function customGameHostReservationId(gameId: string): string {
   return `custom-host:${gameId}`;
 }
@@ -302,6 +306,7 @@ export async function reserveFrontierSeatOnJoinInTransaction(
     };
   }
 
+  const liveAnchor = frontierAnchorCredits(input.modelPreference.catalogId, tierOverrides);
   const credits = quoteFrontierSeatCredits({
     catalogId: input.modelPreference.catalogId,
     gameKind: input.gameKind,
@@ -364,6 +369,7 @@ export async function reserveFrontierSeatOnJoinInTransaction(
         ...(input.agentProfileId ? { agentProfileId: input.agentProfileId } : {}),
         catalogId: input.modelPreference.catalogId,
         playerCount: input.maxPlayers,
+        ...(liveAnchor !== null ? { anchorCredits: liveAnchor } : {}),
         reservedAt: "join",
       },
     });
@@ -404,30 +410,47 @@ export async function refundFrontierSeatOnLeaveInTransaction(
     reason?: string;
   },
 ): Promise<{ refunded: boolean; credits: number }> {
-  const reservationId = frontierSeatReservationId(input.gameId, input.seatId);
-  const [reservation] = await tx
+  const candidateIds = [
+    frontierSeatReservationId(input.gameId, input.seatId),
+    frontierSeatStartReservationId(input.gameId, input.seatId),
+  ];
+  const reservations = await tx
     .select()
     .from(schema.creditReservations)
-    .where(eq(schema.creditReservations.id, reservationId));
-  if (!reservation || reservation.state === "refunded") {
+    .where(
+      and(
+        inArray(schema.creditReservations.id, candidateIds),
+        eq(schema.creditReservations.state, "reserved"),
+      ),
+    )
+    .orderBy(asc(schema.creditReservations.id));
+  if (reservations.length === 0) {
     return { refunded: false, credits: 0 };
   }
-  const result = await refundHouseCredits(tx, {
-    reservationId: reservation.id,
-    userId: reservation.userId,
-    description:
-      input.reason === "model_retired"
-        ? "Refunded Frontier model seat after model retirement"
-        : "Refunded Frontier model seat after leaving waiting lobby",
-    metadata: {
-      gameId: input.gameId,
-      seatId: input.seatId,
-      reason: input.reason ?? "left_waiting_lobby",
-    },
-  });
+  let refundedAny = false;
+  let totalRefundedCredits = 0;
+  for (const reservation of reservations) {
+    const result = await refundHouseCredits(tx, {
+      reservationId: reservation.id,
+      userId: reservation.userId,
+      description:
+        input.reason === "model_retired"
+          ? "Refunded Frontier model seat after model retirement"
+          : "Refunded Frontier model seat after leaving waiting lobby",
+      metadata: {
+        gameId: input.gameId,
+        seatId: input.seatId,
+        reason: input.reason ?? "left_waiting_lobby",
+      },
+    });
+    if (result.refunded) {
+      refundedAny = true;
+      totalRefundedCredits += reservation.totalCredits;
+    }
+  }
   return {
-    refunded: result.refunded,
-    credits: result.refunded ? reservation.totalCredits : 0,
+    refunded: refundedAny,
+    credits: totalRefundedCredits,
   };
 }
 
@@ -548,8 +571,26 @@ export async function reserveFrontierSeatsInTransaction(
   const downgraded: DowngradedFrontierSeat[] = [];
   const { tierOverrides } = await readModelPolicy(tx);
 
+  const allCandidateReservationIds = input.seats.flatMap((seat) => [
+    frontierSeatReservationId(input.gameId, seat.id),
+    frontierSeatStartReservationId(input.gameId, seat.id),
+  ]);
+  const existingOpenReservations =
+    allCandidateReservationIds.length > 0
+      ? await tx
+          .select()
+          .from(schema.creditReservations)
+          .where(
+            and(
+              inArray(schema.creditReservations.id, allCandidateReservationIds),
+              eq(schema.creditReservations.state, "reserved"),
+            ),
+          )
+      : [];
+
   // Acquire all affected credit_accounts locks in global sorted userId order first (deadlock-free).
   await prelockGameCreditWalletsInTransaction(tx, {
+    userIds: existingOpenReservations.map((r) => r.userId),
     agentProfileIds: input.seats.map((seat) => seat.agentProfileId),
   });
 
@@ -559,29 +600,26 @@ export async function reserveFrontierSeatsInTransaction(
 
   for (const seat of orderedSeats) {
     const preference: ModelPreference = seat.modelPreference ?? "default";
-    const reservationId = frontierSeatReservationId(input.gameId, seat.id);
-    const [existingReservation] = await tx
-      .select()
-      .from(schema.creditReservations)
-      .where(
-        and(
-          eq(schema.creditReservations.id, reservationId),
-          eq(schema.creditReservations.state, "reserved"),
-        ),
-      );
+    const joinReservationId = frontierSeatReservationId(input.gameId, seat.id);
+    const startReservationId = frontierSeatStartReservationId(input.gameId, seat.id);
+    const seatOpenReservations = existingOpenReservations.filter(
+      (r) => r.id === joinReservationId || r.id === startReservationId,
+    );
+    const existingReservation = seatOpenReservations[0] ?? null;
 
     const refundExistingIfPresent = async (reason: string) => {
-      if (!existingReservation) return;
-      await refundHouseCredits(tx, {
-        reservationId: existingReservation.id,
-        userId: existingReservation.userId,
-        description: `Refunded Frontier seat reservation (${reason})`,
-        metadata: {
-          gameId: input.gameId,
-          seatId: seat.id,
-          reason,
-        },
-      });
+      for (const openRes of seatOpenReservations) {
+        await refundHouseCredits(tx, {
+          reservationId: openRes.id,
+          userId: openRes.userId,
+          description: `Refunded Frontier seat reservation (${reason})`,
+          metadata: {
+            gameId: input.gameId,
+            seatId: seat.id,
+            reason,
+          },
+        });
+      }
     };
 
     if (
@@ -597,6 +635,7 @@ export async function reserveFrontierSeatsInTransaction(
     const [profile] = await tx
       .select({
         userId: schema.agentProfiles.userId,
+        modelPreference: schema.agentProfiles.modelPreference,
         modelPreferenceMaxFrontierAnchor:
           schema.agentProfiles.modelPreferenceMaxFrontierAnchor,
       })
@@ -682,7 +721,8 @@ export async function reserveFrontierSeatsInTransaction(
 
     // tier === "frontier"
     // If this seat was already reserved at lobby join for this exact catalogId, honor the
-    // locked-in join-time reservation without double-charging or surprising the owner on price hikes.
+    // locked-in join-time anchor without double-charging or surprising the owner on price hikes,
+    // AND reconcile downward if the game starts with fewer players than lobby maxPlayers (F-001).
     const existingCatalogId =
       existingReservation?.metadata &&
       typeof existingReservation.metadata.catalogId === "string"
@@ -693,17 +733,84 @@ export async function reserveFrontierSeatsInTransaction(
       existingReservation.userId === profile.userId &&
       existingCatalogId === preference.catalogId
     ) {
+      const lockedAnchor =
+        existingReservation.metadata &&
+        typeof existingReservation.metadata.anchorCredits === "number" &&
+        existingReservation.metadata.anchorCredits > 0
+          ? existingReservation.metadata.anchorCredits
+          : null;
+      const lockedQuote =
+        lockedAnchor !== null
+          ? quoteFrontierSeatCredits({
+              catalogId: preference.catalogId,
+              gameKind: input.gameKind,
+              playerCount: input.playerCount,
+              overrides: {
+                [preference.catalogId]: {
+                  tier: "frontier",
+                  frontierAnchorCredits: lockedAnchor,
+                },
+              },
+            })
+          : typeof existingReservation.metadata?.playerCount === "number" &&
+              input.playerCount < existingReservation.metadata.playerCount
+            ? quoteFrontierSeatCredits({
+                catalogId: preference.catalogId,
+                gameKind: input.gameKind,
+                playerCount: input.playerCount,
+                overrides: tierOverrides,
+              })
+            : existingReservation.totalCredits;
+      const reconciledCredits = Math.min(existingReservation.totalCredits, lockedQuote);
+
+      if (reconciledCredits >= existingReservation.totalCredits) {
+        resolvedById.set(seat.id, preference);
+        reserved.push({
+          reservationId: existingReservation.id,
+          seatId: seat.id,
+          userId: profile.userId,
+          catalogId: preference.catalogId,
+          credits: existingReservation.totalCredits,
+        });
+        continue;
+      }
+
+      // Underfilled lobby started with fewer players than maxPlayers: release excess immediately
+      // by refunding the join-time hold and creating an exact start-time hold for the frozen cast size.
+      await refundExistingIfPresent("underfilled_lobby_reconciliation");
+      if (reconciledCredits > 0) {
+        await reserveHouseCredits(tx, {
+          reservationId: startReservationId,
+          userId: profile.userId,
+          amount: reconciledCredits,
+          reason: FRONTIER_SEAT_RESERVATION_REASON,
+          description: `Frontier model seat (${preference.catalogId}, ${input.playerCount}p ${input.gameKind})`,
+          metadata: {
+            gameId: input.gameId,
+            activeGameId: input.gameId,
+            gameKind: input.gameKind,
+            seatId: seat.id,
+            agentProfileId: seat.agentProfileId,
+            catalogId: preference.catalogId,
+            playerCount: input.playerCount,
+            ...(lockedAnchor !== null ? { anchorCredits: lockedAnchor } : {}),
+            reconciledFromReservationId: existingReservation.id,
+          },
+        });
+        reserved.push({
+          reservationId: startReservationId,
+          seatId: seat.id,
+          userId: profile.userId,
+          catalogId: preference.catalogId,
+          credits: reconciledCredits,
+        });
+      }
       resolvedById.set(seat.id, preference);
-      reserved.push({
-        reservationId: existingReservation.id,
-        seatId: seat.id,
-        userId: profile.userId,
-        catalogId: preference.catalogId,
-        credits: existingReservation.totalCredits,
-      });
       continue;
     }
-    if (existingReservation) {
+
+    const hadDifferentPriorReservation = Boolean(existingReservation);
+    if (hadDifferentPriorReservation) {
       await refundExistingIfPresent("seat_model_changed");
     }
 
@@ -719,14 +826,24 @@ export async function reserveFrontierSeatsInTransaction(
     }
 
     // Fail-closed price authorization: never silently charge an owner whose
-    // selection was saved while Free, never authorized, or priced lower than live policy.
+    // selection was saved while Free, never authorized, priced lower than live policy,
+    // or changed away from the originally reserved catalogId without model-specific authorization.
     const liveAnchor = frontierAnchorCredits(preference.catalogId, tierOverrides);
-    const maxAuthorizedCredits =
-      typeof seat.authorizedFrontierCredits === "number"
+    const profileMatchesPreference =
+      profile.modelPreference !== "default" &&
+      profile.modelPreference.catalogId === preference.catalogId;
+    const profileAuthorizedForLive =
+      typeof profile.modelPreferenceMaxFrontierAnchor === "number" &&
+      liveAnchor !== null &&
+      profile.modelPreferenceMaxFrontierAnchor >= liveAnchor;
+
+    const maxAuthorizedCredits = hadDifferentPriorReservation
+      ? profileMatchesPreference && profileAuthorizedForLive
+        ? credits
+        : 0
+      : typeof seat.authorizedFrontierCredits === "number"
         ? seat.authorizedFrontierCredits
-        : typeof profile.modelPreferenceMaxFrontierAnchor === "number" &&
-            liveAnchor !== null &&
-            profile.modelPreferenceMaxFrontierAnchor >= liveAnchor
+        : profileAuthorizedForLive
           ? credits
           : 0;
 
@@ -747,9 +864,19 @@ export async function reserveFrontierSeatsInTransaction(
       );
     }
 
+    // Never reuse a previously refunded join reservation ID (F-004).
+    const [priorJoinRow] = await tx
+      .select({ id: schema.creditReservations.id })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.id, joinReservationId));
+    const targetReservationId =
+      hadDifferentPriorReservation || priorJoinRow
+        ? startReservationId
+        : joinReservationId;
+
     try {
       await reserveHouseCredits(tx, {
-        reservationId,
+        reservationId: targetReservationId,
         userId: profile.userId,
         amount: credits,
         reason: FRONTIER_SEAT_RESERVATION_REASON,
@@ -762,11 +889,12 @@ export async function reserveFrontierSeatsInTransaction(
           agentProfileId: seat.agentProfileId,
           catalogId: preference.catalogId,
           playerCount: input.playerCount,
+          ...(liveAnchor !== null ? { anchorCredits: liveAnchor } : {}),
         },
       });
       resolvedById.set(seat.id, preference);
       reserved.push({
-        reservationId,
+        reservationId: targetReservationId,
         seatId: seat.id,
         userId: profile.userId,
         catalogId: preference.catalogId,
