@@ -7,6 +7,12 @@ import { readCampaignIdea } from "../components/campaigns/season-one-entry";
 import { HomepageAiBar } from "../components/home/homepage-ai-bar";
 import { HomepageBroadcastStage } from "../components/home/homepage-broadcast-stage";
 import { HomepageHero } from "../components/home/homepage-hero";
+import {
+  preloadSceneAssets,
+  resetHomepageScenePreloaderForTests,
+  setHomepageImageLoaderForTests,
+  type PreloadedImageResult,
+} from "../components/home/homepage-scene-preloader";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import type { PublicHomepageScenesSnapshot } from "../lib/api";
 import { RuntimeConfigProvider } from "../lib/runtime-config";
@@ -145,6 +151,7 @@ const originalFetch = globalThis.fetch;
 let happyWindow: Window;
 
 beforeEach(() => {
+  resetHomepageScenePreloaderForTests();
   pushedRoutes.length = 0;
   happyWindow = new Window({ url: "https://thehouse.game/" });
   for (const key of domKeys) {
@@ -172,6 +179,7 @@ afterEach(async () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
   });
   globalThis.fetch = originalFetch;
+  resetHomepageScenePreloaderForTests();
   happyWindow.close();
   for (const key of domKeys) {
     const descriptor = savedDescriptors.get(key);
@@ -849,6 +857,840 @@ describe("HomepageBroadcastStage", () => {
       </RuntimeConfigProvider>,
     );
     expect(emptyHtml).toContain("The stage is set.");
+  });
+
+  test("protects first load by waiting for initial scene assets to settle before sequential neighborhood preloading", async () => {
+    const requestedUrls: string[] = [];
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          requestedUrls.push(url);
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+
+    const resolveUrl = async (url: string, res: PreloadedImageResult = { status: "ready", width: 800, height: 1200 }) => {
+      await act(async () => {
+        for (const fn of pendingByUrl.get(url) ?? []) fn(res);
+        pendingByUrl.delete(url);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const multiSceneSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [{ ...SAMPLE_SCENES.influence[0]!.beats[0]!, thinking: null }],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-s1",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [
+            { playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" },
+          ],
+          beats: [
+            { id: "s1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Scene one speech.", audioUrl: null },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-s2",
+          backdropUrl: "/visual/influence/rooms-v1/empower.jpg",
+          actors: [
+            { playerId: "s2-p1", name: "Orion", avatarUrl: "/avatars/orion-a.png", cutoutUrl: "/avatars/orion-c.png", personaKey: "orion" },
+          ],
+          beats: [
+            { id: "s2:b0", speakerId: "s2-p1", speakerName: "Orion", thinking: null, speech: "Scene two speech.", audioUrl: null },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={multiSceneSnapshot} />);
+
+    // First-load protection: zero background prefetches fire before ALL initial scene assets settle.
+    expect(requestedUrls).toEqual([]);
+
+    // Active hero backdrop and active speaker prioritize first-load fetching.
+    const backdropImg = view.container.querySelector("img[src='/visual/influence/rooms-v1/lobby.jpg']") as HTMLImageElement;
+    const claudiaImg = view.getByAltText("Claudia") as HTMLImageElement;
+    const miloImg = view.getByAltText("Milo") as HTMLImageElement;
+    expect(backdropImg.getAttribute("fetchpriority")).toBe("high");
+    expect(claudiaImg.getAttribute("fetchpriority")).toBe("high");
+
+    // Partial settlement (backdrop + only 1 of 2 actors) must NOT start speculative prefetch yet (F-007).
+    fireEvent.load(backdropImg);
+    fireEvent.load(claudiaImg);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(requestedUrls).toEqual([]);
+
+    // Settle the final Scene 0 DOM image -> background preloader starts Scene 1 first (not Scene 2 or Werewolf yet).
+    fireEvent.load(miloImg);
+
+    await waitFor(() => {
+      expect(requestedUrls).toContain("/visual/influence/rooms-v1/council.jpg");
+      expect(requestedUrls).toContain("/avatars/sera-c.png");
+    });
+    expect(requestedUrls).not.toContain("/visual/influence/rooms-v1/empower.jpg");
+    expect(requestedUrls).not.toContain("/visual/werewolf/rooms-v1/village-hall.webp");
+
+    // Once Scene 1 settles, preloader moves sequentially to Werewolf Scene 0.
+    await resolveUrl("/visual/influence/rooms-v1/council.jpg");
+    await resolveUrl("/avatars/sera-c.png");
+    await waitFor(() => {
+      expect(requestedUrls).toContain("/visual/werewolf/rooms-v1/village-hall.webp");
+      expect(requestedUrls).toContain("/avatars/kaiya.png");
+      expect(requestedUrls).toContain("/avatars/marlow.png");
+    });
+  });
+
+  test("starts speculative preloading after the 1400ms first-load safety cap when an initial actor stays unresolved (F-007)", async () => {
+    const requestedUrls: string[] = [];
+    setHomepageImageLoaderForTests(async (url) => {
+      requestedUrls.push(url);
+      return { status: "ready", width: 800, height: 1200 };
+    });
+
+    const twoSceneSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-cap-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [{ ...SAMPLE_SCENES.influence[0]!.beats[0]!, thinking: null }],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-cap-s1",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [
+            { playerId: "cap-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" },
+          ],
+          beats: [
+            { id: "cap-s1:b0", speakerId: "cap-p1", speakerName: "Sera", thinking: null, speech: "Safety cap scene.", audioUrl: null },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={twoSceneSnapshot} />);
+    const backdropImg = view.container.querySelector("img[src='/visual/influence/rooms-v1/lobby.jpg']") as HTMLImageElement;
+    const claudiaImg = view.getByAltText("Claudia") as HTMLImageElement;
+
+    // Leave Milo unresolved; partial settlement alone must not trigger prefetch.
+    fireEvent.load(backdropImg);
+    fireEvent.load(claudiaImg);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 40));
+    });
+    expect(requestedUrls).toEqual([]);
+
+    // After the 1400ms safety cap elapses, speculative prefetch begins cleanly.
+    await waitFor(
+      () => {
+        expect(requestedUrls).toContain("/visual/influence/rooms-v1/council.jpg");
+        expect(requestedUrls).toContain("/avatars/sera-c.png");
+      },
+      { timeout: 2200 },
+    );
+  });
+
+  test("debounces rapid clicks across uncached scenes and waits until all backdrop and cast assets load before atomic swap", async () => {
+    const requestedUrls: string[] = [];
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          requestedUrls.push(url);
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+
+    const resolveUrl = async (url: string, res: PreloadedImageResult = { status: "ready", width: 800, height: 1200 }) => {
+      await act(async () => {
+        for (const fn of pendingByUrl.get(url) ?? []) fn(res);
+        pendingByUrl.delete(url);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const multiSceneSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [
+            { id: "s0:b0", speakerId: "p1", speakerName: "Claudia", thinking: "Initial thought.", speech: "Initial speech.", audioUrl: null },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-s1",
+          backdropUrl: "/visual/influence/rooms-v1/mingle-2.jpg",
+          actors: [
+            { playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" },
+          ],
+          beats: [
+            { id: "s1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Skipped scene one text.", audioUrl: null },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "inf-s2",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [
+            { playerId: "s2-p1", name: "Orion", avatarUrl: "/avatars/orion-a.png", cutoutUrl: "/avatars/orion-c.png", personaKey: "orion" },
+            { playerId: "s2-p2", name: "Lyra", avatarUrl: "/avatars/lyra-a.png", cutoutUrl: "/avatars/lyra-c.png", personaKey: "lyra" },
+          ],
+          beats: [
+            { id: "s2:b0", speakerId: "s2-p1", speakerName: "Orion", thinking: null, speech: "Landed scene two text.", audioUrl: null },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={multiSceneSnapshot} />);
+
+    // Same-scene step (thinking -> speaking) is still 0ms instantaneous.
+    clickStageSide(view.container, "right");
+    expect(view.getByText("Initial speech.")).toBeTruthy();
+    expect(requestedUrls).toEqual([]);
+
+    // Rapidly click right TWICE within the debounce window (Scene 0 -> Scene 1 -> Scene 2).
+    clickStageSide(view.container, "right");
+    clickStageSide(view.container, "right");
+
+    // Current Scene 0 remains intact; neither skipped Scene 1 nor uncached Scene 2 text flashes early.
+    expect(view.getByText("Initial speech.")).toBeTruthy();
+    expect(view.queryByText("Skipped scene one text.")).toBeNull();
+    expect(view.queryByText("Landed scene two text.")).toBeNull();
+    expect(requestedUrls).toEqual([]);
+
+    // After the 120ms debounce window, ONLY Scene 2's assets are requested (skipped Scene 1 is never fetched).
+    await waitFor(
+      () => {
+        expect(requestedUrls).toContain("/visual/influence/rooms-v1/council.jpg");
+        expect(requestedUrls).toContain("/avatars/orion-c.png");
+        expect(requestedUrls).toContain("/avatars/lyra-c.png");
+      },
+      { timeout: 500 },
+    );
+    expect(requestedUrls).not.toContain("/visual/influence/rooms-v1/mingle-2.jpg");
+    expect(requestedUrls).not.toContain("/avatars/sera-c.png");
+
+    // Partial completion (backdrop + only 1 of 2 actors loaded) must NOT render text early.
+    await resolveUrl("/visual/influence/rooms-v1/council.jpg");
+    await resolveUrl("/avatars/orion-c.png");
+    expect(view.getByText("Initial speech.")).toBeTruthy();
+    expect(view.queryByText("Landed scene two text.")).toBeNull();
+
+    // Resolving the final actor commits the entire Scene 2 atomically (backdrop + both actors + text).
+    await resolveUrl("/avatars/lyra-c.png");
+    await waitFor(() => {
+      expect(view.getByText("Landed scene two text.")).toBeTruthy();
+    });
+    expect(view.getByAltText("Orion").getAttribute("src")).toBe("/avatars/orion-c.png");
+    expect(view.getByAltText("Lyra").getAttribute("src")).toBe("/avatars/lyra-c.png");
+    expect(view.container.querySelector("img[src='/visual/influence/rooms-v1/council.jpg']")).toBeTruthy();
+  });
+
+  test("resolves cutout-to-avatar fallback during preload before switching kinds and bounds hung images with a timeout", async () => {
+    const requestedUrls: string[] = [];
+    setHomepageImageLoaderForTests(async (url) => {
+      requestedUrls.push(url);
+      if (url === "/avatars/kaiya-broken-cutout.png") {
+        return { status: "error", width: 0, height: 0 };
+      }
+      if (url === "/avatars/hung.png") {
+        return new Promise<PreloadedImageResult>(() => {});
+      }
+      return { status: "ready", width: 512, height: 512 };
+    });
+
+    const fallbackSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      werewolf: [
+        {
+          ...SAMPLE_SCENES.werewolf[0]!,
+          actors: [
+            {
+              playerId: "w1",
+              name: "Kaiya",
+              avatarUrl: "/avatars/kaiya-avatar.png",
+              cutoutUrl: "/avatars/kaiya-broken-cutout.png",
+              personaKey: "kaiya",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={fallbackSnapshot} />);
+    const wolfBtn = view.getByRole("button", { name: "Werewolf" });
+    fireEvent.click(wolfBtn);
+
+    // Tab immediately reflects pressed state while Werewolf scene preloads.
+    expect(wolfBtn.getAttribute("aria-pressed")).toBe("true");
+
+    await waitFor(() => {
+      expect(view.getByText(/I checked Marlow last night/)).toBeTruthy();
+    });
+
+    // Broken cutout was already resolved to avatarUrl during preload -> <img> mounts directly on avatarUrl.
+    expect(requestedUrls).toContain("/avatars/kaiya-broken-cutout.png");
+    expect(requestedUrls).toContain("/avatars/kaiya-avatar.png");
+    expect(view.getByAltText("Kaiya").getAttribute("src")).toBe("/avatars/kaiya-avatar.png");
+
+    // Hung asset respects bounded timeout so transitions can never stall forever.
+    const timedOut = await preloadSceneAssets(
+      {
+        ...fallbackSnapshot.werewolf[0]!,
+        id: "hung-scene",
+        backdropUrl: "/avatars/hung.png",
+        actors: [],
+      },
+      { timeoutMs: 25 },
+    );
+    expect(timedOut).toBe(false);
+  });
+
+  test("superseding an in-flight preload ignores stale completion so the latest target stays committed (F-006)", async () => {
+    const requestedUrls: string[] = [];
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          requestedUrls.push(url);
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+
+    const resolveUrl = async (url: string, res: PreloadedImageResult = { status: "ready", width: 800, height: 1200 }) => {
+      await act(async () => {
+        for (const fn of pendingByUrl.get(url) ?? []) fn(res);
+        pendingByUrl.delete(url);
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const threeSceneSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "sup-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [{ id: "sup0:b0", speakerId: "p1", speakerName: "Claudia", thinking: null, speech: "Scene zero text.", audioUrl: null }],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "sup-s1",
+          backdropUrl: "/visual/influence/rooms-v1/mingle-2.jpg",
+          actors: [{ playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" }],
+          beats: [{ id: "sup1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Stale scene one text.", audioUrl: null }],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "sup-s2",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [{ playerId: "s2-p1", name: "Orion", avatarUrl: "/avatars/orion-a.png", cutoutUrl: "/avatars/orion-c.png", personaKey: "orion" }],
+          beats: [{ id: "sup2:b0", speakerId: "s2-p1", speakerName: "Orion", thinking: null, speech: "Newest scene two text.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={threeSceneSnapshot} />);
+
+    // Click to Scene 1 and let its debounce expire so Scene 1's preload is genuinely in flight.
+    clickStageSide(view.container, "right");
+    await waitFor(
+      () => {
+        expect(requestedUrls).toContain("/visual/influence/rooms-v1/mingle-2.jpg");
+        expect(requestedUrls).toContain("/avatars/sera-c.png");
+      },
+      { timeout: 500 },
+    );
+
+    // Supersede with click to Scene 2 while Scene 1 is still loading.
+    clickStageSide(view.container, "right");
+    await waitFor(
+      () => {
+        expect(requestedUrls).toContain("/visual/influence/rooms-v1/council.jpg");
+        expect(requestedUrls).toContain("/avatars/orion-c.png");
+      },
+      { timeout: 500 },
+    );
+
+    // Resolve newer Scene 2 first -> commits Scene 2 cleanly.
+    await resolveUrl("/visual/influence/rooms-v1/council.jpg");
+    await resolveUrl("/avatars/orion-c.png");
+    await waitFor(() => {
+      expect(view.getByText("Newest scene two text.")).toBeTruthy();
+    });
+    expect(view.container.querySelector("section")?.getAttribute("data-scene-loading")).toBeNull();
+
+    // Now resolve the superseded Scene 1 late -> Scene 2 must remain intact.
+    await resolveUrl("/visual/influence/rooms-v1/mingle-2.jpg");
+    await resolveUrl("/avatars/sera-c.png");
+    expect(view.getByText("Newest scene two text.")).toBeTruthy();
+    expect(view.queryByText("Stale scene one text.")).toBeNull();
+    expect(view.getByAltText("Orion").getAttribute("src")).toBe("/avatars/orion-c.png");
+  });
+
+  test("recovers from a hung target image at the stage timeout, clears loading state, and keeps navigation working (F-005)", async () => {
+    setHomepageImageLoaderForTests((url) => {
+      if (url === "/avatars/hung-stage-cutout.png") {
+        return new Promise<PreloadedImageResult>(() => {});
+      }
+      return Promise.resolve({ status: "ready", width: 800, height: 1200 });
+    });
+
+    const hungSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      werewolf: [
+        {
+          ...SAMPLE_SCENES.werewolf[0]!,
+          id: "wolf-hung",
+          actors: [
+            { playerId: "w-hung", name: "HungWolf", avatarUrl: null, cutoutUrl: "/avatars/hung-stage-cutout.png", personaKey: "hung" },
+          ],
+          beats: [{ id: "wh:1", speakerId: "w-hung", speakerName: "HungWolf", thinking: null, speech: "Recovered after timeout.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={hungSnapshot} />);
+    const stage = view.container.querySelector("section") as HTMLElement;
+
+    // Switch to Werewolf whose actor image hangs forever.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    expect(view.getByText(/Lock his vote before revealing mine/)).toBeTruthy();
+
+    // After 180ms grace delay, subtle loading hint activates while old scene stays visible.
+    await waitFor(
+      () => {
+        expect(stage.getAttribute("data-scene-loading")).toBe("true");
+      },
+      { timeout: 600 },
+    );
+    expect(view.queryByText("Recovered after timeout.")).toBeNull();
+
+    // At the 1800ms stage timeout deadline, the target commits and loading hint clears.
+    await waitFor(
+      () => {
+        expect(view.getByText("Recovered after timeout.")).toBeTruthy();
+      },
+      { timeout: 2600 },
+    );
+    expect(stage.getAttribute("data-scene-loading")).toBeNull();
+
+    // Subsequent navigation back to Influence still works cleanly.
+    fireEvent.click(view.getByRole("button", { name: "Influence" }));
+    await waitFor(() => {
+      expect(view.getByText(/Lock his vote before revealing mine/)).toBeTruthy();
+    });
+  });
+
+  test("preserves paused audio completion when reversing an uncached pending transition so Play advances (F-001)", async () => {
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+    const resolveAll = async () => {
+      await act(async () => {
+        for (const list of pendingByUrl.values()) {
+          for (const fn of list) fn({ status: "ready", width: 800, height: 1200 });
+        }
+        pendingByUrl.clear();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const audioSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "aud-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [
+            {
+              id: "aud0:b0",
+              speakerId: "p1",
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Final spoken clip of scene zero.",
+              audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "aud-s1",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [{ playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" }],
+          beats: [{ id: "aud1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Next scene after play.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={audioSnapshot} />);
+    const audioEl = view.container.querySelector("audio")!;
+    audioEl.play = () => Promise.resolve();
+    audioEl.pause = () => {};
+
+    // Enable audio, pause, and let the final clip of Scene 0 end while paused.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+    fireEvent.ended(audioEl);
+
+    // Click forward to uncached Scene 1 and immediately click backward before debounce expires.
+    clickStageSide(view.container, "right");
+    clickStageSide(view.container, "left");
+    expect(view.getByText("Final spoken clip of scene zero.")).toBeTruthy();
+
+    // Pressing Play must consume the preserved audioEndedKey and advance into Scene 1 once loaded.
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    await waitFor(() => {
+      expect(pendingByUrl.size).toBeGreaterThan(0);
+    });
+    await resolveAll();
+    await waitFor(() => {
+      expect(view.getByText("Next scene after play.")).toBeTruthy();
+    });
+  });
+
+  test("cancels an in-flight automatic scene transition when the visitor presses Pause (F-002)", async () => {
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+    const resolveAll = async () => {
+      await act(async () => {
+        for (const list of pendingByUrl.values()) {
+          for (const fn of list) fn({ status: "ready", width: 800, height: 1200 });
+        }
+        pendingByUrl.clear();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const autoSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "auto-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [
+            {
+              id: "auto0:b0",
+              speakerId: "p1",
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Paused scene stays visible.",
+              audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "auto-s1",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [{ playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" }],
+          beats: [{ id: "auto1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Autoplay target scene.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={autoSnapshot} />);
+    const audioEl = view.container.querySelector("audio")!;
+    audioEl.play = () => Promise.resolve();
+    audioEl.pause = () => {};
+
+    // Unmute and end Scene 0's clip -> triggers an automatic transition to uncached Scene 1.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    fireEvent.ended(audioEl);
+    await waitFor(() => {
+      expect(pendingByUrl.has("/visual/influence/rooms-v1/council.jpg")).toBe(true);
+    });
+
+    // Visitor presses Pause before Scene 1 finishes loading.
+    fireEvent.click(view.getByRole("button", { name: "Pause scenes" }));
+
+    // Even after Scene 1's assets finish loading, the paused Scene 0 must remain visible.
+    await resolveAll();
+    expect(view.getByText("Paused scene stays visible.")).toBeTruthy();
+    expect(view.queryByText("Autoplay target scene.")).toBeNull();
+
+    // Resuming Play immediately advances into the now-cached Scene 1.
+    fireEvent.click(view.getByRole("button", { name: "Play scenes" }));
+    await waitFor(() => {
+      expect(view.getByText("Autoplay target scene.")).toBeTruthy();
+    });
+  });
+
+  test("speculative preload queue moves past a hung next-scene image to preload other game kind and previous scene (F-003)", async () => {
+    const requestedUrls: string[] = [];
+    setHomepageImageLoaderForTests((url) => {
+      requestedUrls.push(url);
+      if (url === "/avatars/hung-next-cutout.png") {
+        return new Promise<PreloadedImageResult>(() => {});
+      }
+      return Promise.resolve({ status: "ready", width: 800, height: 1200 });
+    });
+
+    const queueSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "q-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [{ ...SAMPLE_SCENES.influence[0]!.beats[0]!, thinking: null }],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "q-s1",
+          backdropUrl: "/visual/influence/rooms-v1/mingle-3.jpg",
+          actors: [{ playerId: "q1-p1", name: "HungNext", avatarUrl: null, cutoutUrl: "/avatars/hung-next-cutout.png", personaKey: "hn" }],
+          beats: [{ id: "q1:b0", speakerId: "q1-p1", speakerName: "HungNext", thinking: null, speech: "Hung next.", audioUrl: null }],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "q-s2",
+          backdropUrl: "/visual/influence/rooms-v1/empower.jpg",
+          actors: [{ playerId: "q2-p1", name: "PrevActor", avatarUrl: null, cutoutUrl: "/avatars/prev-actor.png", personaKey: "pa" }],
+          beats: [{ id: "q2:b0", speakerId: "q2-p1", speakerName: "PrevActor", thinking: null, speech: "Prev scene.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={queueSnapshot} />);
+
+    // Settle initial Scene 0 immediately.
+    fireEvent.load(view.container.querySelector("img[src='/visual/influence/rooms-v1/lobby.jpg']")!);
+    fireEvent.load(view.getByAltText("Claudia"));
+    fireEvent.load(view.getByAltText("Milo"));
+
+    // Scene 1 starts preloading first and hangs on /avatars/hung-next-cutout.png.
+    await waitFor(() => {
+      expect(requestedUrls).toContain("/avatars/hung-next-cutout.png");
+    });
+
+    // After the bounded speculative timeout, the queue advances to Werewolf[0] and prev Scene 2.
+    await waitFor(
+      () => {
+        expect(requestedUrls).toContain("/visual/werewolf/rooms-v1/village-hall.webp");
+        expect(requestedUrls).toContain("/visual/influence/rooms-v1/empower.jpg");
+        expect(requestedUrls).toContain("/avatars/prev-actor.png");
+      },
+      { timeout: 3000 },
+    );
+  });
+
+  test("keeps a single steady backdrop img node across scene transitions with no cross-dissolve layer", () => {
+    const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+    const initialImgs = view.container.querySelectorAll("img[alt='']");
+    expect(initialImgs).toHaveLength(1);
+    const persistentBackdropNode = initialImgs[0]!;
+    expect(persistentBackdropNode.getAttribute("src")).toBe("/home/influence-home-background.png");
+
+    // Switching to Werewolf swaps src on the exact same persistent <img> node without adding a second dissolve layer.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    const nextImgs = view.container.querySelectorAll("img[alt='']");
+    expect(nextImgs).toHaveLength(1);
+    expect(nextImgs[0]).toBe(persistentBackdropNode);
+    expect(nextImgs[0]?.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/village-hall.webp");
+    expect(nextImgs[0]?.getAttribute("data-pending-load")).toBeNull();
+  });
+
+  test("hides stale previous room if a stalled destination backdrop commits after preload timeout, then reveals on load (F-001)", async () => {
+    setHomepageImageLoaderForTests((url) => {
+      if (url === "/visual/werewolf/rooms-v1/stalled-village.webp") {
+        return new Promise<PreloadedImageResult>(() => {});
+      }
+      return Promise.resolve({ status: "ready", width: 1672, height: 941 });
+    });
+
+    const stalledBackdropSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      werewolf: [
+        {
+          ...SAMPLE_SCENES.werewolf[0]!,
+          id: "wolf-stalled-bg",
+          backdropUrl: "/visual/werewolf/rooms-v1/stalled-village.webp",
+          beats: [{ id: "wsb:1", speakerId: "w1", speakerName: "Kaiya", thinking: null, speech: "Werewolf after stalled backdrop.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={stalledBackdropSnapshot} />);
+    const backdropImg = view.container.querySelector("img[alt='']") as HTMLImageElement;
+    // Initial SSR backdrop is immediately visible (never gated by data-pending-load).
+    expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
+
+    // Switch to Werewolf whose backdrop stalls past the 1800ms preload timeout.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    await waitFor(
+      () => {
+        expect(view.getByText("Werewolf after stalled backdrop.")).toBeTruthy();
+      },
+      { timeout: 2600 },
+    );
+
+    // Same persistent <img> node hides the stale Influence bitmap until the destination backdrop finishes loading.
+    expect(view.container.querySelectorAll("img[alt='']")).toHaveLength(1);
+    expect(backdropImg.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/stalled-village.webp");
+    expect(backdropImg.getAttribute("data-pending-load")).toBe("true");
+
+    // Once the destination backdrop loads, it becomes visible immediately.
+    fireEvent.load(backdropImg);
+    expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
+  });
+
+  test("keeps stale previous room hidden after a failed backdrop preload until the visible img settles (F-002)", async () => {
+    setHomepageImageLoaderForTests(async (url) => {
+      if (url === "/visual/werewolf/rooms-v1/failed-village.webp") {
+        return { status: "error", width: 0, height: 0 };
+      }
+      return { status: "ready", width: 1672, height: 941 };
+    });
+
+    const failedBackdropSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      werewolf: [
+        {
+          ...SAMPLE_SCENES.werewolf[0]!,
+          id: "wolf-failed-bg",
+          backdropUrl: "/visual/werewolf/rooms-v1/failed-village.webp",
+          beats: [{ id: "wfb:1", speakerId: "w1", speakerName: "Kaiya", thinking: null, speech: "Werewolf after failed backdrop preload.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={failedBackdropSnapshot} />);
+    const backdropImg = view.container.querySelector("img[alt='']") as HTMLImageElement;
+
+    // Switch to Werewolf: preload errors terminally so transition commits promptly,
+    // while stale Influence bitmap remains hidden until the visible <img> resolves or errors.
+    fireEvent.click(view.getByRole("button", { name: "Werewolf" }));
+    await waitFor(() => {
+      expect(view.getByText("Werewolf after failed backdrop preload.")).toBeTruthy();
+    });
+    expect(backdropImg.getAttribute("src")).toBe("/visual/werewolf/rooms-v1/failed-village.webp");
+    expect(backdropImg.getAttribute("data-pending-load")).toBe("true");
+
+    // Once the visible <img> settles on error (or load), pending state clears.
+    fireEvent.error(backdropImg);
+    expect(backdropImg.getAttribute("data-pending-load")).toBeNull();
+  });
+
+  test("does not replay a completed audio clip on visibility restoration while resuming an uncached transition (F-008)", async () => {
+    const pendingByUrl = new Map<string, Array<(res: PreloadedImageResult) => void>>();
+    setHomepageImageLoaderForTests(
+      (url) =>
+        new Promise<PreloadedImageResult>((resolve) => {
+          const list = pendingByUrl.get(url) ?? [];
+          list.push(resolve);
+          pendingByUrl.set(url, list);
+        }),
+    );
+    const resolveAll = async () => {
+      await act(async () => {
+        for (const list of pendingByUrl.values()) {
+          for (const fn of list) fn({ status: "ready", width: 800, height: 1200 });
+        }
+        pendingByUrl.clear();
+        await new Promise((r) => setTimeout(r, 0));
+      });
+    };
+
+    const audioSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "vis-s0",
+          backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
+          beats: [
+            {
+              id: "vis0:b0",
+              speakerId: "p1",
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Completed audio clip.",
+              audioUrl: "/api/games/inf-1/audio/v1?audience=public&thinking=off",
+            },
+          ],
+        },
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          id: "vis-s1",
+          backdropUrl: "/visual/influence/rooms-v1/council.jpg",
+          actors: [{ playerId: "s1-p1", name: "Sera", avatarUrl: "/avatars/sera-a.png", cutoutUrl: "/avatars/sera-c.png", personaKey: "sera" }],
+          beats: [{ id: "vis1:b0", speakerId: "s1-p1", speakerName: "Sera", thinking: null, speech: "Resumed next scene.", audioUrl: null }],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={audioSnapshot} />);
+    const audioEl = view.container.querySelector("audio")!;
+    let playCalls = 0;
+    audioEl.play = () => {
+      playCalls += 1;
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // Unmute -> plays clip once (playCalls === 1), then clip ends and starts uncached Scene 1 transition.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(playCalls).toBe(1);
+    fireEvent.ended(audioEl);
+    await waitFor(() => {
+      expect(pendingByUrl.has("/visual/influence/rooms-v1/council.jpg")).toBe(true);
+    });
+
+    // Hide tab (cancels auto transition while preserving audioEndedKey) and restore tab.
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => true });
+    fireEvent(document, new Event("visibilitychange"));
+    Object.defineProperty(document, "hidden", { configurable: true, get: () => false });
+    fireEvent(document, new Event("visibilitychange"));
+
+    // Completed clip must NOT call play() again; resolving Scene 1 commits cleanly.
+    expect(playCalls).toBe(1);
+    await resolveAll();
+    await waitFor(() => {
+      expect(view.getByText("Resumed next scene.")).toBeTruthy();
+    });
+    expect(playCalls).toBe(1);
   });
 });
 

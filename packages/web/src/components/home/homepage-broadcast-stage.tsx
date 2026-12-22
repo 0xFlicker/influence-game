@@ -13,12 +13,29 @@ import {
   type HomepageSceneActor,
   type PublicHomepageScenesSnapshot,
 } from "@/lib/api";
+import {
+  getActorImageCandidates,
+  getPreferredActorImageSrc,
+  getPreloadedActorDimensions,
+  isHomepagePreloadingEnabled,
+  isImageUrlReady,
+  isSceneAssetsReady,
+  preloadSceneAssets,
+  recordErroredImageUrl,
+  recordLoadedImageUrl,
+  shouldSkipSpeculativePrefetch,
+} from "./homepage-scene-preloader";
 import styles from "./homepage.module.css";
 
 const THINKING_DURATION_MS = 3200;
 const SPEAKING_DURATION_MS = 4200;
 const REFRESH_STALE_MS = 60_000;
 const DENSE_EXCERPT_CHARS = 150;
+const SCENE_NAV_DEBOUNCE_MS = 120;
+const SCENE_PRELOAD_TIMEOUT_MS = 1800;
+const SPECULATIVE_PRELOAD_TIMEOUT_MS = 2000;
+const LOADING_HINT_DELAY_MS = 180;
+const INITIAL_PREFETCH_FALLBACK_MS = 1400;
 
 function readingDurationMs(subPhase: BeatSubPhase, text: string): number {
   const length = text.trim().length;
@@ -55,6 +72,120 @@ function clamp(value: number, min: number, max: number): number {
 type StageKind = "influence" | "werewolf";
 type BeatSubPhase = "thinking" | "speaking";
 
+interface StageCursor {
+  kind: StageKind;
+  sceneIndex: number;
+  beatIndex: number;
+  subPhase: BeatSubPhase;
+}
+
+interface PendingStageTransition {
+  cursor: StageCursor;
+  debounceMs: number;
+  token: number;
+  source: "auto" | "manual";
+  wrappedToFirstScene?: boolean;
+  isKindSwitch?: boolean;
+}
+
+function scenesForKind(
+  snapshot: PublicHomepageScenesSnapshot | null,
+  kind: StageKind,
+): readonly HomepageCuratedScene[] {
+  if (!snapshot) return [];
+  return kind === "werewolf" ? snapshot.werewolf : snapshot.influence;
+}
+
+function resolveCursorPosition(
+  snapshot: PublicHomepageScenesSnapshot | null,
+  cursor: StageCursor,
+) {
+  const scenes = scenesForKind(snapshot, cursor.kind);
+  const safeSceneIndex = scenes.length > 0 ? ((cursor.sceneIndex % scenes.length) + scenes.length) % scenes.length : 0;
+  const scene = scenes[safeSceneIndex] ?? null;
+  const beats = scene?.beats ?? [];
+  const safeBeatIndex = beats.length > 0 ? ((cursor.beatIndex % beats.length) + beats.length) % beats.length : 0;
+  const beat = beats[safeBeatIndex] ?? null;
+  const effectiveSubPhase: BeatSubPhase =
+    cursor.subPhase === "thinking" && Boolean(beat?.thinking) ? "thinking" : "speaking";
+  return { scenes, safeSceneIndex, scene, beats, safeBeatIndex, beat, effectiveSubPhase };
+}
+
+function computeForwardCursor(
+  snapshot: PublicHomepageScenesSnapshot | null,
+  current: StageCursor,
+): { next: StageCursor; wrappedToFirstScene: boolean } | null {
+  const { scenes, safeSceneIndex, scene, safeBeatIndex, beat, effectiveSubPhase } =
+    resolveCursorPosition(snapshot, current);
+  if (!scene || !beat || scenes.length === 0) return null;
+  if (effectiveSubPhase === "thinking") {
+    return {
+      next: {
+        kind: current.kind,
+        sceneIndex: safeSceneIndex,
+        beatIndex: safeBeatIndex,
+        subPhase: "speaking",
+      },
+      wrappedToFirstScene: false,
+    };
+  }
+  if (safeBeatIndex + 1 < scene.beats.length) {
+    return {
+      next: {
+        kind: current.kind,
+        sceneIndex: safeSceneIndex,
+        beatIndex: safeBeatIndex + 1,
+        subPhase: "thinking",
+      },
+      wrappedToFirstScene: false,
+    };
+  }
+  const nextSceneIdx = (safeSceneIndex + 1) % scenes.length;
+  return {
+    next: {
+      kind: current.kind,
+      sceneIndex: nextSceneIdx,
+      beatIndex: 0,
+      subPhase: "thinking",
+    },
+    wrappedToFirstScene: nextSceneIdx === 0,
+  };
+}
+
+function computeBackwardCursor(
+  snapshot: PublicHomepageScenesSnapshot | null,
+  current: StageCursor,
+): StageCursor | null {
+  const { scenes, safeSceneIndex, scene, safeBeatIndex, beat, effectiveSubPhase } =
+    resolveCursorPosition(snapshot, current);
+  if (!scene || !beat || scenes.length === 0) return null;
+  if (effectiveSubPhase === "speaking" && beat.thinking) {
+    return {
+      kind: current.kind,
+      sceneIndex: safeSceneIndex,
+      beatIndex: safeBeatIndex,
+      subPhase: "thinking",
+    };
+  }
+  if (safeBeatIndex > 0) {
+    return {
+      kind: current.kind,
+      sceneIndex: safeSceneIndex,
+      beatIndex: safeBeatIndex - 1,
+      subPhase: "speaking",
+    };
+  }
+  const prevSceneIdx = (safeSceneIndex + scenes.length - 1) % scenes.length;
+  const prevScene = scenes[prevSceneIdx];
+  const lastBeatIdx = prevScene && prevScene.beats.length > 0 ? prevScene.beats.length - 1 : 0;
+  return {
+    kind: current.kind,
+    sceneIndex: prevSceneIdx,
+    beatIndex: lastBeatIdx,
+    subPhase: "speaking",
+  };
+}
+
 function initialKindFor(snapshot: PublicHomepageScenesSnapshot | null): StageKind {
   if (!snapshot) return "influence";
   if (snapshot.influence.length > 0) return "influence";
@@ -85,6 +216,7 @@ function StageActorFigure({
   sceneKey,
   actorRef,
   onImageMeasured,
+  onAssetSettled,
 }: {
   actor: HomepageSceneActor;
   active: boolean;
@@ -93,22 +225,26 @@ function StageActorFigure({
   sceneKey: string;
   actorRef?: (el: HTMLDivElement | null) => void;
   onImageMeasured: (actorKey: string, src: string, width: number, height: number) => void;
+  onAssetSettled: (actorKey: string) => void;
 }) {
-  const candidates = useMemo(() => {
-    const urls: string[] = [];
-    if (actor.cutoutUrl) urls.push(actor.cutoutUrl);
-    if (actor.avatarUrl && !urls.includes(actor.avatarUrl)) urls.push(actor.avatarUrl);
-    return urls;
-  }, [actor.avatarUrl, actor.cutoutUrl]);
+  const candidates = useMemo(() => getActorImageCandidates(actor), [actor]);
+  const preferredInitial = useMemo(() => getPreferredActorImageSrc(actor), [actor]);
 
-  const candidateKey = candidates.join("\0");
+  const candidateKey = `${sceneKey}\0${candidates.join("\0")}`;
   const [attemptState, setAttemptState] = useState<{ key: string; index: number }>({
     key: candidateKey,
-    index: 0,
+    index: preferredInitial.candidateIndex,
   });
-  const candidateIndex = attemptState.key === candidateKey ? attemptState.index : 0;
+  const candidateIndex =
+    attemptState.key === candidateKey ? attemptState.index : preferredInitial.candidateIndex;
   const src = candidateIndex < candidates.length ? candidates[candidateIndex]! : null;
   const actorKey = `${sceneKey}:${actor.playerId}`;
+
+  useEffect(() => {
+    if (src === null) {
+      onAssetSettled(actorKey);
+    }
+  }, [actorKey, onAssetSettled, src]);
 
   const enterSide =
     totalActors <= 1
@@ -137,25 +273,36 @@ function StageActorFigure({
             <img
               ref={(img) => {
                 if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+                  recordLoadedImageUrl(src, img.naturalWidth, img.naturalHeight);
                   onImageMeasured(actorKey, src, img.naturalWidth, img.naturalHeight);
+                  onAssetSettled(actorKey);
                 }
               }}
               src={src}
               alt={actor.name}
+              loading="eager"
               decoding="async"
+              fetchPriority={active ? "high" : undefined}
               className={styles.stageActorImg}
               onLoad={(event) => {
                 const { naturalWidth, naturalHeight } = event.currentTarget;
                 if (naturalWidth > 0 && naturalHeight > 0) {
+                  recordLoadedImageUrl(src, naturalWidth, naturalHeight);
                   onImageMeasured(actorKey, src, naturalWidth, naturalHeight);
                 }
+                onAssetSettled(actorKey);
               }}
-              onError={() =>
-                setAttemptState((current) => ({
+              onError={() => {
+                recordErroredImageUrl(src);
+                const nextIndex = candidateIndex + 1;
+                setAttemptState({
                   key: candidateKey,
-                  index: (current.key === candidateKey ? current.index : 0) + 1,
-                }))
-              }
+                  index: nextIndex,
+                });
+                if (nextIndex >= candidates.length) {
+                  onAssetSettled(actorKey);
+                }
+              }}
             />
           ) : (
             <div className={styles.stageActorMonogram} aria-hidden="true">
@@ -181,10 +328,16 @@ export function HomepageBroadcastStage({
   );
   const [loadErrorWaking, setLoadErrorWaking] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
-  const [kind, setKind] = useState<StageKind>(() => initialKindFor(initialScenes));
-  const [sceneIndex, setSceneIndex] = useState(0);
-  const [beatIndex, setBeatIndex] = useState(0);
-  const [subPhase, setSubPhase] = useState<BeatSubPhase>("thinking");
+  const [cursor, setCursor] = useState<StageCursor>(() => ({
+    kind: initialKindFor(initialScenes),
+    sceneIndex: 0,
+    beatIndex: 0,
+    subPhase: "thinking",
+  }));
+  const [pendingTarget, setPendingTarget] = useState<PendingStageTransition | null>(null);
+  const [showLoadingHint, setShowLoadingHint] = useState(false);
+  const [initialSceneSettled, setInitialSceneSettled] = useState(() => !isHomepagePreloadingEnabled());
+  const [userInteracted, setUserInteracted] = useState(false);
   const [paused, setPaused] = useState(false);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
@@ -199,6 +352,18 @@ export function HomepageBroadcastStage({
     Record<string, { src: string; width: number; height: number }>
   >({});
 
+  const kind = cursor.kind;
+  const displayedKind = pendingTarget?.cursor.kind ?? cursor.kind;
+
+  const cursorRef = useRef<StageCursor>(cursor);
+  cursorRef.current = cursor;
+  const pendingTargetRef = useRef<PendingStageTransition | null>(pendingTarget);
+  pendingTargetRef.current = pendingTarget;
+  const transitionTokenRef = useRef(0);
+  const settledInitialAssetsRef = useRef<{ sceneId: string | null; keys: Set<string> }>({
+    sceneId: null,
+    keys: new Set(),
+  });
   const lastFetchedRef = useRef<number>(initialScenes ? Date.now() : 0);
   const fetchInFlightRef = useRef(false);
   const audioRef = useRef<HTMLAudioElement | null>(null);
@@ -255,9 +420,12 @@ export function HomepageBroadcastStage({
         setSnapshot(fresh);
         setLoadErrorWaking(false);
         setLoadState("ready");
-        setKind((current) => {
-          if (fresh[current].length > 0) return current;
-          return initialKindFor(fresh);
+        setCursor((current) => {
+          const nextKind = fresh[current.kind].length > 0 ? current.kind : initialKindFor(fresh);
+          if (nextKind === current.kind) return current;
+          const nextCursor: StageCursor = { kind: nextKind, sceneIndex: 0, beatIndex: 0, subPhase: "thinking" };
+          cursorRef.current = nextCursor;
+          return nextCursor;
         });
       })
       .catch((error: unknown) => {
@@ -296,83 +464,269 @@ export function HomepageBroadcastStage({
     return () => document.removeEventListener("visibilitychange", syncVisibility);
   }, []);
 
-  const scenes: readonly HomepageCuratedScene[] = useMemo(() => {
-    if (!snapshot) return [];
-    return kind === "werewolf" ? snapshot.werewolf : snapshot.influence;
-  }, [snapshot, kind]);
-
-  const safeSceneIndex = scenes.length > 0 ? sceneIndex % scenes.length : 0;
-  const activeScene = scenes[safeSceneIndex] ?? null;
-  const beats = activeScene?.beats ?? [];
-  const safeBeatIndex = beats.length > 0 ? beatIndex % beats.length : 0;
-  const activeBeat = beats[safeBeatIndex] ?? null;
-
-  const effectiveSubPhase: BeatSubPhase =
-    subPhase === "thinking" && Boolean(activeBeat?.thinking) ? "thinking" : "speaking";
+  const {
+    scenes,
+    safeSceneIndex,
+    scene: activeScene,
+    beats,
+    beat: activeBeat,
+    effectiveSubPhase,
+  } = useMemo(() => resolveCursorPosition(snapshot, cursor), [snapshot, cursor]);
 
   const hasMultipleSteps =
     scenes.length > 1 || beats.length > 1 || Boolean(activeBeat?.thinking);
 
-  const advanceStep = useCallback(() => {
-    if (!activeScene || !activeBeat || scenes.length === 0) return;
-    setAudioEndedKey(null);
-    if (effectiveSubPhase === "thinking") {
-      setSubPhase("speaking");
+  // Track when the very first visible scene's backdrop + cast images finish settling so
+  // speculative background preloads never compete with initial homepage LCP/first-load assets.
+  const markInitialAssetSettled = useCallback(
+    (assetKey: string) => {
+      if (initialSceneSettled || !activeScene) return;
+      const tracker = settledInitialAssetsRef.current;
+      if (tracker.sceneId !== activeScene.id) {
+        tracker.sceneId = activeScene.id;
+        tracker.keys = new Set();
+      }
+      tracker.keys.add(assetKey);
+      const expectedKeys = [
+        `${activeScene.id}:backdrop`,
+        ...activeScene.actors.map((actor) => `${activeScene.id}:${actor.playerId}`),
+      ];
+      if (expectedKeys.every((key) => tracker.keys.has(key))) {
+        setInitialSceneSettled(true);
+      }
+    },
+    [activeScene, initialSceneSettled],
+  );
+
+  // Safety fallback so background prefetch still starts if an initial scene image is slow.
+  useEffect(() => {
+    if (initialSceneSettled || !activeScene) return;
+    if (isSceneAssetsReady(activeScene)) {
+      setInitialSceneSettled(true);
       return;
     }
-    if (safeBeatIndex + 1 < activeScene.beats.length) {
-      setBeatIndex(safeBeatIndex + 1);
-      setSubPhase("thinking");
+    const timer = window.setTimeout(() => {
+      setInitialSceneSettled(true);
+    }, INITIAL_PREFETCH_FALLBACK_MS);
+    return () => window.clearTimeout(timer);
+  }, [activeScene, initialSceneSettled]);
+
+  const commitCursorNow = useCallback(
+    (
+      next: StageCursor,
+      options?: { wrappedToFirstScene?: boolean; isKindSwitch?: boolean },
+    ) => {
+      const prev = cursorRef.current;
+      const prevResolved = resolveCursorPosition(snapshot, prev);
+      const nextResolved = resolveCursorPosition(snapshot, next);
+      const positionChanged =
+        next.kind !== prev.kind
+        || nextResolved.safeSceneIndex !== prevResolved.safeSceneIndex
+        || nextResolved.safeBeatIndex !== prevResolved.safeBeatIndex
+        || nextResolved.effectiveSubPhase !== prevResolved.effectiveSubPhase;
+      transitionTokenRef.current += 1;
+      cursorRef.current = next;
+      pendingTargetRef.current = null;
+      if (positionChanged) {
+        setAudioEndedKey(null);
+      }
+      setCursor(next);
+      setPendingTarget(null);
+      if (options?.wrappedToFirstScene || options?.isKindSwitch) {
+        void refreshScenesIfStale();
+      }
+    },
+    [refreshScenesIfStale, snapshot],
+  );
+
+  const requestTransition = useCallback(
+    (
+      next: StageCursor,
+      options: {
+        debounceMs: number;
+        source: "auto" | "manual";
+        wrappedToFirstScene?: boolean;
+        isKindSwitch?: boolean;
+      },
+    ) => {
+      const currentCommitted = cursorRef.current;
+      const resolvedNext = resolveCursorPosition(snapshot, next);
+      const normalizedNext: StageCursor = {
+        kind: next.kind,
+        sceneIndex: resolvedNext.safeSceneIndex,
+        beatIndex: resolvedNext.safeBeatIndex,
+        subPhase: next.subPhase,
+      };
+      const resolvedCommitted = resolveCursorPosition(snapshot, currentCommitted);
+      const isSameScene =
+        normalizedNext.kind === currentCommitted.kind
+        && normalizedNext.sceneIndex === resolvedCommitted.safeSceneIndex;
+
+      if (isSameScene || !resolvedNext.scene || isSceneAssetsReady(resolvedNext.scene)) {
+        commitCursorNow(normalizedNext, options);
+        return;
+      }
+
+      const token = ++transitionTokenRef.current;
+      const pending: PendingStageTransition = {
+        cursor: normalizedNext,
+        debounceMs: options.debounceMs,
+        token,
+        source: options.source,
+        wrappedToFirstScene: options.wrappedToFirstScene,
+        isKindSwitch: options.isKindSwitch,
+      };
+      pendingTargetRef.current = pending;
+      setPendingTarget(pending);
+    },
+    [commitCursorNow, snapshot],
+  );
+
+  // Debounce rapid clicks into uncached scenes, preload all backdrop + cast assets for the
+  // settled target scene, and commit the transition atomically in a single frame.
+  useEffect(() => {
+    if (!pendingTarget) return;
+    let cancelled = false;
+    const { cursor: targetCursor, debounceMs, token, wrappedToFirstScene, isKindSwitch } = pendingTarget;
+
+    const runPreloadAndCommit = () => {
+      if (cancelled || transitionTokenRef.current !== token) return;
+      const resolved = resolveCursorPosition(snapshot, targetCursor);
+      if (!resolved.scene || isSceneAssetsReady(resolved.scene)) {
+        commitCursorNow(targetCursor, { wrappedToFirstScene, isKindSwitch });
+        return;
+      }
+      void preloadSceneAssets(resolved.scene, { timeoutMs: SCENE_PRELOAD_TIMEOUT_MS }).then(() => {
+        if (cancelled || transitionTokenRef.current !== token) return;
+        commitCursorNow(targetCursor, { wrappedToFirstScene, isKindSwitch });
+      });
+    };
+
+    if (debounceMs <= 0) {
+      runPreloadAndCommit();
+      return () => {
+        cancelled = true;
+      };
+    }
+
+    const debounceTimer = window.setTimeout(runPreloadAndCommit, debounceMs);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(debounceTimer);
+    };
+  }, [commitCursorNow, pendingTarget, snapshot]);
+
+  // Show a subtle 2px shimmer bar only when a pending scene preload takes > 180ms.
+  useEffect(() => {
+    if (!pendingTarget) {
+      setShowLoadingHint(false);
       return;
     }
-    const nextSceneIdx = (safeSceneIndex + 1) % scenes.length;
-    setSceneIndex(nextSceneIdx);
-    setBeatIndex(0);
-    setSubPhase("thinking");
-    if (nextSceneIdx === 0) {
-      void refreshScenesIfStale();
+    const timer = window.setTimeout(() => {
+      setShowLoadingHint(true);
+    }, LOADING_HINT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+  }, [pendingTarget]);
+
+  // After the initial scene settles, speculatively preload neighboring scenes (and the other
+  // game kind's opening scene) sequentially one scene at a time, yielding immediately whenever
+  // an explicit user transition is in flight.
+  useEffect(() => {
+    if (
+      !snapshot
+      || !initialSceneSettled
+      || !isHomepagePreloadingEnabled()
+      || pendingTarget !== null
+      || docHidden
+      || transitioning
+      || shouldSkipSpeculativePrefetch()
+    ) {
+      return;
     }
+
+    const otherKind: StageKind = kind === "influence" ? "werewolf" : "influence";
+    const otherScenes = scenesForKind(snapshot, otherKind);
+    const queue: HomepageCuratedScene[] = [];
+    const seenIds = new Set<string>();
+    const enqueue = (scene: HomepageCuratedScene | undefined) => {
+      if (!scene || scene.id === activeScene?.id || seenIds.has(scene.id)) return;
+      if (isSceneAssetsReady(scene)) return;
+      seenIds.add(scene.id);
+      queue.push(scene);
+    };
+
+    if (scenes.length > 1) {
+      enqueue(scenes[(safeSceneIndex + 1) % scenes.length]);
+    }
+    enqueue(otherScenes[0]);
+    if (scenes.length > 2) {
+      enqueue(scenes[(safeSceneIndex - 1 + scenes.length) % scenes.length]);
+    }
+    if (userInteracted && scenes.length > 3) {
+      enqueue(scenes[(safeSceneIndex + 2) % scenes.length]);
+    }
+
+    if (queue.length === 0) return;
+
+    let cancelled = false;
+    void (async () => {
+      for (const scene of queue) {
+        if (cancelled) return;
+        await preloadSceneAssets(scene, { timeoutMs: SPECULATIVE_PRELOAD_TIMEOUT_MS });
+        if (cancelled) return;
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
   }, [
-    activeBeat,
-    activeScene,
-    effectiveSubPhase,
-    refreshScenesIfStale,
-    safeBeatIndex,
+    activeScene?.id,
+    docHidden,
+    initialSceneSettled,
+    kind,
+    pendingTarget,
     safeSceneIndex,
-    scenes.length,
+    scenes,
+    snapshot,
+    transitioning,
+    userInteracted,
   ]);
 
+  const advanceStep = useCallback(
+    (manual = false) => {
+      const base = pendingTargetRef.current?.cursor ?? cursorRef.current;
+      const forward = computeForwardCursor(snapshot, base);
+      if (!forward) return;
+      requestTransition(forward.next, {
+        debounceMs: manual ? SCENE_NAV_DEBOUNCE_MS : 0,
+        source: manual ? "manual" : "auto",
+        wrappedToFirstScene: forward.wrappedToFirstScene,
+      });
+    },
+    [requestTransition, snapshot],
+  );
+
   const stepPrevious = useCallback(() => {
-    if (!activeScene || !activeBeat || scenes.length === 0) return;
-    setAudioEndedKey(null);
+    const base = pendingTargetRef.current?.cursor ?? cursorRef.current;
+    const prev = computeBackwardCursor(snapshot, base);
+    if (!prev) return;
+    setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
-    if (effectiveSubPhase === "speaking" && activeBeat.thinking) {
-      setSubPhase("thinking");
-      return;
-    }
-    if (safeBeatIndex > 0) {
-      setBeatIndex(safeBeatIndex - 1);
-      setSubPhase("speaking");
-      return;
-    }
-    const prevSceneIdx = (safeSceneIndex + scenes.length - 1) % scenes.length;
-    const prevScene = scenes[prevSceneIdx];
-    const lastBeatIdx = prevScene && prevScene.beats.length > 0 ? prevScene.beats.length - 1 : 0;
-    setSceneIndex(prevSceneIdx);
-    setBeatIndex(lastBeatIdx);
-    setSubPhase("speaking");
-  }, [activeBeat, activeScene, effectiveSubPhase, safeBeatIndex, safeSceneIndex, scenes]);
+    requestTransition(prev, { debounceMs: SCENE_NAV_DEBOUNCE_MS, source: "manual" });
+  }, [requestTransition, snapshot]);
 
   const stepNext = useCallback(() => {
     if (!activeScene || scenes.length === 0) return;
+    setUserInteracted(true);
     setPaused(true);
     setFocusOverridePlay(false);
-    advanceStep();
+    advanceStep(true);
   }, [activeScene, advanceStep, scenes.length]);
 
   const focusSuspended = focused && !focusOverridePlay;
-  const autoAdvanceAllowed =
+  const autoPlayEligible =
     Boolean(activeScene)
     && hasMultipleSteps
     && !paused
@@ -381,6 +735,17 @@ export function HomepageBroadcastStage({
     && !docHidden
     && !reducedMotion
     && !transitioning;
+  const autoAdvanceAllowed = autoPlayEligible && pendingTarget === null;
+
+  // Cancel any in-flight automatic scene transition if the visitor pauses, hovers, focuses,
+  // hides the tab, enables reduced motion, or starts leaving the page (F-002).
+  useEffect(() => {
+    if (!autoPlayEligible && pendingTarget?.source === "auto") {
+      transitionTokenRef.current += 1;
+      pendingTargetRef.current = null;
+      setPendingTarget(null);
+    }
+  }, [autoPlayEligible, pendingTarget]);
 
   const activeBeatKey = activeScene && activeBeat ? `${activeScene.id}:${activeBeat.id}` : null;
 
@@ -396,7 +761,6 @@ export function HomepageBroadcastStage({
     }
     if (effectiveSubPhase === "speaking" && audioEnabled && activeBeat?.audioUrl) {
       if (activeBeatKey && audioEndedKey === activeBeatKey) {
-        setAudioEndedKey(null);
         advanceStep();
       }
       return;
@@ -449,7 +813,7 @@ export function HomepageBroadcastStage({
       }
     }
 
-    if (!audioEnabled || docHidden) {
+    if (!audioEnabled || docHidden || (activeBeatKey !== null && audioEndedKey === activeBeatKey)) {
       audio.pause();
       return;
     }
@@ -473,18 +837,30 @@ export function HomepageBroadcastStage({
       cancelled = true;
       audio.pause();
     };
-  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, docHidden, effectiveSubPhase]);
+  }, [activeBeat?.audioUrl, activeBeatKey, audioEnabled, audioEndedKey, docHidden, effectiveSubPhase]);
 
   const handleSwitchKind = (nextKind: StageKind) => {
-    if (nextKind === kind) return;
-    setAudioEndedKey(null);
-    setKind(nextKind);
-    setSceneIndex(0);
-    setBeatIndex(0);
-    setSubPhase("thinking");
+    const activeKind = pendingTargetRef.current?.cursor.kind ?? cursorRef.current.kind;
+    if (nextKind === activeKind) return;
+    setUserInteracted(true);
     setPaused(false);
     setFocusOverridePlay(false);
-    void refreshScenesIfStale();
+    requestTransition(
+      { kind: nextKind, sceneIndex: 0, beatIndex: 0, subPhase: "thinking" },
+      {
+        debounceMs: pendingTargetRef.current ? SCENE_NAV_DEBOUNCE_MS : 0,
+        source: "manual",
+        isKindSwitch: true,
+      },
+    );
+  };
+
+  const prefetchKindOnIntent = (targetKind: StageKind) => {
+    if (!initialSceneSettled || shouldSkipSpeculativePrefetch()) return;
+    const firstScene = scenesForKind(snapshot, targetKind)[0];
+    if (firstScene && !isSceneAssetsReady(firstScene)) {
+      void preloadSceneAssets(firstScene);
+    }
   };
 
   const isInteractiveTarget = (target: EventTarget | null): boolean =>
@@ -564,7 +940,9 @@ export function HomepageBroadcastStage({
 
   const activeActor = activeScene?.actors[activeActorIndex] ?? null;
   const activeActorKey = activeScene && activeActor ? `${activeScene.id}:${activeActor.playerId}` : null;
-  const activeActorDims = activeActorKey ? imageDimsByActor[activeActorKey] : undefined;
+  const activeActorDims =
+    (activeActorKey ? imageDimsByActor[activeActorKey] : undefined)
+    ?? getPreloadedActorDimensions(activeActor);
 
   const spotX = activeScene
     ? actorSlotPercent(activeActorIndex, Math.max(1, activeScene.actors.length))
@@ -766,6 +1144,14 @@ export function HomepageBroadcastStage({
       ? "/visual/werewolf/rooms-v1/village-hall.webp"
       : "/home/influence-home-background.png");
 
+  // Track the last backdrop settled on the persistent <img>. Initialized to the first SSR backdrop so
+  // initial paint is never hidden; only hides the stale room if a timeout commits an unresolved backdrop.
+  const [settledBackdropUrl, setSettledBackdropUrl] = useState<string>(backdropUrl);
+  const backdropPendingSwap =
+    isHomepagePreloadingEnabled()
+    && settledBackdropUrl !== backdropUrl
+    && !isImageUrlReady(backdropUrl);
+
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
     const isThinking = effectiveSubPhase === "thinking" && Boolean(activeBeat.thinking);
@@ -868,6 +1254,7 @@ export function HomepageBroadcastStage({
       data-bubble-top={bubbleSide === "top" ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
       data-transitioning={transitioning || undefined}
+      data-scene-loading={showLoadingHint ? "true" : undefined}
       aria-labelledby="house-home-title"
       aria-roledescription={scenes.length > 0 ? "carousel" : undefined}
       aria-keyshortcuts={hasMultipleSteps ? "ArrowLeft ArrowRight" : undefined}
@@ -892,22 +1279,44 @@ export function HomepageBroadcastStage({
         }
       }}
     >
-      {/* Layer 0: Cross-fading backdrop with 2.5D depth parallax */}
+      {/* Layer 0: Single steady room plate (swaps preloaded src in place without unmount or cross-dissolve flash) */}
       <div
         className={styles.stageBackdropLayer}
         style={{ ["--spot-x" as string]: `${spotX}%` }}
         aria-hidden="true"
       >
-        {/* Dynamic API/S3 visual-mode backdrops bypass static Next image domain allowlists. */}
         {/* eslint-disable-next-line @next/next/no-img-element */}
         <img
-          key={activeScene ? activeScene.id : `empty:${kind}`}
+          ref={(img) => {
+            if (img && img.complete && img.naturalWidth > 0 && img.naturalHeight > 0) {
+              recordLoadedImageUrl(backdropUrl, img.naturalWidth, img.naturalHeight);
+              setSettledBackdropUrl((current) => (current === backdropUrl ? current : backdropUrl));
+              if (activeScene) markInitialAssetSettled(`${activeScene.id}:backdrop`);
+            }
+          }}
           src={backdropUrl}
           alt=""
+          loading="eager"
           decoding="async"
+          fetchPriority="high"
+          data-pending-load={backdropPendingSwap ? "true" : undefined}
           className={styles.stageBackdropImg}
+          onLoad={(event) => {
+            const { naturalWidth, naturalHeight } = event.currentTarget;
+            if (naturalWidth > 0 && naturalHeight > 0) {
+              recordLoadedImageUrl(backdropUrl, naturalWidth, naturalHeight);
+            }
+            setSettledBackdropUrl(backdropUrl);
+            if (activeScene) markInitialAssetSettled(`${activeScene.id}:backdrop`);
+          }}
+          onError={() => {
+            recordErroredImageUrl(backdropUrl);
+            setSettledBackdropUrl(backdropUrl);
+            if (activeScene) markInitialAssetSettled(`${activeScene.id}:backdrop`);
+          }}
         />
       </div>
+      {showLoadingHint && <div className={styles.stageLoadingBar} aria-hidden="true" />}
 
       {/* Layer 1: 2.5D Lighting, Spotlight Cone, Thinking Vignette & Floor Mist */}
       <div
@@ -945,6 +1354,7 @@ export function HomepageBroadcastStage({
                     : undefined
                 }
                 onImageMeasured={handleImageMeasured}
+                onAssetSettled={markInitialAssetSettled}
               />
             );
           })}
@@ -961,18 +1371,22 @@ export function HomepageBroadcastStage({
           <div className={styles.kindSwitcher} role="group" aria-label="Game type">
             <button
               type="button"
-              aria-pressed={kind === "influence"}
+              aria-pressed={displayedKind === "influence"}
               className={styles.kindTab}
-              data-active={kind === "influence"}
+              data-active={displayedKind === "influence"}
+              onPointerEnter={() => prefetchKindOnIntent("influence")}
+              onFocus={() => prefetchKindOnIntent("influence")}
               onClick={() => handleSwitchKind("influence")}
             >
               Influence
             </button>
             <button
               type="button"
-              aria-pressed={kind === "werewolf"}
+              aria-pressed={displayedKind === "werewolf"}
               className={styles.kindTab}
-              data-active={kind === "werewolf"}
+              data-active={displayedKind === "werewolf"}
+              onPointerEnter={() => prefetchKindOnIntent("werewolf")}
+              onFocus={() => prefetchKindOnIntent("werewolf")}
               onClick={() => handleSwitchKind("werewolf")}
             >
               Werewolf
@@ -1106,11 +1520,11 @@ export function HomepageBroadcastStage({
         preload="none"
         onEnded={() => {
           if (!audioEnabled) return;
-          if (autoAdvanceAllowed) {
-            setAudioEndedKey(null);
-            advanceStep();
-          } else if (activeBeatKey) {
+          if (activeBeatKey) {
             setAudioEndedKey(activeBeatKey);
+          }
+          if (autoAdvanceAllowed) {
+            advanceStep();
           }
         }}
         onError={() => {
