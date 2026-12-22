@@ -2793,11 +2793,15 @@ export async function refreshPublicProjectionsForTransition(
         buildPublicQueueSnapshot(db, now),
       ]);
 
+      const targetedHomepageView =
+        !requestedViews
+        || requestedViews.includes("episode")
+        || requestedViews.some((view) => view.startsWith("cuts-") || view.startsWith("audio"));
       const shouldRefreshHomepageScenes =
         transition.kind === "game_completed"
         || transition.kind === "game_hidden"
         || !gameCtx.id
-        || gameCtx.status === "completed";
+        || (gameCtx.status === "completed" && targetedHomepageView);
 
       const [, , , , collectionKeys, catalogKeys] = await Promise.all([
         refreshGamesOverview(),
@@ -3125,7 +3129,7 @@ async function invalidateStaleKeysAfterFailure(
       }
       if (
         includeEpisodeMetadata
-        || targetedViews.some((view) => view.startsWith("cuts-") || view === "visual" || view.startsWith("audio"))
+        || targetedViews.some((view) => view.startsWith("cuts-") || view.startsWith("audio"))
       ) {
         keys.add(PROJECTION_KEYS.homepageScenes);
       }
