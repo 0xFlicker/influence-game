@@ -11,6 +11,21 @@ export interface ProductionTasksModalProps {
   onUpgradeGame: (task: UserProductionTaskItem) => void;
 }
 
+/**
+ * When retrying an incomplete (`failed`) task, default the upgrade modal selection
+ * strictly to the modality (or modalities) that actually failed so retrying an audio
+ * task does not pre-select visuals (and vice versa).
+ */
+export function resolveTaskRetrySelection(
+  task: UserProductionTaskItem,
+): { audio: boolean; visuals: boolean } | undefined {
+  if (task.status !== "failed") return undefined;
+  const audioFailed = task.audio?.status === "failed";
+  const visualsFailed = (task.visuals?.failed ?? 0) > 0;
+  if (!audioFailed && !visualsFailed) return undefined;
+  return { audio: audioFailed, visuals: visualsFailed };
+}
+
 export function formatProductionTaskSummary(task: UserProductionTaskItem): string {
   const parts: string[] = [];
   if (task.visuals) {
@@ -94,7 +109,7 @@ export function ProductionTasksModal({
             Visuals &amp; audio upgrades
           </h2>
           <p className="mt-1 text-xs text-[#b9aa95]">
-            Active and recent upgrades from the last 7 days. Unused holds release automatically once jobs finish or reconcile; check Billing &amp; Credits for final settlement.
+            Active and recent upgrades from the last 7 days.
           </p>
         </div>
         <button

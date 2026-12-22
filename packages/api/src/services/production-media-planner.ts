@@ -34,6 +34,8 @@ import { AudioTrackConflict, preflightSparseAudioGenerate, queueSparseAudioGener
 import { previewGameVoices } from "./audio-voices.js";
 import {
   combineCreditQuotes,
+  computeFixedAudioUpgradeMillicredits,
+  computeFixedVisualSceneMillicredits,
   CreditAccountPausedError,
   estimateAudioClipsQuote,
   estimateVisualSceneQuote,
@@ -775,6 +777,7 @@ export interface BatchVisualEnqueueOptions {
   isProducer?: boolean;
   bypassCreditEnforcement?: boolean;
   forceCreditEnforcement?: boolean;
+  fixedPrice?: boolean;
   /** Optional lease-ownership fencing check invoked right before each scene admission. */
   onBeforeUnitDispatch?: () => Promise<void>;
   /** Optional transactional lease row fence validated with FOR UPDATE inside each admission tx. */
@@ -1004,6 +1007,7 @@ export async function enqueueBatchVisuals(
             isProducer: options.isProducer,
             bypassCreditEnforcement: options.bypassCreditEnforcement,
             forceCreditEnforcement: options.forceCreditEnforcement,
+            fixedPrice: options.fixedPrice,
             leaseFence: options.leaseFence,
           },
         );
@@ -1082,6 +1086,7 @@ export async function enqueueBatchVisuals(
           isProducer: options.isProducer,
           bypassCreditEnforcement: options.bypassCreditEnforcement,
           forceCreditEnforcement: options.forceCreditEnforcement,
+          fixedPrice: options.fixedPrice,
           leaseFence: options.leaseFence,
         },
       );
@@ -1142,6 +1147,8 @@ export async function enqueueStudioMedia(
     isProducer?: boolean;
     bypassCreditEnforcement?: boolean;
     forceCreditEnforcement?: boolean;
+    fixedPrice?: boolean;
+    allowResetInterruptedClips?: boolean;
     onBeforeUnitDispatch?: () => Promise<void>;
     leaseFence?: { key: string; token: string };
   } = {},
@@ -1187,10 +1194,14 @@ export async function enqueueStudioMedia(
       isProducer: options.isProducer,
       bypassCreditEnforcement: options.bypassCreditEnforcement,
       forceCreditEnforcement: options.forceCreditEnforcement,
+      fixedPrice: options.fixedPrice,
+      allowResetInterruptedClips: options.allowResetInterruptedClips,
     });
     requiredAudioMillicredits = audioPreflight.hasExactReplayHold
       ? 0
-      : effectiveEnforcedHoldMillicredits(audioPreflight.requiredRawHoldMillicredits);
+      : options.fixedPrice
+        ? computeFixedAudioUpgradeMillicredits(audioPreflight.requiredMinMillicredits)
+        : effectiveEnforcedHoldMillicredits(audioPreflight.requiredRawHoldMillicredits);
   }
 
   let requiredVisualMillicredits = 0;
@@ -1209,13 +1220,15 @@ export async function enqueueStudioMedia(
     const existingSet = new Set(existingVisualRequests.map(row => row.requestId));
     const newSceneCount = sceneRequestIds.filter(reqId => !existingSet.has(reqId)).length;
     if (newSceneCount > 0) {
-      const perSceneHold = effectiveEnforcedHoldMillicredits(
-        estimateVisualSceneQuote({
-          imageModel: request.imageModel,
-          sceneCount: 1,
-          mode: "regenerate",
-        }).maxHoldMillicredits,
-      );
+      const perSceneHold = options.fixedPrice
+        ? computeFixedVisualSceneMillicredits(request.imageModel)
+        : effectiveEnforcedHoldMillicredits(
+            estimateVisualSceneQuote({
+              imageModel: request.imageModel,
+              sceneCount: 1,
+              mode: "regenerate",
+            }).maxHoldMillicredits,
+          );
       requiredVisualMillicredits = perSceneHold * newSceneCount;
     }
   }
@@ -1250,6 +1263,7 @@ export async function enqueueStudioMedia(
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
         forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
         onBeforeUnitDispatch: options.onBeforeUnitDispatch,
         leaseFence: options.leaseFence,
       },
@@ -1291,6 +1305,8 @@ export async function enqueueStudioMedia(
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
         forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
+        allowResetInterruptedClips: options.allowResetInterruptedClips,
         leaseFence: options.leaseFence,
       });
       audioTrackId = audioResult.trackId;

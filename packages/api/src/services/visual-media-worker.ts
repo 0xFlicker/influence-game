@@ -12,13 +12,30 @@ import { renderVisualCandidate } from "./visual-scene-renderer.js";
 import { mediaAttempts, VISUAL_LOCALIZATION_VERSION } from "./visual-media-repair.js";
 import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { rollupVisualRepairJobCost } from "./visual-render-journal.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
+  estimateVisualSceneQuote,
+  findActiveCreditHoldForTarget,
   markActiveCreditHoldUncertainForTarget,
   releaseActiveCreditHoldForTarget,
   settleActiveCreditHoldForTarget,
   type CreditMeteringTx,
 } from "./credit-metering.js";
+
+const MAX_PLAYER_VISUAL_AUTO_ATTEMPTS = 3;
+
+async function isPlayerAutoRecoverableVisualJob(
+  dbOrTx: DrizzleDB | CreditMeteringTx,
+  jobId: string,
+): Promise<boolean> {
+  const activeHold = await findActiveCreditHoldForTarget(dbOrTx, "visual_scene", jobId);
+  return Boolean(
+    activeHold
+    && (activeHold.idempotencyKey.startsWith("fixed:")
+      || activeHold.idempotencyKey.startsWith("opexempt:")),
+  );
+}
 
 async function finalizeVisualRepairJobMetering(
   tx: CreditMeteringTx,
@@ -31,7 +48,13 @@ async function finalizeVisualRepairJobMetering(
     return;
   }
   if (outcome === "failed") {
-    if (rollup.attemptCount === 0 || (rollup.pricedCount === rollup.attemptCount && (rollup.costMicrousd ?? 0) === 0)) {
+    const activeHold = await findActiveCreditHoldForTarget(tx, "visual_scene", jobId);
+    const isFixedPlayerHold = Boolean(activeHold?.idempotencyKey.startsWith("fixed:"));
+    if (
+      isFixedPlayerHold
+      || rollup.attemptCount === 0
+      || (rollup.pricedCount === rollup.attemptCount && (rollup.costMicrousd ?? 0) === 0)
+    ) {
       await releaseActiveCreditHoldForTarget(tx, "visual_scene", jobId);
       return;
     }
@@ -106,6 +129,36 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     const plan = source ? job.plan : await resolveVariants(db, job.gameId, job.plan, { signal, guard, sceneId, jobId: job.id, onStep, imageModel });
     signal.throwIfAborted();
     const scene: StoredVisualScene = { ...original, plan, status: "preparing", candidateArtifactId: job.sourceImageId, repairMode: job.sourceImageId ? "verify" : "regenerate" };
+    // Player-funded fixed-price/exempt upgrades auto-reconcile any abandoned uncertain attempt
+    // from a prior crashed lease so the reclaimed worker can finish within its bounded retry cap.
+    const autoRecoverableBeforeRender = await isPlayerAutoRecoverableVisualJob(db, job.id);
+    if (autoRecoverableBeforeRender) {
+      const priorAttempts = await mediaAttempts(db, `media:${job.id}`, job.gameId);
+      const abandonedUncertain = priorAttempts.filter(
+        ({ attempt: a }) => !a.reconciliation && (!a.receipt || a.receipt.chargeUncertain),
+      );
+      if (abandonedUncertain.length > 0 && priorAttempts.length < MAX_PLAYER_VISUAL_AUTO_ATTEMPTS) {
+        const conservativeCostMicrousd = estimateVisualSceneQuote({
+          imageModel,
+          sceneCount: 1,
+          mode: "regenerate",
+        }).estimatedProviderCostMicrousd;
+        const reconciledAt = now();
+        await db.transaction(async tx => {
+          await guard(tx);
+          for (const { attempt: a } of abandonedUncertain) {
+            await tx.update(schema.visualRenderAttempts).set({
+              costMicrousd: a.costMicrousd ?? conservativeCostMicrousd,
+              reconciliation: {
+                operatorId: "system:player-upgrade-auto-retry",
+                note: "Auto-reconciled interrupted player upgrade attempt before bounded retry",
+                at: reconciledAt,
+              },
+            }).where(eq(schema.visualRenderAttempts.id, a.id));
+          }
+        });
+      }
+    }
     const result = await render(db, scene, signal, guard, { jobId: job.id, renderContext: job.renderContext, operationPrefix: `media:${job.id}`, reusePrefix: job.reusePrefix ?? undefined,
       sourcePanels: source?.shots?.groups,
       onStep,
@@ -172,10 +225,84 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
   } catch (error) {
     const attempts = await mediaAttempts(db, `media:${job.id}`, job.gameId);
     const preDispatchAbort = signal.aborted && attempts.length === 0;
-    const uncertain = attempts.some(({ attempt: a }) => !a.reconciliation && (!a.receipt || a.receipt.chargeUncertain));
+    const uncertainAttempts = attempts.filter(({ attempt: a }) => !a.reconciliation && (!a.receipt || a.receipt.chargeUncertain));
+    const uncertain = uncertainAttempts.length > 0;
     console.error("[worker-error]", operationalError("visual-media-worker", "media_job_failed", "Visual media preparation failed.", error, { job_id: job.id }));
+    const autoRecoverable = await isPlayerAutoRecoverableVisualJob(db, job.id);
+    const errorMessage = error instanceof Error ? error.message : "";
+    const isPermanentStructuralError =
+      errorMessage === "Scene missing"
+      || errorMessage === "Scene repair requires a scene"
+      || errorMessage === "Wolf-form repair is no longer current"
+      || errorMessage === "Saved harmonization panels are unavailable"
+      || errorMessage === "Media job lease lost";
+    const priorAutoRetryMatch = job.step.match(/^retrying automatically \((\d+)\/(\d+)\)$/);
+    const priorAutoRetries = priorAutoRetryMatch ? Number(priorAutoRetryMatch[1]) : 0;
+    const effectiveRetryCount = Math.max(attempts.length, priorAutoRetries);
+    const startedAtMs = job.startedAt ? Date.parse(job.startedAt) : Date.now();
+    const withinRetryWindow = !Number.isFinite(startedAtMs) || Date.now() - startedAtMs < 15 * 60_000;
+    if (autoRecoverable && preDispatchAbort && withinRetryWindow) {
+      const requeued = await db.transaction(async tx => {
+        const [updated] = await tx.update(jobs).set({
+          status: "queued",
+          step: job.step,
+          failure: null,
+          owner: null,
+          leaseUntil: null,
+        })
+          .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
+          .returning({ id: jobs.id });
+        return Boolean(updated);
+      });
+      if (requeued) {
+        fireAndForgetAsyncJob("visual_repair", job.id, { delaySeconds: 5 });
+        return;
+      }
+    }
+    if (
+      autoRecoverable
+      && !preDispatchAbort
+      && !isPermanentStructuralError
+      && withinRetryWindow
+      && effectiveRetryCount < MAX_PLAYER_VISUAL_AUTO_ATTEMPTS
+    ) {
+      const conservativeCostMicrousd = estimateVisualSceneQuote({
+        imageModel: job.renderContext.imageModel,
+        sceneCount: 1,
+        mode: "regenerate",
+      }).estimatedProviderCostMicrousd;
+      const reconciledAt = now();
+      const nextRetryIndex = effectiveRetryCount + 1;
+      const requeued = await db.transaction(async tx => {
+        const [updated] = await tx.update(jobs).set({
+          status: "queued",
+          step: `retrying automatically (${nextRetryIndex}/${MAX_PLAYER_VISUAL_AUTO_ATTEMPTS})`,
+          failure: null,
+          owner: null,
+          leaseUntil: null,
+        })
+          .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
+          .returning({ id: jobs.id });
+        if (!updated) return false;
+        for (const { attempt: a } of uncertainAttempts) {
+          await tx.update(schema.visualRenderAttempts).set({
+            costMicrousd: a.costMicrousd ?? conservativeCostMicrousd,
+            reconciliation: {
+              operatorId: "system:player-upgrade-auto-retry",
+              note: "Auto-reconciled interrupted player upgrade attempt before bounded retry",
+              at: reconciledAt,
+            },
+          }).where(eq(schema.visualRenderAttempts.id, a.id));
+        }
+        return true;
+      });
+      if (requeued) {
+        fireAndForgetAsyncJob("visual_repair", job.id, { delaySeconds: 15 });
+        return;
+      }
+    }
     // Losing ownership never allows an old worker to overwrite its successor.
-    const nextStatus = uncertain ? "needs_reconciliation" : "failed";
+    const nextStatus = uncertain && !autoRecoverable ? "needs_reconciliation" : "failed";
     await db.transaction(async tx => {
       const [updated] = await tx.update(jobs).set({
         status: nextStatus,

@@ -39,7 +39,10 @@ import {
   type UserProductionTaskItem,
   type UserProductionTasksResponse,
 } from "@/lib/production-upgrade-api";
-import { ProductionTasksModal } from "@/components/billing/production-tasks-modal";
+import {
+  ProductionTasksModal,
+  resolveTaskRetrySelection,
+} from "@/components/billing/production-tasks-modal";
 import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
 import {
   isCtaSuppressedRoute,
@@ -485,10 +488,11 @@ export function HouseNextActionProvider({
       )}
       {activeUpgradeModalTask && accountId && (
         <ProductionUpgradeModal
-          key={accountId}
+          key={`${accountId}:${activeUpgradeModalTask.gameId}`}
           gameId={activeUpgradeModalTask.gameId}
           gameSlug={activeUpgradeModalTask.gameSlug}
           gameTitle={activeUpgradeModalTask.gameTitle}
+          initialSelection={resolveTaskRetrySelection(activeUpgradeModalTask)}
           onClose={() => setUpgradeModalState(null)}
           onOpenTasks={() => {
             setUpgradeModalState(null);

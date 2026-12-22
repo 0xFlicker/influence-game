@@ -16,6 +16,7 @@ import {
 import {
   formatProductionTaskSummary,
   ProductionTasksModal,
+  resolveTaskRetrySelection,
 } from "@/components/billing/production-tasks-modal";
 import { DashboardHistory } from "@/app/dashboard/dashboard-history";
 import { EpisodeCard } from "@/app/games/episode-preview";
@@ -216,6 +217,24 @@ describe("Post-game production upgrade UI & CTA model", () => {
     expect(modalHtml).toContain("Reconciling");
     expect(modalHtml).not.toContain("Unspent credits were refunded");
     expect(modalHtml).toContain("/games/crimson-iron-bell/replay");
+
+    // Task retry selection defaults strictly to the failed modality
+    expect(
+      resolveTaskRetrySelection({
+        ...failedTask,
+        visuals: null,
+        audio: { status: "failed", readyClips: 69, totalClips: 143 },
+      }),
+    ).toEqual({ audio: true, visuals: false });
+    expect(
+      resolveTaskRetrySelection({
+        ...failedTask,
+        audio: null,
+        visuals: { total: 7, ready: 2, active: 0, failed: 5 },
+      }),
+    ).toEqual({ audio: false, visuals: true });
+    expect(resolveTaskRetrySelection(failedTask)).toEqual({ audio: true, visuals: true });
+    expect(resolveTaskRetrySelection({ ...activeTask, status: "ready" })).toBeUndefined();
   });
 
   test("EpisodeCard shows ✨ trigger only for authorized users on upgradeable completed games", () => {
@@ -401,24 +420,26 @@ describe("Post-game production upgrade UI & CTA model", () => {
           let quoteCalls = 0;
           const pendingQuoteResolvers = [];
           const realUpgradeApi = await import("@/lib/production-upgrade-api");
+          let quoteHandler = () => {
+            quoteCalls += 1;
+            return new Promise((resolve) => {
+              pendingQuoteResolvers.push(resolve);
+            });
+          };
+          let enqueueHandler = async () => ({
+            ok: true,
+            gameId: "g-1",
+            gameSlug: "test-game",
+            queuedVisualCount: 0,
+            skippedVisualCount: 0,
+            queuedAudioClipCount: 12,
+            audioTrackId: "track-1",
+            wallet: { totalCredits: 400, monthlyBalance: 0, purchasedGrant: 400 },
+          });
           mock.module("@/lib/production-upgrade-api", () => ({
             ...realUpgradeApi,
-            getProductionUpgradeQuote: () => {
-              quoteCalls += 1;
-              return new Promise((resolve) => {
-                pendingQuoteResolvers.push(resolve);
-              });
-            },
-            enqueueProductionUpgrade: async () => ({
-              ok: true,
-              gameId: "g-1",
-              gameSlug: "test-game",
-              queuedVisualCount: 0,
-              skippedVisualCount: 0,
-              queuedAudioClipCount: 12,
-              audioTrackId: "track-1",
-              wallet: { totalCredits: 400, monthlyBalance: 0, purchasedGrant: 400 },
-            }),
+            getProductionUpgradeQuote: (...args) => quoteHandler(...args),
+            enqueueProductionUpgrade: (...args) => enqueueHandler(...args),
           }));
 
           const { InfluenceAuthContext } = await import("@/hooks/use-auth");
@@ -577,6 +598,100 @@ describe("Post-game production upgrade UI & CTA model", () => {
             },
           });
           await waitFor(() => assert.ok(modalView.queryByText(/Generating \\(3\\/12\\)/i)));
+          modalView.unmount();
+
+          // 3. Retry modal respects initialSelection (audio-only retry does not pre-select visuals)
+          //    and renders 409 server error messages in-place inside the fixed-height status slot.
+          const { ApiError } = realApi;
+          quoteHandler = async () => ({
+            gameId: "g-2",
+            gameSlug: "whispers",
+            gameKind: "werewolf",
+            gameTitle: "Whispers, Wrenches, and Warnings",
+            planHash: "plan-retry",
+            operatorExempt: false,
+            alreadyComplete: false,
+            anyActive: false,
+            wallet: { totalCredits: 1645, monthlyBalance: 0, purchasedGrant: 1645, paused: false },
+            visuals: {
+              credits: 210,
+              missingScenes: 7,
+              readyScenes: 0,
+              totalScenes: 7,
+              activeScenes: 0,
+              alreadyComplete: false,
+              inProgress: false,
+            },
+            audio: {
+              credits: 221,
+              totalMoments: 143,
+              voicedMoments: 69,
+              unvoicedMoments: 74,
+              readyClips: 69,
+              totalClips: 143,
+              activeTrackId: "track-failed",
+              activeTrackStatus: "failed",
+              alreadyComplete: false,
+              inProgress: false,
+            },
+          });
+          enqueueHandler = async () => {
+            throw new ApiError(409, "Specific conflict reason from API", "already_in_progress");
+          };
+
+          const retryView = render(
+            createElement(
+              InfluenceAuthContext.Provider,
+              { value: userAuth },
+              createElement(ProductionUpgradeModal, {
+                gameId: "g-2",
+                gameSlug: "whispers",
+                gameTitle: "Whispers, Wrenches, and Warnings",
+                initialSelection: { audio: true, visuals: false },
+                onClose: () => {},
+              }),
+            ),
+          );
+          const produceAudioBtn = await waitFor(() => retryView.getByText(/Produce audio \\(221 cr\\)/i));
+          assert.ok(produceAudioBtn);
+          const checkboxes = retryView.getAllByRole("checkbox");
+          assert.equal(checkboxes[0].checked, true);
+          assert.equal(checkboxes[1].checked, false);
+
+          // Fixed-height status slot renders assertive credit copy initially, and balance bar shows Total (not Max hold)
+          const initialSlot = retryView.getByTestId("production-modal-status-slot");
+          assert.ok(initialSlot.className.includes("h-[56px]"));
+          assert.ok(
+            initialSlot.textContent?.includes(
+              "Credits are charged when you start and refunded automatically on failure.",
+            ),
+          );
+          assert.ok(retryView.queryByText(/Total:/i));
+          assert.equal(retryView.queryByText(/Max hold:/i), null);
+
+          // Submitting a failing 409 swaps the same fixed-height slot in-place with the exact API message
+          fireEvent.click(produceAudioBtn);
+          await waitFor(() =>
+            assert.ok(
+              retryView.getByTestId("production-modal-status-slot").textContent?.includes(
+                "Specific conflict reason from API",
+              ),
+            ),
+          );
+          assert.equal(retryView.getAllByTestId("production-modal-status-slot").length, 1);
+          assert.ok(
+            retryView.getByTestId("production-modal-status-slot").className.includes("h-[56px]"),
+          );
+
+          // Toggling a checkbox clears the error notice back to the calm credit notice in the same slot
+          fireEvent.click(checkboxes[1]);
+          await waitFor(() =>
+            assert.ok(
+              retryView.getByTestId("production-modal-status-slot").textContent?.includes(
+                "Credits are charged when you start and refunded automatically on failure.",
+              ),
+            ),
+          );
           cleanup();
         `,
       ],

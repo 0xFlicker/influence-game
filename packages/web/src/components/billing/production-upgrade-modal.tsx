@@ -17,6 +17,11 @@ export interface ProductionUpgradeModalProps {
   gameId: string;
   gameSlug?: string;
   gameTitle?: string;
+  /** Optional default checkbox selection when opened from a specific task retry. */
+  initialSelection?: {
+    audio?: boolean;
+    visuals?: boolean;
+  };
   onClose: () => void;
   onSubmitted?: () => void;
   onOpenTasks?: () => void;
@@ -42,6 +47,7 @@ export function ProductionUpgradeModal({
   gameId,
   gameSlug,
   gameTitle,
+  initialSelection,
   onClose,
   onSubmitted,
   onOpenTasks,
@@ -53,6 +59,7 @@ export function ProductionUpgradeModal({
   const initialOwnerIdRef = useRef<string | null>(currentOwnerId);
   const currentOwnerIdRef = useRef<string | null>(currentOwnerId);
   const hasAuthContextRef = useRef<boolean>(Boolean(auth));
+  const initialSelectionRef = useRef(initialSelection);
   const onCloseRef = useRef(onClose);
   const mountedRef = useRef(true);
 
@@ -70,8 +77,8 @@ export function ProductionUpgradeModal({
   const [quote, setQuote] = useState<ProductionUpgradeQuoteResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [includeAudio, setIncludeAudio] = useState(true);
-  const [includeVisuals, setIncludeVisuals] = useState(true);
+  const [includeAudio, setIncludeAudio] = useState(initialSelection?.audio ?? true);
+  const [includeVisuals, setIncludeVisuals] = useState(initialSelection?.visuals ?? true);
   const [submitting, setSubmitting] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [staleNotice, setStaleNotice] = useState<string | null>(null);
@@ -189,8 +196,17 @@ export function ProductionUpgradeModal({
           initializedSelectionRef.current = true;
           const canSelectAudio = !next.audio.alreadyComplete && !next.audio.inProgress;
           const canSelectVisuals = !next.visuals.alreadyComplete && !next.visuals.inProgress;
-          setIncludeAudio(canSelectAudio);
-          setIncludeVisuals(canSelectVisuals);
+          const prefAudio = initialSelectionRef.current?.audio ?? true;
+          const prefVisuals = initialSelectionRef.current?.visuals ?? true;
+          const nextAudio = canSelectAudio && prefAudio;
+          const nextVisuals = canSelectVisuals && prefVisuals;
+          if (!nextAudio && !nextVisuals && (canSelectAudio || canSelectVisuals)) {
+            setIncludeAudio(canSelectAudio);
+            setIncludeVisuals(canSelectVisuals);
+          } else {
+            setIncludeAudio(nextAudio);
+            setIncludeVisuals(nextVisuals);
+          }
         } else {
           if (next.audio.alreadyComplete || next.audio.inProgress) setIncludeAudio(false);
           if (next.visuals.alreadyComplete || next.visuals.inProgress) setIncludeVisuals(false);
@@ -345,7 +361,7 @@ export function ProductionUpgradeModal({
           const messageAfterRefresh =
             err.code === "stale_plan"
               ? "Media state changed — updated quote loaded below."
-              : "Production is already running for this game.";
+              : err.message || "Production is already running for this game.";
           setQuote(null);
           setStaleNotice(null);
           requestIdRef.current = generateRequestId();
@@ -420,7 +436,7 @@ export function ProductionUpgradeModal({
 
       {/* Protect the entire billing/quote body from analytics session capture */}
       <div
-        className="ph-no-capture mt-5 flex min-h-[348px] flex-col justify-between space-y-4"
+        className="ph-no-capture mt-5 flex min-h-[372px] flex-col justify-between space-y-4"
         data-analytics-private
         aria-busy={showSkeleton}
       >
@@ -442,36 +458,43 @@ export function ProductionUpgradeModal({
               {/* Voice Audio skeleton card */}
               <div className="flex items-start gap-3 rounded-xl border border-[#3a3126] bg-white/[0.02] p-4">
                 <span className="mt-1 h-4 w-4 shrink-0 rounded bg-white/10 animate-pulse" aria-hidden="true" />
-                <div className="min-w-0 flex-1 space-y-2">
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-3">
                     <span className="text-sm font-semibold text-[#f7efe2]/70">Voice Audio</span>
                     <span className="h-4 w-16 rounded bg-amber-200/15 animate-pulse" aria-hidden="true" />
                   </div>
-                  <div className="h-3.5 w-4/5 rounded bg-white/10 animate-pulse" aria-hidden="true" />
+                  <div className="mt-1 flex min-h-[20px] items-center">
+                    <div className="h-3.5 w-4/5 rounded bg-white/10 animate-pulse" aria-hidden="true" />
+                  </div>
                 </div>
               </div>
 
               {/* Visual Scenes skeleton card */}
               <div className="flex items-start gap-3 rounded-xl border border-[#3a3126] bg-white/[0.02] p-4">
                 <span className="mt-1 h-4 w-4 shrink-0 rounded bg-white/10 animate-pulse" aria-hidden="true" />
-                <div className="min-w-0 flex-1 space-y-2">
+                <div className="min-w-0 flex-1">
                   <div className="flex items-center justify-between gap-3">
                     <span className="text-sm font-semibold text-[#f7efe2]/70">Visual Scenes</span>
                     <span className="h-4 w-16 rounded bg-amber-200/15 animate-pulse" aria-hidden="true" />
                   </div>
-                  <div className="h-3.5 w-3/4 rounded bg-white/10 animate-pulse" aria-hidden="true" />
+                  <div className="mt-1 flex min-h-[20px] items-center">
+                    <div className="h-3.5 w-3/4 rounded bg-white/10 animate-pulse" aria-hidden="true" />
+                  </div>
                 </div>
               </div>
 
               {/* Wallet balance bar skeleton */}
               <div className="flex items-center justify-between gap-2 rounded-xl border border-[#3a3126] bg-black/30 px-4 py-3">
-                <span className="h-3.5 w-32 rounded bg-white/10 animate-pulse" aria-hidden="true" />
-                <span className="h-3.5 w-24 rounded bg-white/10 animate-pulse" aria-hidden="true" />
+                <span className="h-4 w-32 rounded bg-white/10 animate-pulse" aria-hidden="true" />
+                <span className="h-4 w-24 rounded bg-white/10 animate-pulse" aria-hidden="true" />
               </div>
 
-              <p className="text-[11px] text-[#9b8d79]">
-                Unused holds release automatically once jobs finish or reconcile; see Billing &amp; Credits for final charges.
-              </p>
+              {/* Fixed-height status/notice slot (matches loaded state to prevent reflow) */}
+              <div className="flex h-[56px] items-center text-[11px] leading-4 text-[#9b8d79]">
+                <span className="line-clamp-2">
+                  Credits are charged when you start and refunded automatically on failure.
+                </span>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[#3a3126] pt-4">
@@ -557,29 +580,7 @@ export function ProductionUpgradeModal({
 
         {quote && (
           <>
-            <div className="space-y-4">
-              {staleNotice && (
-                <p role="status" className="rounded-lg border border-amber-400/30 bg-amber-950/30 px-3.5 py-2.5 text-xs text-amber-100">
-                  {staleNotice}
-                </p>
-              )}
-
-              {submitError && (
-                <p
-                  role="alert"
-                  className="ph-no-capture rounded-lg border border-red-400/30 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-200"
-                  data-analytics-private
-                >
-                  {submitError}
-                </p>
-              )}
-
-              {justQueued?.audioError && (
-                <p role="alert" className="rounded-lg border border-amber-400/30 bg-amber-950/30 px-3.5 py-2 text-xs text-amber-200">
-                  Audio could not be queued: {justQueued.audioError}
-                </p>
-              )}
-
+            <div className="space-y-3">
               {quote.alreadyComplete ? (
                 <div className="rounded-xl border border-emerald-400/30 bg-emerald-950/25 p-4 space-y-3">
                   <p className="text-sm font-semibold text-emerald-100">
@@ -612,7 +613,11 @@ export function ProductionUpgradeModal({
                       type="checkbox"
                       checked={effectiveAudio}
                       disabled={!canSelectAudio || submitting}
-                      onChange={(e) => setIncludeAudio(e.target.checked)}
+                      onChange={(e) => {
+                        setIncludeAudio(e.target.checked);
+                        setSubmitError(null);
+                        setStaleNotice(null);
+                      }}
                       className="mt-1 h-4 w-4 accent-[#d6b579]"
                     />
                     <div className="min-w-0 flex-1">
@@ -631,7 +636,7 @@ export function ProductionUpgradeModal({
                         </span>
                       </div>
                       {quote.audio.inProgress ? (
-                        <div className="mt-2 space-y-1.5">
+                        <div className="mt-1 flex min-h-[20px] items-center">
                           <div
                             className="h-1.5 w-full overflow-hidden rounded-full bg-white/10"
                             role="progressbar"
@@ -660,7 +665,7 @@ export function ProductionUpgradeModal({
                           </div>
                         </div>
                       ) : (
-                        <p className="mt-1 text-xs text-[#b9aa95]">
+                        <p className="mt-1 min-h-[20px] text-xs leading-5 text-[#b9aa95]">
                           {quote.audio.alreadyComplete
                             ? `All ${quote.audio.totalMoments} spoken beats are voiced.`
                             : `Full cast voice acting & narration across ${quote.audio.unvoicedMoments} beats.`}
@@ -683,7 +688,11 @@ export function ProductionUpgradeModal({
                       type="checkbox"
                       checked={effectiveVisuals}
                       disabled={!canSelectVisuals || submitting}
-                      onChange={(e) => setIncludeVisuals(e.target.checked)}
+                      onChange={(e) => {
+                        setIncludeVisuals(e.target.checked);
+                        setSubmitError(null);
+                        setStaleNotice(null);
+                      }}
                       className="mt-1 h-4 w-4 accent-[#d6b579]"
                     />
                     <div className="min-w-0 flex-1">
@@ -700,7 +709,7 @@ export function ProductionUpgradeModal({
                         </span>
                       </div>
                       {quote.visuals.inProgress ? (
-                        <div className="mt-2 space-y-1.5">
+                        <div className="mt-1 flex min-h-[20px] items-center">
                           <div
                             className="h-1.5 w-full overflow-hidden rounded-full bg-white/10"
                             role="progressbar"
@@ -729,7 +738,7 @@ export function ProductionUpgradeModal({
                           </div>
                         </div>
                       ) : (
-                        <p className="mt-1 text-xs text-[#b9aa95]">
+                        <p className="mt-1 min-h-[20px] text-xs leading-5 text-[#b9aa95]">
                           {quote.visuals.alreadyComplete
                             ? `All ${quote.visuals.totalScenes} illustrated scenes are published.`
                             : `${quote.visuals.missingScenes} illustrated ${quote.visuals.missingScenes === 1 ? "scene" : "scenes"} auto-published to the replay.`}
@@ -754,7 +763,7 @@ export function ProductionUpgradeModal({
                     </span>
                     {(effectiveAudio || effectiveVisuals) && (
                       <span className="text-[#c8bba8]">
-                        Max hold:{" "}
+                        Total:{" "}
                         <strong className="font-mono text-[#f4dfbd]">
                           {selectedCredits.toLocaleString()} cr
                         </strong>
@@ -762,38 +771,86 @@ export function ProductionUpgradeModal({
                     )}
                   </div>
 
-                  {accountPaused && (
-                    <p role="alert" className="rounded-lg border border-red-400/30 bg-red-950/30 px-3.5 py-2.5 text-xs text-red-200">
-                      Your credit account is currently paused.
-                    </p>
-                  )}
-
-                  {insufficientBalance && (
+                  {/* Fixed-height status/notice slot: swaps in-place for errors, stale quotes,
+                      paused accounts, or insufficient balance without reflowing modal height. */}
+                  {submitError ? (
                     <div
                       role="alert"
-                      className="ph-no-capture rounded-xl border border-amber-400/40 bg-amber-950/30 p-3.5 space-y-2"
+                      data-testid="production-modal-status-slot"
                       data-analytics-private
+                      className="ph-no-capture flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
                     >
-                      <p className="text-xs text-amber-100">
-                        This selection requires up to{" "}
+                      <span className="line-clamp-2 leading-4" title={submitError}>
+                        {submitError}
+                      </span>
+                    </div>
+                  ) : accountPaused ? (
+                    <div
+                      role="alert"
+                      data-testid="production-modal-status-slot"
+                      className="flex h-[56px] items-center rounded-xl border border-red-400/35 bg-red-950/35 px-3.5 text-xs text-red-200"
+                    >
+                      <span className="line-clamp-2 leading-4">
+                        Your credit account is currently paused.
+                      </span>
+                    </div>
+                  ) : insufficientBalance ? (
+                    <div
+                      role="alert"
+                      data-testid="production-modal-status-slot"
+                      data-analytics-private
+                      className="ph-no-capture flex h-[56px] items-center justify-between gap-3 rounded-xl border border-amber-400/40 bg-amber-950/35 px-3.5 text-xs text-amber-100"
+                    >
+                      <span className="line-clamp-2 leading-4">
+                        Need{" "}
                         <strong className="font-mono">{selectedCredits.toLocaleString()} cr</strong>{" "}
-                        and you have{" "}
-                        <strong className="font-mono">{quote.wallet.totalCredits.toLocaleString()} cr</strong>.
-                        You can top up credits or uncheck one option to fit your balance.
-                      </p>
+                        (have{" "}
+                        <strong className="font-mono">
+                          {quote.wallet.totalCredits.toLocaleString()} cr
+                        </strong>
+                        ). Uncheck one or top up.
+                      </span>
                       <Link
                         href="/pricing#packs"
                         onClick={onClose}
-                        className="influence-button-primary inline-flex rounded-lg px-3.5 py-1.5 text-xs font-semibold"
+                        className="influence-button-primary shrink-0 rounded-lg px-3 py-1.5 text-xs font-semibold"
                       >
                         Buy Credits
                       </Link>
                     </div>
+                  ) : justQueued?.audioError ? (
+                    <div
+                      role="alert"
+                      data-testid="production-modal-status-slot"
+                      className="flex h-[56px] items-center rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 text-xs text-amber-200"
+                    >
+                      <span
+                        className="line-clamp-2 leading-4"
+                        title={`Audio could not be queued: ${justQueued.audioError}`}
+                      >
+                        Audio could not be queued: {justQueued.audioError}
+                      </span>
+                    </div>
+                  ) : staleNotice ? (
+                    <div
+                      role="status"
+                      data-testid="production-modal-status-slot"
+                      className="flex h-[56px] items-center rounded-xl border border-amber-400/35 bg-amber-950/35 px-3.5 text-xs text-amber-100"
+                    >
+                      <span className="line-clamp-2 leading-4" title={staleNotice}>
+                        {staleNotice}
+                      </span>
+                    </div>
+                  ) : (
+                    <div
+                      data-testid="production-modal-status-slot"
+                      className="flex h-[56px] items-center text-[11px] leading-4 text-[#9b8d79]"
+                    >
+                      <span className="line-clamp-2">
+                        Credits are charged when you start and refunded automatically on failure.
+                      </span>
+                    </div>
                   )}
-
-                  <p className="text-[11px] text-[#9b8d79]">
-                    Unused holds release automatically once jobs finish or reconcile; see Billing &amp; Credits for final charges.
-                  </p>
                 </div>
               )}
             </div>

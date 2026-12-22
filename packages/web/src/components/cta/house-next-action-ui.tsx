@@ -196,8 +196,8 @@ function HouseNextActionCard({
           <p className={styles.body}>
             {summaryText} ·{" "}
             {task.reconciling
-              ? "Billing settlement is still reconciling — check Billing & Credits for final status."
-              : "Any unused hold releases automatically once billing settles."}
+              ? "Checking final status."
+              : "Credits refunded automatically."}
           </p>
         </div>
         <div className={styles.actions}>

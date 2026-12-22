@@ -5,6 +5,7 @@ import {
   isCreditOperationKind,
   isValidStudioSessionId,
   microusdToMillicredits,
+  MILLICREDITS_PER_CREDIT,
   PRO_VIEWER_MIN_BILLABLE_MILLICREDITS,
   STUDIO_SESSION_ID_HEADER,
   type CreditLedgerEntryType,
@@ -254,6 +255,13 @@ export interface ReserveCreditHoldInput {
    * Studio, while still preserving intentionally configured `exempt` accounts.
    */
   forceCreditEnforcement?: boolean;
+  /**
+   * When true (and not bypassing), treats `holdMillicredits` as a fixed upfront player price:
+   * prefixes the hold key with `fixed:`, enforces credit balance/pause checks (including on
+   * demoted `admin_metered` accounts), settles for the exact fixed hold on success while
+   * preserving actual `providerCostMicrousd` for COGS, and releases 100% on terminal failure.
+   */
+  fixedPrice?: boolean;
   /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on billable `credit_enforced` holds. */
   enforceMinBillable?: boolean;
 }
@@ -337,13 +345,17 @@ export async function reserveCreditHold(
 ): Promise<ReserveCreditHoldResult> {
   const rawIdempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
   const bypassCreditEnforcement = Boolean(input.bypassCreditEnforcement);
-  const forceCreditEnforcement = !bypassCreditEnforcement && Boolean(input.forceCreditEnforcement);
+  const fixedPrice = !bypassCreditEnforcement && Boolean(input.fixedPrice);
+  const forceCreditEnforcement =
+    !bypassCreditEnforcement && (fixedPrice || Boolean(input.forceCreditEnforcement));
   const idempotencyKey =
     bypassCreditEnforcement && !rawIdempotencyKey.startsWith("opexempt:")
       ? `opexempt:${rawIdempotencyKey}`
-      : forceCreditEnforcement && !rawIdempotencyKey.startsWith("enforced:")
-        ? `enforced:${rawIdempotencyKey}`
-        : rawIdempotencyKey;
+      : fixedPrice && !rawIdempotencyKey.startsWith("fixed:")
+        ? `fixed:${rawIdempotencyKey}`
+        : forceCreditEnforcement && !rawIdempotencyKey.startsWith("enforced:") && !rawIdempotencyKey.startsWith("fixed:")
+          ? `enforced:${rawIdempotencyKey}`
+          : rawIdempotencyKey;
   const userId = assertNonEmptyString(input.userId, "userId", 200);
   const targetId = assertNonEmptyString(input.targetId, "targetId", 256);
   const requestedHold = assertNonNegativeSafeInt(input.holdMillicredits, "holdMillicredits");
@@ -560,16 +572,19 @@ export async function settleCreditHold(
         hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime());
 
     const operatorExemptHold = hold.idempotencyKey.startsWith("opexempt:");
-    const enforcedHold = hold.idempotencyKey.startsWith("enforced:");
+    const fixedHold = hold.idempotencyKey.startsWith("fixed:");
+    const enforcedHold = fixedHold || hold.idempotencyKey.startsWith("enforced:");
     if (
       !operatorExemptHold
       && (account.billingMode === "credit_enforced"
         || (enforcedHold && account.billingMode === "admin_metered"))
     ) {
       entryType = "debit";
-      const minApplied = rawBilled > 0 && input.enforceMinBillable !== false
-        ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
-        : rawBilled;
+      const minApplied = fixedHold
+        ? hold.heldMillicredits
+        : rawBilled > 0 && input.enforceMinBillable !== false
+          ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
+          : rawBilled;
       const requestedBilled = maxBilledMillicredits !== undefined
         ? Math.min(minApplied, maxBilledMillicredits)
         : minApplied;
@@ -1373,6 +1388,34 @@ export function estimateAudioClipsQuote(input: AudioClipsQuoteInput): CreditQuot
     pricingSource: "audio-provider-rates-2027-01",
     itemCount: items.length,
   };
+}
+
+/**
+ * Player-funded post-game upgrades charge one flat upfront credit price with a 25% retry buffer
+ * over 1-pass retail cost (always credit-positive across occasional internal retries, never
+ * forcing players to over-hold 2x–3x worst-case retry ceilings).
+ */
+export const PLAYER_UPGRADE_BUFFER_MULTIPLIER = 1.25;
+
+export function computeFixedPlayerUpgradeCredits(minMillicredits: number): number {
+  if (!Number.isFinite(minMillicredits) || minMillicredits <= 0) return 0;
+  return Math.max(
+    1,
+    Math.ceil((minMillicredits * PLAYER_UPGRADE_BUFFER_MULTIPLIER) / MILLICREDITS_PER_CREDIT),
+  );
+}
+
+export function computeFixedAudioUpgradeMillicredits(minMillicredits: number): number {
+  return computeFixedPlayerUpgradeCredits(minMillicredits) * MILLICREDITS_PER_CREDIT;
+}
+
+export function computeFixedVisualSceneMillicredits(imageModel?: VisualImageModelId): number {
+  const perScene = estimateVisualSceneQuote({
+    imageModel,
+    sceneCount: 1,
+    mode: "regenerate",
+  });
+  return computeFixedPlayerUpgradeCredits(perScene.minMillicredits) * MILLICREDITS_PER_CREDIT;
 }
 
 export interface RenderOrderQuoteInput {

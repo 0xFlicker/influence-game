@@ -6,6 +6,8 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { AudioTrackConflict, preflightSparseAudioGenerate } from "./audio-tracks.js";
 import {
+  computeFixedAudioUpgradeMillicredits,
+  computeFixedVisualSceneMillicredits,
   CreditAccountPausedError,
   estimateVisualSceneQuote,
   InsufficientCreditsError,
@@ -315,7 +317,7 @@ async function tryRecoverPendingReceipt(
   const expectedAudioPattern =
     pending.willQueueAudio && pending.expectedAudioHoldSuffix
       ? new RegExp(
-          `^(?:opexempt:|enforced:)?audio_track:[^:]+:${escapeRegExp(pending.expectedAudioHoldSuffix)}$`,
+          `^(?:opexempt:|enforced:|fixed:)?audio_track:[^:]+:${escapeRegExp(pending.expectedAudioHoldSuffix)}$`,
         )
       : null;
 
@@ -878,9 +880,10 @@ export async function quoteGameProductionUpgrade(
     plan.visuals.staleScenes.length > 0
       ? estimateVisualSceneQuote({ sceneCount: missingScenesCount })
       : plan.visuals.quote;
-  const visualCredits = visualsAlreadyComplete
+  const visualFixedMillicredits = visualsAlreadyComplete
     ? 0
-    : millicreditsToWholeCreditsCeil(effectiveVisualQuote.maxHoldMillicredits);
+    : computeFixedVisualSceneMillicredits() * missingScenesCount;
+  const visualCredits = millicreditsToWholeCreditsCeil(visualFixedMillicredits);
 
   const audioTrackStatus = normalizeAudioTrackStatus(
     plan.audio.activeTrackStatus ?? activeState.activeAudioTrackStatus,
@@ -904,9 +907,10 @@ export async function quoteGameProductionUpgrade(
     }
   }
   const audioAlreadyComplete = !audioInProgress && unvoicedCount === 0;
-  const audioCredits = audioAlreadyComplete
+  const audioFixedMillicredits = audioAlreadyComplete
     ? 0
-    : millicreditsToWholeCreditsCeil(plan.audio.quote.maxHoldMillicredits);
+    : computeFixedAudioUpgradeMillicredits(plan.audio.quote.minMillicredits);
+  const audioCredits = millicreditsToWholeCreditsCeil(audioFixedMillicredits);
 
   const combinedCredits = visualCredits + audioCredits;
 
@@ -926,7 +930,7 @@ export async function quoteGameProductionUpgrade(
       inProgress: visualsInProgress,
       credits: visualCredits,
       estimatedMillicredits: effectiveVisualQuote.minMillicredits,
-      maxHoldMillicredits: effectiveVisualQuote.maxHoldMillicredits,
+      maxHoldMillicredits: visualFixedMillicredits,
     },
     audio: {
       totalMoments: voicedCount + unvoicedCount,
@@ -940,7 +944,7 @@ export async function quoteGameProductionUpgrade(
       inProgress: audioInProgress,
       credits: audioCredits,
       estimatedMillicredits: plan.audio.quote.minMillicredits,
-      maxHoldMillicredits: plan.audio.quote.maxHoldMillicredits,
+      maxHoldMillicredits: audioFixedMillicredits,
     },
     combinedCredits,
     alreadyComplete: visualsAlreadyComplete && audioAlreadyComplete,
@@ -1216,6 +1220,7 @@ export async function enqueueGameProductionUpgrade(
           audience,
           thinking: true,
           geminiDeliveryMode: "standard",
+          allowResetInterruptedClips: true,
         });
         expectedAudioHoldSuffix = audioPreflight.expectedHoldSuffix;
       } catch (error) {
@@ -1309,6 +1314,8 @@ export async function enqueueGameProductionUpgrade(
           isProducer,
           bypassCreditEnforcement: isProducer,
           forceCreditEnforcement: !isProducer,
+          fixedPrice: !isProducer,
+          allowResetInterruptedClips: true,
           onBeforeUnitDispatch: assertLeaseOwned,
           leaseFence,
         },

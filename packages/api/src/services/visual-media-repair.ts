@@ -12,6 +12,7 @@ import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
+  computeFixedVisualSceneMillicredits,
   estimateVisualSceneQuote,
   reserveCreditHold,
   visualRepairHoldKey,
@@ -64,6 +65,7 @@ export interface ControlVisualMediaOptions {
   autoPublishVerified?: boolean;
   bypassCreditEnforcement?: boolean;
   forceCreditEnforcement?: boolean;
+  fixedPrice?: boolean;
   leaseFence?: { key: string; token: string };
 }
 
@@ -225,6 +227,9 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           sceneCount: 1,
           mode: input.action,
         });
+        const holdMillicredits = options.fixedPrice
+          ? computeFixedVisualSceneMillicredits(renderContext.imageModel)
+          : quote.maxHoldMillicredits;
         await reserveCreditHold(tx, {
           idempotencyKey: visualRepairHoldKey(id),
           userId: operatorId,
@@ -232,11 +237,12 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           gameId,
           operationKind: "visual_scene",
           targetId: id,
-          holdMillicredits: quote.maxHoldMillicredits,
+          holdMillicredits,
           isProducer: options.isProducer ?? true,
           preserveExistingBillingMode: true,
           bypassCreditEnforcement: options.bypassCreditEnforcement,
           forceCreditEnforcement: options.forceCreditEnforcement,
+          fixedPrice: options.fixedPrice,
         });
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };
       }
