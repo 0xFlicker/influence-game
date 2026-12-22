@@ -146,6 +146,7 @@ function teardownIfIdle(): void {
   if (subscribers.size > 0) return;
   activeOwnerId = null;
   requestGeneration += 1;
+  cachedWallet = null;
   inflightRequest = null;
   detachGlobalListeners();
 }

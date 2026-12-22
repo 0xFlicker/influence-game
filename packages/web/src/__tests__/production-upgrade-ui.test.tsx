@@ -477,6 +477,20 @@ describe("Post-game production upgrade UI & CTA model", () => {
           await new Promise((r) => setTimeout(r, 20));
           assert.equal(walletCalls, callsBeforeUnrelated);
 
+          // F-025: Spend occurs while idle -> remounting same owner MUST fetch fresh balance (not stale 500)
+          window.dispatchEvent(new Event(realUpgradeApi.HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT));
+          const remountedView = render(
+            createElement(InfluenceAuthContext.Provider, { value: userAuth }, createElement(WalletProbe)),
+          );
+          assert.equal(remountedView.getByTestId("probe").textContent, "no");
+          await waitFor(() => assert.equal(walletCalls, callsBeforeUnrelated + 1));
+          pendingWalletResolvers[walletCalls - 1]({
+            wallet: { totalCredits: 0, monthlyBalance: 0, purchasedGrant: 0 },
+          });
+          await new Promise((r) => setTimeout(r, 20));
+          assert.equal(remountedView.getByTestId("probe").textContent, "no");
+          remountedView.unmount();
+
           // 2. F-016: Submitting audio while visuals are already active must NOT let
           //    visibilitychange overlap or invalidate the immediate post-submit refresh.
           const modalView = render(

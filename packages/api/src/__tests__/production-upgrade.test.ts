@@ -1376,4 +1376,95 @@ describe("Post-game player-funded production upgrades", () => {
     expect(unpubV1Quote.visuals.missingScenes).toBe(0);
     expect(unpubV1Quote.visuals.credits).toBe(0);
   });
+
+  test("F-018: Studio-provisioned admin_metered operator fails 402 at 0 balance after demotion and debits real credits when funded", async () => {
+    const studioOpId = `studio-op-${randomUUID().slice(0, 8)}`;
+    await db.insert(schema.users).values({
+      id: studioOpId,
+      displayName: "Former Studio Operator",
+      handle: studioOpId,
+    });
+    // Simulate prior Studio provisioning as `admin_metered` with 0 balance
+    await ensureCreditAccount(db, studioOpId, { isProducer: true });
+    const [studioOpAcct] = await db
+      .select({ billingMode: schema.creditAccounts.billingMode })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, studioOpId))
+      .limit(1);
+    expect(studioOpAcct?.billingMode).toBe("admin_metered");
+    const studioOpToken = await createSessionToken(studioOpId, {
+      roles: ["user"],
+      permissions: [],
+    });
+
+    const demotedAdminMeteredQuoteRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade/quote`,
+      { headers: authHeaders(studioOpToken) },
+    );
+    expect(demotedAdminMeteredQuoteRes.status).toBe(200);
+    const demotedAdminMeteredQuote = (await demotedAdminMeteredQuoteRes.json()) as {
+      operatorExempt: boolean;
+      planHash: string;
+    };
+    expect(demotedAdminMeteredQuote.operatorExempt).toBe(false);
+
+    // Zero balance -> MUST reject with 402 insufficient_credits even though billingMode === admin_metered
+    const zeroBalRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(studioOpToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: demotedAdminMeteredQuote.planHash,
+          requestId: `demoted-am-zero-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(zeroBalRes.status).toBe(402);
+    expect(((await zeroBalRes.json()) as { code: string }).code).toBe("insufficient_credits");
+
+    // Fund account -> admission succeeds with `enforced:` hold, and settlement debits real credits
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        userId: studioOpId,
+        credits: 500,
+        ledgerId: `seed-demoted-am-${randomUUID()}`,
+        description: "Former operator pack",
+      });
+    });
+    const fundedRes = await app.request(
+      `/api/games/${fixture.werewolf.id}/production-upgrade`,
+      {
+        method: "POST",
+        headers: authHeaders(studioOpToken),
+        body: JSON.stringify({
+          includeAudio: true,
+          includeVisuals: false,
+          planHash: demotedAdminMeteredQuote.planHash,
+          requestId: `demoted-am-funded-${randomUUID()}`,
+        }),
+      },
+    );
+    expect(fundedRes.status).toBe(202);
+    const fundedBody = (await fundedRes.json()) as { audioTrackId: string };
+    const enforcedHold = await findActiveCreditHoldForTarget(
+      db,
+      "audio_track",
+      fundedBody.audioTrackId,
+    );
+    expect(enforcedHold).toBeTruthy();
+    expect(enforcedHold!.idempotencyKey.startsWith("enforced:")).toBe(true);
+    expect(enforcedHold!.heldMillicredits).toBeGreaterThan(0);
+
+    const settled = await settleCreditHold(db, {
+      holdId: enforcedHold!.id,
+      providerCostMicrousd: 10_000, // $0.01 -> 2,000 mCr = 2 cr
+      pricingSource: "audio-provider-rates-2027-01",
+    });
+    expect(settled.ledgerEntry.entryType).toBe("debit");
+    expect(settled.ledgerEntry.billedMillicredits).toBe(2_000);
+    expect(settled.account.purchasedMillicredits).toBe(498_000);
+  });
 });

@@ -774,6 +774,7 @@ export interface BatchVisualEnqueueOptions {
   studioSessionId?: string;
   isProducer?: boolean;
   bypassCreditEnforcement?: boolean;
+  forceCreditEnforcement?: boolean;
   /** Optional lease-ownership fencing check invoked right before each scene admission. */
   onBeforeUnitDispatch?: () => Promise<void>;
   /** Optional transactional lease row fence validated with FOR UPDATE inside each admission tx. */
@@ -790,7 +791,7 @@ async function assertOperatorCreditHeadroom(
   db: DrizzleDB,
   operatorId: string,
   requiredMillicredits: number,
-  options: { isProducer?: boolean; bypassCreditEnforcement?: boolean },
+  options: { isProducer?: boolean; bypassCreditEnforcement?: boolean; forceCreditEnforcement?: boolean },
 ): Promise<void> {
   if (options.bypassCreditEnforcement) return;
   if (requiredMillicredits <= 0) return;
@@ -802,7 +803,7 @@ async function assertOperatorCreditHeadroom(
   if (!account) {
     // Match reserveCreditHold's provisioning policy without mutating credit_accounts on rejection:
     // non-producers without an account default to credit_enforced with 0 available millicredits.
-    if (options.isProducer === false) {
+    if (options.isProducer === false || options.forceCreditEnforcement) {
       throw new InsufficientCreditsError(
         `Insufficient credits: 0 mCr available, ${requiredMillicredits} mCr required`,
         { availableMillicredits: 0, requiredMillicredits },
@@ -810,7 +811,10 @@ async function assertOperatorCreditHeadroom(
     }
     return;
   }
-  if (account.billingMode !== "credit_enforced") return;
+  const enforceCredits =
+    account.billingMode === "credit_enforced"
+    || (Boolean(options.forceCreditEnforcement) && account.billingMode === "admin_metered");
+  if (!enforceCredits) return;
   if (account.paused) {
     throw new CreditAccountPausedError();
   }
@@ -999,6 +1003,7 @@ export async function enqueueBatchVisuals(
             autoPublishVerified,
             isProducer: options.isProducer,
             bypassCreditEnforcement: options.bypassCreditEnforcement,
+            forceCreditEnforcement: options.forceCreditEnforcement,
             leaseFence: options.leaseFence,
           },
         );
@@ -1076,6 +1081,7 @@ export async function enqueueBatchVisuals(
           autoPublishVerified,
           isProducer: options.isProducer,
           bypassCreditEnforcement: options.bypassCreditEnforcement,
+          forceCreditEnforcement: options.forceCreditEnforcement,
           leaseFence: options.leaseFence,
         },
       );
@@ -1135,6 +1141,7 @@ export async function enqueueStudioMedia(
     studioSessionId?: string;
     isProducer?: boolean;
     bypassCreditEnforcement?: boolean;
+    forceCreditEnforcement?: boolean;
     onBeforeUnitDispatch?: () => Promise<void>;
     leaseFence?: { key: string; token: string };
   } = {},
@@ -1179,6 +1186,7 @@ export async function enqueueStudioMedia(
       studioSessionId: options.studioSessionId,
       isProducer: options.isProducer,
       bypassCreditEnforcement: options.bypassCreditEnforcement,
+      forceCreditEnforcement: options.forceCreditEnforcement,
     });
     requiredAudioMillicredits = audioPreflight.hasExactReplayHold
       ? 0
@@ -1241,6 +1249,7 @@ export async function enqueueStudioMedia(
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
         onBeforeUnitDispatch: options.onBeforeUnitDispatch,
         leaseFence: options.leaseFence,
       },
@@ -1281,6 +1290,7 @@ export async function enqueueStudioMedia(
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
         leaseFence: options.leaseFence,
       });
       audioTrackId = audioResult.trackId;

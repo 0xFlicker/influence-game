@@ -274,6 +274,7 @@ export interface QueueSparseAudioOptions {
   studioSessionId?: string;
   isProducer?: boolean;
   bypassCreditEnforcement?: boolean;
+  forceCreditEnforcement?: boolean;
   leaseFence?: { key: string; token: string };
 }
 
@@ -453,7 +454,10 @@ export async function preflightSparseAudioGenerate(
             && /^[0-9a-f]{16}$/.test(idempotencyKey.slice(k.legacyPrefix.length)))
         );
       });
-    if (trackHolds.some(hold => identity.reqMatch.test(hold.idempotencyKey) || hasLegacyHoldMatch(hold.idempotencyKey))) {
+    if (trackHolds.some(hold => {
+      const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:)/, "");
+      return identity.reqMatch.test(k) || hasLegacyHoldMatch(k);
+    })) {
       throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
     }
     await assertNoActiveAudioGenerationOnTracks(db, existingTracks);
@@ -492,7 +496,7 @@ export async function preflightSparseAudioGenerate(
 
   const keys = identity.keysForTrack(targetTrack.id);
   const existingRequestHold = trackHolds.find((hold) => {
-    const k = hold.idempotencyKey.replace(/^opexempt:/, "");
+    const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:)/, "");
     if (identity.reqMatch.test(k)) return true;
     return (
       k === keys.legacy
@@ -501,7 +505,7 @@ export async function preflightSparseAudioGenerate(
     );
   });
   if (existingRequestHold) {
-    const normalizedExistingKey = existingRequestHold.idempotencyKey.replace(/^opexempt:/, "");
+    const normalizedExistingKey = existingRequestHold.idempotencyKey.replace(/^(?:opexempt:|enforced:)/, "");
     if (
       existingRequestHold.operationKind !== "audio_track"
       || existingRequestHold.targetId !== targetTrack.id
@@ -685,7 +689,10 @@ export async function queueSparseAudioGenerate(
               && /^[0-9a-f]{16}$/.test(idempotencyKey.slice(k.legacyPrefix.length)))
           );
         });
-      if (priorTrackHolds.some(hold => holdIdentity.reqMatch.test(hold.idempotencyKey) || hasLegacyHoldMatch(hold.idempotencyKey))) {
+      if (priorTrackHolds.some(hold => {
+        const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:)/, "");
+        return holdIdentity.reqMatch.test(k) || hasLegacyHoldMatch(k);
+      })) {
         throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
       }
       await assertNoActiveAudioGenerationOnTracks(tx, existingRows);
@@ -815,6 +822,7 @@ export async function queueSparseAudioGenerate(
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
       });
       if (allReused && reserved.created) {
         await releaseCreditHold(tx, { holdId: reserved.hold.id });
@@ -844,7 +852,7 @@ export async function queueSparseAudioGenerate(
         ),
       );
     const existingRequestHold = trackHolds.find((hold) => {
-      const k = hold.idempotencyKey.replace(/^opexempt:/, "");
+      const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:)/, "");
       if (holdIdentity.reqMatch.test(k)) return true;
       return (
         k === keys.legacy
@@ -853,7 +861,7 @@ export async function queueSparseAudioGenerate(
       );
     });
     if (existingRequestHold) {
-      const normalizedExistingKey = existingRequestHold.idempotencyKey.replace(/^opexempt:/, "");
+      const normalizedExistingKey = existingRequestHold.idempotencyKey.replace(/^(?:opexempt:|enforced:)/, "");
       if (
         existingRequestHold.operationKind !== "audio_track"
         || existingRequestHold.targetId !== lockedTrack!.id
@@ -973,6 +981,7 @@ export async function queueSparseAudioGenerate(
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
       });
       if (zeroHold.created) {
         await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
@@ -1099,6 +1108,7 @@ export async function queueSparseAudioGenerate(
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
       });
     } else {
       await tx.update(tracks).set({
@@ -1122,6 +1132,7 @@ export async function queueSparseAudioGenerate(
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
         bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
       });
       if (zeroHold.created) {
         await releaseCreditHold(tx, { holdId: zeroHold.hold.id });

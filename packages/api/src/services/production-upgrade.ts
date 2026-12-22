@@ -314,7 +314,9 @@ async function tryRecoverPendingReceipt(
 ): Promise<Omit<EnqueueProductionUpgradeResponse, "ok" | "wallet"> | null> {
   const expectedAudioPattern =
     pending.willQueueAudio && pending.expectedAudioHoldSuffix
-      ? new RegExp(`^(?:opexempt:)?audio_track:[^:]+:${escapeRegExp(pending.expectedAudioHoldSuffix)}$`)
+      ? new RegExp(
+          `^(?:opexempt:|enforced:)?audio_track:[^:]+:${escapeRegExp(pending.expectedAudioHoldSuffix)}$`,
+        )
       : null;
 
   const [visualReqs, audioHolds] = await Promise.all([
@@ -1141,19 +1143,6 @@ export async function enqueueGameProductionUpgrade(
       );
     }
 
-    const targetVisualScenes = input.includeVisuals
-      ? [...freshFullPlan.visuals.missingScenes, ...freshFullPlan.visuals.staleScenes]
-      : [];
-    const willQueueVisuals = targetVisualScenes.length > 0;
-    const willQueueAudio = input.includeAudio && freshFullPlan.audio.unvoicedMomentIds.length > 0;
-    if (!willQueueVisuals && !willQueueAudio) {
-      throw new ProductionUpgradeError(
-        "The selected media is already produced for this game.",
-        409,
-        "already_complete",
-      );
-    }
-
     const targetPlan =
       input.includeVisuals && input.includeAudio
         ? freshFullPlan
@@ -1166,6 +1155,45 @@ export async function enqueueGameProductionUpgrade(
             autoPublishVerified: true,
           });
 
+    // Reject if the requested medium's selection drifted between freshFullPlan and targetPlan
+    // so pending-receipt recovery metadata and enqueueStudioMedia always bind to the exact same selection.
+    const fullVisualKeys = input.includeVisuals
+      ? [...freshFullPlan.visuals.missingScenes, ...freshFullPlan.visuals.staleScenes].map(
+          (scene) => scene.key,
+        )
+      : [];
+    const targetVisualScenes = input.includeVisuals
+      ? [...targetPlan.visuals.missingScenes, ...targetPlan.visuals.staleScenes]
+      : [];
+    const targetVisualKeys = targetVisualScenes.map((scene) => scene.key);
+    const visualSelectionDrifted =
+      input.includeVisuals &&
+      (fullVisualKeys.length !== targetVisualKeys.length ||
+        fullVisualKeys.some((key, idx) => key !== targetVisualKeys[idx]));
+    const fullAudioMomentIds = input.includeAudio ? freshFullPlan.audio.unvoicedMomentIds : [];
+    const targetAudioMomentIds = input.includeAudio ? targetPlan.audio.unvoicedMomentIds : [];
+    const audioSelectionDrifted =
+      input.includeAudio &&
+      (fullAudioMomentIds.length !== targetAudioMomentIds.length ||
+        fullAudioMomentIds.some((id, idx) => id !== targetAudioMomentIds[idx]));
+    if (visualSelectionDrifted || audioSelectionDrifted) {
+      throw new ProductionUpgradeError(
+        "Media state changed while preparing this upgrade. Review the updated quote and try again.",
+        409,
+        "stale_plan",
+      );
+    }
+
+    const willQueueVisuals = targetVisualScenes.length > 0;
+    const willQueueAudio = input.includeAudio && targetAudioMomentIds.length > 0;
+    if (!willQueueVisuals && !willQueueAudio) {
+      throw new ProductionUpgradeError(
+        "The selected media is already produced for this game.",
+        409,
+        "already_complete",
+      );
+    }
+
     // Fencing check + persist durable pending receipt BEFORE any paid job admission so
     // an interruption mid-dispatch or before receipt finalization still replays cleanly.
     const totalCatalogScenes =
@@ -1173,9 +1201,7 @@ export async function enqueueGameProductionUpgrade(
       freshFullPlan.visuals.staleScenes.length +
       freshFullPlan.visuals.activeScenes.length +
       freshFullPlan.visuals.readyScenes.length;
-    const expectedAudioClipCount = willQueueAudio
-      ? freshFullPlan.audio.unvoicedMomentIds.length
-      : 0;
+    const expectedAudioClipCount = willQueueAudio ? targetAudioMomentIds.length : 0;
 
     // Preflight sparse audio BEFORE writing the durable pending receipt so a reused requestId
     // from an earlier partial Studio operation fails closed immediately and recovery binds to
@@ -1186,7 +1212,7 @@ export async function enqueueGameProductionUpgrade(
         const audioPreflight = await preflightSparseAudioGenerate(db, game.id, userId, {
           requestId,
           coverage: "partial",
-          momentIds: freshFullPlan.audio.unvoicedMomentIds,
+          momentIds: targetAudioMomentIds,
           audience,
           thinking: true,
           geminiDeliveryMode: "standard",
@@ -1282,6 +1308,7 @@ export async function enqueueGameProductionUpgrade(
         {
           isProducer,
           bypassCreditEnforcement: isProducer,
+          forceCreditEnforcement: !isProducer,
           onBeforeUnitDispatch: assertLeaseOwned,
           leaseFence,
         },

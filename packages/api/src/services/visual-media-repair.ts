@@ -63,6 +63,7 @@ export interface ControlVisualMediaOptions {
   isProducer?: boolean;
   autoPublishVerified?: boolean;
   bypassCreditEnforcement?: boolean;
+  forceCreditEnforcement?: boolean;
   leaseFence?: { key: string; token: string };
 }
 
@@ -235,6 +236,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           isProducer: options.isProducer ?? true,
           preserveExistingBillingMode: true,
           bypassCreditEnforcement: options.bypassCreditEnforcement,
+          forceCreditEnforcement: options.forceCreditEnforcement,
         });
         receipt = { accepted: true, code: "queued", message: sourceVersionId ? `Version ${version} queued to harmonize saved panels. Review and publish when ready.` : `Version ${version} queued for rendering`, jobId: id, versionId: id, version };
       }

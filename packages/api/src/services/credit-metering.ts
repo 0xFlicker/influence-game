@@ -248,6 +248,12 @@ export interface ReserveCreditHoldInput {
    * with 0 billed millicredits without mutating the account's `billingMode`.
    */
   bypassCreditEnforcement?: boolean;
+  /**
+   * When true (and not bypassing), enforces credit balance/pause checks and debits on settlement
+   * even if the account's `billingMode` was previously auto-provisioned as `admin_metered` by
+   * Studio, while still preserving intentionally configured `exempt` accounts.
+   */
+  forceCreditEnforcement?: boolean;
   /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on billable `credit_enforced` holds. */
   enforceMinBillable?: boolean;
 }
@@ -266,7 +272,12 @@ export async function assertOperatorCreditHeadroom(
   db: Pick<DrizzleDB, "select">,
   userId: string,
   requiredMillicredits: number,
-  options: { isProducer?: boolean; enforceMinBillable?: boolean; bypassCreditEnforcement?: boolean } = {},
+  options: {
+    isProducer?: boolean;
+    enforceMinBillable?: boolean;
+    bypassCreditEnforcement?: boolean;
+    forceCreditEnforcement?: boolean;
+  } = {},
 ): Promise<void> {
   if (options.bypassCreditEnforcement) return;
   const requested = assertNonNegativeSafeInt(requiredMillicredits, "requiredMillicredits");
@@ -281,7 +292,7 @@ export async function assertOperatorCreditHeadroom(
     .where(eq(schema.creditAccounts.userId, normalizedUserId))
     .limit(1);
   if (!account) {
-    if (options.isProducer === false) {
+    if (options.isProducer === false || options.forceCreditEnforcement) {
       throw new InsufficientCreditsError(
         `Insufficient credits: 0 mCr available, ${effectiveRequired} mCr required`,
         { availableMillicredits: 0, requiredMillicredits: effectiveRequired },
@@ -289,7 +300,10 @@ export async function assertOperatorCreditHeadroom(
     }
     return;
   }
-  if (account.billingMode !== "credit_enforced") return;
+  const enforceCredits =
+    account.billingMode === "credit_enforced"
+    || (Boolean(options.forceCreditEnforcement) && account.billingMode === "admin_metered");
+  if (!enforceCredits) return;
   if (account.paused) {
     throw new CreditAccountPausedError();
   }
@@ -323,10 +337,13 @@ export async function reserveCreditHold(
 ): Promise<ReserveCreditHoldResult> {
   const rawIdempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
   const bypassCreditEnforcement = Boolean(input.bypassCreditEnforcement);
+  const forceCreditEnforcement = !bypassCreditEnforcement && Boolean(input.forceCreditEnforcement);
   const idempotencyKey =
     bypassCreditEnforcement && !rawIdempotencyKey.startsWith("opexempt:")
       ? `opexempt:${rawIdempotencyKey}`
-      : rawIdempotencyKey;
+      : forceCreditEnforcement && !rawIdempotencyKey.startsWith("enforced:")
+        ? `enforced:${rawIdempotencyKey}`
+        : rawIdempotencyKey;
   const userId = assertNonEmptyString(input.userId, "userId", 200);
   const targetId = assertNonEmptyString(input.targetId, "targetId", 256);
   const requestedHold = assertNonNegativeSafeInt(input.holdMillicredits, "holdMillicredits");
@@ -363,7 +380,11 @@ export async function reserveCreditHold(
     }
 
     let effectiveHold = bypassCreditEnforcement ? 0 : requestedHold;
-    if (account.billingMode === "credit_enforced" && !bypassCreditEnforcement) {
+    const enforceBalance =
+      !bypassCreditEnforcement
+      && (account.billingMode === "credit_enforced"
+        || (forceCreditEnforcement && account.billingMode === "admin_metered"));
+    if (enforceBalance) {
       if (account.paused) {
         throw new CreditAccountPausedError();
       }
@@ -539,7 +560,12 @@ export async function settleCreditHold(
         hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime());
 
     const operatorExemptHold = hold.idempotencyKey.startsWith("opexempt:");
-    if (account.billingMode === "credit_enforced" && !operatorExemptHold) {
+    const enforcedHold = hold.idempotencyKey.startsWith("enforced:");
+    if (
+      !operatorExemptHold
+      && (account.billingMode === "credit_enforced"
+        || (enforcedHold && account.billingMode === "admin_metered"))
+    ) {
       entryType = "debit";
       const minApplied = rawBilled > 0 && input.enforceMinBillable !== false
         ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
