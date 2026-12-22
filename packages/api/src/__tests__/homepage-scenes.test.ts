@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
-import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
+import { DEFAULT_MODEL_CATALOG_ID, Phase } from "@influence/engine";
 import type { HouseCutsPublication } from "@influence/engine/house-cuts/publication";
 import { cutInfluenceFixture, cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
 import { werewolfCutSource } from "@influence/engine/house-cuts/werewolf-source";
@@ -18,7 +18,11 @@ import {
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
 import { backfillMissingHouseCuts } from "../services/house-cut-queue.js";
-import { isHomepageScenesSnapshot } from "../services/homepage-scenes.js";
+import {
+  isCleanHomepageBackdropUrl,
+  isHomepageScenesSnapshot,
+  resolveInfluenceHomepageBackdrop,
+} from "../services/homepage-scenes.js";
 import { storeFields } from "../services/payload-storage.js";
 import {
   PROJECTION_KEYS,
@@ -356,6 +360,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(payload.influence[0]?.beats[0]?.speech).toContain("first vote");
     expect(payload.influence[0]?.actors.map((a) => a.name)).toEqual(["Claudia", "Milo"]);
     expect(payload.influence[0]?.replayHref).toBe("/games/abacus-spill/replay?seq=10");
+    expect(payload.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/mingle-1.jpg");
 
     expect(payload.werewolf).toHaveLength(1);
     expect(payload.werewolf[0]?.gameSlug).toBe("hazy-ruby-sand");
@@ -606,7 +611,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       phaseLabel: "Round 1 · Mingle",
       replayHref: "/games/test-slug/replay?seq=1",
       completedAt: "2026-12-06T12:00:00.000Z",
-      backdropUrl: "/home/influence-home-background.png",
+      backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
       beats: [
         {
           id: "i:dialogue:1",
@@ -757,5 +762,148 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
 
     expect(homepagePutCount).toBe(0);
     expect(result.updatedKeys).not.toContain(PROJECTION_KEYS.homepageScenes);
+  });
+
+  test("resolveInfluenceHomepageBackdrop maps Influence phases, rooms, and endgame stages to clean room plates", () => {
+    expect(resolveInfluenceHomepageBackdrop(null)).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY" })).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY", endgameStage: "reckoning" })).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY", endgameStage: "tribunal" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY", endgameStage: "judgment" })).toBe("/visual/influence/rooms-v1/empower.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "PLEA", endgameStage: "reckoning" })).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "PLEA" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "MINGLE", roomId: 4 })).toBe("/visual/influence/rooms-v1/mingle-4.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "FORMAT_MINGLE", safeContext: { version: 1, roomId: 2 } })).toBe("/visual/influence/rooms-v1/mingle-2.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "MINGLE" })).toBe("/visual/influence/rooms-v1/mingle-1.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "ACCUSATION" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "DEFENSE" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "OPENING_STATEMENTS" })).toBe("/visual/influence/rooms-v1/empower.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "JURY_QUESTIONS" })).toBe("/visual/influence/rooms-v1/empower.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "DIARY_ROOM" })).toBe("/visual/influence/rooms-v1/diary.jpg");
+    expect(resolveInfluenceHomepageBackdrop({
+      phase: "LOBBY",
+      safeContext: { version: 1, visualScene: { id: "scene-1", roomId: "tribunal" } },
+    })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({
+      phase: "COUNCIL",
+      safeContext: { version: 1, acceptedBallot: { voterId: "p1", targetId: "p2", purpose: "eliminate" } },
+    })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({
+      phase: "VOTE",
+      safeContext: { version: 1, acceptedBallot: { voterId: "p1", targetId: "p2", purpose: "empower" } },
+    })).toBe("/visual/influence/rooms-v1/empower.jpg");
+
+    expect(isCleanHomepageBackdropUrl("/visual/influence/rooms-v1/lobby.jpg", "influence")).toBe(true);
+    expect(isCleanHomepageBackdropUrl("/api/games/g1/visual/artifacts/art-1", "influence")).toBe(false);
+    expect(isCleanHomepageBackdropUrl("/home/influence-home-background.png", "influence")).toBe(false);
+    expect(isCleanHomepageBackdropUrl("/visual/werewolf/rooms-v1/village-hall.webp", "werewolf")).toBe(true);
+    expect(isCleanHomepageBackdropUrl("/visual/influence/rooms-v1/lobby.jpg", "werewolf")).toBe(false);
+  });
+
+  test("ignores Visual Mode scene artwork and auto-invalidates stale cached Visual Mode snapshots", async () => {
+    const gameId = "inf-visual-clean-plate";
+    const slug = "visual-clean-plate";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug,
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    // Update transcript to a Round 4 Tribunal Lobby beat driven by canonical endgame.stage_set
+    // (without visualScene context), and also verify Visual Mode scenes cannot leak into backdrops.
+    const ownerEpoch = await insertOwner(db, gameId);
+    await insertCanonicalEventRows(db, gameId, ownerEpoch, [
+      {
+        payloadVersion: 1,
+        gameId,
+        sequence: 1,
+        round: 4,
+        phase: Phase.LOBBY,
+        timestamp: "2026-12-06T11:55:00.000Z",
+        source: "engine",
+        visibility: "public",
+        sourcePointers: [],
+        type: "endgame.stage_set",
+        payload: {
+          stage: "tribunal",
+          lastEmpoweredFromRegularRounds: null,
+        },
+      },
+    ]);
+    await db
+      .update(schema.transcripts)
+      .set({
+        round: 4,
+        phase: "LOBBY",
+        firstDurableEventSequence: 1,
+        safeContext: null,
+      })
+      .where(eq(schema.transcripts.gameId, gameId));
+
+    // Seed a stale S3 snapshot containing a Visual Mode artifact URL (pre-fix format).
+    const staleSnapshot: PublicHomepageScenesSnapshot = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-06T12:00:00.000Z",
+      influence: [
+        {
+          id: `${gameId}:cut-1`,
+          gameId,
+          gameSlug: slug,
+          gameKind: "influence",
+          gameTitle: `Episode ${slug}`,
+          cutTitle: "The Abacus Deal",
+          phaseLabel: "Round 4 · Lobby",
+          replayHref: `/games/${slug}/replay?seq=10`,
+          completedAt: "2026-12-06T12:00:00.000Z",
+          backdropUrl: `/api/games/${gameId}/visual/artifacts/visual-scene-baked-cast`,
+          actors: [{ playerId: `${gameId}-p1`, name: "Claudia", avatarUrl: null, cutoutUrl: null, personaKey: null }],
+          beats: [
+            {
+              id: "i:dialogue:10",
+              speakerId: `${gameId}-p1`,
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Tell me where your first vote goes and I will back you.",
+              audioUrl: null,
+            },
+          ],
+        },
+      ],
+      werewolf: [],
+    };
+    expect(isHomepageScenesSnapshot(staleSnapshot)).toBe(false);
+    await store.put(PROJECTION_KEYS.homepageScenes, JSON.stringify(staleSnapshot));
+
+    // First read must treat the stale Visual Mode snapshot as a miss, rebuild with clean room plate,
+    // and overwrite the cached S3 object.
+    const rebuilt = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(rebuilt.source).toBe("miss");
+    expect(rebuilt.data.influence).toHaveLength(1);
+    expect(rebuilt.data.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(rebuilt.data.influence[0]?.backdropUrl).not.toContain("/visual/artifacts/");
+
+    // Subsequent read is a 0-DB cache hit serving the clean plate.
+    const cached = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(cached.source).toBe("hit");
+    expect(cached.data.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/council.jpg");
+
+    // Visual-only projection refresh no longer triggers homepage/scenes.json rebuilds.
+    let homepagePutCount = 0;
+    const trackingStore: PublicProjectionStore = {
+      backend: "memory",
+      get: (key) => store.get(key),
+      put: async (key, value) => {
+        if (key === PROJECTION_KEYS.homepageScenes) homepagePutCount += 1;
+        return store.put(key, value);
+      },
+      delete: (key) => store.delete(key),
+    };
+    const visualRefresh = await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "game_changed", gameId, gameSlug: slug, views: ["visual"] },
+      { store: trackingStore },
+    );
+    expect(homepagePutCount).toBe(0);
+    expect(visualRefresh.updatedKeys).not.toContain(PROJECTION_KEYS.homepageScenes);
   });
 });
