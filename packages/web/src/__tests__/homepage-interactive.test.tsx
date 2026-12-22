@@ -8,8 +8,12 @@ import { HomepageAiBar } from "../components/home/homepage-ai-bar";
 import { HomepageBroadcastStage } from "../components/home/homepage-broadcast-stage";
 import { HomepageHero } from "../components/home/homepage-hero";
 import {
+  getPreloadedAudioObjectUrl,
+  preloadAudioUrl,
   preloadSceneAssets,
   resetHomepageScenePreloaderForTests,
+  setActiveHomepageAudioObjectUrl,
+  setHomepageAudioLoaderForTests,
   setHomepageImageLoaderForTests,
   type PreloadedImageResult,
 } from "../components/home/homepage-scene-preloader";
@@ -2759,6 +2763,137 @@ describe("HomepageBroadcastStage", () => {
       expect(view.getByText("Then we lock the vote now.")).toBeTruthy();
     } finally {
       timers.restore();
+    }
+  });
+
+  test("prefetches upcoming audio clips sequentially only after Unmute, plays warm blob URLs immediately, and aborts on Mute without poisoning cache", async () => {
+    const requestedUrls: string[] = [];
+    const signalsByUrl = new Map<string, AbortSignal | undefined>();
+    const resolvers = new Map<string, (res: { status: "ready" | "error"; objectUrl: string | null }) => void>();
+    setHomepageAudioLoaderForTests(
+      (url, signal) =>
+        new Promise((resolve) => {
+          requestedUrls.push(url);
+          signalsByUrl.set(url, signal);
+          resolvers.set(url, resolve);
+        }),
+    );
+
+    const audioPrefetchSnapshot: PublicHomepageScenesSnapshot = {
+      ...SAMPLE_SCENES,
+      influence: [
+        {
+          ...SAMPLE_SCENES.influence[0]!,
+          beats: [
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/p1-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/p1-speech?audience=public&thinking=on",
+            },
+            {
+              ...SAMPLE_SCENES.influence[0]!.beats[1]!,
+              thinkingAudioUrl: "/api/games/inf-1/audio/p2-think?audience=public&thinking=on",
+              audioUrl: "/api/games/inf-1/audio/p2-speech?audience=public&thinking=on",
+            },
+          ],
+        },
+      ],
+    };
+
+    const view = render(<HomepageBroadcastStage initialScenes={audioPrefetchSnapshot} />);
+    const audioEl = view.container.querySelector("audio")!;
+    const playedSrcs: string[] = [];
+    audioEl.play = () => {
+      playedSrcs.push(audioEl.getAttribute("src") ?? audioEl.src);
+      return Promise.resolve();
+    };
+    audioEl.pause = () => {};
+
+    // While muted: preload="none" and ZERO audio bytes prefetched.
+    expect(audioEl.getAttribute("preload")).toBe("none");
+    expect(requestedUrls).toEqual([]);
+
+    // Unmute -> switches preload="auto", plays active clip directly, and starts sequential prefetch of upcoming clips.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    expect(audioEl.getAttribute("preload")).toBe("auto");
+    expect(playedSrcs).toEqual(["/api/games/inf-1/audio/p1-think?audience=public&thinking=on"]);
+    await waitFor(() => {
+      expect(requestedUrls).toEqual(["/api/games/inf-1/audio/p1-speech?audience=public&thinking=on"]);
+    });
+
+    // Resolve beat 1 speech -> preloader immediately moves sequentially to beat 2 thinking.
+    await act(async () => {
+      resolvers.get("/api/games/inf-1/audio/p1-speech?audience=public&thinking=on")!({
+        status: "ready",
+        objectUrl: "blob:https://thehouse.game/warm-p1-speech",
+      });
+      await Promise.resolve();
+    });
+    await waitFor(() => {
+      expect(requestedUrls).toEqual([
+        "/api/games/inf-1/audio/p1-speech?audience=public&thinking=on",
+        "/api/games/inf-1/audio/p2-think?audience=public&thinking=on",
+      ]);
+    });
+
+    // When beat 1 thinking ends, beat 1 speech plays straight from the warm blob: URL (0ms cold fetch).
+    fireEvent.ended(audioEl);
+    expect(playedSrcs.at(-1)).toBe("blob:https://thehouse.game/warm-p1-speech");
+
+    // Muting aborts the in-flight beat 2 thinking prefetch and does not cache it as permanently failed.
+    const inflightSignal = signalsByUrl.get("/api/games/inf-1/audio/p2-think?audience=public&thinking=on");
+    fireEvent.click(view.getByRole("button", { name: "Mute scene audio" }));
+    expect(inflightSignal?.aborted).toBe(true);
+    expect(audioEl.getAttribute("preload")).toBe("none");
+
+    // Settle the aborted promise -> entry must be discarded, not cached.
+    await act(async () => {
+      resolvers.get("/api/games/inf-1/audio/p2-think?audience=public&thinking=on")!({
+        status: "error",
+        objectUrl: null,
+      });
+      await Promise.resolve();
+    });
+    expect(getPreloadedAudioObjectUrl("/api/games/inf-1/audio/p2-think?audience=public&thinking=on")).toBeNull();
+
+    // Re-unmuting resumes prefetching beat 2 thinking cleanly.
+    fireEvent.click(view.getByRole("button", { name: "Unmute scene audio" }));
+    await waitFor(() => {
+      expect(
+        requestedUrls.filter((u) => u === "/api/games/inf-1/audio/p2-think?audience=public&thinking=on").length,
+      ).toBe(2);
+    });
+  });
+
+  test("protects actively playing preloaded audio blob URLs from LRU eviction until playback releases them", async () => {
+    const origRevoke = URL.revokeObjectURL;
+    const revokedUrls: string[] = [];
+    URL.revokeObjectURL = (url: string) => {
+      revokedUrls.push(url);
+    };
+    try {
+      setHomepageAudioLoaderForTests(async (url) => ({
+        status: "ready",
+        objectUrl: `blob:https://thehouse.game/${encodeURIComponent(url)}`,
+      }));
+
+      const first = await preloadAudioUrl("/api/games/g/audio/clip-0");
+      expect(first.status).toBe("ready");
+      setActiveHomepageAudioObjectUrl(first.objectUrl);
+
+      // Fill past MAX_AUDIO_CACHE_ENTRIES (16) -> clip-0 is protected and must NOT be revoked while active.
+      for (let i = 1; i <= 18; i++) {
+        await preloadAudioUrl(`/api/games/g/audio/clip-${i}`);
+      }
+      expect(revokedUrls).not.toContain(first.objectUrl!);
+      expect(revokedUrls.length).toBeGreaterThanOrEqual(2);
+
+      // Releasing active protection allows normal lifecycle cleanup cleanly.
+      setActiveHomepageAudioObjectUrl(null);
+      await preloadAudioUrl("/api/games/g/audio/clip-19");
+      expect(revokedUrls).toContain(first.objectUrl!);
+    } finally {
+      URL.revokeObjectURL = origRevoke;
     }
   });
 });
