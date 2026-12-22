@@ -433,7 +433,7 @@ export function PricingContent() {
         </article>
 
         {/* Game Master Pass */}
-        <article className="influence-panel rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-8 border border-accent/45 shadow-[0_0_48px_rgba(99,102,241,0.14)]">
+        <article className="influence-panel rounded-2xl p-6 sm:p-8 flex flex-col justify-between gap-8 !border-accent/45 shadow-[0_0_48px_rgba(99,102,241,0.14)]">
           <div className="space-y-6">
             <div className="flex items-start justify-between gap-4">
               <div>

@@ -253,7 +253,7 @@ export function ModelPreferencePicker({
           for 10p Influence ({selectedFrontierSchedule.influence6p}–{selectedFrontierSchedule.influence12p} cr by player count;{" "}
           {selectedFrontierSchedule.werewolf8p}–{selectedFrontierSchedule.werewolf12p} cr in Werewolf).
           Includes 50% Round-1/Night-1 Early-Exit Rebate and 100% refund on incomplete games.{" "}
-          <Link href="/billing" className="text-accent-primary underline hover:opacity-80">
+          <Link href="/billing" className="text-accent underline hover:text-indigo-200 transition-colors">
             Manage credits
           </Link>
         </p>

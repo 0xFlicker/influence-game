@@ -332,7 +332,7 @@ function CustomGameHostWizard({
                   <span
                     className={`flex h-4 w-4 items-center justify-center rounded-full text-[10px] font-bold tabular-nums ${
                       isActive
-                        ? "bg-accent-primary text-white"
+                        ? "bg-indigo-600 text-white"
                         : isComplete
                           ? "bg-emerald-500/30 text-emerald-100"
                           : "bg-white/10 text-text-secondary"
@@ -407,7 +407,7 @@ function CustomGameHostWizard({
                   <span
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                       gameKind === "influence"
-                        ? "bg-accent-primary text-white"
+                        ? "bg-indigo-600 text-white"
                         : "bg-white/10 text-text-secondary"
                     }`}
                   >
@@ -465,7 +465,7 @@ function CustomGameHostWizard({
                   <span
                     className={`rounded-full px-2.5 py-0.5 text-[11px] font-semibold ${
                       gameKind === "werewolf"
-                        ? "bg-accent-primary text-white"
+                        ? "bg-indigo-600 text-white"
                         : "bg-white/10 text-text-secondary"
                     }`}
                   >
@@ -616,7 +616,7 @@ function CustomGameHostWizard({
                       }}
                       className={`rounded-xl border p-3.5 text-left transition-colors ${
                         formatPreset === preset.id
-                          ? "border-accent-primary bg-accent-primary/12 text-text-primary"
+                          ? "border-accent-primary bg-accent-primary/[0.12] text-text-primary"
                           : "border-white/10 bg-white/[0.02] text-text-secondary hover:border-white/25"
                       }`}
                     >
@@ -669,7 +669,7 @@ function CustomGameHostWizard({
                               <span
                                 className={`h-4 w-4 rounded border flex items-center justify-center text-[10px] ${
                                   selected
-                                    ? "border-accent-primary bg-accent-primary text-white"
+                                    ? "border-indigo-500 bg-indigo-600 text-white"
                                     : "border-white/20 text-transparent"
                                 }`}
                               >
