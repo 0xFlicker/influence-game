@@ -573,8 +573,12 @@ function mapLedgerRowForWallet(row: LedgerRowWithContext) {
     purchasedDeltaMillicredits,
   );
 
+  const batchedCount = row.batchedCount ?? 1;
+  const isCoalescedBatch = batchedCount > 1;
+  const baseId = row.idempotencyKey ?? row.id;
+
   return {
-    id: row.idempotencyKey ?? row.id,
+    id: isCoalescedBatch ? `batch:${baseId}:${batchedCount}` : baseId,
     entryType: row.operationKind === "early_exit_rebate"
       ? "early_exit_rebate"
       : row.operationKind === "subscription_grant"
@@ -606,7 +610,8 @@ function mapLedgerRowForWallet(row: LedgerRowWithContext) {
         : 0,
     grantBalanceAfterMillicredits,
     purchasedBalanceAfterMillicredits,
-    referenceId: row.targetId,
+    referenceId: isCoalescedBatch ? null : row.targetId,
+    ...(isCoalescedBatch ? { batchedCount } : {}),
     description: describeUnifiedLedgerEntry(row),
     createdAt: row.createdAt.toISOString(),
   };

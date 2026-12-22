@@ -6387,14 +6387,22 @@ describe("Post-game player-funded production upgrades", () => {
     expect(extSponsorR9.accepted).toBe(true);
     const extSponsorR9JobId = extSponsorR9.jobId!;
 
-    // ViewerId plans w1 while external sponsor is active -> verify the quote is DISCOUNTED (base-only)!
+    // ViewerId plans an eligible earlier non-wolf scene (v0) PLUS w1 while external sponsor is
+    // active -> verify w1's quote is DISCOUNTED (base-only), and v0 will trigger `onBeforeUnitDispatch`
+    // so the hook genuinely fails the competing regeneration BEFORE dispatch reaches w1 (F-027)!
+    const f024R9VillageScene = f023FullPlan.visuals.missingScenes.find(
+      (s) => s.key !== w0.key && s.key !== w1.key,
+    );
+    expect(f024R9VillageScene).toBeDefined();
+    const f024R9Moments = [...f024R9VillageScene!.momentIds, ...f023W1Scene!.momentIds];
     const f024R9Plan = await planStudioMedia(db, fixture.werewolf.id, {
-      momentIds: f023W1Scene!.momentIds,
+      momentIds: f024R9Moments,
       visuals: true,
       audio: false,
       audience: "omniscient",
       thinking: true,
     });
+    expect(f024R9Plan.visuals.missingScenes).toHaveLength(1);
     expect(f024R9Plan.visuals.staleScenes).toHaveLength(1);
     const expectedDiscountedBaseMinMc = estimateVisualSceneQuote({
       panelCount: visualScenePanelCount(w1.participants.length),
@@ -6404,8 +6412,15 @@ describe("Post-game player-funded production upgrades", () => {
     expect(f024R9Plan.visuals.staleScenes[0]!.quote.minMillicredits).toBe(
       expectedDiscountedBaseMinMc,
     );
+    const f024R9VillageExpectedHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(
+        catalog.scenes.find((s) => s.key === f024R9VillageScene!.key)!.participants.length,
+      ),
+      uncachedWolfForms: 0,
+    });
 
     let afterValidatedRan = false;
+    let competingRegenFailedInHook = false;
     let competingRegenJobId: string | null = null;
     const f024R9Result = await enqueueStudioMedia(
       db,
@@ -6414,7 +6429,7 @@ describe("Post-game player-funded production upgrades", () => {
       {
         requestId: `f024-r9-enq-${randomUUID()}`,
         planHash: f024R9Plan.planHash,
-        momentIds: f023W1Scene!.momentIds,
+        momentIds: f024R9Moments,
         visuals: true,
         includeStaleVisuals: true,
         audio: false,
@@ -6462,23 +6477,34 @@ describe("Post-game player-funded production upgrades", () => {
           competingRegenJobId = competing.jobId!;
         },
         onBeforeUnitDispatch: async () => {
-          if (competingRegenJobId) {
+          if (competingRegenJobId && !competingRegenFailedInHook) {
             await db
               .update(schema.visualRepairJobs)
               .set({ status: "failed", finishedAt: new Date().toISOString() })
               .where(eq(schema.visualRepairJobs.id, competingRegenJobId));
+            competingRegenFailedInHook = true;
           }
         },
       },
     );
     expect(afterValidatedRan).toBe(true);
-    expect(f024R9Result.queuedVisualJobs).toHaveLength(0);
+    expect(competingRegenFailedInHook).toBe(true);
+    const [competingAfter] = await db
+      .select({ status: schema.visualRepairJobs.status })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, competingRegenJobId!));
+    expect(competingAfter?.status).toBe("failed");
+
+    // Only the earlier village scene queued (at its exact base price); w1 was skipped due to
+    // pendingSceneIds parity and NEVER created an excess wolf-inclusive reservation!
+    expect(f024R9Result.queuedVisualJobs).toHaveLength(1);
+    expect(f024R9Result.queuedVisualJobs[0]!.sceneKey).toBe(f024R9VillageScene!.key);
     expect(f024R9Result.skippedVisualScenes).toEqual([
       { sceneKey: w1.key, reason: "A repair is already active for this scene" },
     ]);
 
     const viewerHoldsAfterR9 = await db
-      .select({ id: schema.creditHolds.id })
+      .select({ heldMillicredits: schema.creditHolds.heldMillicredits })
       .from(schema.creditHolds)
       .where(
         and(
@@ -6486,7 +6512,8 @@ describe("Post-game player-funded production upgrades", () => {
           eq(schema.creditHolds.state, "held"),
         ),
       );
-    expect(viewerHoldsAfterR9).toHaveLength(0);
+    expect(viewerHoldsAfterR9).toHaveLength(1);
+    expect(viewerHoldsAfterR9[0]!.heldMillicredits).toBe(f024R9VillageExpectedHold);
     const [viewerAcctAfterR9] = await db
       .select({
         purchasedMillicredits: schema.creditAccounts.purchasedMillicredits,
@@ -6495,6 +6522,79 @@ describe("Post-game player-funded production upgrades", () => {
       .from(schema.creditAccounts)
       .where(eq(schema.creditAccounts.userId, viewerId));
     expect(viewerAcctAfterR9?.purchasedMillicredits).toBe(500_000);
-    expect(viewerAcctAfterR9?.heldMillicredits).toBe(0);
-  }, 20_000);
+    expect(viewerAcctAfterR9?.heldMillicredits).toBe(f024R9VillageExpectedHold);
+
+    // 4. F-026 (Round 10): Stale `fundedWolfPlayerIdsOverride` MUST NOT charge for wolf forms
+    //    that become cached between preflight and locked admission!
+    await db
+      .update(schema.visualRepairJobs)
+      .set({ status: "failed", finishedAt: new Date().toISOString() })
+      .where(eq(schema.visualRepairJobs.gameId, fixture.werewolf.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ state: "released", settledAt: new Date() })
+      .where(eq(schema.creditHolds.state, "held"));
+    await db
+      .update(schema.creditAccounts)
+      .set({ purchasedMillicredits: 500_000, heldMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, viewerId));
+
+    const [w0SeedPlanRow] = await db
+      .select({ plan: schema.visualRepairJobs.plan })
+      .from(schema.visualRepairJobs)
+      .where(eq(schema.visualRepairJobs.id, seedW0.jobId!));
+    const tinyCachePng = await sharp({
+      create: { width: 32, height: 32, channels: 4, background: { r: 20, g: 20, b: 30, alpha: 1 } },
+    })
+      .png()
+      .toBuffer();
+    const f026ArtId = await storeVisualArtifact(db, fixture.werewolf.id, tinyCachePng);
+
+    // Preflight sees ZERO cached variants and proposes charging wolf forms on w0.
+    // `onBeforeUnitDispatch` populates the exact wolf variants right before locked admission ->
+    // admission reconciles under the lock and reserves ONLY the base scene price!
+    const f026Batch = await enqueueBatchVisuals(
+      db,
+      fixture.werewolf.id,
+      viewerId,
+      {
+        requestId: `f026-newly-cached-${randomUUID()}`,
+        scenes: [{ key: w0.key, previewHash: w0.previewHash }],
+      },
+      {
+        isProducer: false,
+        forceCreditEnforcement: true,
+        fixedPrice: true,
+        onBeforeUnitDispatch: async () => {
+          for (const m of w0SeedPlanRow!.plan.cast) {
+            if (!m.variant) continue;
+            await db
+              .insert(schema.visualCharacterVariants)
+              .values({
+                id: randomUUID(),
+                gameId: fixture.werewolf.id,
+                playerId: m.id,
+                sourceArtifactId: m.variant.sourceArtifactId,
+                artifactId: f026ArtId,
+                revision: m.variant.revision,
+                generation: m.variant.generation,
+                head: { x: 0.4, y: 0.1, width: 0.2, height: 0.2 },
+              })
+              .onConflictDoNothing();
+          }
+        },
+      },
+    );
+    expect(f026Batch.queued).toHaveLength(1);
+    const f026Hold = await findActiveCreditHoldForTarget(
+      db,
+      "visual_scene",
+      f026Batch.queued[0]!.jobId,
+    );
+    const w0BaseOnlyHold = computeFixedVisualSceneMillicredits({
+      panelCount: visualScenePanelCount(w0.participants.length),
+      uncachedWolfForms: 0,
+    });
+    expect(f026Hold?.heldMillicredits).toBe(w0BaseOnlyHold);
+  }, 25_000);
 });
