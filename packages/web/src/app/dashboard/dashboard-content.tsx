@@ -126,12 +126,15 @@ export function DashboardContent() {
         if (request === dataRequest.current) setWalletSummary(null);
       });
   }, [accountId, authenticated]);
-  const reloadHistory = history.reload;
+  const reloadHistoryRef = useRef(history.reload);
+  useEffect(() => {
+    reloadHistoryRef.current = history.reload;
+  }, [history.reload]);
   useEffect(() => {
     const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setUpgradeTargetState(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
     const onUpgradeChanged = () => {
       fetchData();
-      reloadHistory();
+      reloadHistoryRef.current();
     };
     window.addEventListener("auth:session-ready", fetchData);
     window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onUpgradeChanged);
@@ -141,7 +144,7 @@ export function DashboardContent() {
       window.removeEventListener("auth:session-ready", fetchData);
       window.removeEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onUpgradeChanged);
     };
-  }, [accountId, fetchData, invalidateDataRequest, reloadHistory]);
+  }, [accountId, fetchData, invalidateDataRequest]);
   useEffect(() => {
     if (!requestedJoinGameId) return;
     let active = true;

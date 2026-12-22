@@ -1068,7 +1068,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
             Object.defineProperty(globalThis, name, { configurable: true, value: name === "window" ? dom : dom[name] });
           }
 
-          const { createElement } = await import("react");
+          const { createContext, createElement } = await import("react");
           const { render, waitFor, cleanup } = await import("@testing-library/react");
 
           let currentAccount = { id: "acct-free", roles: ["user"] };
@@ -1086,7 +1086,9 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           mock.module("next/link", () => ({
             default: ({ href, children, ...props }) => createElement("a", { href, ...props }, children),
           }));
+          const MockAuthContext = createContext(null);
           mock.module("@/hooks/use-auth", () => ({
+            InfluenceAuthContext: MockAuthContext,
             useAuth: () => ({ account: currentAccount, authenticated: currentAuthenticated }),
           }));
           mock.module("@/hooks/use-permissions", () => ({
