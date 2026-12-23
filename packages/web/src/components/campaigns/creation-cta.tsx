@@ -86,6 +86,8 @@ export function CreationCta({
   const [humanProof, setHumanProof] = useState("");
   const [humanCheckState, setHumanCheckState] =
     useState<AnonymousHumanCheckState>("idle");
+  const [humanCheckRequested, setHumanCheckRequested] = useState(false);
+  const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
   const [pendingSubmit, setPendingSubmit] = useState(false);
   const [remoteDraft, setRemoteDraft] =
     useState<ExistingCreationDraftSummary | null>(null);
@@ -198,6 +200,7 @@ export function CreationCta({
           : null;
       setBusy(true);
       setPendingSubmit(false);
+      setHumanCheckRequested(false);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
@@ -266,12 +269,17 @@ export function CreationCta({
       void proceedToCreator(humanProof);
       return;
     }
+    if (!humanCheckRequested) {
+      setHumanCheckRequested(true);
+      return;
+    }
     if (humanCheckState === "error" || humanCheckState === "unavailable") {
       setPendingSubmit(false);
     }
   }, [
     authReady,
     authenticated,
+    humanCheckRequested,
     humanCheckState,
     humanProof,
     pendingSubmit,
@@ -280,13 +288,14 @@ export function CreationCta({
   ]);
 
   async function start() {
-    if (inFlight.current) return;
+    if (inFlight.current || pendingSubmit) return;
     if (composer && !idea.trim()) {
       setError("Describe an idea or pick one from Ideas to get started.");
       textareaRef.current?.focus();
       return;
     }
     setError("");
+    setIdeasOpen(false);
     if (composer) {
       if (!authReady) {
         setPendingSubmit(true);
@@ -294,6 +303,11 @@ export function CreationCta({
       }
       if (!authenticated && siteKey) {
         if (!humanProof) {
+          if (humanCheckState === "error" || humanCheckState === "unavailable") {
+            setHumanCheckState("idle");
+            setHumanCheckResetKey((value) => value + 1);
+          }
+          setHumanCheckRequested(true);
           setPendingSubmit(true);
           return;
         }
@@ -305,6 +319,8 @@ export function CreationCta({
   }
 
   const waitingForCheck = pendingSubmit && !busy;
+  const showHumanCheck =
+    needsHumanCheck && !busy && !ideasOpen && (waitingForCheck || humanCheckRequested);
   const promptNotice =
     waitingForCheck && humanCheckState !== "warming"
       ? "Complete the quick human check to start creating."
@@ -349,16 +365,22 @@ export function CreationCta({
           </label>
         </div>
 
-        {needsHumanCheck && (
-          <AnonymousHumanCheck
-            variant="campaign"
-            promptNotice={promptNotice}
-            onProofChange={setHumanProof}
-            onStateChange={setHumanCheckState}
-          />
-        )}
-
         <div className={s.dockComposerWrap} ref={popoverRef}>
+          {showHumanCheck && (
+            <div className={s.humanCheckPopover}>
+              <AnonymousHumanCheck
+                variant="campaign"
+                resetKey={humanCheckResetKey}
+                promptNotice={promptNotice}
+                onProofChange={setHumanProof}
+                onStateChange={setHumanCheckState}
+                onRetry={() => {
+                  if (idea.trim()) setPendingSubmit(true);
+                }}
+              />
+            </div>
+          )}
+
           {ideasOpen && (
             <div
               role="dialog"
@@ -559,13 +581,19 @@ export function CreationCta({
               </button>
             ))}
           </div>
-          {needsHumanCheck && (
-            <AnonymousHumanCheck
-              variant="campaign"
-              promptNotice={promptNotice}
-              onProofChange={setHumanProof}
-              onStateChange={setHumanCheckState}
-            />
+          {showHumanCheck && (
+            <div className="mb-3.5 mt-3">
+              <AnonymousHumanCheck
+                variant="campaign"
+                resetKey={humanCheckResetKey}
+                promptNotice={promptNotice}
+                onProofChange={setHumanProof}
+                onStateChange={setHumanCheckState}
+                onRetry={() => {
+                  if (idea.trim()) setPendingSubmit(true);
+                }}
+              />
+            </div>
           )}
         </>
       )}

@@ -77,6 +77,8 @@ export function HomepageAiBar({
   const [humanProof, setHumanProof] = useState("");
   const [humanCheckState, setHumanCheckState] =
     useState<AnonymousHumanCheckState>("idle");
+  const [humanCheckRequested, setHumanCheckRequested] = useState(false);
+  const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
   const [remoteDraft, setRemoteDraft] = useState<{
     ownerId: string;
     summary: ExistingCreationDraftSummary;
@@ -219,6 +221,7 @@ export function HomepageAiBar({
       });
       setBusy(true);
       setPendingIdea(null);
+      setHumanCheckRequested(false);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
@@ -275,12 +278,17 @@ export function HomepageAiBar({
       void proceedToCreator(pendingIdea, humanProof);
       return;
     }
+    if (!humanCheckRequested) {
+      setHumanCheckRequested(true);
+      return;
+    }
     if (humanCheckState === "error" || humanCheckState === "unavailable") {
       setPendingIdea(null);
     }
   }, [
     authReady,
     authenticated,
+    humanCheckRequested,
     humanCheckState,
     humanProof,
     pendingIdea,
@@ -304,6 +312,11 @@ export function HomepageAiBar({
     }
     if (!authenticated && siteKey) {
       if (!humanProof) {
+        if (humanCheckState === "error" || humanCheckState === "unavailable") {
+          setHumanCheckState("idle");
+          setHumanCheckResetKey((value) => value + 1);
+        }
+        setHumanCheckRequested(true);
         setPendingIdea(trimmed);
         return;
       }
@@ -314,6 +327,8 @@ export function HomepageAiBar({
   }
 
   const waitingForCheck = pendingIdea !== null && !busy;
+  const showHumanCheck =
+    needsHumanCheck && !busy && !ideasOpen && (waitingForCheck || humanCheckRequested);
   const locked = busy || waitingForCheck;
   const submitLabel = busy
     ? "Opening creator…"
@@ -347,16 +362,23 @@ export function HomepageAiBar({
           )}
         </div>
 
-        {needsHumanCheck && (
-          <AnonymousHumanCheck
-            variant="campaign"
-            promptNotice={promptNotice}
-            onProofChange={setHumanProof}
-            onStateChange={setHumanCheckState}
-          />
-        )}
-
         <div className={styles.aiComposerWrap} ref={popoverRef}>
+          {showHumanCheck && (
+            <div className={styles.humanCheckPopover}>
+              <AnonymousHumanCheck
+                variant="campaign"
+                resetKey={humanCheckResetKey}
+                promptNotice={promptNotice}
+                onProofChange={setHumanProof}
+                onStateChange={setHumanCheckState}
+                onRetry={() => {
+                  const trimmed = idea.trim();
+                  if (trimmed) setPendingIdea(trimmed);
+                }}
+              />
+            </div>
+          )}
+
           {ideasOpen && !locked && (
             <div
               role="dialog"

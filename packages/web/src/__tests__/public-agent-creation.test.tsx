@@ -207,7 +207,7 @@ test("campaign handoff with Turnstile proof immediately starts Act I generation,
   expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
 });
 
-test("direct anonymous visit to /agents/create verifies inline via Turnstile before sending", async () => {
+test("direct anonymous visit to /agents/create defers Turnstile until submit and verifies inline before sending", async () => {
   let turnstileCallback: ((token: string) => void) | null = null;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
     render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
@@ -217,10 +217,12 @@ test("direct anonymous visit to /agents/create verifies inline via Turnstile bef
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
-  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(turnstileCallback).toBeNull();
   fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A ruthless archivist" } });
+  expect(turnstileCallback).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Send" }));
-  // Queued until Turnstile completes
+  // Deferred Turnstile mounts only after submit and holds the message until verified
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
   await act(async () => {
     turnstileCallback?.("raw-inline-token");
@@ -249,6 +251,9 @@ test("failed auto-start restores the typed idea in the composer and prompts a fr
   };
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
+    if (path.endsWith("/runtime-config")) {
+      return new Response("not found", { status: 404 });
+    }
     if (path.endsWith("/anonymous") && init?.method === "POST") {
       return Response.json(
         { error: "Complete a fresh human verification.", code: "human_verification_required" },
@@ -306,7 +311,7 @@ test("generateAnonymousCharacter preserves Idempotency-Key across response-loss 
   expect(seenKeys[0]).toBe(seenKeys[1]);
 });
 
-test("ingredient-only direct submission with empty composer resumes once inline Turnstile completes", async () => {
+test("ingredient-only direct submission with empty composer resumes once deferred inline Turnstile completes", async () => {
   let turnstileCallback: ((token: string) => void) | null = null;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
     render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
@@ -316,11 +321,13 @@ test("ingredient-only direct submission with empty composer resumes once inline 
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
-  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(turnstileCallback).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
   await act(async () => fireEvent.click(ingredient));
+  expect(turnstileCallback).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
   await act(async () => {
     turnstileCallback?.("raw-ingredient-token");

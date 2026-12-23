@@ -363,15 +363,25 @@ test("CreationCta surfaces an existing sessionStorage draft card alongside 'Or s
   expect(view.getByLabelText("Or start someone new")).toBeTruthy();
 });
 
-test("CreationCta submits on Enter, completes Turnstile warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {
+test("CreationCta defers Turnstile until Enter submit, completes warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {
   let turnstileCallback: ((token: string) => void) | null = null;
+  let beforeInteractiveCallback: (() => void) | null = null;
   let capturedAction = "";
   let capturedAppearance = "";
   (dom as unknown as { turnstile?: unknown }).turnstile = {
-    render(_el: HTMLElement, opts: { action: string; appearance?: string; callback: (token: string) => void }) {
+    render(
+      _el: HTMLElement,
+      opts: {
+        action: string;
+        appearance?: string;
+        callback: (token: string) => void;
+        "before-interactive-callback"?: () => void;
+      },
+    ) {
       capturedAction = opts.action;
       capturedAppearance = opts.appearance ?? "";
       turnstileCallback = opts.callback;
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
       return "widget-1";
     },
     remove() {},
@@ -421,19 +431,28 @@ test("CreationCta submits on Enter, completes Turnstile warm check for anonymous
     </RuntimeConfigProvider>,
   );
 
-  await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
-  expect(capturedAppearance).toBe("interaction-only");
+  // Fresh viewers are not bothered with Turnstile before typing & submitting
+  expect(capturedAction).toBe("");
   const textarea = view.getByLabelText("Who do you have in mind?");
   fireEvent.input(textarea, {
     target: { value: "A clever clockmaker who bargains in borrowed time" },
   });
-  // Shift+Enter should not submit
+  // Shift+Enter should not submit or mount Turnstile
   fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
   expect(pushedRoutes).toEqual([]);
-  // Enter submits and waits for Turnstile proof
+  expect(capturedAction).toBe("");
+  // Enter submits, mounts Turnstile, and waits for Turnstile proof without flashing an interactive prompt prematurely
   fireEvent.keyDown(textarea, { key: "Enter" });
-  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+  await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
+  expect(capturedAppearance).toBe("interaction-only");
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
   expect(pushedRoutes).toEqual([]);
+
+  // Only when Turnstile actually requests interaction is the prompt notice shown
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
 
   // Completing Turnstile warms the proof and automatically navigates
   await act(async () => {

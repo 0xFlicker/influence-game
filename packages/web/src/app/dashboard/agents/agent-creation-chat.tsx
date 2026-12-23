@@ -325,7 +325,8 @@ export function AgentCreationChat({
     !readyForDirectReveal &&
     Boolean(siteKey) &&
     !humanSessionValid &&
-    (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
+    forceInlineHumanCheck;
+  const verifyingHuman = pendingDirectSend !== null && !working;
 
   const openingMessage: CharacterConversationMessage = {
     role: "assistant",
@@ -529,6 +530,11 @@ export function AgentCreationChat({
       !humanSessionValid &&
       !effectiveTurnstileToken
     ) {
+      setIngredientsOpen(false);
+      if (inlineHumanState === "error" || inlineHumanState === "unavailable") {
+        setInlineHumanState("idle");
+        setHumanCheckResetKey((value) => value + 1);
+      }
       setForceInlineHumanCheck(true);
       setPendingDirectSend(text);
       return;
@@ -551,6 +557,7 @@ export function AgentCreationChat({
     let succeeded = false;
 
     setIngredientsOpen(false);
+    setForceInlineHumanCheck(false);
     setSubmitted(submittedMessage);
     setInput("");
     setPendingDirectSend(null);
@@ -784,13 +791,16 @@ export function AgentCreationChat({
 
   const sendButtonDisabled =
     locked ||
+    verifyingHuman ||
     (!readyForDirectReveal && !input.trim() && !hasIngredients);
 
   const sendButtonLabel = working
     ? "Assistant working"
-    : readyForDirectReveal
-      ? `Bring ${characterName} to life`
-      : "Send";
+    : verifyingHuman
+      ? "Verifying…"
+      : readyForDirectReveal
+        ? `Bring ${characterName} to life`
+        : "Send";
 
   const microHint = (() => {
     if (ended) return "";
@@ -933,6 +943,28 @@ export function AgentCreationChat({
           ref={composerDock}
           className="relative mx-auto w-full max-w-3xl"
         >
+          {/* Floating zero-reflow human verification anchored above the composer */}
+          {showInlineHumanCheck && !ingredientsOpen && (
+            <div className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-30">
+              <AnonymousHumanCheck
+                variant="creator"
+                resetKey={humanCheckResetKey}
+                promptNotice={
+                  pendingDirectSend !== null && inlineHumanState !== "warming"
+                    ? "Complete the quick human check to send your message."
+                    : undefined
+                }
+                onProofChange={setInlineHumanProof}
+                onStateChange={setInlineHumanState}
+                onRetry={() => {
+                  if (input.trim() || hasIngredients) {
+                    setPendingDirectSend(input);
+                  }
+                }}
+              />
+            </div>
+          )}
+
           {/* Floating zero-reflow ingredients popover anchored above the composer */}
           {!ended && ingredientsOpen && onCreationTraitIdsChange && (
             <div
@@ -1055,20 +1087,6 @@ export function AgentCreationChat({
             </button>
           )}
 
-          {showInlineHumanCheck && (
-            <AnonymousHumanCheck
-              variant="creator"
-              resetKey={humanCheckResetKey}
-              promptNotice={
-                pendingDirectSend !== null && inlineHumanState !== "warming"
-                  ? "Complete the quick human check to send your message."
-                  : undefined
-              }
-              onProofChange={setInlineHumanProof}
-              onStateChange={setInlineHumanState}
-            />
-          )}
-
           {!ended && (
             <div
               ref={composerShell}
@@ -1142,8 +1160,8 @@ export function AgentCreationChat({
                 <textarea
                   id="agent-creation-message"
                   data-updating={composerBusy || undefined}
-                  disabled={composerBusy}
-                  aria-busy={composerBusy || undefined}
+                  disabled={composerBusy || verifyingHuman}
+                  aria-busy={composerBusy || verifyingHuman || undefined}
                   ref={composer}
                   aria-label="Message the character assistant"
                   placeholder={
@@ -1178,7 +1196,7 @@ export function AgentCreationChat({
                   type="button"
                   aria-label={sendButtonLabel}
                   title={sendButtonLabel}
-                  aria-busy={composerBusy}
+                  aria-busy={composerBusy || verifyingHuman}
                   data-ready-reveal={readyForDirectReveal || undefined}
                   disabled={sendButtonDisabled}
                   onClick={() => void send()}
@@ -1191,7 +1209,7 @@ export function AgentCreationChat({
                         : "bg-[#e1c698] text-[#1f170c] group-hover:bg-[#f0d9ad]"
                     }`}
                   >
-                    {composerBusy ? (
+                    {composerBusy || verifyingHuman ? (
                       <span
                         aria-hidden="true"
                         className="size-4 animate-spin rounded-full border-2 border-current/25 border-t-current motion-reduce:animate-none"

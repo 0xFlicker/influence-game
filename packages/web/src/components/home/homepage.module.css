@@ -1029,6 +1029,15 @@
   text-underline-offset: 4px;
 }
 
+/* Floating Human Verification (Opens Upward with Zero Reflow) */
+.humanCheckPopover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 35;
+}
+
 /* Ideas Popover (Opens Upward with Zero Reflow) */
 .ideasPopover {
   position: absolute;

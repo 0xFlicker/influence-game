@@ -1435,6 +1435,15 @@
   }
 }
 
+/* Floating Human Verification (Zero Reflow Above Composer) */
+.humanCheckPopover {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 10px);
+  z-index: 35;
+}
+
 /* Floating Ideas Popover (Zero Reflow Above Composer) */
 .ideasPopover {
   position: absolute;

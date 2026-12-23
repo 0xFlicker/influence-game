@@ -4354,4 +4354,120 @@ describe("HomepageAiBar", () => {
     expect(pushedRoutes).toHaveLength(0);
     expect(sessionStorage.length).toBe(beforeStorageCount);
   });
+
+  test("defers Turnstile until submit, holds prompt without premature transition, and hands off prompt + proof once verified", async () => {
+    let renderCalls = 0;
+    let turnstileCallback: ((token: string) => void) | null = null;
+    let beforeInteractiveCallback: (() => void) | null = null;
+    let errorCallback: (() => void) | null = null;
+    const win = window as unknown as { turnstile?: unknown };
+    const previousTurnstile = win.turnstile;
+    win.turnstile = {
+      render(
+        _el: HTMLElement,
+        opts: {
+          callback: (token: string) => void;
+          "before-interactive-callback"?: () => void;
+          "error-callback"?: () => void;
+        },
+      ) {
+        renderCalls += 1;
+        turnstileCallback = opts.callback;
+        beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+        errorCallback = opts["error-callback"] ?? null;
+        return `home-widget-${renderCalls}`;
+      },
+      remove() {},
+    };
+
+    try {
+      globalThis.fetch = Object.assign(
+        async (input: string | URL | Request) => {
+          const url = String(input);
+          if (url.endsWith("/api/agent-profiles/anonymous/warm")) {
+            return Response.json({
+              verified: true,
+              anonymousProof: "hap1.home-verified",
+              db: "waking",
+            });
+          }
+          return new Response("not found", { status: 404 });
+        },
+        { preconnect: originalFetch.preconnect },
+      );
+
+      let transitionStarts = 0;
+      const view = render(
+        <RuntimeConfigProvider
+          initialConfig={{ ...BASE_RUNTIME_CONFIG, TURNSTILE_SITE_KEY: "site-key-1" }}
+        >
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+            <HomepageAiBar onTransitionStart={() => { transitionStarts += 1; }} />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      // Fresh viewers are never shown or bothered with Turnstile on load
+      expect(renderCalls).toBe(0);
+      expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
+
+      // Empty submit shows validation error and still does not mount Turnstile
+      fireEvent.click(view.getByRole("button", { name: "Create contestant" }));
+      expect(view.getByRole("alert").textContent).toContain("Type an idea or tap Ideas.");
+      expect(renderCalls).toBe(0);
+
+      // Typing and submitting mounts Turnstile, holds the prompt, and waits before starting transition
+      const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
+      fireEvent.input(textarea, { target: { value: "A charming saboteur with a velvet ledger" } });
+      expect(renderCalls).toBe(0);
+
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => expect(renderCalls).toBe(1));
+      expect(transitionStarts).toBe(0);
+      expect(pushedRoutes).toHaveLength(0);
+      expect(textarea.value).toBe("A charming saboteur with a velvet ledger");
+      expect(textarea.disabled).toBe(true);
+      // Do not show interactive prompt notice while Turnstile is silently verifying
+      expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
+
+      // If Turnstile errors, composer unlocks with prompt intact and stays mounted for retry
+      await act(async () => {
+        errorCallback?.();
+      });
+      expect(await view.findByRole("alert")).toBeTruthy();
+      expect(textarea.disabled).toBe(false);
+      expect(textarea.value).toBe("A charming saboteur with a velvet ledger");
+      expect(pushedRoutes).toHaveLength(0);
+
+      // Resubmitting via Enter retries Turnstile cleanly
+      fireEvent.keyDown(textarea, { key: "Enter" });
+      await waitFor(() => expect(renderCalls).toBe(2));
+      expect(textarea.disabled).toBe(true);
+
+      // Interactive prompt notice appears only when Cloudflare requests interaction
+      await act(async () => {
+        beforeInteractiveCallback?.();
+      });
+      expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+
+      // Passing Turnstile warms proof, triggers transition animation, and routes with held prompt + proof
+      await act(async () => {
+        turnstileCallback?.("raw-home-token");
+      });
+      await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+      expect(transitionStarts).toBe(1);
+      const ideaId = new URL(pushedRoutes[0]!, "https://thehouse.game").searchParams.get("idea")!;
+      expect(readCampaignIdea(ideaId)).toEqual({
+        text: "A charming saboteur with a velvet ledger",
+        autoStart: true,
+        turnstileToken: "hap1.home-verified",
+      });
+    } finally {
+      if (previousTurnstile === undefined) {
+        delete win.turnstile;
+      } else {
+        win.turnstile = previousTurnstile;
+      }
+    }
+  });
 });

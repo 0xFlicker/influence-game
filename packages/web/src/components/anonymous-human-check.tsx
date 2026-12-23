@@ -20,12 +20,14 @@ export function AnonymousHumanCheck({
   variant = "campaign",
   onProofChange,
   onStateChange,
+  onRetry,
 }: {
   resetKey?: number;
   promptNotice?: string;
   variant?: "campaign" | "creator";
   onProofChange: (proof: string) => void;
   onStateChange?: (state: AnonymousHumanCheckState) => void;
+  onRetry?: () => void;
 }) {
   const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
   const [challenge, setChallenge] = useState(0);
@@ -138,8 +140,8 @@ export function AnonymousHumanCheck({
 
   if (!siteKey) return null;
 
-  const displayMessage = notice || promptNotice || "";
   const isError = state === "error" || state === "unavailable";
+  const displayMessage = notice || (interactive ? promptNotice : "") || "";
   const showChrome = interactive || Boolean(displayMessage);
 
   return (
@@ -148,10 +150,11 @@ export function AnonymousHumanCheck({
         !showChrome
           ? ""
           : variant === "campaign"
-            ? "mb-3.5 mt-3 space-y-2"
-            : "space-y-2 rounded-xl border border-amber-100/15 bg-[#15111f]/75 p-3"
+            ? "space-y-2 rounded-2xl border border-amber-100/20 bg-[#120e1c]/95 p-3 shadow-[0_20px_50px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+            : "space-y-2 rounded-xl border border-amber-100/15 bg-[#15111f]/95 p-3 shadow-[0_16px_42px_rgba(0,0,0,0.6)] backdrop-blur-xl"
       }
       data-anonymous-human-check={state}
+      data-interactive={interactive || undefined}
     >
       <div ref={containerRef} data-analytics-private />
       {displayMessage && (
@@ -170,6 +173,7 @@ export function AnonymousHumanCheck({
                 setState("idle");
                 setNotice("");
                 setChallenge((value) => value + 1);
+                onRetry?.();
               }}
             >
               Try again
