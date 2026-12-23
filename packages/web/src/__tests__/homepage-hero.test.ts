@@ -84,10 +84,49 @@ describe("homepage broadcast revamp contract", () => {
       expect(rule).toContain("--stage-bottom-overshoot");
     }
 
-    const belowActiveActorRule =
+    const belowActorRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowActorRule).toContain("transform-origin: center center");
+    expect(belowActorRule).toContain("translate3d(-50%, 0, 0)");
+
+    const belowActiveZoomRule =
       homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(belowActiveActorRule).toContain("transition:");
-    expect(belowActiveActorRule).not.toContain("transform 640ms");
+    expect(belowActiveZoomRule).toContain("transform 240ms");
+
+    const belowAwaitZoomRule =
+      homeCssSource.match(/\.headBubbleSlot\[data-side="below"\]\[data-await-zoom="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowAwaitZoomRule).toContain("opacity: 0");
+    expect(belowAwaitZoomRule).toContain("visibility: hidden");
+
+    // Below-head scene entrances zero vertical offset & scale via CSS variables on the SAME
+    // entrance keyframes so opening speech bubbles clear faces AND toggling beside <-> below
+    // never swaps animation-name or replays completed entrances from opacity 0 (F-003, F-004).
+    const belowCastLayerRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageCastLayer\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowCastLayerRule).toContain("--actor-enter-y: 0px");
+    expect(belowCastLayerRule).toContain("--actor-enter-center-y: 0px");
+    expect(belowCastLayerRule).toContain("--actor-enter-scale: 1");
+    expect(homeCssSource).not.toContain("actorEnterBelowLeft");
+    expect(homeCssSource).not.toContain("actorEnterBelowRight");
+    expect(homeCssSource).not.toContain("actorEnterBelowCenter");
+    for (const keyframeName of ["actorEnterLeft", "actorEnterRight", "actorEnterCenter"]) {
+      const kfBlock = homeCssSource.match(new RegExp(`@keyframes\\s+${keyframeName}\\s*\\{[\\s\\S]*?\\n\\}`))?.[0] ?? "";
+      expect(kfBlock).toContain("--actor-enter-scale");
+    }
+
+    const belowPinTopActiveRule =
+      homeCssSource.match(
+        /\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\[data-below-pin-top="true"\]\s*\{[^}]*\}/,
+      )?.[0] ?? "";
+    expect(belowPinTopActiveRule).toContain("--below-actor-translate-y");
+    expect(belowPinTopActiveRule).toContain("--below-actor-scale");
+    expect(belowPinTopActiveRule).not.toContain("transform-origin: center top");
+    expect(belowPinTopActiveRule).toContain("transition:");
+    expect(belowPinTopActiveRule).not.toContain("transform 640ms");
+    expect(belowPinTopActiveRule).not.toContain("transform 240ms");
+    // Ensure top-pinning is never applied stage-wide onto background cast members and never flips image origin (F-002, F-006)
+    expect(homeCssSource).not.toContain('.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"]');
+    expect(homeCssSource).not.toContain("object-position: center top");
 
     const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverRule).toContain("display: flex");
@@ -109,13 +148,20 @@ describe("homepage broadcast revamp contract", () => {
     expect(ideasGridRule).toContain("min-height: 0");
   });
 
-  it("shows full-body characters down to their feet without bottom mask fade", () => {
+  it("shows full-body characters down to their feet with center-origin zoom and no mask fade", () => {
     const actorFrameRules = homeCssSource.match(/[^\n]*\.stageActorFrame\s*\{[^}]*\}/g) ?? [];
     expect(actorFrameRules.length).toBeGreaterThan(0);
     for (const rule of actorFrameRules) {
       expect(rule).not.toContain("mask-image");
     }
-    const actorImgRule = homeCssSource.match(/\.stageActorImg\s*\{[^}]*\}/)?.[0] ?? "";
+    const stageActorRule = homeCssSource.match(/^\.stageActor\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(stageActorRule).toContain("transform-origin: center center");
+
+    const actorImgRule = homeCssSource.match(/^\.stageActorImg\s*\{[^}]*\}/m)?.[0] ?? "";
     expect(actorImgRule).toContain("height: 100%");
+    expect(actorImgRule).toContain("object-position: center center");
+
+    const actorDriftRule = homeCssSource.match(/^\.stageActorDrift\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(actorDriftRule).toContain("transform-origin: center center");
   });
 });

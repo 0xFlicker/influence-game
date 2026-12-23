@@ -79,7 +79,7 @@ const ACTIVE_ACTOR_SCALE = 1.06;
 const BELOW_ACTOR_SCALE = 1.0;
 const BELOW_ACTOR_MIN_SCALE = 0.28;
 const ACTIVE_ACTOR_TRANSLATE_Y = 0;
-const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 1.0;
+const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.5;
 const ACTOR_IMG_HEIGHT_RATIO = 1.0;
 const DESKTOP_CAST_TOP_INSET = 64;
 const DESKTOP_CAST_BOTTOM_INSET = 80;
@@ -174,15 +174,19 @@ function estimateWrappedHeight(
 }
 
 interface MeasuredHeadAnchor {
+  actorKey: string;
   headX: number;
   headY: number;
   headRadius: number;
   /** Stable head center X and radius computed at the invariant desktop beside-layout height so below-vs-beside placement never oscillates. */
   besideHeadX: number;
   besideHeadRadius: number;
-  /** Unscaled top-pinned cast coordinates used to scale portraits and position bubbles cleanly below faces without feedback loops. */
+  /** Unscaled cast coordinates used to position bubbles cleanly below faces without feedback loops. */
   belowCastTopOffset: number;
   belowChinFromCastTop: number;
+  belowChinFromCastTopCentered: number;
+  belowBoxHeight: number;
+  belowRenderedHeight: number;
   belowActorCenterOffset: number;
   belowLocalHeadOffsetX: number;
   anchorWidth: number;
@@ -380,6 +384,7 @@ function actorSlotPercent(index: number, total: number): number {
 function StageActorFigure({
   actor,
   active,
+  pinTop = false,
   slotIndex,
   totalActors,
   sceneKey,
@@ -389,6 +394,7 @@ function StageActorFigure({
 }: {
   actor: HomepageSceneActor;
   active: boolean;
+  pinTop?: boolean;
   slotIndex: number;
   totalActors: number;
   sceneKey: string;
@@ -430,6 +436,7 @@ function StageActorFigure({
       ref={actorRef}
       className={styles.stageActor}
       data-active={active}
+      data-below-pin-top={pinTop ? "true" : undefined}
       data-enter={enterSide}
       data-idle-slot={slotIndex % 3}
       style={{ ["--actor-x" as string]: `${actorSlotPercent(slotIndex, totalActors)}%` }}
@@ -707,13 +714,29 @@ export function HomepageBroadcastStage({
     return { side, left, width, maxHeight };
   }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
 
-  // Compute below-head portrait scale & clearance from unscaled top-pinned geometry.
-  // Scaling uses the beat's widest tail gap (thinking when present) so the speaker holds one
-  // steady scale across thinking -> speaking while never allowing bubbles or tails to cover faces.
+  const activeActorIndex = useMemo(() => {
+    if (!activeScene || !activeBeat) return 0;
+    const idx = activeScene.actors.findIndex((actor) => actor.playerId === activeBeat.speakerId);
+    return idx >= 0 ? idx : 0;
+  }, [activeBeat, activeScene]);
+
+  const activeActor = activeScene?.actors[activeActorIndex] ?? null;
+  const activeActorKey = activeScene && activeActor ? `${activeScene.id}:${activeActor.playerId}` : null;
+  const activeMeasuredHead =
+    measuredHead && activeActorKey && measuredHead.actorKey === activeActorKey
+      ? measuredHead
+      : null;
+
+  // Compute below-head framing & clearance.
+  // Keep full-body actors centered (transform-origin: center center, object-position: center center)
+  // whenever an unscaled centered speaker leaves enough clearance below the chin; only fall back to
+  // top-pinned portrait scaling (data-below-pin-top="true") for square avatars or ultra-cramped viewports.
   const belowLayout = useMemo(() => {
-    if (!measuredHead) {
+    if (!activeMeasuredHead) {
       return {
         actorScale: BELOW_ACTOR_SCALE,
+        actorTranslateY: 0,
+        pinTop: false,
         belowHeadX: null as number | null,
         belowHeadBottomY: null as number | null,
         belowHeadClearance: BELOW_HEAD_MIN_CLEARANCE,
@@ -724,56 +747,109 @@ export function HomepageBroadcastStage({
     const regularWorstTailGap = activeBeat?.thinking
       ? BELOW_HEAD_THINKING_GAP
       : BELOW_HEAD_SPEECH_GAP;
+    const crampedWorstTailGap = activeBeat?.thinking
+      ? CRAMPED_BELOW_THINKING_GAP
+      : CRAMPED_BELOW_SPEECH_GAP;
+
+    const unscaledCenteredRegularClearance =
+      activeMeasuredHead.belowCastTopOffset
+      + activeMeasuredHead.belowChinFromCastTopCentered
+      + regularWorstTailGap;
+    const centeredFitsRegular =
+      activeMeasuredHead.anchorHeight >= CRAMPED_BELOW_ANCHOR_MAX_HEIGHT
+      && activeMeasuredHead.anchorHeight - unscaledCenteredRegularClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+
     const regularMinClearance = Math.max(
       0,
       Math.ceil(
-        measuredHead.belowCastTopOffset
-          + measuredHead.belowChinFromCastTop * BELOW_ACTOR_MIN_SCALE
+        activeMeasuredHead.belowCastTopOffset
+          + activeMeasuredHead.belowChinFromCastTop * BELOW_ACTOR_MIN_SCALE
           + regularWorstTailGap,
       ),
     );
-    const regularFits =
-      measuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
-    const cramped = measuredHead.anchorHeight < CRAMPED_BELOW_ANCHOR_MAX_HEIGHT || !regularFits;
+    const regularFitsTopPinned =
+      activeMeasuredHead.anchorHeight >= CRAMPED_BELOW_ANCHOR_MAX_HEIGHT
+      && activeMeasuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+
+    const unscaledCenteredCrampedClearance =
+      activeMeasuredHead.belowCastTopOffset
+      + activeMeasuredHead.belowChinFromCastTopCentered
+      + crampedWorstTailGap;
+    const centeredFitsCramped =
+      !regularFitsTopPinned
+      && activeMeasuredHead.anchorHeight - unscaledCenteredCrampedClearance - 6 >= CRAMPED_BELOW_BUBBLE_MIN_HEIGHT;
+
+    if (centeredFitsRegular || centeredFitsCramped) {
+      const cramped = !centeredFitsRegular;
+      const bottomPad = cramped ? 6 : 10;
+      const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
+      const speechGap = cramped ? CRAMPED_BELOW_SPEECH_GAP : BELOW_HEAD_SPEECH_GAP;
+      const currentTailGap = isThinkingSubPhase ? thinkingGap : speechGap;
+      const belowHeadBottomY =
+        activeMeasuredHead.belowCastTopOffset + activeMeasuredHead.belowChinFromCastTopCentered;
+      const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
+      const belowHeadX =
+        activeMeasuredHead.belowActorCenterOffset + activeMeasuredHead.belowLocalHeadOffsetX * BELOW_ACTOR_SCALE;
+      const belowAvailableHeight = Math.floor(activeMeasuredHead.anchorHeight - belowHeadClearance - bottomPad);
+      return {
+        actorScale: BELOW_ACTOR_SCALE,
+        actorTranslateY: 0,
+        pinTop: false,
+        belowHeadX,
+        belowHeadBottomY,
+        belowHeadClearance,
+        belowAvailableHeight,
+        cramped,
+      };
+    }
+
+    const cramped = !regularFitsTopPinned;
     const bottomPad = cramped ? 6 : 10;
     const minBubbleH = cramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_MIN_HEIGHT;
     const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
     const speechGap = cramped ? CRAMPED_BELOW_SPEECH_GAP : BELOW_HEAD_SPEECH_GAP;
     const maxHeadSpace = Math.max(
       cramped ? 24 : 48,
-      Math.floor(measuredHead.anchorHeight - minBubbleH - bottomPad),
+      Math.floor(activeMeasuredHead.anchorHeight - minBubbleH - bottomPad),
     );
     const beatWorstTailGap = activeBeat?.thinking ? thinkingGap : speechGap;
     const currentTailGap = isThinkingSubPhase ? thinkingGap : speechGap;
     const unscaledWorstClearance =
-      measuredHead.belowCastTopOffset + measuredHead.belowChinFromCastTop + beatWorstTailGap;
+      activeMeasuredHead.belowCastTopOffset + activeMeasuredHead.belowChinFromCastTop + beatWorstTailGap;
 
     let actorScale = BELOW_ACTOR_SCALE;
-    if (unscaledWorstClearance > maxHeadSpace && measuredHead.belowChinFromCastTop > 0) {
+    if (unscaledWorstClearance > maxHeadSpace && activeMeasuredHead.belowChinFromCastTop > 0) {
       const availableChinFromCastTop =
-        maxHeadSpace - beatWorstTailGap - measuredHead.belowCastTopOffset;
+        maxHeadSpace - beatWorstTailGap - activeMeasuredHead.belowCastTopOffset;
       actorScale = clamp(
-        availableChinFromCastTop / measuredHead.belowChinFromCastTop,
+        availableChinFromCastTop / activeMeasuredHead.belowChinFromCastTop,
         cramped ? 0.18 : BELOW_ACTOR_MIN_SCALE,
         BELOW_ACTOR_SCALE,
       );
     }
 
+    // Keep transform-origin and object-position centered by translating the scaled image's top edge
+    // flush with castTop (-(boxH/2 - renderedH*scale/2)), so receding back to background interpolates
+    // smoothly with zero 1-frame origin jump (F-006).
+    const actorTranslateY =
+      (activeMeasuredHead.belowRenderedHeight * actorScale - activeMeasuredHead.belowBoxHeight) / 2;
     const belowHeadBottomY =
-      measuredHead.belowCastTopOffset + measuredHead.belowChinFromCastTop * actorScale;
+      activeMeasuredHead.belowCastTopOffset + activeMeasuredHead.belowChinFromCastTop * actorScale;
     const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
     const belowHeadX =
-      measuredHead.belowActorCenterOffset + measuredHead.belowLocalHeadOffsetX * actorScale;
-    const belowAvailableHeight = Math.floor(measuredHead.anchorHeight - belowHeadClearance - bottomPad);
+      activeMeasuredHead.belowActorCenterOffset + activeMeasuredHead.belowLocalHeadOffsetX * actorScale;
+    const belowAvailableHeight = Math.floor(activeMeasuredHead.anchorHeight - belowHeadClearance - bottomPad);
     return {
       actorScale,
+      actorTranslateY,
+      pinTop: true,
       belowHeadX,
       belowHeadBottomY,
       belowHeadClearance,
       belowAvailableHeight,
       cramped,
     };
-  }, [activeBeat?.thinking, isThinkingSubPhase, measuredHead]);
+  }, [activeBeat?.thinking, activeMeasuredHead, isThinkingSubPhase]);
 
   const bubbleBudget = useMemo(() => {
     const isDense = activeFullText.length > DENSE_EXCERPT_CHARS;
@@ -2122,14 +2198,6 @@ export function HomepageBroadcastStage({
     }
   };
 
-  const activeActorIndex = useMemo(() => {
-    if (!activeScene || !activeBeat) return 0;
-    const idx = activeScene.actors.findIndex((actor) => actor.playerId === activeBeat.speakerId);
-    return idx >= 0 ? idx : 0;
-  }, [activeBeat, activeScene]);
-
-  const activeActor = activeScene?.actors[activeActorIndex] ?? null;
-  const activeActorKey = activeScene && activeActor ? `${activeScene.id}:${activeActor.playerId}` : null;
   const activeActorDims =
     (activeActorKey ? imageDimsByActor[activeActorKey] : undefined)
     ?? getPreloadedActorDimensions(activeActor);
@@ -2195,6 +2263,7 @@ export function HomepageBroadcastStage({
       const renderedW = Math.min(boxW, boxH * aspect);
       const renderedH = renderedW / aspect;
       const imgLeft = (boxW - renderedW) / 2;
+      const imgTopCentered = (boxH - renderedH) / 2;
 
       const head = isDisplayingCutout
         ? (activeActor.headRectangle ?? DEFAULT_CUTOUT_HEAD)
@@ -2202,8 +2271,9 @@ export function HomepageBroadcastStage({
 
       const actorCenterX = castRect.left + (spotX / 100) * castRect.width;
       const localHeadOffsetX = imgLeft + (head.x + head.width / 2) * renderedW - boxW / 2;
-      const localHeadY = (head.y + head.height / 2) * renderedH;
-      const originY = castRect.bottom - actorH + ACTIVE_ACTOR_ORIGIN_Y_RATIO * actorH;
+      // Match object-position: center center + transform-origin: center center (vertically centered in castLayer)
+      const localHeadY = imgTopCentered + (head.y + head.height / 2) * renderedH;
+      const originY = castRect.top + castRect.height * ACTIVE_ACTOR_ORIGIN_Y_RATIO;
 
       const headScreenX = actorCenterX + localHeadOffsetX * ACTIVE_ACTOR_SCALE;
       const headScreenY =
@@ -2236,12 +2306,15 @@ export function HomepageBroadcastStage({
         Math.min(165, stableDesktopRenderedW * 0.44),
       );
 
-      // Record unscaled top-pinned cast coordinates so belowLayout can size & clear the face cleanly.
+      // Record both centered and top-pinned cast coordinates so belowLayout keeps full-body
+      // actors centered whenever possible and falls back to top-pinned scaling only when needed.
       const belowCastTopOffset = castRect.top - anchorRect.top;
       const belowChinFromCastTop = (head.y + head.height) * renderedH;
+      const belowChinFromCastTopCentered = imgTopCentered + belowChinFromCastTop;
       const belowActorCenterOffset = actorCenterX - anchorRect.left;
 
       const next: MeasuredHeadAnchor = {
+        actorKey: `${activeScene.id}:${activeActor.playerId}`,
         headX: headScreenX - anchorRect.left,
         headY: headScreenY - anchorRect.top,
         headRadius,
@@ -2249,6 +2322,9 @@ export function HomepageBroadcastStage({
         besideHeadRadius,
         belowCastTopOffset,
         belowChinFromCastTop,
+        belowChinFromCastTopCentered,
+        belowBoxHeight: boxH,
+        belowRenderedHeight: renderedH,
         belowActorCenterOffset,
         belowLocalHeadOffsetX: localHeadOffsetX,
         anchorWidth: anchorRect.width,
@@ -2256,6 +2332,7 @@ export function HomepageBroadcastStage({
       };
       setMeasuredHead((prev) =>
         prev
+        && prev.actorKey === next.actorKey
         && Math.abs(prev.headX - next.headX) < 0.5
         && Math.abs(prev.headY - next.headY) < 0.5
         && Math.abs(prev.headRadius - next.headRadius) < 0.5
@@ -2263,6 +2340,9 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
         && Math.abs(prev.belowCastTopOffset - next.belowCastTopOffset) < 0.5
         && Math.abs(prev.belowChinFromCastTop - next.belowChinFromCastTop) < 0.5
+        && Math.abs(prev.belowChinFromCastTopCentered - next.belowChinFromCastTopCentered) < 0.5
+        && Math.abs(prev.belowBoxHeight - next.belowBoxHeight) < 0.5
+        && Math.abs(prev.belowRenderedHeight - next.belowRenderedHeight) < 0.5
         && Math.abs(prev.belowActorCenterOffset - next.belowActorCenterOffset) < 0.5
         && Math.abs(prev.belowLocalHeadOffsetX - next.belowLocalHeadOffsetX) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
@@ -2375,6 +2455,79 @@ export function HomepageBroadcastStage({
     && settledBackdropUrl !== backdropUrl
     && !isImageUrlReady(backdropUrl);
 
+  // Track in-scene speaker switches synchronously during render so below-head bubbles stay hidden
+  // until the incoming centered speaker's 240ms zoom-in settles — even across rapid
+  // thinking -> speaking navigation within that 240ms window (F-001). Initial paint, scene
+  // changes, settled same-speaker transitions, top-pinned fallbacks, and reduced-motion stay immediate.
+  const currentSceneId = activeScene?.id ?? null;
+  const currentSpeakerId = activeBeat?.speakerId ?? null;
+  const [speakerZoom, setSpeakerZoom] = useState<{
+    sceneId: string | null;
+    speakerId: string | null;
+    awaitingZoom: boolean;
+  }>({
+    sceneId: currentSceneId,
+    speakerId: currentSpeakerId,
+    awaitingZoom: false,
+  });
+  if (
+    speakerZoom.sceneId !== currentSceneId
+    || speakerZoom.speakerId !== currentSpeakerId
+  ) {
+    const switchedInScene = Boolean(
+      !reducedMotion
+      && currentSceneId
+      && speakerZoom.sceneId === currentSceneId
+      && speakerZoom.speakerId
+      && currentSpeakerId
+      && speakerZoom.speakerId !== currentSpeakerId,
+    );
+    setSpeakerZoom({
+      sceneId: currentSceneId,
+      speakerId: currentSpeakerId,
+      awaitingZoom: switchedInScene,
+    });
+  }
+
+  // Depend only on the derived dismissal boolean so ResizeObserver measurements during an active
+  // zoom hold do not cancel and restart the 240ms timer (F-005).
+  const shouldDismissSpeakerZoom =
+    reducedMotion
+    || (activeMeasuredHead !== null && (bubbleSide !== "below" || belowLayout.pinTop));
+
+  useEffect(() => {
+    if (!speakerZoom.awaitingZoom) return;
+    if (shouldDismissSpeakerZoom) {
+      setSpeakerZoom((current) =>
+        current.awaitingZoom ? { ...current, awaitingZoom: false } : current,
+      );
+      return;
+    }
+    const targetSceneId = speakerZoom.sceneId;
+    const targetSpeakerId = speakerZoom.speakerId;
+    const timer = window.setTimeout(() => {
+      setSpeakerZoom((current) =>
+        current.awaitingZoom
+        && current.sceneId === targetSceneId
+        && current.speakerId === targetSpeakerId
+          ? { ...current, awaitingZoom: false }
+          : current,
+      );
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [
+    shouldDismissSpeakerZoom,
+    speakerZoom.awaitingZoom,
+    speakerZoom.sceneId,
+    speakerZoom.speakerId,
+  ]);
+
+  const awaitBelowSpeakerZoom =
+    !reducedMotion
+    && bubbleSide === "below"
+    && !belowLayout.pinTop
+    && speakerZoom.awaitingZoom;
+
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
     const isThinking = effectiveSubPhase === "thinking" && Boolean(activeBeat.thinking);
@@ -2412,6 +2565,7 @@ export function HomepageBroadcastStage({
           key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
           className={styles.headBubbleSlot}
           data-side={bubbleSide}
+          data-await-zoom={awaitBelowSpeakerZoom ? "true" : undefined}
           style={slotStyle}
           aria-live={paused || reducedMotion ? "polite" : "off"}
         >
@@ -2571,7 +2725,10 @@ export function HomepageBroadcastStage({
           data-cast-layer
           style={
             bubbleSide === "below"
-              ? { ["--below-actor-scale" as string]: String(Number(belowLayout.actorScale.toFixed(4))) }
+              ? {
+                  ["--below-actor-scale" as string]: String(Number(belowLayout.actorScale.toFixed(4))),
+                  ["--below-actor-translate-y" as string]: `${Number(belowLayout.actorTranslateY.toFixed(2))}px`,
+                }
               : undefined
           }
         >
@@ -2582,6 +2739,7 @@ export function HomepageBroadcastStage({
                 key={`${activeScene.id}:${actor.playerId}`}
                 actor={actor}
                 active={isActive}
+                pinTop={isActive && bubbleSide === "below" && belowLayout.pinTop}
                 slotIndex={idx}
                 totalActors={activeScene.actors.length}
                 sceneKey={activeScene.id}

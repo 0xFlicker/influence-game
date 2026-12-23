@@ -451,11 +451,12 @@ describe("HomepageBroadcastStage", () => {
       return { bubbleAnchor };
     };
 
-    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 100% / center bottom of 568)
+    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 50% / center center of castLayer, object-position: center center)
     const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
-      const localHeadY = (rectY + rectH / 2) * renderedH;
-      const originY = 710;
-      const screenY = originY + (localHeadY - actorH) * 1.06;
+      const imgTop = (actorH - renderedH) / 2;
+      const localHeadY = imgTop + (rectY + rectH / 2) * renderedH;
+      const originY = 64 + 646 / 2;
+      const screenY = originY + (localHeadY - actorH * 0.5) * 1.06;
       return screenY - 86;
     };
 
@@ -1330,7 +1331,11 @@ describe("HomepageBroadcastStage", () => {
         Object.defineProperty(sqImg, "naturalWidth", { configurable: true, value: 1000 });
         Object.defineProperty(sqImg, "naturalHeight", { configurable: true, value: 1000 });
         fireEvent.load(sqImg);
+        expect(sqActor.getAttribute("data-below-pin-top")).toBe("true");
+        expect(sqStage.getAttribute("data-below-pin-top")).toBeNull();
         expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+        // F-006: Centered origin + translateY = (renderedH * scale - boxH) / 2 = (304 * 1 - 357) / 2 = -26.5px
+        expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-translate-y"))).toBeCloseTo(-26.5, 2);
 
         // Simulate dock growth shrinking anchorHeight from 326 -> 290 while thinking stays active (F-002):
         // --below-actor-scale and --below-head-clearance update together on the same tick.
@@ -1344,6 +1349,9 @@ describe("HomepageBroadcastStage", () => {
         const scaleThinking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"));
         expect(scaleThinking).toBeGreaterThan(0.28);
         expect(scaleThinking).toBeLessThan(1);
+        const translateYThinking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-translate-y"));
+        // Verify centered origin + translateY places image top flush at cast top (0) and chin at scaledChinScreenY (F-006)
+        expect(translateYThinking).toBeCloseTo((304 * scaleThinking - 357) / 2, 1);
         const scaledChinScreenY = 96 + (0.22 + 0.44) * 304 * scaleThinking;
         const thinkingClearance = Number.parseFloat(sqAnchor.style.getPropertyValue("--below-head-clearance"));
         const thinkingBubbleTopY = 128 + thinkingClearance;
@@ -1361,6 +1369,372 @@ describe("HomepageBroadcastStage", () => {
         expect(speechBubbleTopY - 8).toBeGreaterThanOrEqual(scaledChinScreenY);
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
+
+        // Full-body cutouts on mobile (390x844, including 2:3 wider cutout where imgTop > 0) stay center-framed
+        // (no data-below-pin-top) for symmetric 2.5D depth zoom, and bubble clearance accounts for centered imgTop
+        // so the bubble sits cleanly below the speaker's chin.
+        const twoCutoutSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              actors: [
+                SAMPLE_SCENES.influence[0]!.actors[0]!,
+                {
+                  playerId: "p2",
+                  name: "Milo",
+                  avatarUrl: "/avatars/milo-avatar.png",
+                  cutoutUrl: "/avatars/milo-cutout.png",
+                  personaKey: "milo",
+                },
+              ],
+            },
+          ],
+        };
+        const viewCenteredZoom = render(<HomepageBroadcastStage initialScenes={twoCutoutSnap} />);
+        const czStage = viewCenteredZoom.container.querySelector("section") as HTMLElement;
+        const czCast = viewCenteredZoom.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const czAnchor = viewCenteredZoom.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const czActor = viewCenteredZoom.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        czStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 390, height: 693, right: 390, bottom: 762, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        czCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 165, width: 390, height: 519, right: 390, bottom: 684, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+        czAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 165, width: 358, height: 470, right: 374, bottom: 635, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(czActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(czActor, "offsetHeight", { configurable: true, value: 519 });
+        const czImg = viewCenteredZoom.getByAltText("Claudia") as HTMLImageElement;
+        // 2:3 full-body cutout -> rendered 304x456 inside 304x519 -> centered imgTop = 31.5px
+        Object.defineProperty(czImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(czImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(czImg);
+        expect(czStage.getAttribute("data-bubble-below")).toBe("true");
+        expect(czActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect(Number.parseFloat(czCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+        expect(Number.parseFloat(czCast.style.getPropertyValue("--below-actor-translate-y"))).toBe(0);
+        const czImgTop = (519 - 304 / (1000 / 1500)) / 2; // 31.5
+        const czExpectedChin = czImgTop + (0.03 + 0.14) * (304 / (1000 / 1500));
+        const czClearance = Number.parseFloat(czAnchor.style.getPropertyValue("--below-head-clearance"));
+        expect(czClearance).toBe(Math.ceil(czExpectedChin + 44));
+
+        // F-001, F-005, F-007: Initial beat and settled same-speaker thinking -> speaking stay immediate (no data-await-zoom),
+        // while switching to another centered speaker holds data-await-zoom="true" on the ORIGINAL 240ms timer across both
+        // rapid thinking -> speaking navigation and ResizeObserver updates, then clears once settled.
+        const initialSlot = czAnchor.querySelector('[data-side="below"]') as HTMLElement;
+        expect(initialSlot.getAttribute("data-await-zoom")).toBeNull();
+        clickStageSide(viewCenteredZoom.container, "right"); // Claudia thinking -> Claudia speaking (settled)
+        expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        const czSecondActor = viewCenteredZoom.container.querySelector('[data-active="false"]') as HTMLDivElement;
+        Object.defineProperty(czSecondActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(czSecondActor, "offsetHeight", { configurable: true, value: 519 });
+        const czSecondImg = viewCenteredZoom.getByAltText("Milo") as HTMLImageElement;
+        Object.defineProperty(czSecondImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(czSecondImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(czSecondImg);
+        const queuedZoomTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+        const prevSetTimeout = window.setTimeout;
+        const prevClearTimeout = window.clearTimeout;
+        window.setTimeout = ((cb: TimerHandler, ms?: number) => {
+          const entry = { cb: typeof cb === "function" ? (cb as () => void) : () => {}, ms: Number(ms ?? 0), cleared: false };
+          queuedZoomTimers.push(entry);
+          return queuedZoomTimers.length as unknown as ReturnType<typeof window.setTimeout>;
+        }) as unknown as typeof window.setTimeout;
+        window.clearTimeout = ((id: number) => {
+          const entry = queuedZoomTimers[id - 1];
+          if (entry) entry.cleared = true;
+        }) as unknown as typeof window.clearTimeout;
+        try {
+          clickStageSide(viewCenteredZoom.container, "right"); // Claudia speaking -> Milo thinking (speaker switch!)
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          // Capture the ORIGINAL 240ms zoom timer immediately after the speaker switch (F-007)
+          const zoomTimer = queuedZoomTimers.find((entry) => entry.ms === 240 && !entry.cleared);
+          expect(zoomTimer).toBeTruthy();
+          const zoomTimerCountAfterSwitch = queuedZoomTimers.filter((entry) => entry.ms === 240).length;
+          // Rapid navigation to Milo speaking BEFORE the 240ms timer fires must preserve the SAME timer
+          clickStageSide(viewCenteredZoom.container, "right");
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          expect(zoomTimer!.cleared).toBe(false);
+          expect(queuedZoomTimers.filter((entry) => entry.ms === 240).length).toBe(zoomTimerCountAfterSwitch);
+          // F-005: Repeated ResizeObserver measurements during an active hold must NOT cancel/restart the 240ms timer
+          czAnchor.getBoundingClientRect = () =>
+            ({ left: 16, top: 165, width: 358, height: 460, right: 374, bottom: 625, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+          let matchedAnchorObserver = false;
+          act(() => {
+            for (const entry of stageObservers) {
+              if (entry.observed.has(czAnchor)) {
+                matchedAnchorObserver = true;
+                entry.cb();
+              }
+            }
+          });
+          expect(matchedAnchorObserver).toBe(true);
+          expect(zoomTimer!.cleared).toBe(false);
+          expect(queuedZoomTimers.filter((entry) => entry.ms === 240).length).toBe(zoomTimerCountAfterSwitch);
+          // Once the original 240ms zoom-in timer settles, data-await-zoom clears cleanly
+          act(() => {
+            zoomTimer!.cb();
+          });
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+          // Subsequent same-speaker transition after zoom settled stays immediate (no new 240ms hold)
+          clickStageSide(viewCenteredZoom.container, "left"); // Milo speaking -> Milo thinking (already settled)
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        } finally {
+          window.setTimeout = prevSetTimeout;
+          window.clearTimeout = prevClearTimeout;
+        }
+        viewCenteredZoom.unmount();
+
+        // F-003: Opening speech-only beat on both centered (single-actor) and side-entering (two-actor) scenes
+        // renders immediate clearance with zero vertical entrance offset (data-enter="center" / "left" / "right").
+        for (const actors of [
+          [twoCutoutSnap.influence[0]!.actors[0]!],
+          twoCutoutSnap.influence[0]!.actors,
+        ]) {
+          const speechFirstSnap: PublicHomepageScenesSnapshot = {
+            ...twoCutoutSnap,
+            influence: [
+              {
+                ...twoCutoutSnap.influence[0]!,
+                actors,
+                beats: [
+                  {
+                    ...twoCutoutSnap.influence[0]!.beats[0]!,
+                    thinking: null,
+                    speech: "Opening line straight to speech.",
+                  },
+                ],
+              },
+            ],
+          };
+          const viewEntry = render(<HomepageBroadcastStage initialScenes={speechFirstSnap} />);
+          const entryStage = viewEntry.container.querySelector("section") as HTMLElement;
+          const entryCast = viewEntry.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+          const entryAnchor = viewEntry.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+          const entryActor = viewEntry.container.querySelector('[data-active="true"]') as HTMLDivElement;
+          entryStage.getBoundingClientRect = () =>
+            ({ left: 0, top: 69, width: 390, height: 693, right: 390, bottom: 762, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+          entryCast.getBoundingClientRect = () =>
+            ({ left: 0, top: 165, width: 390, height: 519, right: 390, bottom: 684, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+          entryAnchor.getBoundingClientRect = () =>
+            ({ left: 16, top: 165, width: 358, height: 470, right: 374, bottom: 635, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+          Object.defineProperty(entryActor, "offsetWidth", { configurable: true, value: 304 });
+          Object.defineProperty(entryActor, "offsetHeight", { configurable: true, value: 519 });
+          const entryImg = viewEntry.getByAltText("Claudia") as HTMLImageElement;
+          Object.defineProperty(entryImg, "naturalWidth", { configurable: true, value: 1000 });
+          Object.defineProperty(entryImg, "naturalHeight", { configurable: true, value: 1500 });
+          fireEvent.load(entryImg);
+          expect(entryStage.getAttribute("data-bubble-below")).toBe("true");
+          expect(entryActor.getAttribute("data-enter")).toBe(actors.length === 1 ? "center" : "left");
+          expect(entryActor.getAttribute("data-below-pin-top")).toBeNull();
+          const entrySlot = entryAnchor.querySelector('[data-side="below"]') as HTMLElement;
+          expect(entrySlot.getAttribute("data-await-zoom")).toBeNull();
+          const entryClearance = Number.parseFloat(entryAnchor.style.getPropertyValue("--below-head-clearance"));
+          expect(entryClearance).toBe(Math.ceil(czExpectedChin + 20));
+          viewEntry.unmount();
+        }
+
+        // F-002 & F-006: Mixed full-body cutout + square-avatar cast switching speakers in BOTH directions must keep
+        // data-below-pin-top scoped strictly to the active square-avatar speaker so background full-body actors
+        // retain centered 2.5D depth framing and outgoing pinned actors interpolate smoothly from centered origin.
+        const mixedCastSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              actors: [
+                SAMPLE_SCENES.influence[0]!.actors[0]!,
+                {
+                  playerId: "p2",
+                  name: "Milo",
+                  avatarUrl: "/avatars/milo-square.png",
+                  cutoutUrl: null,
+                  personaKey: "milo",
+                  headRectangle: null,
+                },
+              ],
+            },
+          ],
+        };
+        const viewMixed = render(<HomepageBroadcastStage initialScenes={mixedCastSnap} />);
+        const mixedStage = viewMixed.container.querySelector("section") as HTMLElement;
+        const mixedCast = viewMixed.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const mixedAnchor = viewMixed.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const mixedActors = Array.from(mixedCast.children) as HTMLDivElement[];
+        const mixedFullBodyActor = mixedActors[0]!;
+        const mixedSquareActor = mixedActors[1]!;
+        mixedStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 390, height: 531, right: 390, bottom: 600, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        mixedCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 165, width: 390, height: 357, right: 390, bottom: 522, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+        mixedAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 197, width: 358, height: 290, right: 374, bottom: 487, x: 16, y: 197, toJSON: () => ({}) }) as DOMRect;
+        for (const el of mixedActors) {
+          Object.defineProperty(el, "offsetWidth", { configurable: true, value: 304 });
+          Object.defineProperty(el, "offsetHeight", { configurable: true, value: 357 });
+        }
+        const mixedFullImg = viewMixed.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(mixedFullImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(mixedFullImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(mixedFullImg);
+        const mixedSquareImg = viewMixed.getByAltText("Milo") as HTMLImageElement;
+        Object.defineProperty(mixedSquareImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(mixedSquareImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(mixedSquareImg);
+
+        // Beat 1: Full-body Claudia is active -> neither actor is top-pinned
+        expect(mixedFullBodyActor.getAttribute("data-active")).toBe("true");
+        expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
+
+        // Advance to Beat 2: Square-avatar Milo becomes active -> ONLY Milo gets data-below-pin-top="true",
+        // while background full-body Claudia stays center-framed (data-below-pin-top === null).
+        clickStageSide(viewMixed.container, "right"); // Claudia speaking
+        clickStageSide(viewMixed.container, "right"); // Milo thinking
+        expect(mixedSquareActor.getAttribute("data-active")).toBe("true");
+        expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBe("true");
+        expect(mixedFullBodyActor.getAttribute("data-active")).toBe("false");
+        expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+
+        // Reverse back from top-pinned square Milo to centered full-body Claudia (F-001 + F-002):
+        // Milo's outgoing top-pin measurement must NOT prematurely clear Claudia's 240ms zoom hold!
+        const mixedTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+        const origMixedSetTimeout = window.setTimeout;
+        const origMixedClearTimeout = window.clearTimeout;
+        window.setTimeout = ((cb: TimerHandler, ms?: number) => {
+          const entry = { cb: typeof cb === "function" ? (cb as () => void) : () => {}, ms: Number(ms ?? 0), cleared: false };
+          mixedTimers.push(entry);
+          return mixedTimers.length as unknown as ReturnType<typeof window.setTimeout>;
+        }) as unknown as typeof window.setTimeout;
+        window.clearTimeout = ((id: number) => {
+          const entry = mixedTimers[id - 1];
+          if (entry) entry.cleared = true;
+        }) as unknown as typeof window.clearTimeout;
+        try {
+          clickStageSide(viewMixed.container, "left"); // back to Claudia speaking
+          expect(mixedFullBodyActor.getAttribute("data-active")).toBe("true");
+          expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+          expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
+          expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          const returnZoomTimer = mixedTimers.find((entry) => entry.ms === 240 && !entry.cleared);
+          expect(returnZoomTimer).toBeTruthy();
+          act(() => {
+            returnZoomTimer!.cb();
+          });
+          expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        } finally {
+          window.setTimeout = origMixedSetTimeout;
+          window.clearTimeout = origMixedClearTimeout;
+        }
+        viewMixed.unmount();
+
+        // F-001 (desktop placement switch): 3-actor desktop viewport (730px) where outer speaker (left, 20%)
+        // fits a beside-head bubble, then switches to centered full-body speaker (50%) requiring below placement.
+        // The outgoing speaker's stale beside placement must NOT prematurely clear the incoming 240ms zoom hold.
+        const prevDesktopMatchMedia = window.matchMedia;
+        window.matchMedia = ((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        })) as unknown as typeof window.matchMedia;
+        try {
+          const desktopThreeCastSnap: PublicHomepageScenesSnapshot = {
+            ...SAMPLE_SCENES,
+            influence: [
+              {
+                ...SAMPLE_SCENES.influence[0]!,
+                actors: [
+                  SAMPLE_SCENES.influence[0]!.actors[0]!, // p1 Claudia at 20% (beside fits on right)
+                  {
+                    playerId: "p2",
+                    name: "Milo",
+                    avatarUrl: "/avatars/milo-avatar.png",
+                    cutoutUrl: "/avatars/milo-cutout.png",
+                    personaKey: "milo",
+                  }, // p2 Milo at 50% (centered -> below placement)
+                  {
+                    playerId: "p3",
+                    name: "Iris",
+                    avatarUrl: "/avatars/iris-avatar.png",
+                    cutoutUrl: "/avatars/iris-cutout.png",
+                    personaKey: "iris",
+                  }, // p3 Iris at 80%
+                ],
+              },
+            ],
+          };
+          const viewDeskSwitch = render(<HomepageBroadcastStage initialScenes={desktopThreeCastSnap} />);
+          const dsStage = viewDeskSwitch.container.querySelector("section") as HTMLElement;
+          const dsCast = viewDeskSwitch.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+          const dsAnchor = viewDeskSwitch.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+          const dsActors = Array.from(dsCast.children) as HTMLDivElement[];
+          dsStage.getBoundingClientRect = () =>
+            ({ left: 0, top: 69, width: 730, height: 694, right: 730, bottom: 763, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+          dsCast.getBoundingClientRect = () => {
+            const isBelow = dsStage.getAttribute("data-bubble-below") === "true";
+            const top = isBelow ? 78 : 64;
+            const height = 694 - top - 80;
+            return { left: 0, top: 69 + top, width: 730, height, right: 730, bottom: 69 + top + height, x: 0, y: 69 + top, toJSON: () => ({}) } as DOMRect;
+          };
+          dsAnchor.getBoundingClientRect = () =>
+            ({ left: 24, top: 155, width: 682, height: 470, right: 706, bottom: 625, x: 24, y: 155, toJSON: () => ({}) }) as DOMRect;
+          for (const el of dsActors) {
+            Object.defineProperty(el, "offsetWidth", { configurable: true, value: 280 });
+            Object.defineProperty(el, "offsetHeight", {
+              configurable: true,
+              get: () => (dsStage.getAttribute("data-bubble-below") === "true" ? 536 : 517),
+            });
+          }
+          for (const name of ["Claudia", "Milo", "Iris"]) {
+            const img = viewDeskSwitch.getByAltText(name) as HTMLImageElement;
+            Object.defineProperty(img, "naturalWidth", { configurable: true, value: 1000 });
+            Object.defineProperty(img, "naturalHeight", { configurable: true, value: 1500 });
+            fireEvent.load(img);
+          }
+
+          // Beat 1: Outer speaker Claudia uses beside placement (right)
+          expect(dsStage.getAttribute("data-bubble-below")).toBeNull();
+          expect(dsAnchor.querySelector('[data-side="right"]')).toBeTruthy();
+
+          const dsTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+          const origDsSetTimeout = window.setTimeout;
+          const origDsClearTimeout = window.clearTimeout;
+          window.setTimeout = ((cb: TimerHandler, ms?: number) => {
+            const entry = { cb: typeof cb === "function" ? (cb as () => void) : () => {}, ms: Number(ms ?? 0), cleared: false };
+            dsTimers.push(entry);
+            return dsTimers.length as unknown as ReturnType<typeof window.setTimeout>;
+          }) as unknown as typeof window.setTimeout;
+          window.clearTimeout = ((id: number) => {
+            const entry = dsTimers[id - 1];
+            if (entry) entry.cleared = true;
+          }) as unknown as typeof window.clearTimeout;
+          try {
+            clickStageSide(viewDeskSwitch.container, "right"); // Claudia speaking (still beside)
+            expect(dsStage.getAttribute("data-bubble-below")).toBeNull();
+            clickStageSide(viewDeskSwitch.container, "right"); // Milo thinking (centered -> below, bottom-planted!)
+            expect(dsStage.getAttribute("data-bubble-below")).toBe("true");
+            expect(dsActors[1]!.getAttribute("data-below-pin-top")).toBeNull();
+            expect((dsAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+            const activeZoomTimer = dsTimers.find((entry) => entry.ms === 240 && !entry.cleared);
+            expect(activeZoomTimer).toBeTruthy();
+            act(() => {
+              activeZoomTimer!.cb();
+            });
+            expect((dsAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+          } finally {
+            window.setTimeout = origDsSetTimeout;
+            window.clearTimeout = origDsClearTimeout;
+          }
+          viewDeskSwitch.unmount();
+        } finally {
+          window.matchMedia = prevDesktopMatchMedia;
+        }
 
         // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)
         // cannot fit regular 0.28 min scale + 44px gap + 96px bubble, so it selects cramped styling directly
