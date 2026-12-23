@@ -210,10 +210,11 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
     if (name === "generate_production_image") {
       return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }, { isProducer }) });
     }
-    if ("purpose" in detail.scene && args.publicationAudience === "public" &&
-      (detail.scene.purpose !== "village" || detail.scene.audience !== "public")) {
-      throw new ReplayVisualError("This scene can only be published to private Werewolf production.", "invalid_publication_audience");
-    }
+    // `readProductionScene` above already enforces Mystery vs. Omniscient inventory
+    // authorization (Mystery callers only see village scenes). Omniscient callers
+    // may publish village, pack, and hunt scenes with `audience: "public"` so replay
+    // and Studio render them (while `bindWerewolfScene` keeps Mystery spoiler-free),
+    // or `"private"` for unpublished Studio drafts.
     const published = await controlVisualMedia(db, gameId, userId, {
       ...control, action: "publish", versionId: versionId!,
       expectedPublication: args.expectedPublication, audience: args.publicationAudience,
