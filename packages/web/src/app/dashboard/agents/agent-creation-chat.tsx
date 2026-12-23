@@ -272,6 +272,7 @@ export function AgentCreationChat({
     useState<AnonymousHumanCheckState>("idle");
   const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
   const [pendingDirectSend, setPendingDirectSend] = useState<string | null>(null);
+  const [failedDirectSend, setFailedDirectSend] = useState<string | null>(null);
   const [forceInlineHumanCheck, setForceInlineHumanCheck] = useState(false);
 
   const autoSentIds = useRef<Set<string>>(new Set());
@@ -296,6 +297,7 @@ export function AgentCreationChat({
     ? "appearance"
     : "character";
   const hasIngredients = creationTraitIds.length > 0;
+  const verifyingHuman = pendingDirectSend !== null && !working;
   const autoSendStarting = Boolean(
     autoSendRequest &&
       !ended &&
@@ -305,7 +307,7 @@ export function AgentCreationChat({
         humanSessionValid ||
         Boolean(autoSendRequest.turnstileToken)),
   );
-  const composerBusy = working || autoSendStarting;
+  const composerBusy = working || autoSendStarting || verifyingHuman;
 
   const canDirectBringToLife =
     hasCharacter &&
@@ -326,7 +328,6 @@ export function AgentCreationChat({
     Boolean(siteKey) &&
     !humanSessionValid &&
     (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
-  const verifyingHuman = pendingDirectSend !== null && !working;
 
   const openingMessage: CharacterConversationMessage = {
     role: "assistant",
@@ -536,6 +537,7 @@ export function AgentCreationChat({
         setHumanCheckResetKey((value) => value + 1);
       }
       setForceInlineHumanCheck(true);
+      setFailedDirectSend(null);
       setPendingDirectSend(text);
       return;
     }
@@ -558,6 +560,7 @@ export function AgentCreationChat({
 
     setIngredientsOpen(false);
     setForceInlineHumanCheck(false);
+    setFailedDirectSend(null);
     setSubmitted(submittedMessage);
     setInput("");
     setPendingDirectSend(null);
@@ -733,7 +736,12 @@ export function AgentCreationChat({
       return;
     }
     if (inlineHumanState === "error" || inlineHumanState === "unavailable") {
+      const queued = pendingDirectSend;
       setPendingDirectSend(null);
+      setFailedDirectSend(queued);
+      if (queued) {
+        setInput((current) => current || queued);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- send reads current render closures intentionally
   }, [
@@ -769,7 +777,8 @@ export function AgentCreationChat({
       !autoSendRequest.turnstileToken &&
       !inlineHumanProof
     ) {
-      setInput(autoSendRequest.text);
+      setIngredientsOpen(false);
+      setFailedDirectSend(null);
       setForceInlineHumanCheck(true);
       setPendingDirectSend(autoSendRequest.text);
       return;
@@ -979,8 +988,10 @@ export function AgentCreationChat({
                 onProofChange={setInlineHumanProof}
                 onStateChange={setInlineHumanState}
                 onRetry={() => {
-                  if (input.trim() || hasIngredients) {
-                    setPendingDirectSend(input);
+                  if (failedDirectSend !== null) {
+                    const retryText = failedDirectSend;
+                    setFailedDirectSend(null);
+                    setPendingDirectSend(retryText);
                   }
                 }}
               />
@@ -1002,8 +1013,11 @@ export function AgentCreationChat({
                 key={ingredientMode}
                 mode={ingredientMode}
                 selected={submitted !== null ? [] : creationTraitIds}
-                onChange={onCreationTraitIdsChange}
-                disabled={locked}
+                onChange={(next) => {
+                  setFailedDirectSend(null);
+                  onCreationTraitIdsChange(next);
+                }}
+                disabled={locked || verifyingHuman}
                 showSelected={false}
                 onClose={() => setIngredientsOpen(false)}
               />
@@ -1199,7 +1213,10 @@ export function AgentCreationChat({
                   }
                   value={composerBusy ? "" : input}
                   maxLength={1400}
-                  onInput={(event) => setInput(event.currentTarget.value)}
+                  onInput={(event) => {
+                    setFailedDirectSend(null);
+                    setInput(event.currentTarget.value);
+                  }}
                   onKeyDown={(event) => {
                     if (
                       event.key === "Enter" &&

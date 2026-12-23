@@ -6,6 +6,7 @@ import { useRuntimeConfig } from "@/lib/runtime-config";
 import { loadTurnstileApi } from "@/lib/turnstile-loader";
 
 export const ANONYMOUS_CREATION_TURNSTILE_ACTION = "house_anonymous_create";
+const TURNSTILE_STARTUP_TIMEOUT_MS = 20_000;
 
 export type AnonymousHumanCheckState =
   | "idle"
@@ -49,6 +50,20 @@ export function AnonymousHumanCheck({
   useEffect(() => {
     onStateChangeRef.current?.(state);
   }, [state]);
+
+  // Bound non-interactive startup/verification waiting so a stalled script or widget never locks submission forever.
+  // Pauses automatically while the user is actively interacting with a checkbox.
+  useEffect(() => {
+    if (!siteKey || !pending || interactive || state !== "idle") return;
+    const timer = setTimeout(() => {
+      warmAbortRef.current?.abort();
+      warmAbortRef.current = null;
+      onProofChangeRef.current("");
+      setState("error");
+      setNotice("Verification timed out. Try again.");
+    }, TURNSTILE_STARTUP_TIMEOUT_MS);
+    return () => clearTimeout(timer);
+  }, [siteKey, pending, interactive, state, challenge, resetKey]);
 
   useEffect(() => {
     const container = containerRef.current;
