@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { WerewolfLearningFacts, werewolfLearningFacts, type WerewolfFacts } from "./werewolf-learning-facts";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { AgentOwnerNav } from "../agent-owner-nav";
 import type {
   OwnerLearningEligibleGameSummary,
   OwnerLearningEligibleInputs,
@@ -32,6 +33,12 @@ interface OwnerLearningEntryViewProps {
   preflightFailed: boolean;
   startPending: boolean;
   notice: string | null;
+  totalPendingMemoryCount?: number;
+  modePendingMemoryCount?: number;
+  modeApprovedMemoryCount?: number;
+  includePendingMemory?: boolean;
+  onToggleIncludePendingMemory?: (include: boolean) => void;
+  memoryPanel?: ReactNode;
   onChangeGameKind?: (gameKind: "influence" | "werewolf") => void;
   onChangeProfile: (profileId: string) => void;
   onToggleGame: (gameId: string) => void;
@@ -55,6 +62,12 @@ export function OwnerLearningEntryView({
   preflightFailed,
   startPending,
   notice,
+  totalPendingMemoryCount = 0,
+  modePendingMemoryCount = 0,
+  modeApprovedMemoryCount = 0,
+  includePendingMemory = true,
+  onToggleIncludePendingMemory,
+  memoryPanel,
   onChangeGameKind,
   onChangeProfile,
   onToggleGame,
@@ -84,15 +97,23 @@ export function OwnerLearningEntryView({
 
   if (!agentIdentity) {
     return (
-      <section className="olm-empty" data-testid="owner-learning-empty">
-        <p className="olm-kicker">Coaching review</p>
-        <h1>No eligible games yet.</h1>
-        <p>Once one of your agents completes a Daily Free Influence game or a Werewolf match, its recorded play can anchor a private coaching review.</p>
-        <div className="olm-button-row">
-          <Link href="/seasons" className="olm-button olm-button-primary">Go to Seasons</Link>
-          <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
-        </div>
-      </section>
+      <div className="olm-enter" data-testid="owner-learning-entry">
+        <AgentOwnerNav
+          agentId={selectedProfileId}
+          activeTab="brain"
+          pendingMemoryCount={totalPendingMemoryCount}
+        />
+        <section className="olm-empty mt-6" data-testid="owner-learning-empty">
+          <p className="olm-kicker">🧠 Agent Brain · Coaching review</p>
+          <h1>No eligible games yet.</h1>
+          <p>Once one of your agents completes a Daily Free Influence game or a Werewolf match, its recorded play can anchor a private coaching review.</p>
+          <div className="olm-button-row">
+            <Link href="/seasons" className="olm-button olm-button-primary">Go to Seasons</Link>
+            <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
+          </div>
+        </section>
+        {memoryPanel}
+      </div>
     );
   }
 
@@ -151,7 +172,7 @@ export function OwnerLearningEntryView({
         <Link href="/dashboard">Dashboard</Link><span>/</span>
         <Link href="/dashboard/agents">Agents</Link><span>/</span>
         <Link href={`/dashboard/agents/${encodeURIComponent(agentIdentity.agentProfileId)}`}>{agentIdentity.name}</Link><span>/</span>
-        <span>Review</span>
+        <span>Brain</span>
       </nav>
 
       <header className="olm-agent-head">
@@ -166,13 +187,19 @@ export function OwnerLearningEntryView({
             />
           </div>
           <div>
-            <p className="olm-kicker">Coaching review</p>
+            <p className="olm-kicker">🧠 Agent Brain</p>
             <h1>{agentIdentity.name}</h1>
             <p>{isWerewolf ? "Werewolf profile" : `Influence profile · ${shortRevision(agentIdentity.currentRevisionId)}`}</p>
           </div>
         </div>
         <span className="olm-credit"><i aria-hidden="true" />{reviewCreditLabel(eligible)}</span>
       </header>
+
+      <AgentOwnerNav
+        agentId={agentIdentity.agentProfileId}
+        activeTab="brain"
+        pendingMemoryCount={totalPendingMemoryCount}
+      />
     </>
   );
 
@@ -214,6 +241,7 @@ export function OwnerLearningEntryView({
               <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
             </div>
           </section>
+        {memoryPanel}
         <McpEntryCallout />
       </div>
     );
@@ -370,6 +398,37 @@ export function OwnerLearningEntryView({
             </fieldset>
           )}
 
+          {modePendingMemoryCount > 0 && onToggleIncludePendingMemory && (
+            <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-300/30 bg-amber-300/[0.06] px-3 py-2.5 text-xs text-text-secondary">
+              <input
+                type="checkbox"
+                checked={includePendingMemory}
+                onChange={(e) => onToggleIncludePendingMemory(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-300"
+              />
+              <span>
+                <strong className="font-semibold text-amber-100">
+                  Include {modePendingMemoryCount} pending memory suggestion
+                  {modePendingMemoryCount === 1 ? "" : "s"}
+                </strong>{" "}
+                in this review{" "}
+                <span className="text-text-muted">
+                  (if you apply the update, included suggestions
+                  {modeApprovedMemoryCount > 0
+                    ? ` and ${modeApprovedMemoryCount} active memory note${modeApprovedMemoryCount === 1 ? "" : "s"}`
+                    : ""}{" "}
+                  are compacted and cleared).
+                </span>
+              </span>
+            </label>
+          )}
+          {modePendingMemoryCount === 0 && modeApprovedMemoryCount > 0 && (
+            <p className="mt-3 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-text-muted">
+              Includes {modeApprovedMemoryCount} active memory note
+              {modeApprovedMemoryCount === 1 ? "" : "s"} (compacted and cleared if you apply the update).
+            </p>
+          )}
+
           {notice && <p className="olm-notice" role="status">{notice}</p>}
           <div className="olm-button-row">
             <button
@@ -496,6 +555,7 @@ export function OwnerLearningEntryView({
       )}
 
       {wolfFacts.map((entry) => <WerewolfLearningFacts key={entry.game.id} facts={entry} />)}
+      {memoryPanel}
       <McpEntryCallout />
     </div>
   );
@@ -742,12 +802,15 @@ export function resolveReviewTierCreditCost(
 ): number {
   const pricing = eligible.reviewPricing;
   if (!pricing || pricing.privileged) return 0;
-  const hasEarned = eligible.credit.mode === "unlimited" || eligible.credit.balance === 1;
   if (modelTier === "flagship") {
     return pricing.tiers.flagship.creditCost;
   }
+  if (pricing.hasGameMasterPass) {
+    return 0;
+  }
+  const hasEarned = eligible.credit.mode === "unlimited" || eligible.credit.balance === 1;
   if (modelTier === "high_craft") {
-    return pricing.hasGameMasterPass && hasEarned ? 0 : pricing.tiers.high_craft.creditCost;
+    return pricing.tiers.high_craft.creditCost;
   }
   return hasEarned ? 0 : pricing.tiers.balanced.extraReviewCredits;
 }
@@ -760,7 +823,9 @@ function formatReviewTierCostHint(
   const pricing = eligible.reviewPricing;
   if (!pricing || pricing.privileged) return null;
   if (creditCost > 0) return `${creditCost} cr`;
-  if (tier === "high_craft" && pricing.hasGameMasterPass) return "Pass included";
+  if (pricing.hasGameMasterPass) {
+    return tier === "high_craft" ? "Pass · Unlimited" : "Unlimited";
+  }
   return "Included";
 }
 

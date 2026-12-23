@@ -687,6 +687,19 @@ export interface PublicAgentPreview {
   };
 }
 
+export interface PublicAgentImpressionQuote {
+  id: string;
+  opponentName: string;
+  opponentAvatarUrl: string | null;
+  opponentProfileHref: string | null;
+  gameSlug: string;
+  gameTitle: string | null;
+  gameKind: "influence" | "werewolf";
+  stance: "helped" | "hindered";
+  quote: string;
+  createdAt: string;
+}
+
 export interface PublicAgentProfile extends PublicAgentPreview {
   profileHref: string;
   fullBodyImageUrl: string | null;
@@ -694,6 +707,7 @@ export interface PublicAgentProfile extends PublicAgentPreview {
   werewolfRecord: import("@influence/engine/house-participation").WerewolfParticipationRecord;
   awards: import("./championship").PublicAward[];
   recentResults: import("@influence/engine/house-participation").HouseParticipation[];
+  publicImpressions?: PublicAgentImpressionQuote[];
 }
 
 export interface PublicRosterAgent extends PublicAgentPreview {
@@ -3426,6 +3440,7 @@ export async function startOwnerLearningReview(input: {
   reviewScope?: OwnerLearningReviewScope;
   modelTier?: OwnerLearningModelTier;
   useHouseCredits?: boolean;
+  includePendingMemory?: boolean;
 }): Promise<OwnerLearningStartResult> {
   return apiFetch("/api/agent-learning/reviews", {
     method: "POST",

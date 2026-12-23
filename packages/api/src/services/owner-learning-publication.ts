@@ -14,6 +14,7 @@ import {
   reviewStrategyField,
 } from "./owner-learning-game.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
+import { clearAgentMemoryNotesByIdsInTransaction } from "./agent-memory.js";
 type Profile = typeof schema.agentProfiles.$inferSelect;
 /** The profile lock is held by the publishing transaction; learning resolves only on acceptance. */
 export async function finalizePublishedLearning(
@@ -81,6 +82,15 @@ export async function finalizePublishedLearning(
       resolution: usedCustomOverride ? "manual_update" : "applied",
       nowIso,
     });
+    if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
+      await clearAgentMemoryNotesByIdsInTransaction(tx, {
+        agentProfileId: review.agentProfileId,
+        ownerUserId: review.ownerUserId,
+        gameKind: review.gameKind,
+        noteIds: review.includedMemoryNoteIds,
+        nowIso,
+      });
+    }
     const event = createOwnerLearningEvent(
       "proposal_applied",
       {

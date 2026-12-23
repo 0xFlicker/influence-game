@@ -46,6 +46,30 @@ test("public agent view prioritizes saved full-body artwork and shows faction ou
   expect(html).toContain("Draws");
   expect(html).not.toContain("No public Werewolf results yet.");
 });
+test("public agent view renders Notes on the cast showcase with headshot, quote, and game link", () => {
+  const html = renderToString(<PublicAgentProfileView profile={{
+    ...profile,
+    publicImpressions: [
+      {
+        id: "q-1",
+        opponentName: "Lyra",
+        opponentAvatarUrl: "/portraits/lyra.png",
+        opponentProfileHref: null,
+        gameSlug: "young-white-crown",
+        gameTitle: "Young White Crown",
+        gameKind: "werewolf",
+        stance: "hindered",
+        quote: "Lyra read my bluff on Day 1 and never let the village forget it.",
+        createdAt: "2026-12-22T00:00:00.000Z",
+      },
+    ],
+  }} gameKind="all" />);
+  expect(html).toContain("Notes on the cast");
+  expect(html).toContain("Lyra read my bluff on Day 1 and never let the village forget it.");
+  expect(html).toContain('src="/portraits/lyra.png"');
+  expect(html).toContain('href="/games/young-white-crown"');
+  expect(html).toContain("Werewolf");
+});
 test("agent name navigation validates canonical targets without wrapping sibling controls", () => {
   const html = renderToString(<div><AgentProfileLink agentId="agent-1">Agent</AgentProfileLink><button>Portrait</button></div>);
   expect(html).toContain('href="/agents/agent-1"');

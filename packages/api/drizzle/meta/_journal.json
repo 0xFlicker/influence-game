@@ -1555,6 +1555,13 @@
       "when": 1797664000000,
       "tag": "0221_agent_memory_notebooks",
       "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1797665000000,
+      "tag": "0222_agent_memory_v2_and_public_quotes",
+      "breakpoints": true
     }
   ]
 }

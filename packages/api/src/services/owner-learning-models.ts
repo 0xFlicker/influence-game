@@ -130,9 +130,9 @@ export function isCurrentOwnerLearningSelectedModel(selectedModel: string): bool
 
 export const OWNER_LEARNING_REVIEW_RESERVATION_REASON = "owner_learning_review" as const;
 
-/** Rolling review cooldown in hours: 24h for Free, 6h for Game Master Pass. */
+/** Rolling review cooldown in hours: 24h for Free, 0h (unlimited) for Game Master Pass. */
 export const OWNER_LEARNING_FREE_ROLLING_HOURS = 24 as const;
-export const OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS = 6 as const;
+export const OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS = 0 as const;
 
 /** House Credits required for credit-funded reviews / tier upgrades. */
 export const OWNER_LEARNING_EXTRA_BALANCED_CREDITS = 20 as const;
@@ -171,14 +171,16 @@ export function quoteOwnerLearningReviewCredits(input: {
     };
   }
 
+  // Game Master Pass includes unlimited Balanced & High-Craft reviews at 0 credits.
+  if (input.hasGameMasterPass) {
+    return {
+      credits: 0,
+      requiresExplicitCreditOptIn: false,
+      consumesEarnedCredit: false,
+    };
+  }
+
   if (input.modelTier === "high_craft") {
-    if (input.hasGameMasterPass && input.hasEarnedReview) {
-      return {
-        credits: 0,
-        requiresExplicitCreditOptIn: false,
-        consumesEarnedCredit: true,
-      };
-    }
     return {
       credits: OWNER_LEARNING_HIGH_CRAFT_CREDITS,
       requiresExplicitCreditOptIn: true,
@@ -186,7 +188,7 @@ export function quoteOwnerLearningReviewCredits(input: {
     };
   }
 
-  // modelTier === "balanced"
+  // modelTier === "balanced" (Free tier)
   if (input.hasEarnedReview) {
     return {
       credits: 0,

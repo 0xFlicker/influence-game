@@ -38,6 +38,8 @@ export const agentMemoryNotebooks = pgTable(
       .references(() => users.id),
     version: integer("version").notNull().default(0),
     compactedGameCount: integer("compacted_game_count").notNull().default(0),
+    pendingInfluenceCount: integer("pending_influence_count").notNull().default(0),
+    pendingWerewolfCount: integer("pending_werewolf_count").notNull().default(0),
     lastCompactedGameId: text("last_compacted_game_id").references(() => games.id, {
       onDelete: "set null",
     }),

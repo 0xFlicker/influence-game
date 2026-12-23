@@ -5,6 +5,7 @@ import { PlayerProfileLink } from "@/components/player-profile-link";
 import { AwardShelf } from "@/components/award-shelf";
 import { ParticipationRows, participationFilters } from "@/components/participation-history";
 import { OwnerAgentActions } from "./owner-agent-actions";
+import { PublicAgentImpressions } from "./public-agent-impressions";
 import { ProfileArtwork } from "./profile-artwork";
 import { HouseShareButton } from "@/components/house-share-button";
 import styles from "@/components/public-profile.module.css";
@@ -77,6 +78,12 @@ export function PublicAgentProfileView({ profile, gameKind = "all", agentId }: {
             ) : <p className="mt-4 text-sm text-text-secondary">No public Werewolf results yet.</p>}
           </section>
         </div>
+        {profile.publicImpressions && profile.publicImpressions.length > 0 && (
+          <PublicAgentImpressions
+            agentName={profile.name}
+            impressions={profile.publicImpressions}
+          />
+        )}
         <section aria-labelledby="agent-history" className={styles.rules}>
           <h2 id="agent-history" className="text-2xl font-semibold tracking-tight text-text-primary">Recent completed games</h2>
           <p className="mt-1 text-sm text-text-secondary">Up to 20 public games. Contains spoilers.</p>

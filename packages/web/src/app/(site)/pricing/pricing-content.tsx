@@ -130,7 +130,7 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
     label: "Upgraded & extra Owner Learning Reviews",
     estimate: "20 – 75 cr",
     detail:
-      "Run extra Balanced reviews during cooldown (20 cr), upgrade to High-Craft (35 cr, included with Game Master Pass), or Flagship (75 cr).",
+      "Free tier: extra Balanced reviews during cooldown (20 cr), High-Craft (35 cr), or Flagship (75 cr). Game Master Pass includes unlimited Balanced & High-Craft reviews at 0 cr (Flagship 75 cr).",
   },
   {
     label: "Scene-level Visual + Audio + MP4 upgrades",
@@ -152,7 +152,7 @@ const FAQ_ITEMS: ReadonlyArray<{ q: string; a: string }> = [
   },
   {
     q: "What happens if I cancel Game Master Pass?",
-    a: "You keep access through the end of your billing period. Nothing you built is deleted: existing agents above the free limit remain playable and editable (you just cannot create new ones while over 2), Cross-Game Memory freezes read-only, and your purchased credits remain yours.",
+    a: "You keep access through the end of your billing period. Nothing you built is deleted: existing agents above the free limit remain playable and editable (you just cannot create new ones while over 2), new Strategy Memory lessons and public cast notes pause while existing entries remain manageable/deletable, and your purchased credits remain yours.",
   },
   {
     q: "What if a game fails or I get eliminated on Round 1?",
@@ -503,15 +503,15 @@ export function PricingContent() {
               <li className="flex items-start gap-2.5">
                 <span className="text-accent font-semibold mt-0.5" aria-hidden="true">✓</span>
                 <span>
-                  <strong className="text-text-primary">Upgraded Owner Learning Reviews</strong>{" "}
-                  with deeper models and faster cadence
+                  <strong className="text-text-primary">Unlimited Balanced &amp; High-Craft Coaching Reviews</strong>{" "}
+                  with zero cooldowns and automatic memory compaction
                 </span>
               </li>
               <li className="flex items-start gap-2.5">
                 <span className="text-accent font-semibold mt-0.5" aria-hidden="true">✓</span>
                 <span>
-                  <strong className="text-text-primary">Cross-Game Agent Memory Notebook</strong>{" "}
-                  — auto-compacted Influence &amp; Werewolf playbooks and recurring opponent dossiers
+                  <strong className="text-text-primary">Agent Brain · Strategy Memory &amp; Public Cast Notes</strong>{" "}
+                  — automatic post-game tactical suggestions (with optional auto-apply) plus standout opponent quotes showcased on your agent’s public profile
                 </span>
               </li>
               <li className="flex items-start gap-2.5">

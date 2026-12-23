@@ -46,6 +46,7 @@ import {
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { readMatchNarrativePage } from "./match-narrative-read-model.js";
+import { readAgentMemoryPlaybookSummaryForReview } from "./agent-memory.js";
 
 export const OWNER_LEARNING_MODEL = "openai:gpt-6.1-terra";
 export const OWNER_LEARNING_MODEL_ID = "gpt-6.1-terra";
@@ -101,6 +102,7 @@ export interface StartOwnerLearningReviewInput {
   reviewScope?: unknown;
   modelTier?: unknown;
   useHouseCredits?: boolean;
+  includePendingMemory?: boolean;
 }
 
 type ReviewCreditTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -394,6 +396,24 @@ export async function startOwnerLearningReview(
       reviewedRevisionId: liveSelection.currentRevisionId,
       gameIds,
     });
+    const memoryEntitled =
+      eligibleInputs.reviewPricing.hasGameMasterPass || eligibleInputs.reviewPricing.privileged;
+    let includedMemoryNoteIds: string[] | null = null;
+    if (memoryEntitled) {
+      const memorySummary = await readAgentMemoryPlaybookSummaryForReview(tx, {
+        agentProfileId: input.agentProfileId,
+        gameKind: liveSelection.gameKind,
+      });
+      const collected = [
+        ...memorySummary.approved.map((n) => n.id),
+        ...(input.includePendingMemory === true
+          ? memorySummary.pending.map((n) => n.id)
+          : []),
+      ];
+      if (collected.length > 0) {
+        includedMemoryNoteIds = collected;
+      }
+    }
     await tx.insert(schema.agentLearningReviews).values({
       id: reviewId,
       ownerUserId: input.ownerUserId,
@@ -415,6 +435,7 @@ export async function startOwnerLearningReview(
       analysisTrack: paidAnalysisTrack,
       analysisStatus: "queued",
       stage: initialStage,
+      includedMemoryNoteIds,
       startedAt: nowIso,
       createdAt: nowIso,
       updatedAt: nowIso,

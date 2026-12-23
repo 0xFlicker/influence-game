@@ -28,6 +28,7 @@ import {
   type OwnerLearningResolutionTransaction,
 } from "./owner-learning-resolution.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { clearAgentMemoryNotesByIdsInTransaction } from "./agent-memory.js";
 
 export type OwnerLearningApplyErrorCode =
   | "review_not_found"
@@ -59,6 +60,7 @@ export interface OwnerLearningApplyRead {
   receipt: AgentMutationReceipt;
   appliedAt: string | null;
   replayed: boolean;
+  clearedMemoryNoteCount?: number;
 }
 
 export async function applyOwnedOwnerLearningReview(
@@ -205,12 +207,22 @@ export async function applyOwnedOwnerLearningReview(
         await tx.insert(schema.agentLearningReviewApplications).values(
           await storeFields(application, { appliedFieldChanges: "json-gzip" }),
         );
+        let clearedMemoryNoteCount = 0;
         if (mutation.receipt.publication === "published") {
         await persistOwnerLearningResolution(tx, {
           review,
           resolution: usedCustomOverride ? "manual_update" : "applied",
           nowIso,
         });
+        if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
+          clearedMemoryNoteCount = await clearAgentMemoryNotesByIdsInTransaction(tx, {
+            agentProfileId: review.agentProfileId,
+            ownerUserId: review.ownerUserId,
+            gameKind: review.gameKind,
+            noteIds: review.includedMemoryNoteIds,
+            nowIso,
+          });
+        }
         await insertProposalAppliedEvent(tx, {
           ownerUserId: review.ownerUserId,
           reviewId: review.id,
@@ -220,7 +232,10 @@ export async function applyOwnedOwnerLearningReview(
           nowIso,
         });
         }
-        return applicationRead(application, false);
+        return {
+          ...applicationRead(application, false),
+          clearedMemoryNoteCount,
+        };
       });
       abortActiveOwnerLearningReview(reviewId);
       if (!applied.replayed && applied.receipt.publication === "published") {

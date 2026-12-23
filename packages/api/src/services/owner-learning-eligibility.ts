@@ -347,7 +347,7 @@ export async function getOwnerLearningEligibleInputs(
     ? new Date(nextEligibleMs).toISOString()
     : null;
   let credit: OwnerLearningPublishedCredit;
-  if (unlimited) {
+  if (unlimited || hasGameMasterPass) {
     credit = { ...earnedCredit, mode: "unlimited", balance: null, nextAvailableAt: null };
   } else if (earnedCredit.balance === 0) {
     credit = { ...earnedCredit, mode: "metered", balance: 0, nextAvailableAt: null };
@@ -543,17 +543,17 @@ export async function getOwnerLearningEligibleInputs(
       hasGameMasterPass,
       privileged,
       houseCreditBalance: wallet.totalCredits,
-      rollingCooldownHours: hasGameMasterPass
-        ? OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS
+      rollingCooldownHours: hasGameMasterPass || privileged
+        ? 0
         : OWNER_LEARNING_FREE_ROLLING_HOURS,
       tiers: {
         balanced: {
           includedWithEarned: true,
-          extraReviewCredits: privileged ? 0 : OWNER_LEARNING_EXTRA_BALANCED_CREDITS,
+          extraReviewCredits: privileged || hasGameMasterPass ? 0 : OWNER_LEARNING_EXTRA_BALANCED_CREDITS,
         },
         high_craft: {
           includedWithEarned: privileged || hasGameMasterPass,
-          creditCost: privileged ? 0 : OWNER_LEARNING_HIGH_CRAFT_CREDITS,
+          creditCost: privileged || hasGameMasterPass ? 0 : OWNER_LEARNING_HIGH_CRAFT_CREDITS,
         },
         flagship: {
           includedWithEarned: privileged,

@@ -2,11 +2,22 @@ import Link from "next/link";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
 import { AgentAvatarPreview } from "@/components/agent-avatar-preview";
 import type { SavedAgent } from "@/lib/api";
+import type { AgentMemoryPendingBadge } from "@/lib/agent-memory-api";
 import { agentNeedsPortraitCrop, hasFullBodyAgentArt } from "@/lib/agent-entry";
 import { PERSONAS } from "@/lib/personas";
 import styles from "./dashboard.module.css";
 
-export function DashboardAgentBench({ agents, loading, error }: { agents: SavedAgent[]; loading: boolean; error: string | null }) {
+export function DashboardAgentBench({
+  agents,
+  loading,
+  error,
+  memoryBadges = {},
+}: {
+  agents: SavedAgent[];
+  loading: boolean;
+  error: string | null;
+  memoryBadges?: Record<string, AgentMemoryPendingBadge>;
+}) {
   return <section aria-labelledby="dashboard-agents-title" data-testid="dashboard-agent-bench">
     <div className={styles.sectionHead}><div><h2 id="dashboard-agents-title">Your agents</h2><p>Meet your competitors</p></div><Link className={styles.link} href="/dashboard/agents">Manage agents →</Link></div>
     {error && agents.length > 0 && <p className={styles.message} role="alert">{error} Showing the last loaded agents.</p>}
@@ -59,7 +70,22 @@ export function DashboardAgentBench({ agents, loading, error }: { agents: SavedA
             </p>
           )}
         </div>
-        <Link className={styles.edit} href={editHref}>{needsHeadshot ? "Fix headshot" : "Edit"}</Link>
+        <div className="flex shrink-0 items-center gap-2">
+          <Link
+            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-amber-300/40 hover:bg-amber-300/10 hover:text-amber-100"
+            href={`/dashboard/agents/${encodeURIComponent(agent.id)}/review`}
+            aria-label={`Open ${agent.name} Brain${(memoryBadges[agent.id]?.totalPending ?? 0) > 0 ? ` (${memoryBadges[agent.id]!.totalPending} pending suggestions)` : ""}`}
+            title="Open Agent Brain (Coaching & Memory)"
+          >
+            <span aria-hidden="true">🧠</span>
+            {(memoryBadges[agent.id]?.totalPending ?? 0) > 0 && (
+              <span className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-400 px-1 py-0.5 text-[10px] font-bold leading-none text-black tabular-nums">
+                {memoryBadges[agent.id]!.totalPending}
+              </span>
+            )}
+          </Link>
+          <Link className={styles.edit} href={editHref}>{needsHeadshot ? "Fix headshot" : "Edit"}</Link>
+        </div>
       </div>;
     })}
     <Link className={`${styles.link} ${styles.create}`} href="/agents/create"><span aria-hidden="true">＋ </span>{agents.length ? "Create an agent" : "Create your first agent"}</Link>

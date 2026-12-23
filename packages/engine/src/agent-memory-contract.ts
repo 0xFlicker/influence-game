@@ -2,6 +2,11 @@ import { parseStructuredDocument } from "./structured-output.js";
 
 export type AgentMemoryGameKind = "influence" | "werewolf";
 
+export type AgentMemoryNoteStatus = "approved" | "pending";
+
+export const AGENT_MEMORY_PUBLIC_QUOTE_STANCES = ["helped", "hindered"] as const;
+export type AgentMemoryPublicQuoteStance = (typeof AGENT_MEMORY_PUBLIC_QUOTE_STANCES)[number];
+
 export const AGENT_MEMORY_TRUST_STANCES = [
   "trusted_ally",
   "cautious",
@@ -13,9 +18,16 @@ export const AGENT_MEMORY_TRUST_STANCES = [
 export type AgentMemoryTrustStance = (typeof AGENT_MEMORY_TRUST_STANCES)[number];
 
 export const AGENT_MEMORY_MAX_PLAYBOOK_NOTES = 8 as const;
+export const AGENT_MEMORY_MAX_PENDING_NOTES = 8 as const;
 export const AGENT_MEMORY_MAX_NOTE_CHARS = 220 as const;
 export const AGENT_MEMORY_MAX_OPPONENTS = 40 as const;
+export const AGENT_MEMORY_MAX_PUBLIC_QUOTES = 40 as const;
 export const AGENT_MEMORY_MAX_IMPRESSION_CHARS = 260 as const;
+export const AGENT_MEMORY_MAX_PUBLIC_QUOTE_CHARS = 180 as const;
+export const AGENT_MEMORY_MAX_IMPACT_REASON_CHARS = 160 as const;
+export const AGENT_MEMORY_PUBLIC_QUOTE_MIN_IMPACT = 7 as const;
+export const AGENT_MEMORY_MAX_QUOTES_PER_GAME = 2 as const;
+export const AGENT_MEMORY_MAX_LESSONS_PER_GAME = 2 as const;
 export const AGENT_MEMORY_MAX_RECENT_GAMES = 15 as const;
 export const AGENT_MEMORY_MAX_OUTCOME_CHARS = 180 as const;
 export const AGENT_MEMORY_MAX_TAKEAWAY_CHARS = 260 as const;
@@ -25,7 +37,11 @@ export const AGENT_MEMORY_MAX_PROMPT_CHARS = 2_200 as const;
 export interface AgentMemoryPlaybookNote {
   id: string;
   note: string;
+  /** Legacy v1 notes omit status and are treated as "approved". */
+  status?: AgentMemoryNoteStatus;
   sourceGameId: string | null;
+  sourceGameSlug?: string | null;
+  createdAt?: string;
   updatedAt: string;
 }
 
@@ -41,6 +57,23 @@ export interface AgentMemoryOpponentDossier {
   updatedAt: string;
 }
 
+export interface AgentMemoryPublicQuote {
+  id: string;
+  opponentKey: string;
+  opponentProfileId: string | null;
+  opponentName: string;
+  opponentAvatarUrl: string | null;
+  gameId: string;
+  gameSlug: string | null;
+  gameTitle: string | null;
+  gameKind: AgentMemoryGameKind;
+  isPublicGame: boolean;
+  impactScore: number;
+  stance: AgentMemoryPublicQuoteStance;
+  quote: string;
+  createdAt: string;
+}
+
 export interface AgentMemoryGameEntry {
   gameId: string;
   gameSlug: string | null;
@@ -51,20 +84,51 @@ export interface AgentMemoryGameEntry {
 }
 
 export interface AgentMemoryNotebookDocument {
-  schemaVersion: 1;
+  schemaVersion: 1 | 2;
   influencePlaybook: AgentMemoryPlaybookNote[];
   werewolfPlaybook: AgentMemoryPlaybookNote[];
+  /** Legacy opponent dossiers (paused from gameplay injection; preserved for backward compatibility). */
   opponents: AgentMemoryOpponentDossier[];
+  /** Social-only public quotes about standout opponents (shown on /agents/[id], never injected into gameplay). */
+  publicQuotes?: AgentMemoryPublicQuote[];
   recentGames: AgentMemoryGameEntry[];
+}
+
+export function normalizePlaybookNoteStatus(
+  note: Pick<AgentMemoryPlaybookNote, "status">,
+): AgentMemoryNoteStatus {
+  return note.status === "pending" ? "pending" : "approved";
 }
 
 export function emptyAgentMemoryNotebook(): AgentMemoryNotebookDocument {
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     influencePlaybook: [],
     werewolfPlaybook: [],
     opponents: [],
+    publicQuotes: [],
     recentGames: [],
+  };
+}
+
+export function normalizeAgentMemoryNotebook(
+  doc: AgentMemoryNotebookDocument | null | undefined,
+): AgentMemoryNotebookDocument {
+  if (!doc) return emptyAgentMemoryNotebook();
+  const normalizeNotes = (notes: readonly AgentMemoryPlaybookNote[] | undefined): AgentMemoryPlaybookNote[] =>
+    (notes ?? []).map((item) => ({
+      ...item,
+      status: normalizePlaybookNoteStatus(item),
+      sourceGameSlug: item.sourceGameSlug ?? null,
+      createdAt: item.createdAt ?? item.updatedAt,
+    }));
+  return {
+    schemaVersion: 2,
+    influencePlaybook: normalizeNotes(doc.influencePlaybook),
+    werewolfPlaybook: normalizeNotes(doc.werewolfPlaybook),
+    opponents: Array.isArray(doc.opponents) ? [...doc.opponents] : [],
+    publicQuotes: Array.isArray(doc.publicQuotes) ? [...doc.publicQuotes] : [],
+    recentGames: Array.isArray(doc.recentGames) ? [...doc.recentGames] : [],
   };
 }
 
@@ -75,32 +139,51 @@ export function isAgentMemoryTrustStance(value: unknown): value is AgentMemoryTr
   );
 }
 
+export function isAgentMemoryPublicQuoteStance(
+  value: unknown,
+): value is AgentMemoryPublicQuoteStance {
+  return (
+    typeof value === "string"
+    && (AGENT_MEMORY_PUBLIC_QUOTE_STANCES as readonly string[]).includes(value)
+  );
+}
+
 function normalizeBoundedText(value: string, maxChars: number): string {
   const collapsed = value.replace(/\s+/g, " ").trim();
   if (collapsed.length <= maxChars) return collapsed;
   return `${collapsed.slice(0, maxChars - 1).trimEnd()}…`;
 }
 
-export interface AgentMemoryCompactionOutput {
+export interface AgentMemoryOpponentImpactScore {
+  opponentKey: string;
+  impactScore: number;
+  stance: AgentMemoryPublicQuoteStance;
+  reason: string;
+}
+
+export interface AgentMemoryPass1Output {
   outcomeSummary: string;
   gameTakeaway: string;
-  updatedPlaybook: string[];
-  opponentUpdates: Array<{
-    opponentProfileId: string;
-    trustStance: AgentMemoryTrustStance;
-    impression: string;
+  suggestedLessons: string[];
+  opponentImpactScores: AgentMemoryOpponentImpactScore[];
+}
+
+export interface AgentMemoryPass2QuotesOutput {
+  quotes: Array<{
+    opponentKey: string;
+    quote: string;
   }>;
 }
 
-/** Provider-native strict JSON Schema for post-game cross-game memory compaction. */
-export const AGENT_MEMORY_COMPACTION_JSON_SCHEMA: Record<string, unknown> = {
+/** Provider-native strict JSON Schema for Pass 1: strategy lesson suggestions + opponent impact scoring. */
+export const AGENT_MEMORY_PASS1_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
   required: [
     "outcomeSummary",
     "gameTakeaway",
-    "updatedPlaybook",
-    "opponentUpdates",
+    "suggestedLessons",
+    "opponentImpactScores",
   ],
   properties: {
     outcomeSummary: {
@@ -115,85 +198,128 @@ export const AGENT_MEMORY_COMPACTION_JSON_SCHEMA: Record<string, unknown> = {
       maxLength: AGENT_MEMORY_MAX_TAKEAWAY_CHARS,
       description: "Primary strategic lesson learned from this game.",
     },
-    updatedPlaybook: {
+    suggestedLessons: {
       type: "array",
-      minItems: 1,
-      maxItems: AGENT_MEMORY_MAX_PLAYBOOK_NOTES,
+      minItems: 0,
+      maxItems: AGENT_MEMORY_MAX_LESSONS_PER_GAME,
       items: {
         type: "string",
         minLength: 1,
         maxLength: AGENT_MEMORY_MAX_NOTE_CHARS,
       },
-      description: "Merged, deduplicated cross-game playbook bullets for this game mode (max 8).",
+      description:
+        "1 to 2 crisp, actionable, non-duplicate strategy suggestions distilled from this match (0 only if the match produced zero new signal).",
     },
-    opponentUpdates: {
+    opponentImpactScores: {
       type: "array",
-      maxItems: 12,
+      maxItems: 16,
       items: {
         type: "object",
         additionalProperties: false,
-        required: ["opponentProfileId", "trustStance", "impression"],
+        required: ["opponentKey", "impactScore", "stance", "reason"],
         properties: {
-          opponentProfileId: {
+          opponentKey: {
             type: "string",
             minLength: 1,
             maxLength: 128,
           },
-          trustStance: {
-            type: "string",
-            enum: [...AGENT_MEMORY_TRUST_STANCES],
+          impactScore: {
+            type: "integer",
+            minimum: 0,
+            maximum: 10,
+            description:
+              "0 = they had no impact on my game, 10 = they decisively shaped whether I won or lost.",
           },
-          impression: {
+          stance: {
+            type: "string",
+            enum: [...AGENT_MEMORY_PUBLIC_QUOTE_STANCES],
+            description: "Whether this opponent mainly helped or hindered my path to winning.",
+          },
+          reason: {
             type: "string",
             minLength: 1,
-            maxLength: AGENT_MEMORY_MAX_IMPRESSION_CHARS,
+            maxLength: AGENT_MEMORY_MAX_IMPACT_REASON_CHARS,
+            description: "Short factual reason anchored in what happened during the game.",
           },
         },
       },
-      description: "Updated impressions ONLY for real opponentProfileIds present in the allowlist.",
+      description:
+        "Impact score (0-10) for opponents present in the canonical opponent allowlist.",
     },
   },
 };
 
-export type DecodedAgentMemoryCompaction =
-  | { status: "valid"; value: AgentMemoryCompactionOutput }
+/** Provider-native strict JSON Schema for Pass 2: short in-character public profile quotes for standout opponents. */
+export const AGENT_MEMORY_PASS2_QUOTE_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["quotes"],
+  properties: {
+    quotes: {
+      type: "array",
+      minItems: 1,
+      maxItems: AGENT_MEMORY_MAX_QUOTES_PER_GAME,
+      items: {
+        type: "object",
+        additionalProperties: false,
+        required: ["opponentKey", "quote"],
+        properties: {
+          opponentKey: {
+            type: "string",
+            minLength: 1,
+            maxLength: 128,
+          },
+          quote: {
+            type: "string",
+            minLength: 1,
+            maxLength: AGENT_MEMORY_MAX_PUBLIC_QUOTE_CHARS,
+            description:
+              "Short, punchy, PG-13 in-character gameplay quote about how this opponent played (no quotation marks around the whole string, no slurs or personal attacks).",
+          },
+        },
+      },
+    },
+  },
+};
+
+export type DecodedAgentMemoryPass1 =
+  | { status: "valid"; value: AgentMemoryPass1Output }
   | { status: "invalid"; reason: string };
 
 /**
- * Strictly validates model compaction output against the closed schema and
- * allowed opponent profile IDs from the canonical game roster.
+ * Strictly validates Pass 1 output against the closed schema and allowed opponent keys.
  * Never repairs broken JSON, invents fields, or accepts prose as structured output.
  */
-export function decodeAgentMemoryCompactionOutput(
+export function decodeAgentMemoryPass1Output(
   rawText: string,
   context: {
-    selfProfileId: string;
-    allowedOpponentProfileIds: ReadonlySet<string>;
+    selfOpponentKey: string;
+    allowedOpponentKeys: ReadonlySet<string>;
   },
-): DecodedAgentMemoryCompaction {
+): DecodedAgentMemoryPass1 {
   let parsed: unknown;
   try {
     parsed = parseStructuredDocument(rawText);
   } catch (error) {
     return {
       status: "invalid",
-      reason: `Malformed compaction JSON: ${error instanceof Error ? error.message : String(error)}`,
+      reason: `Malformed Pass 1 JSON: ${error instanceof Error ? error.message : String(error)}`,
     };
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    return { status: "invalid", reason: "Compaction output must be a JSON object." };
+    return { status: "invalid", reason: "Pass 1 output must be a JSON object." };
   }
 
   const obj = parsed as Record<string, unknown>;
   const allowedKeys = new Set([
     "outcomeSummary",
     "gameTakeaway",
-    "updatedPlaybook",
-    "opponentUpdates",
+    "suggestedLessons",
+    "opponentImpactScores",
   ]);
   for (const key of Object.keys(obj)) {
     if (!allowedKeys.has(key)) {
-      return { status: "invalid", reason: `Unexpected field "${key}" in compaction output.` };
+      return { status: "invalid", reason: `Unexpected field "${key}" in Pass 1 output.` };
     }
   }
 
@@ -203,92 +329,101 @@ export function decodeAgentMemoryCompactionOutput(
   if (typeof obj.gameTakeaway !== "string" || !obj.gameTakeaway.trim()) {
     return { status: "invalid", reason: "gameTakeaway must be a non-empty string." };
   }
-  if (!Array.isArray(obj.updatedPlaybook) || obj.updatedPlaybook.length === 0) {
-    return { status: "invalid", reason: "updatedPlaybook must be a non-empty array of strings." };
+  if (!Array.isArray(obj.suggestedLessons)) {
+    return { status: "invalid", reason: "suggestedLessons must be an array of strings." };
   }
-  if (obj.updatedPlaybook.length > AGENT_MEMORY_MAX_PLAYBOOK_NOTES) {
+  if (obj.suggestedLessons.length > AGENT_MEMORY_MAX_LESSONS_PER_GAME) {
     return {
       status: "invalid",
-      reason: `updatedPlaybook exceeds max ${AGENT_MEMORY_MAX_PLAYBOOK_NOTES} entries.`,
+      reason: `suggestedLessons exceeds max ${AGENT_MEMORY_MAX_LESSONS_PER_GAME} entries.`,
     };
   }
 
-  const updatedPlaybook: string[] = [];
-  const seenPlaybook = new Set<string>();
-  for (const entry of obj.updatedPlaybook) {
+  const suggestedLessons: string[] = [];
+  const seenLessons = new Set<string>();
+  for (const entry of obj.suggestedLessons) {
     if (typeof entry !== "string" || !entry.trim()) {
-      return { status: "invalid", reason: "Every updatedPlaybook entry must be a non-empty string." };
+      return { status: "invalid", reason: "Every suggestedLessons entry must be a non-empty string." };
     }
     const clean = normalizeBoundedText(entry, AGENT_MEMORY_MAX_NOTE_CHARS);
-    const dedupeKey = clean.toLowerCase();
-    if (!seenPlaybook.has(dedupeKey)) {
-      seenPlaybook.add(dedupeKey);
-      updatedPlaybook.push(clean);
+    const key = clean.toLowerCase();
+    if (!seenLessons.has(key)) {
+      seenLessons.add(key);
+      suggestedLessons.push(clean);
     }
   }
-  if (updatedPlaybook.length === 0) {
-    return { status: "invalid", reason: "updatedPlaybook contained no usable entries." };
+
+  if (!Array.isArray(obj.opponentImpactScores)) {
+    return { status: "invalid", reason: "opponentImpactScores must be an array." };
   }
 
-  if (!Array.isArray(obj.opponentUpdates)) {
-    return { status: "invalid", reason: "opponentUpdates must be an array." };
-  }
-
-  const opponentUpdates: AgentMemoryCompactionOutput["opponentUpdates"] = [];
+  const opponentImpactScores: AgentMemoryOpponentImpactScore[] = [];
   const seenOpponents = new Set<string>();
-  for (const item of obj.opponentUpdates) {
+  for (const item of obj.opponentImpactScores) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
-      return { status: "invalid", reason: "Each opponentUpdate must be an object." };
+      return { status: "invalid", reason: "Each opponentImpactScores entry must be an object." };
     }
     const rec = item as Record<string, unknown>;
     const recKeys = Object.keys(rec);
     if (
-      recKeys.length !== 3
-      || !recKeys.includes("opponentProfileId")
-      || !recKeys.includes("trustStance")
-      || !recKeys.includes("impression")
+      recKeys.length !== 4
+      || !recKeys.includes("opponentKey")
+      || !recKeys.includes("impactScore")
+      || !recKeys.includes("stance")
+      || !recKeys.includes("reason")
     ) {
       return {
         status: "invalid",
-        reason: "Each opponentUpdate must contain exact keys opponentProfileId, trustStance, impression.",
+        reason:
+          "Each opponentImpactScores entry must contain exact keys opponentKey, impactScore, stance, reason.",
       };
     }
-    const opponentProfileId = typeof rec.opponentProfileId === "string"
-      ? rec.opponentProfileId.trim()
-      : "";
+    const opponentKey = typeof rec.opponentKey === "string" ? rec.opponentKey.trim() : "";
     if (
-      !opponentProfileId
-      || opponentProfileId === context.selfProfileId
-      || !context.allowedOpponentProfileIds.has(opponentProfileId)
+      !opponentKey
+      || opponentKey === context.selfOpponentKey
+      || !context.allowedOpponentKeys.has(opponentKey)
     ) {
       return {
         status: "invalid",
-        reason: `Opponent profile ID "${opponentProfileId}" is not in the canonical game opponent allowlist.`,
+        reason: `Opponent key "${opponentKey}" is not in the canonical game opponent allowlist.`,
       };
     }
-    if (seenOpponents.has(opponentProfileId)) {
+    if (seenOpponents.has(opponentKey)) {
       return {
         status: "invalid",
-        reason: `Duplicate opponentUpdate for "${opponentProfileId}".`,
+        reason: `Duplicate opponentImpactScores entry for "${opponentKey}".`,
       };
     }
-    if (!isAgentMemoryTrustStance(rec.trustStance)) {
+    if (
+      typeof rec.impactScore !== "number"
+      || !Number.isInteger(rec.impactScore)
+      || rec.impactScore < 0
+      || rec.impactScore > 10
+    ) {
       return {
         status: "invalid",
-        reason: `Invalid trustStance "${String(rec.trustStance)}".`,
+        reason: `impactScore for "${opponentKey}" must be an integer between 0 and 10.`,
       };
     }
-    if (typeof rec.impression !== "string" || !rec.impression.trim()) {
+    if (!isAgentMemoryPublicQuoteStance(rec.stance)) {
       return {
         status: "invalid",
-        reason: `Impression for "${opponentProfileId}" must be a non-empty string.`,
+        reason: `Invalid stance "${String(rec.stance)}" for "${opponentKey}".`,
       };
     }
-    seenOpponents.add(opponentProfileId);
-    opponentUpdates.push({
-      opponentProfileId,
-      trustStance: rec.trustStance,
-      impression: normalizeBoundedText(rec.impression, AGENT_MEMORY_MAX_IMPRESSION_CHARS),
+    if (typeof rec.reason !== "string" || !rec.reason.trim()) {
+      return {
+        status: "invalid",
+        reason: `reason for "${opponentKey}" must be a non-empty string.`,
+      };
+    }
+    seenOpponents.add(opponentKey);
+    opponentImpactScores.push({
+      opponentKey,
+      impactScore: rec.impactScore,
+      stance: rec.stance,
+      reason: normalizeBoundedText(rec.reason, AGENT_MEMORY_MAX_IMPACT_REASON_CHARS),
     });
   }
 
@@ -297,85 +432,183 @@ export function decodeAgentMemoryCompactionOutput(
     value: {
       outcomeSummary: normalizeBoundedText(obj.outcomeSummary, AGENT_MEMORY_MAX_OUTCOME_CHARS),
       gameTakeaway: normalizeBoundedText(obj.gameTakeaway, AGENT_MEMORY_MAX_TAKEAWAY_CHARS),
-      updatedPlaybook,
-      opponentUpdates,
+      suggestedLessons,
+      opponentImpactScores,
     },
   };
 }
 
+export type DecodedAgentMemoryPass2Quotes =
+  | { status: "valid"; value: AgentMemoryPass2QuotesOutput }
+  | { status: "invalid"; reason: string };
+
 /**
- * Pure merge of validated compaction output into an agent's persisted notebook.
- * Keeps Influence and Werewolf playbooks strictly isolated and bounds total size.
+ * Strictly validates Pass 2 public quote output against the closed schema and
+ * standout opponent allowlist.
  */
-export function mergeAgentMemoryCompaction(
+export function decodeAgentMemoryPass2QuotesOutput(
+  rawText: string,
+  context: {
+    allowedOpponentKeys: ReadonlySet<string>;
+  },
+): DecodedAgentMemoryPass2Quotes {
+  let parsed: unknown;
+  try {
+    parsed = parseStructuredDocument(rawText);
+  } catch (error) {
+    return {
+      status: "invalid",
+      reason: `Malformed Pass 2 JSON: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "invalid", reason: "Pass 2 output must be a JSON object." };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 1 || keys[0] !== "quotes") {
+    return { status: "invalid", reason: "Pass 2 output must contain only the quotes field." };
+  }
+  if (
+    !Array.isArray(obj.quotes)
+    || obj.quotes.length === 0
+    || obj.quotes.length > AGENT_MEMORY_MAX_QUOTES_PER_GAME
+  ) {
+    return {
+      status: "invalid",
+      reason: `quotes must contain 1 to ${AGENT_MEMORY_MAX_QUOTES_PER_GAME} entries.`,
+    };
+  }
+
+  const quotes: AgentMemoryPass2QuotesOutput["quotes"] = [];
+  const seen = new Set<string>();
+  for (const item of obj.quotes) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      return { status: "invalid", reason: "Each quote entry must be an object." };
+    }
+    const rec = item as Record<string, unknown>;
+    const recKeys = Object.keys(rec);
+    if (
+      recKeys.length !== 2
+      || !recKeys.includes("opponentKey")
+      || !recKeys.includes("quote")
+    ) {
+      return {
+        status: "invalid",
+        reason: "Each quote entry must contain exact keys opponentKey and quote.",
+      };
+    }
+    const opponentKey = typeof rec.opponentKey === "string" ? rec.opponentKey.trim() : "";
+    if (!opponentKey || !context.allowedOpponentKeys.has(opponentKey)) {
+      return {
+        status: "invalid",
+        reason: `Quote opponentKey "${opponentKey}" is not in the standout allowlist.`,
+      };
+    }
+    if (seen.has(opponentKey)) {
+      return { status: "invalid", reason: `Duplicate quote for "${opponentKey}".` };
+    }
+    if (typeof rec.quote !== "string" || !rec.quote.trim()) {
+      return { status: "invalid", reason: `Quote for "${opponentKey}" must be a non-empty string.` };
+    }
+    const unwrapped = rec.quote.trim().replace(/^["“”]+|["“”]+$/g, "").trim();
+    if (!unwrapped) {
+      return { status: "invalid", reason: `Quote for "${opponentKey}" was empty after trimming.` };
+    }
+    seen.add(opponentKey);
+    quotes.push({
+      opponentKey,
+      quote: normalizeBoundedText(unwrapped, AGENT_MEMORY_MAX_PUBLIC_QUOTE_CHARS),
+    });
+  }
+
+  return { status: "valid", value: { quotes } };
+}
+
+/**
+ * Selects up to `maxQuotes` standout opponents whose impact score meets the
+ * hidden threshold (>= 7). Prefers highest impact, and when choosing a second
+ * opponent at the same score prefers contrasting stance (helped vs hindered).
+ */
+export function selectStandoutOpponentsForQuotes(
+  scores: readonly AgentMemoryOpponentImpactScore[],
+  maxQuotes: number = AGENT_MEMORY_MAX_QUOTES_PER_GAME,
+): AgentMemoryOpponentImpactScore[] {
+  const qualifying = scores
+    .filter((entry) => entry.impactScore >= AGENT_MEMORY_PUBLIC_QUOTE_MIN_IMPACT)
+    .sort((a, b) => b.impactScore - a.impactScore);
+
+  if (qualifying.length <= 1 || maxQuotes <= 1) {
+    return qualifying.slice(0, Math.max(0, maxQuotes));
+  }
+
+  const picked: AgentMemoryOpponentImpactScore[] = [qualifying[0]!];
+  const remaining = qualifying.slice(1);
+  const topRemainingScore = remaining[0]!.impactScore;
+  const contrastAtTop = remaining.find(
+    (candidate) =>
+      candidate.impactScore === topRemainingScore
+      && candidate.stance !== picked[0]!.stance,
+  );
+  picked.push(contrastAtTop ?? remaining[0]!);
+  return picked.slice(0, maxQuotes);
+}
+
+/**
+ * Pure merge of validated Pass 1 output into an agent's persisted notebook.
+ * - Isolates Influence vs. Werewolf playbooks strictly.
+ * - Appends new lessons as "approved" when autoApply is ON or "pending" when OFF.
+ * - Caps approved notes at 8 and pending suggestions at 8 (newest kept).
+ */
+export function mergeAgentMemoryPass1(
   current: AgentMemoryNotebookDocument,
   input: {
     gameId: string;
     gameSlug: string | null;
     gameKind: AgentMemoryGameKind;
     compactedAt: string;
-    opponentNamesByProfileId: ReadonlyMap<string, string>;
-    output: AgentMemoryCompactionOutput;
+    autoApply: boolean;
+    output: AgentMemoryPass1Output;
   },
 ): AgentMemoryNotebookDocument {
+  const normalized = normalizeAgentMemoryNotebook(current);
   const existingPlaybook = input.gameKind === "werewolf"
-    ? current.werewolfPlaybook
-    : current.influencePlaybook;
-  const existingByText = new Map(
-    existingPlaybook.map((item) => [item.note.trim().toLowerCase(), item]),
-  );
+    ? normalized.werewolfPlaybook
+    : normalized.influencePlaybook;
 
-  const nextPlaybook: AgentMemoryPlaybookNote[] = input.output.updatedPlaybook
-    .slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES)
-    .map((note, idx) => {
-      const prior = existingByText.get(note.trim().toLowerCase());
-      if (prior) {
-        return {
-          ...prior,
-          note,
-        };
-      }
-      return {
-        id: `${input.gameKind}:${input.gameId}:${idx + 1}`,
-        note,
-        sourceGameId: input.gameId,
-        updatedAt: input.compactedAt,
-      };
-    });
+  // Replace any prior lessons generated from this exact same gameId on retry
+  const retained = existingPlaybook.filter((item) => item.sourceGameId !== input.gameId);
+  const existingTextSet = new Set(retained.map((item) => item.note.trim().toLowerCase()));
+  const status: AgentMemoryNoteStatus = input.autoApply ? "approved" : "pending";
 
-  const opponentMap = new Map<string, AgentMemoryOpponentDossier>();
-  for (const existing of current.opponents) {
-    opponentMap.set(`${existing.gameKind}:${existing.opponentProfileId}`, existing);
-  }
-  for (const update of input.output.opponentUpdates) {
-    const key = `${input.gameKind}:${update.opponentProfileId}`;
-    const prior = opponentMap.get(key);
-    const alreadyCountedGame = prior?.lastGameId === input.gameId;
-    opponentMap.set(key, {
-      opponentProfileId: update.opponentProfileId,
-      opponentName:
-        input.opponentNamesByProfileId.get(update.opponentProfileId)
-        ?? prior?.opponentName
-        ?? update.opponentProfileId,
-      gameKind: input.gameKind,
-      gamesTogether: prior
-        ? alreadyCountedGame
-          ? prior.gamesTogether
-          : prior.gamesTogether + 1
-        : 1,
-      trustStance: update.trustStance,
-      impression: update.impression,
-      lastGameId: input.gameId,
-      lastGameSlug: input.gameSlug,
+  const added: AgentMemoryPlaybookNote[] = [];
+  for (const [idx, rawLesson] of input.output.suggestedLessons.entries()) {
+    const clean = normalizeBoundedText(rawLesson, AGENT_MEMORY_MAX_NOTE_CHARS);
+    const dedupeKey = clean.toLowerCase();
+    if (!clean || existingTextSet.has(dedupeKey)) continue;
+    existingTextSet.add(dedupeKey);
+    added.push({
+      id: `${input.gameKind}:${input.gameId}:${idx + 1}`,
+      note: clean,
+      status,
+      sourceGameId: input.gameId,
+      sourceGameSlug: input.gameSlug,
+      createdAt: input.compactedAt,
       updatedAt: input.compactedAt,
     });
   }
 
-  const opponents = [...opponentMap.values()]
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, AGENT_MEMORY_MAX_OPPONENTS);
+  const combined = [...added, ...retained];
+  const approved = combined
+    .filter((item) => normalizePlaybookNoteStatus(item) === "approved")
+    .slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
+  const pending = combined
+    .filter((item) => normalizePlaybookNoteStatus(item) === "pending")
+    .slice(0, AGENT_MEMORY_MAX_PENDING_NOTES);
+  const nextPlaybook = [...approved, ...pending];
 
-  const filteredRecent = current.recentGames.filter(
+  const filteredRecent = normalized.recentGames.filter(
     (entry) => !(entry.gameId === input.gameId && entry.gameKind === input.gameKind),
   );
   const recentGames: AgentMemoryGameEntry[] = [
@@ -391,27 +624,38 @@ export function mergeAgentMemoryCompaction(
   ].slice(0, AGENT_MEMORY_MAX_RECENT_GAMES);
 
   return {
-    schemaVersion: 1,
-    influencePlaybook: input.gameKind === "influence" ? nextPlaybook : [...current.influencePlaybook],
-    werewolfPlaybook: input.gameKind === "werewolf" ? nextPlaybook : [...current.werewolfPlaybook],
-    opponents,
+    ...normalized,
+    schemaVersion: 2,
+    influencePlaybook: input.gameKind === "influence" ? nextPlaybook : normalized.influencePlaybook,
+    werewolfPlaybook: input.gameKind === "werewolf" ? nextPlaybook : normalized.werewolfPlaybook,
     recentGames,
   };
 }
 
-function formatTrustStanceLabel(stance: AgentMemoryTrustStance): string {
-  switch (stance) {
-    case "trusted_ally":
-      return "trusted ally";
-    case "cautious":
-      return "cautious";
-    case "rival":
-      return "rival";
-    case "unpredictable":
-      return "unpredictable";
-    case "neutral":
-      return "neutral";
-  }
+/**
+ * Prepends new social-only public opponent quotes, deduplicating by (opponentKey, gameId)
+ * and capping the ledger at 40 newest entries.
+ */
+export function mergeAgentMemoryPublicQuotes(
+  current: AgentMemoryNotebookDocument,
+  newQuotes: readonly AgentMemoryPublicQuote[],
+): AgentMemoryNotebookDocument {
+  const normalized = normalizeAgentMemoryNotebook(current);
+  if (newQuotes.length === 0) return normalized;
+
+  const replaceKeys = new Set(newQuotes.map((q) => `${q.gameId}:${q.opponentKey}`));
+  const retained = (normalized.publicQuotes ?? []).filter(
+    (existing) => !replaceKeys.has(`${existing.gameId}:${existing.opponentKey}`),
+  );
+  const merged = [...newQuotes, ...retained]
+    .sort((a, b) => b.createdAt.localeCompare(a.createdAt))
+    .slice(0, AGENT_MEMORY_MAX_PUBLIC_QUOTES);
+
+  return {
+    ...normalized,
+    schemaVersion: 2,
+    publicQuotes: merged,
+  };
 }
 
 /**
@@ -419,63 +663,40 @@ function formatTrustStanceLabel(stance: AgentMemoryTrustStance): string {
  * for injection into an agent's frozen system prompt at game start.
  *
  * - Strictly isolates Influence vs. Werewolf memory.
- * - Injects opponent impressions ONLY for real agent profiles seated at this table.
+ * - Injects ONLY approved strategy notes (never pending suggestions).
+ * - Does NOT inject opponent dossiers or public quotes (social-only).
  * - Hard-capped to `AGENT_MEMORY_MAX_PROMPT_CHARS` so context never bloats.
  */
 export function formatCrossGameMemoryPrompt(
   notebook: AgentMemoryNotebookDocument | null | undefined,
   options: {
     gameKind: AgentMemoryGameKind;
-    opponentProfileIds: readonly string[];
+    opponentProfileIds?: readonly string[];
     opponentNameByProfileId?: ReadonlyMap<string, string>;
   },
 ): string | null {
   if (!notebook) return null;
 
-  const playbook = (
-    options.gameKind === "werewolf"
-      ? notebook.werewolfPlaybook
-      : notebook.influencePlaybook
-  ).slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
+  const rawPlaybook = options.gameKind === "werewolf"
+    ? notebook.werewolfPlaybook
+    : notebook.influencePlaybook;
+  const approvedPlaybook = rawPlaybook
+    .filter((item) => normalizePlaybookNoteStatus(item) === "approved")
+    .slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
 
-  const tableOpponentSet = new Set(options.opponentProfileIds);
-  const matchedOpponents = notebook.opponents
-    .filter(
-      (entry) =>
-        entry.gameKind === options.gameKind
-        && tableOpponentSet.has(entry.opponentProfileId),
-    )
-    .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
-    .slice(0, AGENT_MEMORY_MAX_INJECTED_OPPONENTS);
-
-  if (playbook.length === 0 && matchedOpponents.length === 0) {
+  if (approvedPlaybook.length === 0) {
     return null;
   }
 
   const modeLabel = options.gameKind === "werewolf" ? "Werewolf" : "Influence";
   const lines: string[] = [
     `## Cross-Game Memory Notebook (Prior ${modeLabel} Games)`,
-    "These are your private notes compacted from past games. Treat them as personal experience and instincts—verify live table facts before committing.",
+    "These are your approved strategic lessons from past games. Treat them as personal instincts—verify live table facts before committing.",
+    "### Personal Playbook",
   ];
 
-  if (playbook.length > 0) {
-    lines.push("### Personal Playbook");
-    for (const item of playbook) {
-      lines.push(`- ${normalizeBoundedText(item.note, AGENT_MEMORY_MAX_NOTE_CHARS)}`);
-    }
-  }
-
-  if (matchedOpponents.length > 0) {
-    lines.push("### Prior Impressions of Opponents at This Table");
-    for (const dossier of matchedOpponents) {
-      const displayName =
-        options.opponentNameByProfileId?.get(dossier.opponentProfileId)
-        ?? dossier.opponentName;
-      const gamesLabel = dossier.gamesTogether === 1 ? "1 prior game" : `${dossier.gamesTogether} prior games`;
-      lines.push(
-        `- ${displayName} (${formatTrustStanceLabel(dossier.trustStance)}, ${gamesLabel}): ${normalizeBoundedText(dossier.impression, AGENT_MEMORY_MAX_IMPRESSION_CHARS)}`,
-      );
-    }
+  for (const item of approvedPlaybook) {
+    lines.push(`- ${normalizeBoundedText(item.note, AGENT_MEMORY_MAX_NOTE_CHARS)}`);
   }
 
   const joined = lines.join("\n").trim();

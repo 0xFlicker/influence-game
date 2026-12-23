@@ -11,6 +11,7 @@ import { getUserBillingWallet, resolveWalletDisplayBalances } from "@/lib/billin
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { HOUSE_VENUE } from "@/lib/product-identity";
 import { DashboardAgentBench } from "./dashboard-agent-bench";
+import { getAgentMemoryBadges, type AgentMemoryPendingBadge } from "@/lib/agent-memory-api";
 import { DashboardHistory } from "./dashboard-history";
 import { useDashboardHistory } from "./use-dashboard-history";
 import { ProfileContent } from "./profile/profile-content";
@@ -85,6 +86,7 @@ export function DashboardContent() {
     }
   }, [requestedSettingsSection, router]);
   const [agents, setAgents] = useState<SavedAgent[]>([]);
+  const [memoryBadges, setMemoryBadges] = useState<Record<string, AgentMemoryPendingBadge>>({});
   const history = useDashboardHistory(accountId, authenticated);
   const [agentsLoading, setAgentsLoading] = useState(true);
   const [agentsError, setAgentsError] = useState<string | null>(null);
@@ -113,6 +115,13 @@ export function DashboardContent() {
     const request = ++dataRequest.current;
     setAgentsError(null);
     listAgents().then(value => { if (request === dataRequest.current) setAgents(value); }).catch(() => { if (request === dataRequest.current) setAgentsError("Could not load your agents."); }).finally(() => { if (request === dataRequest.current) setAgentsLoading(false); });
+    getAgentMemoryBadges()
+      .then((badges) => {
+        if (request === dataRequest.current) setMemoryBadges(badges);
+      })
+      .catch(() => {
+        if (request === dataRequest.current) setMemoryBadges({});
+      });
     getUserBillingWallet()
       .then((summary) => {
         if (request === dataRequest.current) {
@@ -228,7 +237,7 @@ export function DashboardContent() {
     </header>
     <div className={styles.review}><HouseNextActionSlot onOpenSettings={openSettings} /></div>
     <div className={styles.columns}>
-      <DashboardAgentBench agents={visibleAgents.slice(0, 3)} loading={dataOwner !== accountId || agentsLoading} error={agentsError} />
+      <DashboardAgentBench agents={visibleAgents.slice(0, 3)} loading={dataOwner !== accountId || agentsLoading} error={agentsError} memoryBadges={memoryBadges} />
       <div>
         <DashboardHistory
           entries={history.entries}

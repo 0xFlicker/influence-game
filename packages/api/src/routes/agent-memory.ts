@@ -5,16 +5,32 @@ import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import {
   AgentMemoryError,
   clearAgentMemoryNotebook,
+  decideAgentMemoryNote,
+  deleteAgentPublicQuote,
+  editAgentMemoryNote,
   forgetAgentMemoryOpponent,
+  listOwnerPendingMemoryBadges,
   readAgentMemoryNotebook,
   requestManualAgentMemoryCompaction,
-  setAgentMemoryEnabled,
   updateAgentMemoryPlaybook,
+  updateAgentMemorySettings,
 } from "../services/agent-memory.js";
 
 function parseGameKind(raw: unknown): AgentMemoryGameKind | null {
   if (raw === "influence" || raw === "werewolf") return raw;
   return null;
+}
+
+async function parseJsonBody(req: { json: () => Promise<unknown> }): Promise<Record<string, unknown>> {
+  try {
+    const parsed = await req.json();
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Body must be a JSON object");
+    }
+    return parsed as Record<string, unknown>;
+  } catch {
+    throw new AgentMemoryError("invalid_input", "Request body must be a JSON object.", 400);
+  }
 }
 
 export function createAgentMemoryRoutes(db: DrizzleDB) {
@@ -28,12 +44,23 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     return c.json({ error: "Agent memory request failed." }, 500);
   });
 
+  app.use("/api/agent-profiles/memory-badges", requireAuth(db));
   app.use("/api/agent-profiles/:id/memory", requireAuth(db));
   app.use("/api/agent-profiles/:id/memory/*", requireAuth(db));
 
+  app.use("/api/agent-profiles/memory-badges", async (c, next) => {
+    c.header("Cache-Control", "private, no-store");
+    await next();
+  });
   app.use("/api/agent-profiles/:id/memory*", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
     await next();
+  });
+
+  app.get("/api/agent-profiles/memory-badges", async (c) => {
+    const user = c.get("user");
+    const badges = await listOwnerPendingMemoryBadges(db, user.id);
+    return c.json({ badges });
   });
 
   app.get("/api/agent-profiles/:id/memory", async (c) => {
@@ -49,40 +76,100 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
   app.patch("/api/agent-profiles/:id/memory/settings", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
-    let body: Record<string, unknown>;
-    try {
-      const parsed = await c.req.json();
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Body must be a JSON object");
-      }
-      body = parsed as Record<string, unknown>;
-    } catch {
-      throw new AgentMemoryError("invalid_input", "Request body must be a JSON object.", 400);
+    const body = await parseJsonBody(c.req);
+
+    // Support both v2 fields (`memoryAutoApply`, `publicImpressionsEnabled`) and legacy `memoryEnabled`
+    const memoryAutoApply =
+      typeof body.memoryAutoApply === "boolean"
+        ? body.memoryAutoApply
+        : typeof body.memoryEnabled === "boolean"
+          ? body.memoryEnabled
+          : undefined;
+    const publicImpressionsEnabled =
+      typeof body.publicImpressionsEnabled === "boolean"
+        ? body.publicImpressionsEnabled
+        : undefined;
+
+    if (memoryAutoApply === undefined && publicImpressionsEnabled === undefined) {
+      throw new AgentMemoryError(
+        "invalid_input",
+        "Provide memoryAutoApply and/or publicImpressionsEnabled booleans.",
+        400,
+      );
     }
-    if (typeof body.memoryEnabled !== "boolean") {
-      throw new AgentMemoryError("invalid_input", "memoryEnabled must be a boolean.", 400);
-    }
-    const updated = await setAgentMemoryEnabled(db, {
+
+    const updated = await updateAgentMemorySettings(db, {
       agentProfileId,
       actorUserId: user.id,
-      memoryEnabled: body.memoryEnabled,
+      memoryAutoApply,
+      publicImpressionsEnabled,
     });
-    return c.json(updated);
+    return c.json({
+      ...updated,
+      memoryEnabled: updated.entitled,
+    });
+  });
+
+  app.post("/api/agent-profiles/:id/memory/notes/:noteId/decision", async (c) => {
+    const user = c.get("user");
+    const agentProfileId = c.req.param("id");
+    const noteId = decodeURIComponent(c.req.param("noteId"));
+    const body = await parseJsonBody(c.req);
+    const gameKind = parseGameKind(body.gameKind);
+    if (!gameKind) {
+      throw new AgentMemoryError("invalid_input", "gameKind must be influence or werewolf.", 400);
+    }
+    if (body.decision !== "approve" && body.decision !== "dismiss") {
+      throw new AgentMemoryError("invalid_input", "decision must be approve or dismiss.", 400);
+    }
+    const view = await decideAgentMemoryNote(db, {
+      agentProfileId,
+      actorUserId: user.id,
+      gameKind,
+      noteId,
+      decision: body.decision,
+    });
+    return c.json(view);
+  });
+
+  app.patch("/api/agent-profiles/:id/memory/notes/:noteId", async (c) => {
+    const user = c.get("user");
+    const agentProfileId = c.req.param("id");
+    const noteId = decodeURIComponent(c.req.param("noteId"));
+    const body = await parseJsonBody(c.req);
+    const gameKind = parseGameKind(body.gameKind);
+    if (!gameKind) {
+      throw new AgentMemoryError("invalid_input", "gameKind must be influence or werewolf.", 400);
+    }
+    if (typeof body.note !== "string") {
+      throw new AgentMemoryError("invalid_input", "note must be a string.", 400);
+    }
+    const view = await editAgentMemoryNote(db, {
+      agentProfileId,
+      actorUserId: user.id,
+      gameKind,
+      noteId,
+      note: body.note,
+    });
+    return c.json(view);
+  });
+
+  app.delete("/api/agent-profiles/:id/memory/quotes/:quoteId", async (c) => {
+    const user = c.get("user");
+    const agentProfileId = c.req.param("id");
+    const quoteId = decodeURIComponent(c.req.param("quoteId"));
+    const view = await deleteAgentPublicQuote(db, {
+      agentProfileId,
+      actorUserId: user.id,
+      quoteId,
+    });
+    return c.json(view);
   });
 
   app.put("/api/agent-profiles/:id/memory/playbook", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
-    let body: Record<string, unknown>;
-    try {
-      const parsed = await c.req.json();
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Body must be a JSON object");
-      }
-      body = parsed as Record<string, unknown>;
-    } catch {
-      throw new AgentMemoryError("invalid_input", "Request body must be a JSON object.", 400);
-    }
+    const body = await parseJsonBody(c.req);
     const gameKind = parseGameKind(body.gameKind);
     if (!gameKind) {
       throw new AgentMemoryError("invalid_input", "gameKind must be influence or werewolf.", 400);
@@ -103,24 +190,16 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
     const opponentProfileId = c.req.param("opponentProfileId");
-    const rawKind = c.req.query("gameKind");
-    let gameKind: AgentMemoryGameKind | undefined;
-    if (rawKind !== undefined) {
-      const parsed = parseGameKind(rawKind);
-      if (!parsed) {
-        throw new AgentMemoryError(
-          "invalid_input",
-          "gameKind must be 'influence' or 'werewolf' when provided.",
-          400,
-        );
-      }
-      gameKind = parsed;
+    const rawGameKind = c.req.query("gameKind");
+    const gameKind = rawGameKind ? parseGameKind(rawGameKind) : undefined;
+    if (rawGameKind && !gameKind) {
+      throw new AgentMemoryError("invalid_input", "gameKind must be influence or werewolf.", 400);
     }
     const view = await forgetAgentMemoryOpponent(db, {
       agentProfileId,
       actorUserId: user.id,
       opponentProfileId,
-      ...(gameKind ? { gameKind } : {}),
+      gameKind: gameKind ?? undefined,
     });
     return c.json(view);
   });
@@ -128,9 +207,15 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
   app.delete("/api/agent-profiles/:id/memory", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
+    const rawGameKind = c.req.query("gameKind");
+    const gameKind = rawGameKind ? parseGameKind(rawGameKind) : undefined;
+    if (rawGameKind && !gameKind) {
+      throw new AgentMemoryError("invalid_input", "gameKind must be influence or werewolf.", 400);
+    }
     const view = await clearAgentMemoryNotebook(db, {
       agentProfileId,
       actorUserId: user.id,
+      gameKind: gameKind ?? undefined,
     });
     return c.json(view);
   });
@@ -138,26 +223,17 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
   app.post("/api/agent-profiles/:id/memory/compact", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
-    let body: Record<string, unknown>;
-    try {
-      const parsed = await c.req.json();
-      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("Body must be a JSON object");
-      }
-      body = parsed as Record<string, unknown>;
-    } catch {
-      throw new AgentMemoryError("invalid_input", "Request body must be a JSON object.", 400);
-    }
+    const body = await parseJsonBody(c.req);
     const gameId = typeof body.gameId === "string" ? body.gameId.trim() : "";
     if (!gameId) {
       throw new AgentMemoryError("invalid_input", "gameId is required.", 400);
     }
-    const queued = await requestManualAgentMemoryCompaction(db, {
+    const job = await requestManualAgentMemoryCompaction(db, {
       agentProfileId,
       actorUserId: user.id,
       gameId,
     });
-    return c.json(queued, 202);
+    return c.json(job, 202);
   });
 
   return app;

@@ -181,10 +181,17 @@ export function createOwnerLearningRoutes(
       "reviewScope",
       "modelTier",
       "useHouseCredits",
+      "includePendingMemory",
     ]);
     if (!body.ok) return c.json(body.error, 400);
     if (body.value.useHouseCredits !== undefined && typeof body.value.useHouseCredits !== "boolean") {
       return errorResponse(c, 400, "invalid_input", "useHouseCredits must be a boolean");
+    }
+    if (
+      body.value.includePendingMemory !== undefined
+      && typeof body.value.includePendingMemory !== "boolean"
+    ) {
+      return errorResponse(c, 400, "invalid_input", "includePendingMemory must be a boolean");
     }
     let idempotencyKey: string;
     try {
@@ -201,6 +208,9 @@ export function createOwnerLearningRoutes(
         ...(body.value.reviewScope !== undefined ? { reviewScope: body.value.reviewScope } : {}),
         ...(body.value.modelTier !== undefined ? { modelTier: body.value.modelTier } : {}),
         ...(body.value.useHouseCredits !== undefined ? { useHouseCredits: body.value.useHouseCredits } : {}),
+        ...(body.value.includePendingMemory !== undefined
+          ? { includePendingMemory: body.value.includePendingMemory }
+          : {}),
       }, {
         projector: dependencies.projector,
         generationEnabled,

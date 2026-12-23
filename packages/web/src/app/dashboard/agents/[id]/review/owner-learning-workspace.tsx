@@ -28,6 +28,8 @@ import {
 import { OwnerLearningEntryView, resolveReviewTierCreditCost } from "./owner-learning-entry";
 import { OwnerLearningReviewView, type OwnerLearningApplySelection } from "./owner-learning-review";
 import { formatAvailabilityTimestamp, isReviewPolling, reviewPath } from "./owner-learning-model";
+import { AgentBrainMemoryPanel } from "../agent-memory-notebook";
+import type { AgentMemoryNotebookView } from "@/lib/agent-memory-api";
 
 function defaultSelectedGameIds(profile: OwnerLearningEligibleInputs["profiles"][number]): string[] {
   if (profile.recommendedGameIds.length > 0) return profile.recommendedGameIds;
@@ -48,6 +50,8 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   const [selectedGameIds, setSelectedGameIds] = useState<string[]>([]);
   const [reviewScope, setReviewScope] = useState<OwnerLearningReviewScope>("strategy_only");
   const [modelTier, setModelTier] = useState<OwnerLearningModelTier>("balanced");
+  const [includePendingMemory, setIncludePendingMemory] = useState(true);
+  const [memoryView, setMemoryView] = useState<AgentMemoryNotebookView | null>(null);
   const userChoseModelTierRef = useRef(false);
   const [preflight, setPreflight] = useState<OwnerLearningPreflight | null>(null);
   const [loading, setLoading] = useState(true);
@@ -206,7 +210,11 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     if (!eligible || !preflight || startPending) return;
     const tierCreditCost = resolveReviewTierCreditCost(eligible, modelTier);
     const usesHouseCredits = tierCreditCost > 0;
-    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}:${usesHouseCredits ? "credits" : "earned"}`;
+    const pendingInMode = gameKind === "werewolf"
+      ? (memoryView?.pendingWerewolfCount ?? 0)
+      : (memoryView?.pendingInfluenceCount ?? 0);
+    const shouldIncludePending = Boolean(memoryView?.entitled && pendingInMode > 0 && includePendingMemory);
+    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}:${usesHouseCredits ? "credits" : "earned"}:${shouldIncludePending ? "with-pending" : "no-pending"}`;
     if (!startIdentity.current || startIdentity.current.selection !== selection) {
       startIdentity.current = {
         selection,
@@ -223,6 +231,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         reviewScope,
         ...(eligible.canSelectModelTier || usesHouseCredits ? { modelTier } : {}),
         ...(usesHouseCredits ? { useHouseCredits: true } : {}),
+        ...(shouldIncludePending ? { includePendingMemory: true } : {}),
       });
       if (result.reviewId) {
         let targetAgentId = selectedProfileId;
@@ -275,6 +284,18 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       ?? (eligible.prompt.threshold && !eligible.prompt.suppressedByDismissal),
   );
 
+  const totalPendingMemory =
+    (memoryView?.pendingInfluenceCount ?? 0) + (memoryView?.pendingWerewolfCount ?? 0);
+  const modePendingMemory =
+    gameKind === "werewolf"
+      ? (memoryView?.pendingWerewolfCount ?? 0)
+      : (memoryView?.pendingInfluenceCount ?? 0);
+  const modeApprovedMemory = (
+    gameKind === "werewolf"
+      ? (memoryView?.notebook.werewolfPlaybook ?? [])
+      : (memoryView?.notebook.influencePlaybook ?? [])
+  ).filter((n) => n.status !== "pending").length;
+
   return (
     <OwnerLearningEntryView
       eligible={eligible}
@@ -289,6 +310,23 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       preflightFailed={preflightFailed}
       startPending={startPending}
       notice={notice}
+      totalPendingMemoryCount={totalPendingMemory}
+      modePendingMemoryCount={memoryView?.entitled ? modePendingMemory : 0}
+      modeApprovedMemoryCount={memoryView?.entitled ? modeApprovedMemory : 0}
+      includePendingMemory={includePendingMemory}
+      onToggleIncludePendingMemory={(next) => {
+        setIncludePendingMemory(next);
+        startIdentity.current = null;
+      }}
+      memoryPanel={
+        <AgentBrainMemoryPanel
+          key={selectedProfileId}
+          agentId={selectedProfileId}
+          gameKind={gameKind}
+          profileHref={agent?.profileHref}
+          onViewLoaded={setMemoryView}
+        />
+      }
       onChangeGameKind={changeGameKind}
       onChangeProfile={(id) => changeProfile(id)}
       onToggleGame={toggleGame}

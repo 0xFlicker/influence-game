@@ -58,6 +58,7 @@ import {
   isValidPublicAgentId,
   PUBLIC_AGENT_NOT_FOUND,
   readPublicAgentIdentity,
+  readPublicAgentImpressions,
   type PublicAgentProfileData,
   type PublicAgentProfileEnvelope,
 } from "./public-agent-profile.js";
@@ -260,6 +261,71 @@ const PUBLIC_ROLE_KEYS = new Set([
   "martyr",
 ]);
 
+function exactObjectWithOptional(
+  value: unknown,
+  requiredKeys: readonly string[],
+  optionalKeys: readonly string[],
+  label: string,
+): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${label} must be an object`);
+  }
+  const record = value as Record<string, unknown>;
+  const allowed = new Set([...requiredKeys, ...optionalKeys]);
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new Error(`${label} must contain exactly allowed keys (unexpected: ${key})`);
+    }
+  }
+  for (const key of requiredKeys) {
+    if (!(key in record)) {
+      throw new Error(`${label} must contain exactly required keys (missing: ${key})`);
+    }
+  }
+  return record;
+}
+
+function assertPublicImpressionsList(value: unknown, label: string): void {
+  if (!Array.isArray(value)) throw new Error(`${label} must be an array`);
+  if (value.length > 40) throw new Error(`${label} exceeds 40 entries`);
+  value.forEach((entry, index) => {
+    const itemLabel = `${label}[${index}]`;
+    const row = exactObject(
+      entry,
+      [
+        "id",
+        "opponentName",
+        "opponentAvatarUrl",
+        "opponentProfileHref",
+        "gameSlug",
+        "gameTitle",
+        "gameKind",
+        "stance",
+        "quote",
+        "createdAt",
+      ],
+      itemLabel,
+    );
+    assertString(row.id, `${itemLabel}.id`);
+    assertString(row.opponentName, `${itemLabel}.opponentName`);
+    assertNullableString(row.opponentAvatarUrl, `${itemLabel}.opponentAvatarUrl`);
+    const opponentHref = assertNullableString(row.opponentProfileHref, `${itemLabel}.opponentProfileHref`);
+    if (opponentHref !== null && !opponentHref.startsWith("/agents/")) {
+      throw new Error(`${itemLabel}.opponentProfileHref must be null or /agents/...`);
+    }
+    assertString(row.gameSlug, `${itemLabel}.gameSlug`);
+    assertNullableString(row.gameTitle, `${itemLabel}.gameTitle`);
+    if (row.gameKind !== "influence" && row.gameKind !== "werewolf") {
+      throw new Error(`${itemLabel}.gameKind is invalid`);
+    }
+    if (row.stance !== "helped" && row.stance !== "hindered") {
+      throw new Error(`${itemLabel}.stance is invalid`);
+    }
+    assertString(row.quote, `${itemLabel}.quote`);
+    assertString(row.createdAt, `${itemLabel}.createdAt`);
+  });
+}
+
 function exactObject(
   value: unknown,
   keys: readonly string[],
@@ -331,7 +397,7 @@ function assertAwardsList(value: unknown, label: string): void {
 }
 
 function assertParticipationEntry(value: unknown, label: string): void {
-  const entry = exactObject(
+  const entry = exactObjectWithOptional(
     value,
     [
       "gameId",
@@ -345,8 +411,23 @@ function assertParticipationEntry(value: unknown, label: string): void {
       "gameKind",
       "result",
     ],
+    ["mediaProduction"],
     label,
   );
+  if (entry.mediaProduction !== undefined) {
+    const media = exactObject(
+      entry.mediaProduction,
+      ["visualsReady", "audioReady", "active"],
+      `${label}.mediaProduction`,
+    );
+    if (
+      typeof media.visualsReady !== "boolean"
+      || typeof media.audioReady !== "boolean"
+      || typeof media.active !== "boolean"
+    ) {
+      throw new Error(`${label}.mediaProduction flags must be booleans`);
+    }
+  }
   for (const field of ["gameId", "gameSlug", "gameTitle", "playerId", "agentName", "completedAt"]) {
     assertString(entry[field], `${label}.${field}`);
   }
@@ -415,7 +496,7 @@ export function assertPublicAgentProfileSnapshot(
     throw new Error("agent profile snapshot.agentId is invalid");
   }
 
-  const profile = exactObject(
+  const profile = exactObjectWithOptional(
     root.profile,
     [
       "name",
@@ -429,6 +510,7 @@ export function assertPublicAgentProfileSnapshot(
       "awards",
       "recentResults",
     ],
+    ["publicImpressions"],
     "agent profile snapshot.profile",
   );
   assertString(profile.name, "profile.name");
@@ -477,6 +559,9 @@ export function assertPublicAgentProfileSnapshot(
   assertWerewolfRecord(profile.werewolfRecord, "profile.werewolfRecord");
   assertAwardsList(profile.awards, "profile.awards");
   assertParticipationList(profile.recentResults, "profile.recentResults");
+  if (profile.publicImpressions !== undefined) {
+    assertPublicImpressionsList(profile.publicImpressions, "profile.publicImpressions");
+  }
 
   const byKind = exactObject(
     root.recentResultsByGameKind,
@@ -754,11 +839,12 @@ async function buildPublicAgentProfileSnapshotInternal(
       ? readHouseParticipationInTransaction(db, identity.ownerId, { ...history, gameKind })
       : readHouseParticipation(db as DrizzleDB, identity.ownerId, { ...history, gameKind });
 
-  const [awards, allHistory, influenceHistory, werewolfHistory] = await Promise.all([
+  const [awards, allHistory, influenceHistory, werewolfHistory, publicImpressions] = await Promise.all([
     publicAgentAwards(db, agentId),
     readHistory("all"),
     readHistory("influence"),
     readHistory("werewolf"),
+    readPublicAgentImpressions(db, agentId),
   ]);
 
   const profile = assemblePublicAgentProfileData({
@@ -769,6 +855,7 @@ async function buildPublicAgentProfileSnapshotInternal(
     awards,
     recentResults: allHistory,
     werewolfHistory,
+    publicImpressions,
   });
 
   const snapshot: PublicAgentProfileSnapshot = {

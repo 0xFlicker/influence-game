@@ -23,6 +23,8 @@ import type {
   OwnerLearningTokenReceipt,
 } from "./owner-learning-contracts.js";
 import { enqueueReviewReadyNotificationInTransaction } from "./browser-notifications.js";
+import { loadNotebookDocumentForProfile } from "./agent-memory.js";
+import { normalizePlaybookNoteStatus } from "@influence/engine/agent-memory-contract";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import {
   refundOwnerLearningReviewCredits,
@@ -1825,6 +1827,7 @@ export async function runClaimedOwnerLearningReview(
     schemaVersion: schema.agentLearningReviews.schemaVersion,
     providerPolicyVersion: schema.agentLearningReviews.providerPolicyVersion,
     selectedModel: schema.agentLearningReviews.selectedModel,
+    includedMemoryNoteIds: schema.agentLearningReviews.includedMemoryNoteIds,
     reviewedBehaviorSnapshot: schema.agentRevisions.behaviorSnapshot,
     profileName: schema.agentProfiles.name,
     profilePersonaKey: schema.agentProfiles.personaKey,
@@ -1981,6 +1984,21 @@ export async function runClaimedOwnerLearningReview(
       werewolfStrategyStyle: review.profileWerewolfStrategyStyle,
     };
 
+    let memoryNotes: Array<{ status: "approved" | "pending"; note: string }> = [];
+    if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
+      const includedSet = new Set(review.includedMemoryNoteIds);
+      const { document } = await loadNotebookDocumentForProfile(db, review.agentProfileId);
+      const list = review.gameKind === "werewolf"
+        ? document.werewolfPlaybook
+        : document.influencePlaybook;
+      memoryNotes = list
+        .filter((item) => includedSet.has(item.id))
+        .map((item) => ({
+          status: normalizePlaybookNoteStatus(item),
+          note: item.note,
+        }));
+    }
+
     const harnessCounters = await ownerLearningHarnessStartCounters(db, review);
     const harness = await runOwnerLearningHarness({
       reviewId: review.id,
@@ -1989,6 +2007,7 @@ export async function runClaimedOwnerLearningReview(
       currentStrategyStyle: review.gameKind === "werewolf" ? review.reviewedStrategyStyle : reviewedStrategyStyle(review.reviewedBehaviorSnapshot),
       agentProfileContext,
       priorReviews,
+      ...(memoryNotes.length > 0 ? { memoryNotes } : {}),
       evidence,
       checkpoint: review.checkpoint,
       logicalCallCount: harnessCounters.logicalCallCount,

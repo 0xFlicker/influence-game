@@ -9,6 +9,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { agentPreparationHref } from "@/lib/agent-entry";
 import { withManagementReturn } from "./agent-management-navigation";
 import { AgentList, agentNeedsAttention, agentActivity, agentHasFullBody } from "./agent-list";
+import { getAgentMemoryBadges, type AgentMemoryPendingBadge } from "@/lib/agent-memory-api";
 import styles from "./agent-workspace.module.css";
 import { AgentWorkspacePanel } from "./agent-workspace-panel";
 import { AgentGenerations, useAgentGenerations } from "./agent-generations";
@@ -93,6 +94,21 @@ export function AgentsContent() {
     drafts = collection.data?.drafts ?? [],
     loading = collection.isPending,
     error = collection.error?.message ?? generations.error?.message;
+  const [memoryBadges, setMemoryBadges] = useState<Record<string, AgentMemoryPendingBadge>>({});
+  useEffect(() => {
+    if (!authenticated) return;
+    let active = true;
+    getAgentMemoryBadges()
+      .then((badges) => {
+        if (active) setMemoryBadges(badges);
+      })
+      .catch(() => {
+        if (active) setMemoryBadges({});
+      });
+    return () => {
+      active = false;
+    };
+  }, [authenticated, agents.length]);
   const attention = agents.filter(agentNeedsAttention);
   const query = params.get("q") ?? "",
     attentionOnly = params.get("attention") === "1" && attention.length > 0;
@@ -350,6 +366,7 @@ export function AgentsContent() {
           <AgentList
             agents={filtered}
             returnPath={returnPath}
+            memoryBadges={memoryBadges}
             onEdit={edit}
             onDelete={(agent) => {
               setActionError(null);

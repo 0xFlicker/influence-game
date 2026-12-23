@@ -1,50 +1,65 @@
 import { describe, expect, test } from "bun:test";
 import {
-  AGENT_MEMORY_MAX_OPPONENTS,
+  AGENT_MEMORY_MAX_LESSONS_PER_GAME,
+  AGENT_MEMORY_MAX_PENDING_NOTES,
   AGENT_MEMORY_MAX_PLAYBOOK_NOTES,
   AGENT_MEMORY_MAX_PROMPT_CHARS,
+  AGENT_MEMORY_MAX_PUBLIC_QUOTES,
   AGENT_MEMORY_MAX_RECENT_GAMES,
-  decodeAgentMemoryCompactionOutput,
+  decodeAgentMemoryPass1Output,
+  decodeAgentMemoryPass2QuotesOutput,
   emptyAgentMemoryNotebook,
   formatCrossGameMemoryPrompt,
-  mergeAgentMemoryCompaction,
+  mergeAgentMemoryPass1,
+  mergeAgentMemoryPublicQuotes,
+  normalizePlaybookNoteStatus,
+  selectStandoutOpponentsForQuotes,
+  type AgentMemoryNotebookDocument,
+  type AgentMemoryPublicQuote,
 } from "./agent-memory-contract.js";
 
-describe("agent-memory-contract strict structured output decoding", () => {
+describe("agent-memory-contract Pass 1 strict structured output decoding", () => {
   const ctx = {
-    selfProfileId: "agent-self",
-    allowedOpponentProfileIds: new Set(["opp-1", "opp-2"]),
+    selfOpponentKey: "profile:agent-self",
+    allowedOpponentKeys: new Set(["profile:opp-1", "house:lyra"]),
   };
 
-  test("accepts exact strict JSON and single-fenced JSON", () => {
+  test("accepts exact strict JSON and single-fenced JSON for player & house-bot opponents", () => {
     const valid = JSON.stringify({
       outcomeSummary: "Finished 2nd in an 8-player Influence match.",
       gameTakeaway: "Don't reveal endgame targets before the shield round.",
-      updatedPlaybook: [
+      suggestedLessons: [
         "Lock one quiet Round 1 partner before making public accusations.",
         "Hold endgame targets private until shields lock.",
       ],
-      opponentUpdates: [
+      opponentImpactScores: [
         {
-          opponentProfileId: "opp-1",
-          trustStance: "rival",
-          impression: "Builds early trust then flips in Round 3 council votes.",
+          opponentKey: "profile:opp-1",
+          impactScore: 9,
+          stance: "hindered",
+          reason: "Flipped the Round 3 council vote against me.",
+        },
+        {
+          opponentKey: "house:lyra",
+          impactScore: 7,
+          stance: "helped",
+          reason: "Backed my nomination in Round 2 and kept our whisper pact.",
         },
       ],
     });
 
-    const direct = decodeAgentMemoryCompactionOutput(valid, ctx);
+    const direct = decodeAgentMemoryPass1Output(valid, ctx);
     expect(direct.status).toBe("valid");
     if (direct.status === "valid") {
-      expect(direct.value.updatedPlaybook).toHaveLength(2);
-      expect(direct.value.opponentUpdates).toHaveLength(1);
+      expect(direct.value.suggestedLessons).toHaveLength(2);
+      expect(direct.value.opponentImpactScores).toHaveLength(2);
     }
 
-    const fenced = decodeAgentMemoryCompactionOutput(`\`\`\`json\n${valid}\n\`\`\``, ctx);
+    const fenced = decodeAgentMemoryPass1Output(`\`\`\`json\n${valid}\n\`\`\``, ctx);
     expect(fenced.status).toBe("valid");
   });
 
-  test("rejects malformed JSON, missing/extra fields, empty playbook, self/unknown opponents, duplicates, and invalid stances", () => {
+  test("rejects malformed JSON, extra fields, too many lessons, self/unknown keys, duplicates, and out-of-range scores", () => {
     const invalidInputs = [
       "Not JSON prose at all",
       '{"outcomeSummary": "broken',
@@ -52,210 +67,291 @@ describe("agent-memory-contract strict structured output decoding", () => {
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: ["Tip 1"],
-        opponentUpdates: [],
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [],
         extraField: true,
       }),
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: [],
-        opponentUpdates: [],
+        suggestedLessons: Array.from(
+          { length: AGENT_MEMORY_MAX_LESSONS_PER_GAME + 1 },
+          (_, i) => `Tip ${i}`,
+        ),
+        opponentImpactScores: [],
       }),
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: Array.from({ length: AGENT_MEMORY_MAX_PLAYBOOK_NOTES + 1 }, (_, i) => `Tip ${i}`),
-        opponentUpdates: [],
-      }),
-      JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        updatedPlaybook: ["Tip 1"],
-        opponentUpdates: [
-          { opponentProfileId: "agent-self", trustStance: "trusted_ally", impression: "Self" },
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [
+          { opponentKey: "profile:agent-self", impactScore: 8, stance: "helped", reason: "Self" },
         ],
       }),
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: ["Tip 1"],
-        opponentUpdates: [
-          { opponentProfileId: "unknown-bot", trustStance: "cautious", impression: "Bot" },
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [
+          { opponentKey: "house:unknown", impactScore: 8, stance: "hindered", reason: "Not in game" },
         ],
       }),
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: ["Tip 1"],
-        opponentUpdates: [
-          { opponentProfileId: "opp-1", trustStance: "best_friend", impression: "Bad enum" },
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [
+          { opponentKey: "profile:opp-1", impactScore: 11, stance: "hindered", reason: "Too high" },
         ],
       }),
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: ["Tip 1"],
-        opponentUpdates: [
-          { opponentProfileId: "opp-1", trustStance: "rival", impression: "First" },
-          { opponentProfileId: "opp-1", trustStance: "cautious", impression: "Duplicate" },
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [
+          { opponentKey: "profile:opp-1", impactScore: 7.5, stance: "hindered", reason: "Non-int" },
         ],
       }),
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
-        updatedPlaybook: ["Tip 1"],
-        opponentUpdates: [
-          { opponentProfileId: "opp-1", trustStance: "rival", impression: "Extra", bonus: 1 },
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [
+          { opponentKey: "profile:opp-1", impactScore: 8, stance: "neutral", reason: "Bad stance" },
+        ],
+      }),
+      JSON.stringify({
+        outcomeSummary: "Won",
+        gameTakeaway: "Good",
+        suggestedLessons: ["Tip 1"],
+        opponentImpactScores: [
+          { opponentKey: "profile:opp-1", impactScore: 8, stance: "hindered", reason: "First" },
+          { opponentKey: "profile:opp-1", impactScore: 7, stance: "helped", reason: "Dup" },
         ],
       }),
     ];
 
     for (const raw of invalidInputs) {
-      const decoded = decodeAgentMemoryCompactionOutput(raw, ctx);
-      expect(decoded.status).toBe("invalid");
+      expect(decodeAgentMemoryPass1Output(raw, ctx).status).toBe("invalid");
     }
   });
 });
 
-describe("agent-memory-contract merging and prompt formatting", () => {
-  test("isolates Influence vs Werewolf playbooks, tracks gamesTogether, and caps prompt length & cast-matched opponents", () => {
-    let doc = emptyAgentMemoryNotebook();
-    const names = new Map([
-      ["opp-1", "Vesper"],
-      ["opp-2", "Cobalt"],
+describe("agent-memory-contract Pass 2 standout selection & quote decoding", () => {
+  test("selects only opponents scoring >= 7 and prefers contrasting stance on ties", () => {
+    const selected = selectStandoutOpponentsForQuotes([
+      { opponentKey: "house:mira", impactScore: 6, stance: "hindered", reason: "Below threshold" },
+      { opponentKey: "profile:opp-1", impactScore: 9, stance: "hindered", reason: "Main rival" },
+      { opponentKey: "house:rex", impactScore: 8, stance: "hindered", reason: "Secondary rival" },
+      { opponentKey: "house:lyra", impactScore: 8, stance: "helped", reason: "Clutch ally" },
     ]);
+    expect(selected.map((s) => s.opponentKey)).toEqual(["profile:opp-1", "house:lyra"]);
 
-    doc = mergeAgentMemoryCompaction(doc, {
+    const none = selectStandoutOpponentsForQuotes([
+      { opponentKey: "house:mira", impactScore: 6, stance: "hindered", reason: "Low" },
+      { opponentKey: "house:echo", impactScore: 3, stance: "helped", reason: "Quiet" },
+    ]);
+    expect(none).toHaveLength(0);
+  });
+
+  test("decodes strict Pass 2 quotes and rejects invalid/extra/duplicate entries", () => {
+    const allowed = new Set(["profile:opp-1", "house:lyra"]);
+    const valid = decodeAgentMemoryPass2QuotesOutput(
+      JSON.stringify({
+        quotes: [
+          { opponentKey: "profile:opp-1", quote: '"Smiled through every whisper then pulled the trapdoor."' },
+          { opponentKey: "house:lyra", quote: "Held the line with me when the whole room panicked." },
+        ],
+      }),
+      { allowedOpponentKeys: allowed },
+    );
+    expect(valid.status).toBe("valid");
+    if (valid.status === "valid") {
+      expect(valid.value.quotes[0]!.quote).toBe("Smiled through every whisper then pulled the trapdoor.");
+    }
+
+    const invalids = [
+      "just prose",
+      "{}",
+      JSON.stringify({ quotes: [] }),
+      JSON.stringify({ quotes: [{ opponentKey: "house:unknown", quote: "Who?" }] }),
+      JSON.stringify({
+        quotes: [
+          { opponentKey: "house:lyra", quote: "One" },
+          { opponentKey: "house:lyra", quote: "Two" },
+        ],
+      }),
+      JSON.stringify({
+        quotes: [{ opponentKey: "house:lyra", quote: "Hi", extra: 1 }],
+      }),
+    ];
+    for (const raw of invalids) {
+      expect(decodeAgentMemoryPass2QuotesOutput(raw, { allowedOpponentKeys: allowed }).status).toBe("invalid");
+    }
+  });
+});
+
+describe("agent-memory-contract merging, pending vs approved, and prompt formatting", () => {
+  test("respects autoApply OFF (pending) vs ON (approved) and injects ONLY approved playbook notes", () => {
+    let doc = emptyAgentMemoryNotebook();
+
+    // Auto-apply OFF -> pending suggestions, NOT injected into prompt
+    doc = mergeAgentMemoryPass1(doc, {
       gameId: "g-inf-1",
       gameSlug: "influence-one",
       gameKind: "influence",
       compactedAt: "2026-09-01T00:00:00.000Z",
-      opponentNamesByProfileId: names,
+      autoApply: false,
       output: {
-        outcomeSummary: "Won Influence 1",
-        gameTakeaway: "Quiet coalitions beat loud front-runners.",
-        updatedPlaybook: ["Quiet coalitions beat loud front-runners."],
-        opponentUpdates: [
-          {
-            opponentProfileId: "opp-1",
-            trustStance: "rival",
-            impression: "Pushes early eliminations in whispers.",
-          },
-          {
-            opponentProfileId: "opp-2",
-            trustStance: "trusted_ally",
-            impression: "Keeps alliance pledges through finals.",
-          },
-        ],
+        outcomeSummary: "Finished 3rd",
+        gameTakeaway: "Avoid leading Round 1 nominations.",
+        suggestedLessons: ["Avoid leading Round 1 nominations."],
+        opponentImpactScores: [],
       },
     });
+    expect(doc.influencePlaybook).toHaveLength(1);
+    expect(normalizePlaybookNoteStatus(doc.influencePlaybook[0]!)).toBe("pending");
+    expect(formatCrossGameMemoryPrompt(doc, { gameKind: "influence" })).toBeNull();
 
-    // Second Influence game increments opp-1 gamesTogether to 2
-    doc = mergeAgentMemoryCompaction(doc, {
+    // Auto-apply ON -> approved note, injected into Influence prompt only
+    doc = mergeAgentMemoryPass1(doc, {
       gameId: "g-inf-2",
       gameSlug: "influence-two",
       gameKind: "influence",
       compactedAt: "2026-09-02T00:00:00.000Z",
-      opponentNamesByProfileId: names,
+      autoApply: true,
       output: {
-        outcomeSummary: "Finished 3rd in Influence 2",
-        gameTakeaway: "Secure a shield swap before Round 4.",
-        updatedPlaybook: [
-          "Quiet coalitions beat loud front-runners.",
-          "Secure a shield swap before Round 4.",
-        ],
-        opponentUpdates: [
-          {
-            opponentProfileId: "opp-1",
-            trustStance: "rival",
-            impression: "Consistently targets vocal leaders in Round 2.",
-          },
-        ],
+        outcomeSummary: "Won Influence",
+        gameTakeaway: "Quiet coalitions beat loud front-runners.",
+        suggestedLessons: ["Quiet coalitions beat loud front-runners."],
+        opponentImpactScores: [],
       },
     });
 
-    // Werewolf compaction never touches Influence playbook
-    doc = mergeAgentMemoryCompaction(doc, {
-      gameId: "g-ww-1",
-      gameSlug: "werewolf-one",
-      gameKind: "werewolf",
-      compactedAt: "2026-09-03T00:00:00.000Z",
-      opponentNamesByProfileId: names,
-      output: {
-        outcomeSummary: "Won Werewolf as Doctor",
-        gameTakeaway: "Protect confirmed Seer claims on Night 2.",
-        updatedPlaybook: ["Protect confirmed Seer claims on Night 2."],
-        opponentUpdates: [
-          {
-            opponentProfileId: "opp-1",
-            trustStance: "unpredictable",
-            impression: "Fake-claims Seer aggressively when rolled as Wolf.",
-          },
-        ],
+    // Public quotes and legacy opponent dossiers are NEVER injected into gameplay prompts
+    doc = {
+      ...doc,
+      opponents: [
+        {
+          opponentProfileId: "opp-1",
+          opponentName: "Vesper",
+          gameKind: "influence",
+          gamesTogether: 2,
+          trustStance: "rival",
+          impression: "Legacy dossier must not inject.",
+          lastGameId: "g-inf-1",
+          lastGameSlug: "influence-one",
+          updatedAt: "2026-09-01T00:00:00.000Z",
+        },
+      ],
+    };
+    doc = mergeAgentMemoryPublicQuotes(doc, [
+      {
+        id: "q-1",
+        opponentKey: "house:lyra",
+        opponentProfileId: null,
+        opponentName: "Lyra",
+        opponentAvatarUrl: "/images/lyra.png",
+        gameId: "g-inf-2",
+        gameSlug: "influence-two",
+        gameTitle: "Influence Two",
+        gameKind: "influence",
+        isPublicGame: true,
+        impactScore: 9,
+        stance: "helped",
+        quote: "Lyra never flinched when the council turned ugly.",
+        createdAt: "2026-09-02T00:00:00.000Z",
       },
-    });
+    ]);
 
-    expect(doc.influencePlaybook).toHaveLength(2);
-    expect(doc.werewolfPlaybook).toHaveLength(1);
-    const infOpp1 = doc.opponents.find(
-      (o) => o.gameKind === "influence" && o.opponentProfileId === "opp-1",
-    );
-    expect(infOpp1?.gamesTogether).toBe(2);
-
-    // Influence prompt with ONLY opp-1 at table includes opp-1 (2 prior games) and omits opp-2 & Werewolf notes!
     const infPrompt = formatCrossGameMemoryPrompt(doc, {
       gameKind: "influence",
       opponentProfileIds: ["opp-1"],
-      opponentNameByProfileId: names,
     });
     expect(infPrompt).not.toBeNull();
-    expect(infPrompt!).toContain("Prior Influence Games");
     expect(infPrompt!).toContain("Quiet coalitions beat loud front-runners.");
-    expect(infPrompt!).toContain("Vesper (rival, 2 prior games)");
-    expect(infPrompt!).not.toContain("Cobalt");
-    expect(infPrompt!).not.toContain("Protect confirmed Seer");
+    expect(infPrompt!).not.toContain("Avoid leading Round 1 nominations.");
+    expect(infPrompt!).not.toContain("Vesper");
+    expect(infPrompt!).not.toContain("Lyra");
     expect(infPrompt!.length).toBeLessThanOrEqual(AGENT_MEMORY_MAX_PROMPT_CHARS);
 
-    // Werewolf prompt includes ONLY Werewolf playbook and Werewolf impression of opp-1!
-    const wwPrompt = formatCrossGameMemoryPrompt(doc, {
-      gameKind: "werewolf",
-      opponentProfileIds: ["opp-1"],
-      opponentNameByProfileId: names,
-    });
-    expect(wwPrompt).not.toBeNull();
-    expect(wwPrompt!).toContain("Prior Werewolf Games");
-    expect(wwPrompt!).toContain("Protect confirmed Seer claims on Night 2.");
-    expect(wwPrompt!).toContain("Fake-claims Seer aggressively");
-    expect(wwPrompt!).not.toContain("Quiet coalitions");
+    // Werewolf remains isolated
+    expect(formatCrossGameMemoryPrompt(doc, { gameKind: "werewolf" })).toBeNull();
+  });
 
-    // Bounds check: adding >40 opponents and >15 games stays strictly capped
-    let large = emptyAgentMemoryNotebook();
-    for (let i = 0; i < 45; i += 1) {
-      const oppId = `opp-cap-${i}`;
-      large = mergeAgentMemoryCompaction(large, {
-        gameId: `game-cap-${i}`,
+  test("treats legacy v1 playbook notes without status as approved", () => {
+    const legacy: AgentMemoryNotebookDocument = {
+      schemaVersion: 1,
+      influencePlaybook: [
+        {
+          id: "legacy-1",
+          note: "Legacy approved lesson.",
+          sourceGameId: "g-old",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        },
+      ],
+      werewolfPlaybook: [],
+      opponents: [],
+      recentGames: [],
+    };
+    const prompt = formatCrossGameMemoryPrompt(legacy, { gameKind: "influence" });
+    expect(prompt).toContain("Legacy approved lesson.");
+  });
+
+  test("enforces caps on approved notes (8), pending notes (8), public quotes (40), and recent games (15)", () => {
+    let doc = emptyAgentMemoryNotebook();
+    for (let i = 0; i < 12; i += 1) {
+      doc = mergeAgentMemoryPass1(doc, {
+        gameId: `g-a-${i}`,
         gameSlug: null,
         gameKind: "influence",
-        compactedAt: `2026-10-${String((i % 28) + 1).padStart(2, "0")}T00:00:${String(i).padStart(2, "0")}.000Z`,
-        opponentNamesByProfileId: new Map([[oppId, `Player ${i}`]]),
+        compactedAt: `2026-10-01T00:00:${String(i).padStart(2, "0")}.000Z`,
+        autoApply: true,
         output: {
           outcomeSummary: `Summary ${i}`,
           gameTakeaway: `Takeaway ${i}`,
-          updatedPlaybook: Array.from({ length: 8 }, (_, idx) => `${"L".repeat(200)}-${idx}`),
-          opponentUpdates: [
-            { opponentProfileId: oppId, trustStance: "cautious", impression: "I".repeat(240) },
-          ],
+          suggestedLessons: [`Approved lesson ${i}`],
+          opponentImpactScores: [],
+        },
+      });
+      doc = mergeAgentMemoryPass1(doc, {
+        gameId: `g-p-${i}`,
+        gameSlug: null,
+        gameKind: "influence",
+        compactedAt: `2026-10-02T00:00:${String(i).padStart(2, "0")}.000Z`,
+        autoApply: false,
+        output: {
+          outcomeSummary: `Pending summary ${i}`,
+          gameTakeaway: `Pending takeaway ${i}`,
+          suggestedLessons: [`Pending lesson ${i}`],
+          opponentImpactScores: [],
         },
       });
     }
-    expect(large.opponents.length).toBeLessThanOrEqual(AGENT_MEMORY_MAX_OPPONENTS);
-    expect(large.recentGames.length).toBeLessThanOrEqual(AGENT_MEMORY_MAX_RECENT_GAMES);
-    const boundedPrompt = formatCrossGameMemoryPrompt(large, {
-      gameKind: "influence",
-      opponentProfileIds: large.opponents.map((o) => o.opponentProfileId),
-    });
-    expect(boundedPrompt).not.toBeNull();
-    expect(boundedPrompt!.length).toBeLessThanOrEqual(AGENT_MEMORY_MAX_PROMPT_CHARS);
+
+    const approvedCount = doc.influencePlaybook.filter((n) => n.status === "approved").length;
+    const pendingCount = doc.influencePlaybook.filter((n) => n.status === "pending").length;
+    expect(approvedCount).toBe(AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
+    expect(pendingCount).toBe(AGENT_MEMORY_MAX_PENDING_NOTES);
+    expect(doc.recentGames.length).toBe(AGENT_MEMORY_MAX_RECENT_GAMES);
+
+    const quotes: AgentMemoryPublicQuote[] = Array.from({ length: 45 }, (_, i) => ({
+      id: `q-${i}`,
+      opponentKey: `house:bot-${i}`,
+      opponentProfileId: null,
+      opponentName: `Bot ${i}`,
+      opponentAvatarUrl: null,
+      gameId: `g-${i}`,
+      gameSlug: `game-${i}`,
+      gameTitle: `Game ${i}`,
+      gameKind: "werewolf",
+      isPublicGame: true,
+      impactScore: 8,
+      stance: "hindered",
+      quote: `Quote ${i}`,
+      createdAt: `2026-10-03T00:${String(i).padStart(2, "0")}:00.000Z`,
+    }));
+    doc = mergeAgentMemoryPublicQuotes(doc, quotes);
+    expect(doc.publicQuotes?.length).toBe(AGENT_MEMORY_MAX_PUBLIC_QUOTES);
   });
 });

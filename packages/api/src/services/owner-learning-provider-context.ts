@@ -26,6 +26,7 @@ export const OWNER_LEARNING_PROVIDER_INSTRUCTIONS = [
   "Use only server-issued moment and evidence handles visible in this call. Never invent a handle or claim an elimination pattern proves causation.",
   "Separate observed evidence, strategic interpretation, and proposed guidance in every finding. Distinguish strategy-prompt gaps from model execution slips or table variance.",
   "Read the agent's full profile stack (personality, backstory, performanceInstructions, and game strategy) plus any prior review outcomes so you never repeat declined advice or overlook personality-vs-strategy conflicts.",
+  "When memoryNotes are supplied, treat them as post-game lessons collected in the agent's memory ledger: evaluate them against the canonical match evidence and fold the worthwhile ones cleanly into the rewritten strategy so the owner can compact and clear the ledger on apply.",
   "When the supplied full context already supports a clear diagnosis, return finalResult immediately on turn 1 instead of spending unnecessary dive calls. Only select 1-3 moments for deeper review when surrounding context could genuinely change the diagnosis.",
   "Always include a crisp 3-5 dimension scorecard and 1-3 concrete strengths ('what worked / keep doing') anchored to evidence handles—even when recommending noChange—so the owner gets high-value coaching every time.",
   "When reviewScope is 'strategy_only', propose changes ONLY to the reviewed game's strategy field and emit profileConflicts if personality, backstory, or performanceInstructions undermines strategy.",
@@ -300,6 +301,9 @@ function compactNonEvidenceTurn(
   }
   if (source.priorReviews !== undefined) {
     turn.priorReviews = compactBoundedValue(source.priorReviews, 600);
+  }
+  if (source.memoryNotes !== undefined) {
+    turn.memoryNotes = compactBoundedValue(source.memoryNotes, 2_000);
   }
   if (source.validationRepairHint !== undefined && typeof source.validationRepairHint === "string") {
     turn.validationRepairHint = truncateString(source.validationRepairHint, 600);

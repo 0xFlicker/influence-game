@@ -4,6 +4,7 @@ import Link from "next/link";
 import Image from "next/image";
 import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
 import type { SavedAgent } from "@/lib/api";
+import type { AgentMemoryPendingBadge } from "@/lib/agent-memory-api";
 import { agentNeedsPortraitCrop } from "@/lib/agent-entry";
 import { PERSONAS } from "@/lib/personas";
 import { HouseShareButton } from "@/components/house-share-button";
@@ -50,12 +51,14 @@ export function AgentList({
   onDelete,
   returnPath,
   archivePending = false,
+  memoryBadges = {},
 }: {
   archivePending?: boolean;
   returnPath?: (id: string) => string;
   agents: SavedAgent[];
   onEdit: (agent: SavedAgent) => void;
   onDelete: (agent: SavedAgent) => void;
+  memoryBadges?: Record<string, AgentMemoryPendingBadge>;
 }) {
   if (!agents.length) return <p>No agents found.</p>;
   return (
@@ -157,6 +160,24 @@ export function AgentList({
               >
                 Edit
               </button>
+              <Link
+                className="action"
+                href={"/dashboard/agents/" + encodeURIComponent(agent.id) + "/review"}
+                aria-label={
+                  "Open Brain for " +
+                  agent.name +
+                  ((memoryBadges[agent.id]?.totalPending ?? 0) > 0
+                    ? ` (${memoryBadges[agent.id]!.totalPending} pending)`
+                    : "")
+                }
+              >
+                <span aria-hidden="true">🧠</span> Brain
+                {(memoryBadges[agent.id]?.totalPending ?? 0) > 0 && (
+                  <span className="ml-1 inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-400 px-1 py-0.5 text-[10px] font-bold leading-none text-black tabular-nums">
+                    {memoryBadges[agent.id]!.totalPending}
+                  </span>
+                )}
+              </Link>
               <Link
                 className="action"
                 href={"/dashboard/agents/" + agent.id}
