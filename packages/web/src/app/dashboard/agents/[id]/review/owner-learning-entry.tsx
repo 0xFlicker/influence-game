@@ -33,6 +33,7 @@ interface OwnerLearningEntryViewProps {
   preflightPending: boolean;
   preflightFailed: boolean;
   startPending: boolean;
+  startPhase?: "idle" | "starting" | "opening";
   notice: string | null;
   totalPendingMemoryCount?: number;
   modePendingMemoryCount?: number;
@@ -62,6 +63,7 @@ export function OwnerLearningEntryView({
   preflightPending,
   preflightFailed,
   startPending,
+  startPhase,
   notice,
   totalPendingMemoryCount = 0,
   modePendingMemoryCount = 0,
@@ -79,6 +81,10 @@ export function OwnerLearningEntryView({
   onDismiss,
 }: OwnerLearningEntryViewProps) {
   const [showOlderGames, setShowOlderGames] = useState(false);
+  const resolvedStartPhase: "idle" | "starting" | "opening" =
+    startPhase ?? (startPending ? "starting" : "idle");
+  const isStarting = startPending || resolvedStartPhase !== "idle";
+  const isOpening = resolvedStartPhase === "opening";
 
   // Keep the explicitly selected agent anchored even if it has zero eligible coaching games (F-007).
   const resolvedAgentId = selectedProfileId || eligible.profiles[0]?.agentProfileId || "";
@@ -165,6 +171,7 @@ export function OwnerLearningEntryView({
             role="tab"
             aria-selected={!isWerewolf}
             data-active={!isWerewolf}
+            disabled={isStarting}
             onClick={() => onChangeGameKind?.("influence")}
           >
             <span>Influence</span>
@@ -175,6 +182,7 @@ export function OwnerLearningEntryView({
             role="tab"
             aria-selected={isWerewolf}
             data-active={isWerewolf}
+            disabled={isStarting}
             onClick={() => onChangeGameKind?.("werewolf")}
           >
             <span>Werewolf</span>
@@ -185,7 +193,11 @@ export function OwnerLearningEntryView({
         {uniqueAgents.length > 1 && (
           <label className="olm-agent-switcher">
             <span>Change agent</span>
-            <select value={agentIdentity.agentProfileId} onChange={(event) => onChangeProfile(event.target.value)}>
+            <select
+              value={agentIdentity.agentProfileId}
+              disabled={isStarting}
+              onChange={(event) => onChangeProfile(event.target.value)}
+            >
               {uniqueAgents.map((entry) => (
                 <option key={entry.agentProfileId} value={entry.agentProfileId}>{entry.name}</option>
               ))}
@@ -324,7 +336,14 @@ export function OwnerLearningEntryView({
     isWerewolf,
     tierCreditCost,
   );
-  const showSpinner = startPending || startState.loadingEvidence;
+  const showSpinner = isStarting || startState.loadingEvidence;
+  const decisionStatusDetail = isOpening
+    ? "Review created. Opening coaching workspace…"
+    : isStarting
+      ? tierCreditCost > 0
+        ? `Reserving ${tierCreditCost} House Credits and starting review…`
+        : "Starting coaching review…"
+      : startState.detail;
 
   return (
     <div className="olm-enter" data-testid="owner-learning-entry">
@@ -361,11 +380,11 @@ export function OwnerLearningEntryView({
             aria-live="polite"
             aria-busy={showSpinner}
           >
-            {startState.detail}
+            {decisionStatusDetail}
           </p>
 
           {onChangeReviewScope && (
-            <fieldset className="olm-option-group">
+            <fieldset className="olm-option-group" disabled={isStarting}>
               <legend>Update scope</legend>
               <div className="olm-segmented" role="radiogroup" aria-label="Review update scope">
                 <button
@@ -373,6 +392,7 @@ export function OwnerLearningEntryView({
                   role="radio"
                   aria-checked={reviewScope === "strategy_only"}
                   data-active={reviewScope === "strategy_only"}
+                  disabled={isStarting}
                   onClick={() => onChangeReviewScope("strategy_only")}
                 >
                   <strong>Strategy only</strong>
@@ -383,6 +403,7 @@ export function OwnerLearningEntryView({
                   role="radio"
                   aria-checked={reviewScope === "full_profile"}
                   data-active={reviewScope === "full_profile"}
+                  disabled={isStarting}
                   onClick={() => onChangeReviewScope("full_profile")}
                 >
                   <strong>Full profile</strong>
@@ -393,7 +414,7 @@ export function OwnerLearningEntryView({
           )}
 
           {showModelTierPicker && eligible.modelTiers && onChangeModelTier && (
-            <fieldset className="olm-option-group">
+            <fieldset className="olm-option-group" disabled={isStarting}>
               <legend>
                 Coach depth{" "}
                 <span className="olm-admin-pill">
@@ -417,6 +438,7 @@ export function OwnerLearningEntryView({
                       role="radio"
                       aria-checked={modelTier === tierOption.tier}
                       data-active={modelTier === tierOption.tier}
+                      disabled={isStarting}
                       onClick={() => onChangeModelTier(tierOption.tier)}
                       title={tierOption.description}
                     >
@@ -434,6 +456,7 @@ export function OwnerLearningEntryView({
               <input
                 type="checkbox"
                 checked={includePendingMemory}
+                disabled={isStarting}
                 onChange={(e) => onToggleIncludePendingMemory(e.target.checked)}
                 className="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-300"
               />
@@ -465,14 +488,16 @@ export function OwnerLearningEntryView({
             <button
               type="button"
               className="olm-button olm-button-primary"
-              disabled={!startState.available || startPending || Boolean(eligible.openReview)}
+              disabled={!startState.available || isStarting || Boolean(eligible.openReview)}
               onClick={onStart}
             >
-              {startPending
-                ? "Starting review…"
-                : tierCreditCost > 0
-                  ? `Start ${selectedGameIds.length}-game review (${tierCreditCost} cr)`
-                  : `Start ${selectedGameIds.length}-game review`}
+              {isOpening
+                ? "Opening review…"
+                : isStarting
+                  ? "Starting review…"
+                  : tierCreditCost > 0
+                    ? `Start ${selectedGameIds.length}-game review (${tierCreditCost} cr)`
+                    : `Start ${selectedGameIds.length}-game review`}
               {showSpinner
                 ? (
                   <span
@@ -486,13 +511,21 @@ export function OwnerLearningEntryView({
               <button
                 type="button"
                 className="olm-button olm-button-secondary"
+                disabled={isStarting}
                 onClick={onRetryPreflight}
               >
                 Retry
               </button>
             )}
             {onDismiss && (
-              <button type="button" className="olm-button olm-button-quiet" onClick={onDismiss}>Not now</button>
+              <button
+                type="button"
+                className="olm-button olm-button-quiet"
+                disabled={isStarting}
+                onClick={onDismiss}
+              >
+                Not now
+              </button>
             )}
           </div>
           <p className="olm-purchase-copy">
@@ -544,7 +577,7 @@ export function OwnerLearningEntryView({
         {freshGames.length > 0 && (
           <div className="olm-filmstrip">
             {freshGames.map((game) =>
-              renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame),
+              renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame, isStarting),
             )}
           </div>
         )}
@@ -564,7 +597,7 @@ export function OwnerLearningEntryView({
             {visibleOlderGames && (
               <div className="olm-filmstrip">
                 {olderGames.map((game) =>
-                  renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame),
+                  renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame, isStarting),
                 )}
               </div>
             )}
@@ -599,6 +632,7 @@ function renderGameCard(
   visiblePreflight: OwnerLearningPreflight | null,
   wolfFactsByGameId: Map<string, WerewolfFacts>,
   onToggleGame: (gameId: string) => void,
+  selectionLocked: boolean,
 ) {
   const selected = selectedGameIds.includes(game.gameId);
   const projected = selectedPreflightGame(visiblePreflight, game.gameId);
@@ -622,7 +656,7 @@ function renderGameCard(
         data-older={game.olderThanLastReview ? "true" : "false"}
         aria-pressed={selected}
         onClick={() => onToggleGame(game.gameId)}
-        disabled={!selected && selectedGameIds.length >= 3}
+        disabled={selectionLocked || (!selected && selectedGameIds.length >= 3)}
       >
         <span className="olm-game-top">
           <span className="olm-game-kind-tag">{gameKind === "werewolf" ? "Werewolf" : "Influence"}</span>
