@@ -512,6 +512,55 @@ describe("owner learning activation", () => {
     expect(emptyInfluenceHtml).toContain("No eligible Influence games for Milo Hartwell yet.");
     expect(emptyInfluenceHtml).toContain("Review Werewolf (2 games)");
   });
+
+  test("keeps requested agent memory panel accessible with zero eligible games and during an open review (F-007)", () => {
+    const eligibleWithOpen = eligibleFixture({
+      openReview: {
+        id: "open-rev-9",
+        agentProfileId: "agent-1",
+        analysisStatus: "running",
+        stage: "scanning_narratives",
+        analysisTrack: "evidence_rich",
+      },
+    });
+    const html = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={eligibleWithOpen}
+        gameKind="influence"
+        agent={{
+          id: "agent-no-games",
+          name: "Newcomer",
+          personaKey: "strategic",
+          personality: "Calm",
+          backstory: "",
+          strategyStyle: "",
+          gamesPlayed: 0,
+          gamesWon: 0,
+          avatarUrl: null,
+          contentRevisionId: "rev-new",
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        }}
+        selectedProfileId="agent-no-games"
+        selectedGameIds={[]}
+        preflight={null}
+        preflightPending={false}
+        preflightFailed={false}
+        startPending={false}
+        notice={null}
+        totalPendingMemoryCount={2}
+        memoryPanel={<div data-testid="newcomer-memory-panel">Newcomer Memory Controls</div>}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+    expect(html).toContain("Newcomer");
+    expect(html).toContain("Newcomer Memory Controls");
+    expect(html).toContain('data-testid="owner-learning-open-review-banner"');
+    expect(html).toContain("Resume open review");
+    expect(html).toContain('href="/dashboard/agents/agent-no-games/review"');
+  });
 });
 
 function renderEntry(eligible: OwnerLearningEligibleInputs, preflight: OwnerLearningPreflight): string {

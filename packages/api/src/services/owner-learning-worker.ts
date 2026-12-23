@@ -1988,10 +1988,13 @@ export async function runClaimedOwnerLearningReview(
     if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
       const includedSet = new Set(review.includedMemoryNoteIds);
       const { document } = await loadNotebookDocumentForProfile(db, review.agentProfileId);
-      const list = review.gameKind === "werewolf"
+      const approvedList = review.gameKind === "werewolf"
         ? document.werewolfPlaybook
         : document.influencePlaybook;
-      memoryNotes = list
+      const pendingList = review.gameKind === "werewolf"
+        ? (document.pendingWerewolfPlaybook ?? [])
+        : (document.pendingInfluencePlaybook ?? []);
+      memoryNotes = [...approvedList, ...pendingList]
         .filter((item) => includedSet.has(item.id))
         .map((item) => ({
           status: normalizePlaybookNoteStatus(item),

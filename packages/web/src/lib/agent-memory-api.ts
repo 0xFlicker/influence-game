@@ -63,6 +63,8 @@ export interface AgentMemoryNotebookDocument {
   schemaVersion: 1 | 2;
   influencePlaybook: AgentMemoryPlaybookNote[];
   werewolfPlaybook: AgentMemoryPlaybookNote[];
+  pendingInfluencePlaybook?: AgentMemoryPlaybookNote[];
+  pendingWerewolfPlaybook?: AgentMemoryPlaybookNote[];
   opponents: AgentMemoryOpponentDossier[];
   publicQuotes?: AgentMemoryPublicQuote[];
   recentGames: AgentMemoryGameEntry[];
@@ -83,7 +85,6 @@ export interface AgentMemoryCompactionJobSummary {
 export interface AgentMemoryNotebookView {
   agentProfileId: string;
   agentName: string;
-  memoryEnabled: boolean;
   memoryAutoApply: boolean;
   publicImpressionsEnabled: boolean;
   entitled: boolean;
@@ -111,7 +112,7 @@ export async function getAgentMemoryBadges(): Promise<
 > {
   const res = await apiFetch<{
     badges: Record<string, AgentMemoryPendingBadge>;
-  }>("/api/agent-profiles/memory-badges");
+  }>("/api/agent-memory/badges");
   return res.badges ?? {};
 }
 

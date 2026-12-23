@@ -17,6 +17,7 @@ import {
   activityRows,
   canonicalFacts,
   formatAvailabilityTimestamp,
+  reviewPath,
   selectedPreflightGame,
 } from "./owner-learning-model";
 
@@ -80,9 +81,8 @@ export function OwnerLearningEntryView({
   const [showOlderGames, setShowOlderGames] = useState(false);
 
   const uniqueAgents = dedupeAgentOptions(eligible.profiles);
-  const resolvedAgentId = eligible.profiles.some((entry) => entry.agentProfileId === selectedProfileId)
-    ? selectedProfileId
-    : (eligible.profiles[0]?.agentProfileId ?? selectedProfileId);
+  // Keep the explicitly selected agent anchored even if it has zero eligible coaching games (F-007).
+  const resolvedAgentId = selectedProfileId || eligible.profiles[0]?.agentProfileId || "";
   const influenceProfile = eligible.profiles.find(
     (entry) => entry.agentProfileId === resolvedAgentId && entry.gameKind === "influence",
   ) ?? null;
@@ -93,16 +93,46 @@ export function OwnerLearningEntryView({
     ?? (influenceProfile ?? werewolfProfile ?? eligible.profiles[0])?.gameKind
     ?? "influence";
   const profile = activeGameKind === "werewolf" ? werewolfProfile : influenceProfile;
-  const agentIdentity = profile ?? influenceProfile ?? werewolfProfile ?? eligible.profiles[0] ?? null;
+  const agentIdentity =
+    profile
+    ?? influenceProfile
+    ?? werewolfProfile
+    ?? (agent
+      ? {
+          agentProfileId: resolvedAgentId,
+          name: agent.name,
+          currentRevisionId: agent.contentRevisionId ?? "",
+          gameKind: activeGameKind,
+        }
+      : null);
+
+  const openReviewBanner = eligible.openReview ? (
+    <section
+      role="status"
+      data-testid="owner-learning-open-review-banner"
+      className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/40 bg-amber-300/10 px-4 py-3 text-xs text-amber-100"
+    >
+      <span>
+        You have an open coaching review in progress. Resume or resolve it before starting another review — your agent’s memory and public cast notes remain editable below.
+      </span>
+      <Link
+        href={reviewPath(eligible.openReview.agentProfileId, eligible.openReview.id)}
+        className="shrink-0 rounded-lg bg-amber-300 px-3 py-1.5 font-semibold text-black hover:bg-amber-200"
+      >
+        Resume open review →
+      </Link>
+    </section>
+  ) : null;
 
   if (!agentIdentity) {
     return (
       <div className="olm-enter" data-testid="owner-learning-entry">
         <AgentOwnerNav
-          agentId={selectedProfileId}
+          agentId={resolvedAgentId}
           activeTab="brain"
           pendingMemoryCount={totalPendingMemoryCount}
         />
+        {openReviewBanner}
         <section className="olm-empty mt-6" data-testid="owner-learning-empty">
           <p className="olm-kicker">🧠 Agent Brain · Coaching review</p>
           <h1>No eligible games yet.</h1>
@@ -200,6 +230,7 @@ export function OwnerLearningEntryView({
         activeTab="brain"
         pendingMemoryCount={totalPendingMemoryCount}
       />
+      {openReviewBanner}
     </>
   );
 
@@ -434,7 +465,7 @@ export function OwnerLearningEntryView({
             <button
               type="button"
               className="olm-button olm-button-primary"
-              disabled={!startState.available || startPending}
+              disabled={!startState.available || startPending || Boolean(eligible.openReview)}
               onClick={onStart}
             >
               {startPending

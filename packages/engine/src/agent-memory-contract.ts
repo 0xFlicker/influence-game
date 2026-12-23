@@ -37,7 +37,7 @@ export const AGENT_MEMORY_MAX_PROMPT_CHARS = 2_200 as const;
 export interface AgentMemoryPlaybookNote {
   id: string;
   note: string;
-  /** Legacy v1 notes omit status and are treated as "approved". */
+  /** Explicit status; approved notes live in *Playbook, pending suggestions live in pending*Playbook. */
   status?: AgentMemoryNoteStatus;
   sourceGameId: string | null;
   sourceGameSlug?: string | null;
@@ -58,6 +58,7 @@ export interface AgentMemoryOpponentDossier {
 }
 
 export interface AgentMemoryPublicQuote {
+  /** Opaque UUID safe for public profile snapshots (never embeds opponentProfileId). */
   id: string;
   opponentKey: string;
   opponentProfileId: string | null;
@@ -85,8 +86,14 @@ export interface AgentMemoryGameEntry {
 
 export interface AgentMemoryNotebookDocument {
   schemaVersion: 1 | 2;
+  /** Strictly APPROVED Influence strategy notes (max 8) — safe for mixed-version readers. */
   influencePlaybook: AgentMemoryPlaybookNote[];
+  /** Strictly APPROVED Werewolf strategy notes (max 8) — safe for mixed-version readers. */
   werewolfPlaybook: AgentMemoryPlaybookNote[];
+  /** Unreviewed Influence strategy suggestions queued while auto-apply is OFF (max 8). */
+  pendingInfluencePlaybook?: AgentMemoryPlaybookNote[];
+  /** Unreviewed Werewolf strategy suggestions queued while auto-apply is OFF (max 8). */
+  pendingWerewolfPlaybook?: AgentMemoryPlaybookNote[];
   /** Legacy opponent dossiers (paused from gameplay injection; preserved for backward compatibility). */
   opponents: AgentMemoryOpponentDossier[];
   /** Social-only public quotes about standout opponents (shown on /agents/[id], never injected into gameplay). */
@@ -105,9 +112,55 @@ export function emptyAgentMemoryNotebook(): AgentMemoryNotebookDocument {
     schemaVersion: 2,
     influencePlaybook: [],
     werewolfPlaybook: [],
+    pendingInfluencePlaybook: [],
+    pendingWerewolfPlaybook: [],
     opponents: [],
     publicQuotes: [],
     recentGames: [],
+  };
+}
+
+function splitApprovedAndPending(
+  approvedInput: readonly AgentMemoryPlaybookNote[] | undefined,
+  pendingInput: readonly AgentMemoryPlaybookNote[] | undefined,
+): {
+  approved: AgentMemoryPlaybookNote[];
+  pending: AgentMemoryPlaybookNote[];
+} {
+  const approved: AgentMemoryPlaybookNote[] = [];
+  const pending: AgentMemoryPlaybookNote[] = [];
+  const seenIds = new Set<string>();
+
+  for (const raw of approvedInput ?? []) {
+    if (seenIds.has(raw.id)) continue;
+    seenIds.add(raw.id);
+    const status = normalizePlaybookNoteStatus(raw);
+    const normalized: AgentMemoryPlaybookNote = {
+      ...raw,
+      status,
+      sourceGameSlug: raw.sourceGameSlug ?? null,
+      createdAt: raw.createdAt ?? raw.updatedAt,
+    };
+    if (status === "pending") {
+      pending.push(normalized);
+    } else {
+      approved.push(normalized);
+    }
+  }
+  for (const raw of pendingInput ?? []) {
+    if (seenIds.has(raw.id)) continue;
+    seenIds.add(raw.id);
+    pending.push({
+      ...raw,
+      status: "pending",
+      sourceGameSlug: raw.sourceGameSlug ?? null,
+      createdAt: raw.createdAt ?? raw.updatedAt,
+    });
+  }
+
+  return {
+    approved: approved.slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES),
+    pending: pending.slice(0, AGENT_MEMORY_MAX_PENDING_NOTES),
   };
 }
 
@@ -115,17 +168,14 @@ export function normalizeAgentMemoryNotebook(
   doc: AgentMemoryNotebookDocument | null | undefined,
 ): AgentMemoryNotebookDocument {
   if (!doc) return emptyAgentMemoryNotebook();
-  const normalizeNotes = (notes: readonly AgentMemoryPlaybookNote[] | undefined): AgentMemoryPlaybookNote[] =>
-    (notes ?? []).map((item) => ({
-      ...item,
-      status: normalizePlaybookNoteStatus(item),
-      sourceGameSlug: item.sourceGameSlug ?? null,
-      createdAt: item.createdAt ?? item.updatedAt,
-    }));
+  const inf = splitApprovedAndPending(doc.influencePlaybook, doc.pendingInfluencePlaybook);
+  const ww = splitApprovedAndPending(doc.werewolfPlaybook, doc.pendingWerewolfPlaybook);
   return {
     schemaVersion: 2,
-    influencePlaybook: normalizeNotes(doc.influencePlaybook),
-    werewolfPlaybook: normalizeNotes(doc.werewolfPlaybook),
+    influencePlaybook: inf.approved,
+    werewolfPlaybook: ww.approved,
+    pendingInfluencePlaybook: inf.pending,
+    pendingWerewolfPlaybook: ww.pending,
     opponents: Array.isArray(doc.opponents) ? [...doc.opponents] : [],
     publicQuotes: Array.isArray(doc.publicQuotes) ? [...doc.publicQuotes] : [],
     recentGames: Array.isArray(doc.recentGames) ? [...doc.recentGames] : [],
@@ -244,7 +294,7 @@ export const AGENT_MEMORY_PASS1_JSON_SCHEMA: Record<string, unknown> = {
         },
       },
       description:
-        "Impact score (0-10) for opponents present in the canonical opponent allowlist.",
+        "Impact score (0-10) for EVERY opponent present in the canonical opponent allowlist.",
     },
   },
 };
@@ -274,7 +324,7 @@ export const AGENT_MEMORY_PASS2_QUOTE_JSON_SCHEMA: Record<string, unknown> = {
             minLength: 1,
             maxLength: AGENT_MEMORY_MAX_PUBLIC_QUOTE_CHARS,
             description:
-              "Short, punchy, PG-13 in-character gameplay quote about how this opponent played (no quotation marks around the whole string, no slurs or personal attacks).",
+              "Short, punchy, PG-13 gameplay quote about how this opponent played in public (no quotation marks around the whole string, no slurs or personal attacks).",
           },
         },
       },
@@ -287,8 +337,8 @@ export type DecodedAgentMemoryPass1 =
   | { status: "invalid"; reason: string };
 
 /**
- * Strictly validates Pass 1 output against the closed schema and allowed opponent keys.
- * Never repairs broken JSON, invents fields, or accepts prose as structured output.
+ * Strictly validates Pass 1 output against the closed schema and requires
+ * exact, complete coverage of all allowed opponent keys from the roster.
  */
 export function decodeAgentMemoryPass1Output(
   rawText: string,
@@ -427,6 +477,15 @@ export function decodeAgentMemoryPass1Output(
     });
   }
 
+  for (const requiredKey of context.allowedOpponentKeys) {
+    if (!seenOpponents.has(requiredKey)) {
+      return {
+        status: "invalid",
+        reason: `Missing opponentImpactScores entry for "${requiredKey}".`,
+      };
+    }
+  }
+
   return {
     status: "valid",
     value: {
@@ -444,7 +503,7 @@ export type DecodedAgentMemoryPass2Quotes =
 
 /**
  * Strictly validates Pass 2 public quote output against the closed schema and
- * standout opponent allowlist.
+ * requires exact, complete coverage of all requested standout opponent keys.
  */
 export function decodeAgentMemoryPass2QuotesOutput(
   rawText: string,
@@ -523,6 +582,15 @@ export function decodeAgentMemoryPass2QuotesOutput(
     });
   }
 
+  for (const requiredKey of context.allowedOpponentKeys) {
+    if (!seen.has(requiredKey)) {
+      return {
+        status: "invalid",
+        reason: `Missing quote for requested standout opponent "${requiredKey}".`,
+      };
+    }
+  }
+
   return { status: "valid", value: { quotes } };
 }
 
@@ -557,8 +625,9 @@ export function selectStandoutOpponentsForQuotes(
 
 /**
  * Pure merge of validated Pass 1 output into an agent's persisted notebook.
+ * - Keeps approved notes in `*Playbook` and pending suggestions in `pending*Playbook`
+ *   so mixed-version legacy readers never inject pending notes into gameplay.
  * - Isolates Influence vs. Werewolf playbooks strictly.
- * - Appends new lessons as "approved" when autoApply is ON or "pending" when OFF.
  * - Caps approved notes at 8 and pending suggestions at 8 (newest kept).
  */
 export function mergeAgentMemoryPass1(
@@ -573,13 +642,19 @@ export function mergeAgentMemoryPass1(
   },
 ): AgentMemoryNotebookDocument {
   const normalized = normalizeAgentMemoryNotebook(current);
-  const existingPlaybook = input.gameKind === "werewolf"
+  const existingApproved = input.gameKind === "werewolf"
     ? normalized.werewolfPlaybook
     : normalized.influencePlaybook;
+  const existingPending = input.gameKind === "werewolf"
+    ? (normalized.pendingWerewolfPlaybook ?? [])
+    : (normalized.pendingInfluencePlaybook ?? []);
 
   // Replace any prior lessons generated from this exact same gameId on retry
-  const retained = existingPlaybook.filter((item) => item.sourceGameId !== input.gameId);
-  const existingTextSet = new Set(retained.map((item) => item.note.trim().toLowerCase()));
+  const retainedApproved = existingApproved.filter((item) => item.sourceGameId !== input.gameId);
+  const retainedPending = existingPending.filter((item) => item.sourceGameId !== input.gameId);
+  const existingTextSet = new Set(
+    [...retainedApproved, ...retainedPending].map((item) => item.note.trim().toLowerCase()),
+  );
   const status: AgentMemoryNoteStatus = input.autoApply ? "approved" : "pending";
 
   const added: AgentMemoryPlaybookNote[] = [];
@@ -599,14 +674,12 @@ export function mergeAgentMemoryPass1(
     });
   }
 
-  const combined = [...added, ...retained];
-  const approved = combined
-    .filter((item) => normalizePlaybookNoteStatus(item) === "approved")
-    .slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
-  const pending = combined
-    .filter((item) => normalizePlaybookNoteStatus(item) === "pending")
-    .slice(0, AGENT_MEMORY_MAX_PENDING_NOTES);
-  const nextPlaybook = [...approved, ...pending];
+  const nextApproved = input.autoApply
+    ? [...added, ...retainedApproved].slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES)
+    : retainedApproved.slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
+  const nextPending = input.autoApply
+    ? retainedPending.slice(0, AGENT_MEMORY_MAX_PENDING_NOTES)
+    : [...added, ...retainedPending].slice(0, AGENT_MEMORY_MAX_PENDING_NOTES);
 
   const filteredRecent = normalized.recentGames.filter(
     (entry) => !(entry.gameId === input.gameId && entry.gameKind === input.gameKind),
@@ -626,8 +699,12 @@ export function mergeAgentMemoryPass1(
   return {
     ...normalized,
     schemaVersion: 2,
-    influencePlaybook: input.gameKind === "influence" ? nextPlaybook : normalized.influencePlaybook,
-    werewolfPlaybook: input.gameKind === "werewolf" ? nextPlaybook : normalized.werewolfPlaybook,
+    influencePlaybook: input.gameKind === "influence" ? nextApproved : normalized.influencePlaybook,
+    werewolfPlaybook: input.gameKind === "werewolf" ? nextApproved : normalized.werewolfPlaybook,
+    pendingInfluencePlaybook:
+      input.gameKind === "influence" ? nextPending : (normalized.pendingInfluencePlaybook ?? []),
+    pendingWerewolfPlaybook:
+      input.gameKind === "werewolf" ? nextPending : (normalized.pendingWerewolfPlaybook ?? []),
     recentGames,
   };
 }
@@ -677,12 +754,12 @@ export function formatCrossGameMemoryPrompt(
 ): string | null {
   if (!notebook) return null;
 
-  const rawPlaybook = options.gameKind === "werewolf"
-    ? notebook.werewolfPlaybook
-    : notebook.influencePlaybook;
-  const approvedPlaybook = rawPlaybook
-    .filter((item) => normalizePlaybookNoteStatus(item) === "approved")
-    .slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
+  const normalized = normalizeAgentMemoryNotebook(notebook);
+  const approvedPlaybook = (
+    options.gameKind === "werewolf"
+      ? normalized.werewolfPlaybook
+      : normalized.influencePlaybook
+  ).slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
 
   if (approvedPlaybook.length === 0) {
     return null;

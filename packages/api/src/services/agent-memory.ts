@@ -13,7 +13,6 @@ import {
   mergeAgentMemoryPass1,
   mergeAgentMemoryPublicQuotes,
   normalizeAgentMemoryNotebook,
-  normalizePlaybookNoteStatus,
   selectStandoutOpponentsForQuotes,
   type AgentMemoryGameKind,
   type AgentMemoryNotebookDocument,
@@ -39,7 +38,7 @@ const AGENT_MEMORY_LEASE_MS = 120_000;
 const MAX_EVIDENCE_TRANSCRIPT_CHARS = 7_500;
 
 type SelectDb = Pick<DrizzleDB, "select">;
-type WriteTx = Pick<DrizzleDB, "select" | "insert" | "update" | "execute">;
+type WriteTx = Pick<DrizzleDB, "select" | "insert" | "update" | "delete" | "execute">;
 
 export class AgentMemoryError extends Error {
   constructor(
@@ -96,7 +95,6 @@ async function assertAgentOwnerOrAdmin(
       id: schema.agentProfiles.id,
       userId: schema.agentProfiles.userId,
       name: schema.agentProfiles.name,
-      memoryEnabled: schema.agentProfiles.memoryEnabled,
       memoryAutoApply: schema.agentProfiles.memoryAutoApply,
       publicImpressionsEnabled: schema.agentProfiles.publicImpressionsEnabled,
     })
@@ -113,10 +111,6 @@ async function assertAgentOwnerOrAdmin(
     }
   }
   return profile;
-}
-
-function countPendingNotes(notes: readonly AgentMemoryPlaybookNote[]): number {
-  return notes.filter((n) => normalizePlaybookNoteStatus(n) === "pending").length;
 }
 
 export async function loadNotebookDocumentForProfile(
@@ -166,6 +160,24 @@ export async function loadNotebookDocumentForProfile(
   };
 }
 
+/**
+ * Returns agent profile IDs whose persisted public cast notes reference any of
+ * the given opponent profile IDs, so opponent visibility/moderation/artwork
+ * changes can invalidate those quoting agents' cached public snapshots.
+ */
+export async function listQuotingAgentIdsForOpponents(
+  db: SelectDb,
+  opponentProfileIds: readonly string[],
+): Promise<string[]> {
+  const uniqueOpponents = [...new Set(opponentProfileIds.filter(Boolean))];
+  if (uniqueOpponents.length === 0) return [];
+  const rows = await db
+    .select({ agentProfileId: schema.agentMemoryPublicQuoteOpponents.agentProfileId })
+    .from(schema.agentMemoryPublicQuoteOpponents)
+    .where(inArray(schema.agentMemoryPublicQuoteOpponents.opponentProfileId, uniqueOpponents));
+  return [...new Set(rows.map((r) => r.agentProfileId))];
+}
+
 async function lockAndSaveNotebookDocument(
   tx: WriteTx,
   input: {
@@ -191,8 +203,8 @@ async function lockAndSaveNotebookDocument(
     .limit(1);
 
   const normalized = normalizeAgentMemoryNotebook(input.document);
-  const pendingInfluenceCount = countPendingNotes(normalized.influencePlaybook);
-  const pendingWerewolfCount = countPendingNotes(normalized.werewolfPlaybook);
+  const pendingInfluenceCount = normalized.pendingInfluencePlaybook?.length ?? 0;
+  const pendingWerewolfCount = normalized.pendingWerewolfPlaybook?.length ?? 0;
 
   const stored = await storeFields(
     { notebook: normalized },
@@ -237,14 +249,35 @@ async function lockAndSaveNotebookDocument(
       .where(eq(schema.agentMemoryNotebooks.agentProfileId, input.agentProfileId));
   }
 
+  // Keep relational opponent reference index synchronized for public-snapshot invalidation (F-002).
+  await tx
+    .delete(schema.agentMemoryPublicQuoteOpponents)
+    .where(eq(schema.agentMemoryPublicQuoteOpponents.agentProfileId, input.agentProfileId));
+  const quotedOpponentIds = [
+    ...new Set(
+      (normalized.publicQuotes ?? [])
+        .map((q) => q.opponentProfileId)
+        .filter((id): id is string => Boolean(id) && id !== input.agentProfileId),
+    ),
+  ];
+  if (quotedOpponentIds.length > 0) {
+    await tx
+      .insert(schema.agentMemoryPublicQuoteOpponents)
+      .values(
+        quotedOpponentIds.map((opponentProfileId) => ({
+          agentProfileId: input.agentProfileId,
+          opponentProfileId,
+        })),
+      )
+      .onConflictDoNothing();
+  }
+
   return { version: nextVersion, compactedGameCount: nextCompactedCount };
 }
 
 export interface AgentMemoryNotebookView {
   agentProfileId: string;
   agentName: string;
-  /** Legacy alias kept for backward compatibility (true whenever owner is entitled). */
-  memoryEnabled: boolean;
   memoryAutoApply: boolean;
   publicImpressionsEnabled: boolean;
   entitled: boolean;
@@ -341,15 +374,18 @@ export async function readAgentMemoryNotebook(
       .limit(10),
   ]);
 
+  const pendingInfluenceCount = loaded.document.pendingInfluencePlaybook?.length ?? 0;
+  const pendingWerewolfCount = loaded.document.pendingWerewolfPlaybook?.length ?? 0;
   const hasSavedData =
     loaded.document.influencePlaybook.length > 0
     || loaded.document.werewolfPlaybook.length > 0
+    || pendingInfluenceCount > 0
+    || pendingWerewolfCount > 0
     || (loaded.document.publicQuotes?.length ?? 0) > 0;
 
   return {
     agentProfileId: profile.id,
     agentName: profile.name,
-    memoryEnabled: entitlement.entitled,
     memoryAutoApply: profile.memoryAutoApply,
     publicImpressionsEnabled: profile.publicImpressionsEnabled,
     entitled: entitlement.entitled,
@@ -358,8 +394,8 @@ export async function readAgentMemoryNotebook(
     paused: hasSavedData && !entitlement.entitled,
     version: loaded.row?.version ?? 0,
     compactedGameCount: loaded.row?.compactedGameCount ?? 0,
-    pendingInfluenceCount: countPendingNotes(loaded.document.influencePlaybook),
-    pendingWerewolfCount: countPendingNotes(loaded.document.werewolfPlaybook),
+    pendingInfluenceCount,
+    pendingWerewolfCount,
     lastCompactedGameId: loaded.row?.lastCompactedGameId ?? null,
     lastCompactedAt: loaded.row?.lastCompactedAt ?? null,
     notebook: loaded.document,
@@ -402,26 +438,38 @@ export async function updateAgentMemorySettings(
     );
   }
 
-  const nextAutoApply = input.memoryAutoApply ?? profile.memoryAutoApply;
-  const nextPublicImpressions =
-    input.publicImpressionsEnabled ?? profile.publicImpressionsEnabled;
   const turningOffPublicImpressions = input.publicImpressionsEnabled === false;
   const nowIso = new Date().toISOString();
 
-  await db.transaction(async (tx) => {
-    await tx
+  // Only update explicitly supplied columns under the per-agent advisory lock
+  // so concurrent partial PATCHes never overwrite each other (F-003).
+  const committed = await db.transaction(async (tx) => {
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
+    );
+
+    const patch: {
+      updatedAt: string;
+      memoryAutoApply?: boolean;
+      publicImpressionsEnabled?: boolean;
+    } = { updatedAt: nowIso };
+    if (input.memoryAutoApply !== undefined) {
+      patch.memoryAutoApply = input.memoryAutoApply;
+    }
+    if (input.publicImpressionsEnabled !== undefined) {
+      patch.publicImpressionsEnabled = input.publicImpressionsEnabled;
+    }
+
+    const [updatedRow] = await tx
       .update(schema.agentProfiles)
-      .set({
-        memoryAutoApply: nextAutoApply,
-        publicImpressionsEnabled: nextPublicImpressions,
-        updatedAt: nowIso,
-      })
-      .where(eq(schema.agentProfiles.id, profile.id));
+      .set(patch)
+      .where(eq(schema.agentProfiles.id, profile.id))
+      .returning({
+        memoryAutoApply: schema.agentProfiles.memoryAutoApply,
+        publicImpressionsEnabled: schema.agentProfiles.publicImpressionsEnabled,
+      });
 
     if (turningOffPublicImpressions) {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-      );
       const { row, document } = await loadNotebookDocumentForProfile(tx, profile.id);
       if (row && (document.publicQuotes?.length ?? 0) > 0) {
         await lockAndSaveNotebookDocument(tx, {
@@ -435,6 +483,11 @@ export async function updateAgentMemorySettings(
         });
       }
     }
+
+    return updatedRow ?? {
+      memoryAutoApply: profile.memoryAutoApply,
+      publicImpressionsEnabled: profile.publicImpressionsEnabled,
+    };
   });
 
   if (input.publicImpressionsEnabled !== undefined) {
@@ -446,29 +499,9 @@ export async function updateAgentMemorySettings(
   }
 
   return {
-    memoryAutoApply: nextAutoApply,
-    publicImpressionsEnabled: nextPublicImpressions,
+    memoryAutoApply: committed.memoryAutoApply,
+    publicImpressionsEnabled: committed.publicImpressionsEnabled,
     entitled: entitlement.entitled,
-  };
-}
-
-/** Legacy compatibility wrapper; updates `memoryAutoApply` for callers migrating from v1. */
-export async function setAgentMemoryEnabled(
-  db: DrizzleDB,
-  input: {
-    agentProfileId: string;
-    actorUserId: string;
-    memoryEnabled: boolean;
-  },
-): Promise<{ memoryEnabled: boolean; entitled: boolean }> {
-  const updated = await updateAgentMemorySettings(db, {
-    agentProfileId: input.agentProfileId,
-    actorUserId: input.actorUserId,
-    memoryAutoApply: input.memoryEnabled,
-  });
-  return {
-    memoryEnabled: updated.memoryAutoApply,
-    entitled: updated.entitled,
   };
 }
 
@@ -505,38 +538,44 @@ export async function decideAgentMemoryNote(
       sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
     );
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
-    const list = input.gameKind === "werewolf"
+    const approvedList = input.gameKind === "werewolf"
       ? document.werewolfPlaybook
       : document.influencePlaybook;
-    const target = list.find((n) => n.id === input.noteId);
-    if (!target) {
+    const pendingList = input.gameKind === "werewolf"
+      ? (document.pendingWerewolfPlaybook ?? [])
+      : (document.pendingInfluencePlaybook ?? []);
+
+    const inPending = pendingList.find((n) => n.id === input.noteId);
+    const inApproved = approvedList.find((n) => n.id === input.noteId);
+    if (!inPending && !inApproved) {
       throw new AgentMemoryError("not_found", "Memory note not found.", 404);
     }
 
-    let nextList: AgentMemoryPlaybookNote[];
+    let nextApproved = approvedList;
+    let nextPending = pendingList;
     if (input.decision === "dismiss") {
-      nextList = list.filter((n) => n.id !== input.noteId);
-    } else {
+      nextApproved = approvedList.filter((n) => n.id !== input.noteId);
+      nextPending = pendingList.filter((n) => n.id !== input.noteId);
+    } else if (inPending) {
       const promoted: AgentMemoryPlaybookNote = {
-        ...target,
+        ...inPending,
         status: "approved",
         updatedAt: nowIso,
       };
-      const rest = list.filter((n) => n.id !== input.noteId);
-      const approved = [
-        promoted,
-        ...rest.filter((n) => normalizePlaybookNoteStatus(n) === "approved"),
-      ].slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
-      const pending = rest.filter((n) => normalizePlaybookNoteStatus(n) === "pending");
-      nextList = [...approved, ...pending];
+      nextPending = pendingList.filter((n) => n.id !== input.noteId);
+      nextApproved = [promoted, ...approvedList].slice(0, AGENT_MEMORY_MAX_PLAYBOOK_NOTES);
     }
 
     const updated: AgentMemoryNotebookDocument = {
       ...document,
       influencePlaybook:
-        input.gameKind === "influence" ? nextList : document.influencePlaybook,
+        input.gameKind === "influence" ? nextApproved : document.influencePlaybook,
       werewolfPlaybook:
-        input.gameKind === "werewolf" ? nextList : document.werewolfPlaybook,
+        input.gameKind === "werewolf" ? nextApproved : document.werewolfPlaybook,
+      pendingInfluencePlaybook:
+        input.gameKind === "influence" ? nextPending : (document.pendingInfluencePlaybook ?? []),
+      pendingWerewolfPlaybook:
+        input.gameKind === "werewolf" ? nextPending : (document.pendingWerewolfPlaybook ?? []),
     };
 
     await lockAndSaveNotebookDocument(tx, {
@@ -587,22 +626,40 @@ export async function editAgentMemoryNote(
       sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
     );
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
-    const list = input.gameKind === "werewolf"
+    const approvedList = input.gameKind === "werewolf"
       ? document.werewolfPlaybook
       : document.influencePlaybook;
-    if (!list.some((n) => n.id === input.noteId)) {
+    const pendingList = input.gameKind === "werewolf"
+      ? (document.pendingWerewolfPlaybook ?? [])
+      : (document.pendingInfluencePlaybook ?? []);
+
+    const foundInApproved = approvedList.some((n) => n.id === input.noteId);
+    const foundInPending = pendingList.some((n) => n.id === input.noteId);
+    if (!foundInApproved && !foundInPending) {
       throw new AgentMemoryError("not_found", "Memory note not found.", 404);
     }
 
-    const nextList = list.map((item) =>
-      item.id === input.noteId ? { ...item, note: clean, updatedAt: nowIso } : item,
-    );
+    // Mint a new immutable ID on edit so applying an in-flight coaching review
+    // that snapshotted the pre-edit revision never deletes the owner's edited text (F-005).
+    const nextNoteId = `edited:${input.gameKind}:${randomUUID().slice(0, 12)}`;
+    const replaceNote = (item: AgentMemoryPlaybookNote): AgentMemoryPlaybookNote =>
+      item.id === input.noteId
+        ? { ...item, id: nextNoteId, note: clean, updatedAt: nowIso }
+        : item;
+
+    const nextApproved = foundInApproved ? approvedList.map(replaceNote) : approvedList;
+    const nextPending = foundInPending ? pendingList.map(replaceNote) : pendingList;
+
     const updated: AgentMemoryNotebookDocument = {
       ...document,
       influencePlaybook:
-        input.gameKind === "influence" ? nextList : document.influencePlaybook,
+        input.gameKind === "influence" ? nextApproved : document.influencePlaybook,
       werewolfPlaybook:
-        input.gameKind === "werewolf" ? nextList : document.werewolfPlaybook,
+        input.gameKind === "werewolf" ? nextApproved : document.werewolfPlaybook,
+      pendingInfluencePlaybook:
+        input.gameKind === "influence" ? nextPending : (document.pendingInfluencePlaybook ?? []),
+      pendingWerewolfPlaybook:
+        input.gameKind === "werewolf" ? nextPending : (document.pendingWerewolfPlaybook ?? []),
     };
 
     await lockAndSaveNotebookDocument(tx, {
@@ -666,7 +723,7 @@ export async function deleteAgentPublicQuote(
 }
 
 /**
- * Replaces approved playbook notes for a game kind (used by tests & legacy API callers).
+ * Replaces approved playbook notes for a game kind (used by tests & API callers).
  * Preserves existing pending suggestions untouched.
  */
 export async function updateAgentMemoryPlaybook(
@@ -718,12 +775,6 @@ export async function updateAgentMemoryPlaybook(
       sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
     );
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
-    const existingList = input.gameKind === "werewolf"
-      ? document.werewolfPlaybook
-      : document.influencePlaybook;
-    const retainedPending = existingList.filter(
-      (n) => normalizePlaybookNoteStatus(n) === "pending",
-    );
     const nextApproved: AgentMemoryPlaybookNote[] = cleanedNotes.map((note, idx) => ({
       id: `manual:${input.gameKind}:${idx + 1}:${randomUUID().slice(0, 8)}`,
       note,
@@ -733,13 +784,12 @@ export async function updateAgentMemoryPlaybook(
       createdAt: nowIso,
       updatedAt: nowIso,
     }));
-    const nextList = [...nextApproved, ...retainedPending];
     const updated: AgentMemoryNotebookDocument = {
       ...document,
       influencePlaybook:
-        input.gameKind === "influence" ? nextList : document.influencePlaybook,
+        input.gameKind === "influence" ? nextApproved : document.influencePlaybook,
       werewolfPlaybook:
-        input.gameKind === "werewolf" ? nextList : document.werewolfPlaybook,
+        input.gameKind === "werewolf" ? nextApproved : document.werewolfPlaybook,
     };
     await lockAndSaveNotebookDocument(tx, {
       agentProfileId: profile.id,
@@ -828,6 +878,10 @@ export async function clearAgentMemoryNotebook(
             input.gameKind === "influence" ? [] : document.influencePlaybook,
           werewolfPlaybook:
             input.gameKind === "werewolf" ? [] : document.werewolfPlaybook,
+          pendingInfluencePlaybook:
+            input.gameKind === "influence" ? [] : (document.pendingInfluencePlaybook ?? []),
+          pendingWerewolfPlaybook:
+            input.gameKind === "werewolf" ? [] : (document.pendingWerewolfPlaybook ?? []),
         },
         nowIso,
       });
@@ -885,18 +939,22 @@ export async function readAgentMemoryPlaybookSummaryForReview(
   pending: AgentMemoryPlaybookNote[];
 }> {
   const { document } = await loadNotebookDocumentForProfile(db, input.agentProfileId);
-  const list = input.gameKind === "werewolf"
-    ? document.werewolfPlaybook
-    : document.influencePlaybook;
   return {
-    approved: list.filter((n) => normalizePlaybookNoteStatus(n) === "approved"),
-    pending: list.filter((n) => normalizePlaybookNoteStatus(n) === "pending"),
+    approved:
+      input.gameKind === "werewolf"
+        ? document.werewolfPlaybook
+        : document.influencePlaybook,
+    pending:
+      input.gameKind === "werewolf"
+        ? (document.pendingWerewolfPlaybook ?? [])
+        : (document.pendingInfluencePlaybook ?? []),
   };
 }
 
 /**
- * Atomically clears the exact memory note IDs that were folded into an applied Coaching Review.
- * Runs inside the review-apply transaction so brand-new post-start suggestions remain intact.
+ * Atomically clears the exact unchanged memory note IDs that were folded into an
+ * applied Coaching Review. Because editing a note mints a new immutable ID, edited
+ * notes and newly arrived post-start suggestions remain intact.
  */
 export async function clearAgentMemoryNotesByIdsInTransaction(
   tx: WriteTx,
@@ -917,11 +975,18 @@ export async function clearAgentMemoryNotesByIdsInTransaction(
   const { row, document } = await loadNotebookDocumentForProfile(tx, input.agentProfileId);
   if (!row) return 0;
 
-  const list = input.gameKind === "werewolf"
+  const approvedList = input.gameKind === "werewolf"
     ? document.werewolfPlaybook
     : document.influencePlaybook;
-  const nextList = list.filter((n) => !removeSet.has(n.id));
-  const clearedCount = list.length - nextList.length;
+  const pendingList = input.gameKind === "werewolf"
+    ? (document.pendingWerewolfPlaybook ?? [])
+    : (document.pendingInfluencePlaybook ?? []);
+
+  const nextApproved = approvedList.filter((n) => !removeSet.has(n.id));
+  const nextPending = pendingList.filter((n) => !removeSet.has(n.id));
+  const clearedCount =
+    (approvedList.length - nextApproved.length)
+    + (pendingList.length - nextPending.length);
   if (clearedCount === 0) return 0;
 
   await lockAndSaveNotebookDocument(tx, {
@@ -930,9 +995,13 @@ export async function clearAgentMemoryNotesByIdsInTransaction(
     document: {
       ...document,
       influencePlaybook:
-        input.gameKind === "influence" ? nextList : document.influencePlaybook,
+        input.gameKind === "influence" ? nextApproved : document.influencePlaybook,
       werewolfPlaybook:
-        input.gameKind === "werewolf" ? nextList : document.werewolfPlaybook,
+        input.gameKind === "werewolf" ? nextApproved : document.werewolfPlaybook,
+      pendingInfluencePlaybook:
+        input.gameKind === "influence" ? nextPending : (document.pendingInfluencePlaybook ?? []),
+      pendingWerewolfPlaybook:
+        input.gameKind === "werewolf" ? nextPending : (document.pendingWerewolfPlaybook ?? []),
     },
     nowIso: input.nowIso,
   });
@@ -1104,8 +1173,9 @@ export async function enqueueAgentMemoryCompactionsInTransaction(
 }
 
 /**
- * Allows an entitled owner to retry a failed memory compaction job for a game.
- * Only retries an existing failed/skipped job — does NOT backfill arbitrary old games.
+ * Allows an entitled owner to retry a genuinely FAILED compaction job.
+ * Atomically enforces `status = 'failed'` so completed jobs, cleared-notebook
+ * skipped jobs, and active/queued leases can never be rerun or revoked (F-004).
  */
 export async function requestManualAgentMemoryCompaction(
   db: DrizzleDB,
@@ -1128,26 +1198,7 @@ export async function requestManualAgentMemoryCompaction(
   const jobId = agentMemoryCompactionJobId(profile.id, input.gameId);
   const nowIso = new Date().toISOString();
 
-  const [existing] = await db
-    .select()
-    .from(schema.agentMemoryCompactionJobs)
-    .where(eq(schema.agentMemoryCompactionJobs.id, jobId))
-    .limit(1);
-
-  if (!existing) {
-    throw new AgentMemoryError(
-      "game_not_eligible",
-      "Only newly completed games analyzed while subscribed can be retried.",
-      409,
-    );
-  }
-
-  if (existing.status === "queued" || existing.status === "processing") {
-    fireAndForgetAsyncJob("agent_memory_compaction", jobId);
-    return { jobId, status: existing.status };
-  }
-
-  await db
+  const updated = await db
     .update(schema.agentMemoryCompactionJobs)
     .set({
       status: "queued",
@@ -1156,9 +1207,24 @@ export async function requestManualAgentMemoryCompaction(
       leaseUntil: null,
       errorCode: null,
       errorMessage: null,
+      completedAt: null,
       updatedAt: nowIso,
     })
-    .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+    .where(
+      and(
+        eq(schema.agentMemoryCompactionJobs.id, jobId),
+        eq(schema.agentMemoryCompactionJobs.status, "failed"),
+      ),
+    )
+    .returning({ id: schema.agentMemoryCompactionJobs.id });
+
+  if (updated.length === 0) {
+    throw new AgentMemoryError(
+      "game_not_eligible",
+      "Only failed post-game analysis jobs can be retried.",
+      409,
+    );
+  }
 
   fireAndForgetAsyncJob("agent_memory_compaction", jobId);
   return { jobId, status: "queued" };
@@ -1336,10 +1402,12 @@ interface ExtractedGameEvidence {
   gameTitle: string | null;
   isPublicGame: boolean;
   agentName: string;
-  agentPersonality: string | null;
   outcomeLine: string;
   opponentRoster: ExtractedOpponentEntry[];
+  /** Player-visible excerpts (includes own whispers/diaries/pack talk) — PRIVATE Pass 1 only! */
   visibleExcerpts: string[];
+  /** Strictly public excerpts (zero whispers/huddles/mingle/diaries/pack chat/anonymous authors) — safe for Pass 2 public quotes (F-001)! */
+  publicExcerpts: string[];
 }
 
 function parsePersonaFields(personaJson: string): {
@@ -1461,7 +1529,6 @@ async function extractInfluencePlayerVisibleEvidence(
     seats.map((seat) => [seat.id, parsedPersonaBySeatId.get(seat.id)?.name ?? "Contestant"]),
   );
 
-  // Load canonical display names & avatars for player-owned opponents
   const opponentProfileIds = [
     ...new Set(
       seats
@@ -1481,7 +1548,6 @@ async function extractInfluencePlayerVisibleEvidence(
     : [];
   const profileById = new Map(opponentProfiles.map((p) => [p.id, p]));
 
-  // Include ALL opponents: player-owned agents AND House Bots!
   const opponentRoster: ExtractedOpponentEntry[] = [];
   const seenKeys = new Set<string>();
   for (const seat of seats) {
@@ -1521,7 +1587,10 @@ async function extractInfluencePlayerVisibleEvidence(
   const outcomeLine = `Influence game (${seats.length} players, ${result?.roundsPlayed ?? "?"} rounds). Winner: ${winnerName}. ${agentName} ${won ? "WON 1st place" : "did not win"}.`;
 
   const visibleExcerpts: string[] = [];
-  let charBudget = 0;
+  const publicExcerpts: string[] = [];
+  let visibleCharBudget = 0;
+  let publicCharBudget = 0;
+
   for (const row of transcripts) {
     if (row.scope === "thinking") continue;
     const canonicalSpeakerId = row.speakerPlayerId ?? row.fromPlayerId;
@@ -1538,7 +1607,10 @@ async function extractInfluencePlayerVisibleEvidence(
           : parseToPlayerIds(row.toPlayerIds);
 
     const isPrivateScope =
-      row.scope === "whisper" || row.scope === "huddle" || row.scope === "mingle";
+      row.scope === "whisper"
+      || row.scope === "huddle"
+      || row.scope === "mingle"
+      || row.scope === "diary";
     if (isPrivateScope || canonicalAudience.length > 0) {
       const isParticipant =
         isSelfSender ||
@@ -1562,11 +1634,21 @@ async function extractInfluencePlayerVisibleEvidence(
     const text = row.text.replace(/\s+/g, " ").trim();
     if (!text) continue;
     const snippet = `[R${row.round} ${row.phase}/${row.scope}] ${speaker}: ${text.slice(0, 220)}`;
-    if (charBudget + snippet.length > MAX_EVIDENCE_TRANSCRIPT_CHARS) {
-      break;
+    if (visibleCharBudget + snippet.length <= MAX_EVIDENCE_TRANSCRIPT_CHARS) {
+      visibleExcerpts.push(snippet);
+      visibleCharBudget += snippet.length + 1;
     }
-    visibleExcerpts.push(snippet);
-    charBudget += snippet.length + 1;
+
+    // Strictly public projection for Pass 2 quotes (F-001):
+    // ONLY public/system floor speech with zero audience restrictions and zero anonymous attribution.
+    const isStrictlyPublic =
+      (row.scope === "public" || row.scope === "system")
+      && canonicalAudience.length === 0
+      && !isAnonymous;
+    if (isStrictlyPublic && publicCharBudget + snippet.length <= MAX_EVIDENCE_TRANSCRIPT_CHARS) {
+      publicExcerpts.push(snippet);
+      publicCharBudget += snippet.length + 1;
+    }
   }
 
   return {
@@ -1574,10 +1656,10 @@ async function extractInfluencePlayerVisibleEvidence(
     gameTitle: game.episodeTitle?.trim() || null,
     isPublicGame: isGamePubliclyVisible(game),
     agentName,
-    agentPersonality: selfPersona?.personality ?? null,
     outcomeLine,
     opponentRoster,
     visibleExcerpts,
+    publicExcerpts,
   };
 }
 
@@ -1635,7 +1717,6 @@ async function extractWerewolfPlayerVisibleEvidence(
   const winningFaction = completed?.payload.faction ?? null;
   const won = winningFaction === selfFaction;
 
-  // Include ALL opponents: player-owned agents AND House Bots!
   const opponentRoster: ExtractedOpponentEntry[] = started.payload.players
     .filter((p) => p.id !== selfPlayer.id)
     .map((p) => ({
@@ -1650,11 +1731,18 @@ async function extractWerewolfPlayerVisibleEvidence(
   const outcomeLine = `Werewolf game (${started.payload.players.length} players). ${selfPlayer.name} played as ${selfRole} (${selfFaction}). Winning faction: ${winningFaction ?? "draw"}. ${selfPlayer.name} ${won ? "WON" : winningFaction ? "LOST" : "DREW"}.`;
 
   const visibleExcerpts: string[] = [];
-  let charBudget = 0;
-  const pushLine = (line: string) => {
-    if (charBudget + line.length > MAX_EVIDENCE_TRANSCRIPT_CHARS) return;
+  const publicExcerpts: string[] = [];
+  let visibleCharBudget = 0;
+  let publicCharBudget = 0;
+  const pushVisible = (line: string) => {
+    if (visibleCharBudget + line.length > MAX_EVIDENCE_TRANSCRIPT_CHARS) return;
     visibleExcerpts.push(line);
-    charBudget += line.length + 1;
+    visibleCharBudget += line.length + 1;
+  };
+  const pushPublic = (line: string) => {
+    if (publicCharBudget + line.length > MAX_EVIDENCE_TRANSCRIPT_CHARS) return;
+    publicExcerpts.push(line);
+    publicCharBudget += line.length + 1;
   };
 
   let currentDay = 1;
@@ -1666,40 +1754,47 @@ async function extractWerewolfPlayerVisibleEvidence(
     if (event.type === "werewolf.action_accepted") {
       const { actorId, action, decision } = event.payload;
       const actorName = nameById.get(actorId) ?? actorId;
-      if (
-        (action === "pack_talk" || action === "pack_propose")
-        && selfRole !== "werewolf"
-      ) {
-        continue;
-      }
-      if (
-        (action === "attack" || action === "investigate" || action === "protect")
-        && actorId !== selfPlayer.id
-      ) {
-        continue;
-      }
+      const isWolfPackAction = action === "pack_talk" || action === "pack_propose";
+      const isPrivateNightAction =
+        action === "attack" || action === "investigate" || action === "protect";
+
+      if (isWolfPackAction && selfRole !== "werewolf") continue;
+      if (isPrivateNightAction && actorId !== selfPlayer.id) continue;
+
+      let line: string | null = null;
       if (decision.kind === "speech" || decision.kind === "conversation" || decision.kind === "opening") {
         if (decision.text) {
-          pushLine(`[${action}] ${actorName}: ${decision.text.replace(/\s+/g, " ").trim().slice(0, 220)}`);
+          line = `[${action}] ${actorName}: ${decision.text.replace(/\s+/g, " ").trim().slice(0, 220)}`;
         }
       } else if (decision.kind === "spoken_target" || decision.kind === "solo_target") {
         const target = decision.targetId ? nameById.get(decision.targetId) ?? decision.targetId : "nobody";
         const speech = decision.text ? ` — "${decision.text.replace(/\s+/g, " ").trim().slice(0, 160)}"` : "";
-        pushLine(`[${action}] ${actorName} -> ${target}${speech}`);
+        line = `[${action}] ${actorName} -> ${target}${speech}`;
       } else if (decision.kind === "target" && actorId === selfPlayer.id) {
         const target = decision.targetId ? nameById.get(decision.targetId) ?? decision.targetId : "nobody";
-        pushLine(`[${action}] ${actorName} -> ${target}`);
+        line = `[${action}] ${actorName} -> ${target}`;
+      }
+      if (line) {
+        pushVisible(line);
+        // Strictly public Werewolf actions only for Pass 2 quotes (F-001): exclude wolf pack & private night actions.
+        if (!isWolfPackAction && !isPrivateNightAction) {
+          pushPublic(line);
+        }
       }
     } else if (event.type === "werewolf.night_resolved") {
       const victim = event.payload.killedId
         ? nameById.get(event.payload.killedId) ?? event.payload.killedId
         : "nobody";
-      pushLine(`[Night ${currentDay}] Killed: ${victim}.`);
+      const line = `[Night ${currentDay}] Killed: ${victim}.`;
+      pushVisible(line);
+      pushPublic(line);
     } else if (event.type === "werewolf.day_vote_resolved") {
       const elim = event.payload.eliminatedId
         ? nameById.get(event.payload.eliminatedId) ?? event.payload.eliminatedId
         : "nobody (tie/no elimination)";
-      pushLine(`[Day ${currentDay} Vote] Eliminated: ${elim}.`);
+      const line = `[Day ${currentDay} Vote] Eliminated: ${elim}.`;
+      pushVisible(line);
+      pushPublic(line);
     }
   }
 
@@ -1708,10 +1803,10 @@ async function extractWerewolfPlayerVisibleEvidence(
     gameTitle: game.episodeTitle?.trim() || null,
     isPublicGame: isGamePubliclyVisible(game),
     agentName: selfPlayer.name,
-    agentPersonality: selfPlayer.personality ?? null,
     outcomeLine,
     opponentRoster,
     visibleExcerpts,
+    publicExcerpts,
   };
 }
 
@@ -1721,21 +1816,25 @@ function buildPass1Prompts(input: {
   evidence: ExtractedGameEvidence;
 }): { systemPrompt: string; userPrompt: string } {
   const modeLabel = input.gameKind === "werewolf" ? "Werewolf" : "Influence";
-  const currentPlaybook = (
+  const approved =
     input.gameKind === "werewolf"
       ? input.currentNotebook.werewolfPlaybook
-      : input.currentNotebook.influencePlaybook
-  ).map((entry) => ({
-    status: normalizePlaybookNoteStatus(entry),
-    note: entry.note,
-  }));
+      : input.currentNotebook.influencePlaybook;
+  const pending =
+    input.gameKind === "werewolf"
+      ? (input.currentNotebook.pendingWerewolfPlaybook ?? [])
+      : (input.currentNotebook.pendingInfluencePlaybook ?? []);
+  const currentPlaybook = [
+    ...approved.map((entry) => ({ status: "approved", note: entry.note })),
+    ...pending.map((entry) => ({ status: "pending", note: entry.note })),
+  ];
 
   const systemPrompt = [
     `You analyze completed ${modeLabel} matches on The House for "${input.evidence.agentName}".`,
     "Return ONLY valid JSON matching the exact schema.",
     "Rules:",
     `- suggestedLessons: produce 1 to 2 crisp, concrete, non-duplicate strategy suggestions (max ${AGENT_MEMORY_MAX_NOTE_CHARS} chars each) that are NOT already covered in existingPlaybook. Return [] only if the game had zero actionable signal.`,
-    "- opponentImpactScores: score each opponent from allowedOpponents on an integer 0-10 scale where 0 = they had no impact on my game and 10 = they decisively shaped whether I won or lost. Be selective and calibrated — most players should score 2-6; reserve 7-10 for opponents who truly swung the game.",
+    "- opponentImpactScores: you MUST include one entry for EVERY opponentKey in allowedOpponents. Score each opponent on an integer 0-10 scale where 0 = they had no impact on my game and 10 = they decisively shaped whether I won or lost. Reserve 7-10 for opponents who truly swung the game.",
     "- Set stance to 'helped' if they made the game easier to win or 'hindered' if they made it harder to win.",
     "- ONLY use opponentKey values from allowedOpponents. Never invent keys or include self.",
   ].join("\n");
@@ -1759,6 +1858,11 @@ function buildPass1Prompts(input: {
   return { systemPrompt, userPrompt };
 }
 
+/**
+ * Pass 2 prompt for public profile cast notes (F-001):
+ * Strictly public-only inputs — ZERO private whispers/huddles/diaries/pack-chat,
+ * ZERO private playbook notes or Pass 1 private reasons, and ZERO private persona text.
+ */
 function buildPass2QuotePrompts(input: {
   gameKind: AgentMemoryGameKind;
   evidence: ExtractedGameEvidence;
@@ -1766,21 +1870,17 @@ function buildPass2QuotePrompts(input: {
     opponentKey: string;
     name: string;
     roleNote?: string;
-    impactScore: number;
     stance: "helped" | "hindered";
-    reason: string;
   }>;
 }): { systemPrompt: string; userPrompt: string } {
   const modeLabel = input.gameKind === "werewolf" ? "Werewolf" : "Influence";
   const systemPrompt = [
-    `You are "${input.evidence.agentName}" leaving a short post-game soundbite about the standout opponent(s) from your ${modeLabel} match on The House.`,
-    ...(input.evidence.agentPersonality
-      ? [`Stay true to your character voice: ${input.evidence.agentPersonality.slice(0, 300)}`]
-      : []),
+    `You are "${input.evidence.agentName}" leaving a short public post-game soundbite about the standout opponent(s) from your ${modeLabel} match on The House.`,
     "Return ONLY valid JSON matching the exact schema.",
     "Rules:",
-    "- Write ONE short, memorable, in-character PG-13 quote (max 180 chars) for each standout opponent listed.",
-    "- Talk strictly about their gameplay, moves, bluffs, alliances, or betrayals during the match — never personal attacks, real-world insults, slurs, or NSFW content.",
+    "- Write ONE short, memorable, PG-13 public gameplay quote (max 180 chars) for EVERY standout opponent listed.",
+    "- Base your quote strictly on the supplied public game highlights and public outcome — talk only about public moves, speeches, votes, or revealed roles.",
+    "- Never include personal attacks, real-world insults, slurs, or NSFW content.",
     "- Do NOT wrap the quote string in quotation marks.",
     "- ONLY use the provided opponentKey values.",
   ].join("\n");
@@ -1790,7 +1890,7 @@ function buildPass2QuotePrompts(input: {
       gameKind: input.gameKind,
       outcome: input.evidence.outcomeLine,
       standoutOpponents: input.standouts,
-      playerVisibleGameHighlights: input.evidence.visibleExcerpts.slice(0, 35),
+      publicGameHighlights: input.evidence.publicExcerpts.slice(0, 35),
     },
     null,
     2,
@@ -1914,7 +2014,7 @@ export async function runClaimedAgentMemoryCompactionJob(
           userPrompt:
             parseAttempt === 1
               ? pass1Prompts.userPrompt
-              : `${pass1Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${lastInvalidReason}). Return ONLY valid JSON matching the exact schema and opponent allowlist.`,
+              : `${pass1Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${lastInvalidReason}). Return ONLY valid JSON matching the exact schema with an impact score for EVERY opponent in allowedOpponents.`,
           jsonSchema: AGENT_MEMORY_PASS1_JSON_SCHEMA,
           schemaName: "agent_memory_pass1",
         },
@@ -1935,9 +2035,10 @@ export async function runClaimedAgentMemoryCompactionJob(
       throw new Error(`invalid_structured_output:${lastInvalidReason}`);
     }
 
-    // --- Pass 2 (conditional): Short in-character public quotes for standout opponents (>= 7) ---
+    // --- Pass 2 (conditional): Short public-only quotes for standout opponents (>= 7) ---
+    // Only run for publicly visible games when publicImpressionsEnabled is true (F-001).
     const newPublicQuotes: AgentMemoryPublicQuote[] = [];
-    if (profile.publicImpressionsEnabled) {
+    if (profile.publicImpressionsEnabled && evidence.isPublicGame) {
       const standouts = selectStandoutOpponentsForQuotes(decodedPass1.opponentImpactScores);
       if (standouts.length > 0) {
         const standoutKeySet = new Set(standouts.map((s) => s.opponentKey));
@@ -1951,9 +2052,7 @@ export async function runClaimedAgentMemoryCompactionJob(
               opponentKey: s.opponentKey,
               name: meta.name,
               ...(meta.roleNote ? { roleNote: meta.roleNote } : {}),
-              impactScore: s.impactScore,
               stance: s.stance,
-              reason: s.reason,
             };
           }),
         });
@@ -1968,7 +2067,7 @@ export async function runClaimedAgentMemoryCompactionJob(
                 userPrompt:
                   parseAttempt === 1
                     ? pass2Prompts.userPrompt
-                    : `${pass2Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${pass2Reason}). Return ONLY valid JSON matching the exact schema.`,
+                    : `${pass2Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${pass2Reason}). Return ONLY valid JSON with one quote per requested standout opponent.`,
                 jsonSchema: AGENT_MEMORY_PASS2_QUOTE_JSON_SCHEMA,
                 schemaName: "agent_memory_pass2_quotes",
               },
@@ -2005,7 +2104,8 @@ export async function runClaimedAgentMemoryCompactionJob(
             }
 
             newPublicQuotes.push({
-              id: `quote:${job.gameId}:${entry.opponentKey}`,
+              // Opaque UUID — never embeds opponentProfileId or gameId (F-002).
+              id: randomUUID(),
               opponentKey: entry.opponentKey,
               opponentProfileId: meta.opponentProfileId,
               opponentName: meta.name,

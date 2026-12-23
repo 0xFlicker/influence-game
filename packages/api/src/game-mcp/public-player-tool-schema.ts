@@ -105,10 +105,23 @@ const werewolfResult = {
   eliminationDay: nullableNumberSchema,
   days: {type:"number"},
 };
+const mediaProductionSchema = closedObject(
+  ["visualsReady", "audioReady", "active"],
+  {
+    visualsReady: { type: "boolean" },
+    audioReady: { type: "boolean" },
+    active: { type: "boolean" },
+  },
+);
 const resultSchema = {
   anyOf: Object.entries({influence:influenceResult, werewolf:werewolfResult}).map(([kind,fields]) => closedObject(
     [...Object.keys(participationIdentity), "gameKind", "result"],
-    {...participationIdentity, gameKind:{type:"string",const:kind}, result:{anyOf:[closedObject(Object.keys(fields),fields),{type:"null"}]}},
+    {
+      ...participationIdentity,
+      mediaProduction: mediaProductionSchema,
+      gameKind:{type:"string",const:kind},
+      result:{anyOf:[closedObject(Object.keys(fields),fields),{type:"null"}]},
+    },
   )),
 };
 

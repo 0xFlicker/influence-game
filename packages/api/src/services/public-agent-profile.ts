@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { and, eq, inArray } from "drizzle-orm";
 import {
   AGENT_MEMORY_MAX_PUBLIC_QUOTES,
@@ -179,17 +180,23 @@ export async function readPublicAgentImpressions(
 
     if (q.opponentProfileId) {
       const preview = publicOpponentPreviews.get(q.opponentProfileId);
-      if (preview?.profileHref) {
-        opponentName = preview.name;
-        opponentAvatarUrl = preview.avatarUrl;
-        opponentProfileHref = preview.profileHref;
-      }
+      // Exclude restricted/archived/moderated player-owned opponents completely
+      // so neither their identity nor artwork can appear on another agent's profile (F-002).
+      if (!preview?.profileHref) continue;
+      opponentName = preview.name;
+      opponentAvatarUrl = preview.avatarUrl;
+      opponentProfileHref = preview.profileHref;
     } else if (q.opponentAvatarUrl && q.opponentAvatarUrl.startsWith("/")) {
       opponentAvatarUrl = q.opponentAvatarUrl;
     }
 
+    // Ensure quote ID is always opaque and never embeds opponentProfileId (F-002).
+    const publicId = q.id.includes(":")
+      ? createHash("sha256").update(q.id).digest("hex").slice(0, 24)
+      : q.id;
+
     out.push({
-      id: q.id,
+      id: publicId,
       opponentName,
       opponentAvatarUrl,
       opponentProfileHref,

@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   clearAgentMemoryNotebook,
   decideAgentMemoryNote,
@@ -12,15 +12,10 @@ import {
   updateAgentMemorySettings,
   type AgentMemoryGameKind,
   type AgentMemoryNotebookView,
-  type AgentMemoryPlaybookNote,
 } from "@/lib/agent-memory-api";
 import { getAuthToken } from "@/lib/api";
 
 const MAX_NOTE_CHARS = 220;
-
-function isPendingNote(note: AgentMemoryPlaybookNote): boolean {
-  return note.status === "pending";
-}
 
 function formatDate(value: string | null): string {
   if (!value) return "—";
@@ -53,24 +48,39 @@ export function AgentBrainMemoryPanel({
   const [editingDraft, setEditingDraft] = useState("");
   const [confirmDisablePublic, setConfirmDisablePublic] = useState(false);
   const [confirmClearMode, setConfirmClearMode] = useState(false);
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+    };
+  }, [agentId]);
 
   const load = useCallback(async () => {
     if (!getAuthToken()) {
       setLoading(false);
       return;
     }
+    const seq = ++requestSeqRef.current;
     try {
       const next = await getAgentMemoryNotebook(agentId);
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setView(next);
       onViewLoaded?.(next);
       setError(null);
     } catch (err) {
+      if (!mountedRef.current || seq !== requestSeqRef.current) return;
       setError(
         err instanceof Error ? err.message : "Could not load Brain memory.",
       );
       onViewLoaded?.(null);
     } finally {
-      setLoading(false);
+      if (mountedRef.current && seq === requestSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [agentId, onViewLoaded]);
 
@@ -82,6 +92,7 @@ export function AgentBrainMemoryPanel({
   }, [load]);
 
   function applyNextView(next: AgentMemoryNotebookView) {
+    if (!mountedRef.current || next.agentProfileId !== agentId) return;
     setView(next);
     onViewLoaded?.(next);
   }
@@ -257,12 +268,15 @@ export function AgentBrainMemoryPanel({
   }
 
   const modeLabel = gameKind === "werewolf" ? "Werewolf" : "Influence";
-  const allNotes =
+  const approvedNotes =
     gameKind === "werewolf"
       ? view.notebook.werewolfPlaybook
       : view.notebook.influencePlaybook;
-  const pendingNotes = allNotes.filter(isPendingNote);
-  const approvedNotes = allNotes.filter((n) => !isPendingNote(n));
+  const pendingNotes =
+    gameKind === "werewolf"
+      ? (view.notebook.pendingWerewolfPlaybook ?? [])
+      : (view.notebook.pendingInfluencePlaybook ?? []);
+  const allNotes = [...approvedNotes, ...pendingNotes];
   const publicQuotes = view.notebook.publicQuotes ?? [];
 
   // Free user teaser state (unless they have saved legacy notes/quotes to clean up)
@@ -874,7 +888,9 @@ export function AgentBrainSummaryCard({ agentId }: { agentId: string }) {
   const totalQuotes = view?.notebook?.publicQuotes?.length ?? 0;
   const totalPlaybookNotes =
     (view?.notebook?.influencePlaybook?.length ?? 0)
-    + (view?.notebook?.werewolfPlaybook?.length ?? 0);
+    + (view?.notebook?.werewolfPlaybook?.length ?? 0)
+    + (view?.notebook?.pendingInfluencePlaybook?.length ?? 0)
+    + (view?.notebook?.pendingWerewolfPlaybook?.length ?? 0);
 
   return (
     <section

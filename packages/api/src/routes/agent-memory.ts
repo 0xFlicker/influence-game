@@ -44,11 +44,12 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     return c.json({ error: "Agent memory request failed." }, 500);
   });
 
-  app.use("/api/agent-profiles/memory-badges", requireAuth(db));
+  // Unambiguous collection path so it can never be shadowed by GET /api/agent-profiles/:id (F-006).
+  app.use("/api/agent-memory/badges", requireAuth(db));
   app.use("/api/agent-profiles/:id/memory", requireAuth(db));
   app.use("/api/agent-profiles/:id/memory/*", requireAuth(db));
 
-  app.use("/api/agent-profiles/memory-badges", async (c, next) => {
+  app.use("/api/agent-memory/badges", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
     await next();
   });
@@ -57,7 +58,7 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     await next();
   });
 
-  app.get("/api/agent-profiles/memory-badges", async (c) => {
+  app.get("/api/agent-memory/badges", async (c) => {
     const user = c.get("user");
     const badges = await listOwnerPendingMemoryBadges(db, user.id);
     return c.json({ badges });
@@ -78,19 +79,32 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     const agentProfileId = c.req.param("id");
     const body = await parseJsonBody(c.req);
 
-    // Support both v2 fields (`memoryAutoApply`, `publicImpressionsEnabled`) and legacy `memoryEnabled`
-    const memoryAutoApply =
-      typeof body.memoryAutoApply === "boolean"
-        ? body.memoryAutoApply
-        : typeof body.memoryEnabled === "boolean"
-          ? body.memoryEnabled
-          : undefined;
-    const publicImpressionsEnabled =
-      typeof body.publicImpressionsEnabled === "boolean"
-        ? body.publicImpressionsEnabled
-        : undefined;
-
-    if (memoryAutoApply === undefined && publicImpressionsEnabled === undefined) {
+    // Explicitly reject unknown/legacy fields (such as legacy `memoryEnabled`) so
+    // old clients can never silently flip auto-apply policy (F-009).
+    const allowedSettingsKeys = new Set(["memoryAutoApply", "publicImpressionsEnabled"]);
+    for (const key of Object.keys(body)) {
+      if (!allowedSettingsKeys.has(key)) {
+        throw new AgentMemoryError(
+          "invalid_input",
+          `Unsupported setting "${key}". Use memoryAutoApply and/or publicImpressionsEnabled.`,
+          400,
+        );
+      }
+    }
+    if (body.memoryAutoApply !== undefined && typeof body.memoryAutoApply !== "boolean") {
+      throw new AgentMemoryError("invalid_input", "memoryAutoApply must be a boolean.", 400);
+    }
+    if (
+      body.publicImpressionsEnabled !== undefined
+      && typeof body.publicImpressionsEnabled !== "boolean"
+    ) {
+      throw new AgentMemoryError(
+        "invalid_input",
+        "publicImpressionsEnabled must be a boolean.",
+        400,
+      );
+    }
+    if (body.memoryAutoApply === undefined && body.publicImpressionsEnabled === undefined) {
       throw new AgentMemoryError(
         "invalid_input",
         "Provide memoryAutoApply and/or publicImpressionsEnabled booleans.",
@@ -101,13 +115,10 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
     const updated = await updateAgentMemorySettings(db, {
       agentProfileId,
       actorUserId: user.id,
-      memoryAutoApply,
-      publicImpressionsEnabled,
+      memoryAutoApply: body.memoryAutoApply,
+      publicImpressionsEnabled: body.publicImpressionsEnabled,
     });
-    return c.json({
-      ...updated,
-      memoryEnabled: updated.entitled,
-    });
+    return c.json(updated);
   });
 
   app.post("/api/agent-profiles/:id/memory/notes/:noteId/decision", async (c) => {

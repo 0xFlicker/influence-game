@@ -2905,6 +2905,17 @@ export async function refreshPublicProjectionsForTransition(
       deletedKeys.push(
         ...(await purgeCompletedGameIdentityViewsForAgents(db, store, [transition.agentId])),
       );
+      // Invalidate/rebuild any quoting agents whose public cast notes reference this opponent (F-002).
+      const quotingRows = await db
+        .select({ agentProfileId: schema.agentMemoryPublicQuoteOpponents.agentProfileId })
+        .from(schema.agentMemoryPublicQuoteOpponents)
+        .where(eq(schema.agentMemoryPublicQuoteOpponents.opponentProfileId, transition.agentId));
+      for (const row of quotingRows) {
+        if (row.agentProfileId === transition.agentId) continue;
+        recordCounts(
+          await refreshAgentProfileProjection(db, store, row.agentProfileId, now, { purgeFirst }),
+        );
+      }
       let ownerUserId = transition.ownerUserId ?? null;
       if (!ownerUserId && isValidPublicAgentId(transition.agentId)) {
         const [agentRow] = await db
@@ -3000,6 +3011,20 @@ export async function refreshPublicProjectionsForTransition(
       deletedKeys.push(
         ...(await purgeCompletedGameIdentityViewsForAgents(db, store, [...allAgentIds])),
       );
+      if (allAgentIds.size > 0) {
+        const quotingRows = await db
+          .select({ agentProfileId: schema.agentMemoryPublicQuoteOpponents.agentProfileId })
+          .from(schema.agentMemoryPublicQuoteOpponents)
+          .where(inArray(schema.agentMemoryPublicQuoteOpponents.opponentProfileId, [...allAgentIds]));
+        const dependentAgentIds = new Set(
+          quotingRows.map((r) => r.agentProfileId).filter((id) => !allAgentIds.has(id)),
+        );
+        for (const dependentId of dependentAgentIds) {
+          recordCounts(
+            await refreshAgentProfileProjection(db, store, dependentId, now, { purgeFirst: true }),
+          );
+        }
+      }
 
       const [seasons, publicQueue] = await Promise.all([
         listPublicSeasons(db),

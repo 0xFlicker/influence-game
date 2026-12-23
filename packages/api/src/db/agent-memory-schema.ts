@@ -4,6 +4,7 @@ import {
   index,
   integer,
   pgTable,
+  primaryKey,
   text,
   timestamp,
   unique,
@@ -128,5 +129,28 @@ export const agentMemoryCompactionJobs = pgTable(
       sql`${t.status} IN ('queued', 'processing', 'completed', 'failed', 'skipped')`,
     ),
     check("agent_memory_compaction_jobs_attempt_check", sql`${t.attempt} >= 0`),
+  ],
+);
+
+/**
+ * Relational index mapping quoting agents to referenced player-owned opponent profiles
+ * so opponent visibility/moderation/artwork changes invalidate quoting public snapshots.
+ */
+export const agentMemoryPublicQuoteOpponents = pgTable(
+  "agent_memory_public_quote_opponents",
+  {
+    agentProfileId: text("agent_profile_id")
+      .notNull()
+      .references(() => agentProfiles.id, { onDelete: "cascade" }),
+    opponentProfileId: text("opponent_profile_id")
+      .notNull()
+      .references(() => agentProfiles.id, { onDelete: "cascade" }),
+  },
+  (t) => [
+    primaryKey({
+      name: "agent_memory_public_quote_opponents_pk",
+      columns: [t.agentProfileId, t.opponentProfileId],
+    }),
+    index("agent_memory_public_quote_opponents_opp_idx").on(t.opponentProfileId),
   ],
 );
