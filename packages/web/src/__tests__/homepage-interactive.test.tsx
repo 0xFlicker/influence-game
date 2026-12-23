@@ -451,9 +451,10 @@ describe("HomepageBroadcastStage", () => {
       return { bubbleAnchor };
     };
 
-    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 100% / center bottom of 568)
+    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 100% / center bottom of 568, object-position: center bottom)
     const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
-      const localHeadY = (rectY + rectH / 2) * renderedH;
+      const imgTop = actorH - renderedH;
+      const localHeadY = imgTop + (rectY + rectH / 2) * renderedH;
       const originY = 710;
       const screenY = originY + (localHeadY - actorH) * 1.06;
       return screenY - 86;
@@ -1330,6 +1331,7 @@ describe("HomepageBroadcastStage", () => {
         Object.defineProperty(sqImg, "naturalWidth", { configurable: true, value: 1000 });
         Object.defineProperty(sqImg, "naturalHeight", { configurable: true, value: 1000 });
         fireEvent.load(sqImg);
+        expect(sqStage.getAttribute("data-below-pin-top")).toBe("true");
         expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
 
         // Simulate dock growth shrinking anchorHeight from 326 -> 290 while thinking stays active (F-002):
@@ -1361,6 +1363,36 @@ describe("HomepageBroadcastStage", () => {
         expect(speechBubbleTopY - 8).toBeGreaterThanOrEqual(scaledChinScreenY);
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
+
+        // Full-body cutout on mobile (390x844, including 2:3 wider cutout where imgTop > 0) stays bottom-planted
+        // (no data-below-pin-top) so feet remain glued to the floor when zooming up/down from background,
+        // and bubble clearance accounts for imgTop so the bubble sits cleanly below the bottom-planted chin.
+        const viewFeetPlanted = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+        const fpStage = viewFeetPlanted.container.querySelector("section") as HTMLElement;
+        const fpCast = viewFeetPlanted.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const fpAnchor = viewFeetPlanted.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const fpActor = viewFeetPlanted.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        fpStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 390, height: 693, right: 390, bottom: 762, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        fpCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 165, width: 390, height: 519, right: 390, bottom: 684, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+        fpAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 165, width: 358, height: 470, right: 374, bottom: 635, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(fpActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(fpActor, "offsetHeight", { configurable: true, value: 519 });
+        const fpImg = viewFeetPlanted.getByAltText("Claudia") as HTMLImageElement;
+        // 2:3 full-body cutout -> rendered 304x456 inside 304x519 -> imgTop = 63px
+        Object.defineProperty(fpImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(fpImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(fpImg);
+        expect(fpStage.getAttribute("data-bubble-below")).toBe("true");
+        expect(fpStage.getAttribute("data-below-pin-top")).toBeNull();
+        expect(Number.parseFloat(fpCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+        const fpImgTop = 519 - 304 / (1000 / 1500); // 63
+        const fpExpectedChin = fpImgTop + (0.03 + 0.14) * (304 / (1000 / 1500));
+        const fpClearance = Number.parseFloat(fpAnchor.style.getPropertyValue("--below-head-clearance"));
+        expect(fpClearance).toBe(Math.ceil(fpExpectedChin + 44));
+        viewFeetPlanted.unmount();
 
         // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)
         // cannot fit regular 0.28 min scale + 44px gap + 96px bubble, so it selects cramped styling directly

@@ -84,10 +84,17 @@ describe("homepage broadcast revamp contract", () => {
       expect(rule).toContain("--stage-bottom-overshoot");
     }
 
-    const belowActiveActorRule =
-      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(belowActiveActorRule).toContain("transition:");
-    expect(belowActiveActorRule).not.toContain("transform 640ms");
+    const belowActorRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowActorRule).toContain("transform-origin: center bottom");
+    expect(belowActorRule).toContain("translate3d(-50%, 0, 0)");
+
+    const belowPinTopActiveRule =
+      homeCssSource.match(
+        /\.broadcastStage\[data-bubble-below="true"\]\[data-below-pin-top="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/,
+      )?.[0] ?? "";
+    expect(belowPinTopActiveRule).toContain("transition:");
+    expect(belowPinTopActiveRule).not.toContain("transform 640ms");
 
     const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverRule).toContain("display: flex");
@@ -109,13 +116,17 @@ describe("homepage broadcast revamp contract", () => {
     expect(ideasGridRule).toContain("min-height: 0");
   });
 
-  it("shows full-body characters down to their feet without bottom mask fade", () => {
+  it("shows full-body characters down to their feet planted at the bottom without mask fade", () => {
     const actorFrameRules = homeCssSource.match(/[^\n]*\.stageActorFrame\s*\{[^}]*\}/g) ?? [];
     expect(actorFrameRules.length).toBeGreaterThan(0);
     for (const rule of actorFrameRules) {
       expect(rule).not.toContain("mask-image");
     }
-    const actorImgRule = homeCssSource.match(/\.stageActorImg\s*\{[^}]*\}/)?.[0] ?? "";
+    const actorImgRule = homeCssSource.match(/^\.stageActorImg\s*\{[^}]*\}/m)?.[0] ?? "";
     expect(actorImgRule).toContain("height: 100%");
+    expect(actorImgRule).toContain("object-position: center bottom");
+
+    const actorDriftRule = homeCssSource.match(/^\.stageActorDrift\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(actorDriftRule).toContain("transform-origin: center bottom");
   });
 });

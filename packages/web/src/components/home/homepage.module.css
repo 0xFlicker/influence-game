@@ -225,7 +225,8 @@
     filter 500ms ease;
 }
 
-/* Pin cast heads to the upper portrait zone when speech/thought bubbles stack below their heads */
+/* Keep full-body feet planted on the floor when speech/thought bubbles stack below heads;
+   background agents recede downward toward their planted feet and zoom up from their feet when speaking. */
 .broadcastStage[data-bubble-below="true"] .stageCastLayer {
   inset: 78px 0 80px;
 }
@@ -234,16 +235,39 @@
   top: 0;
   bottom: 0;
   height: auto;
+  transform-origin: center bottom;
+  transform: translate3d(-50%, 0, 0) scale(0.84);
+}
+
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"] {
+  transform: translate3d(-50%, 0, 0) scale(1);
+}
+
+/* Fallback for square avatars or ultra-cramped viewports where bottom-planted feet cannot clear the bubble */
+.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActor {
   transform-origin: center top;
   transform: translate3d(-50%, 10px, 0) scale(calc(var(--below-actor-scale, 1) * 0.84));
 }
 
-.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"] {
+.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActor[data-active="true"] {
   transform: translate3d(-50%, 0, 0) scale(var(--below-actor-scale, 1));
-  /* Keep active below-mode portrait scale in lockstep with immediate bubble clearance updates (no transient chin overlap) */
+  /* Keep top-pinned cramped portrait scale in lockstep with immediate bubble clearance updates (no transient chin overlap) */
   transition:
     opacity 460ms ease,
     filter 500ms ease;
+}
+
+.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorDrift,
+.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorFrame {
+  transform-origin: center top;
+}
+
+.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorFrame {
+  align-items: flex-start;
+}
+
+.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorImg {
+  object-position: center top;
 }
 
 .broadcastStage[data-bubble-below="true"] .stageBubbleAnchor {
@@ -283,6 +307,7 @@
   display: flex;
   align-items: flex-end;
   justify-content: center;
+  transform-origin: center bottom;
 }
 
 /* Active speaker stays steady up front; background cast members drift subtly in depth */
@@ -304,17 +329,17 @@
 
 @keyframes actorIdleA {
   0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(8px, -4px, 0) scale(1.015); }
+  50% { transform: translate3d(6px, 0, 0) scale(1.014); }
 }
 
 @keyframes actorIdleB {
   0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(-9px, -3px, 0) scale(1.018); }
+  50% { transform: translate3d(-7px, 0, 0) scale(1.016); }
 }
 
 @keyframes actorIdleC {
   0%, 100% { transform: translate3d(0, 0, 0) scale(1); }
-  50% { transform: translate3d(7px, -5px, 0) scale(1.012); }
+  50% { transform: translate3d(5px, 0, 0) scale(1.012); }
 }
 
 .stageActor[data-enter="left"] .stageActorFrame {
@@ -344,14 +369,15 @@
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
-/* Full-body grounded framing: aligned to top so heads stay framed while full-body cutouts stand cleanly down to their feet */
+/* Full-body grounded framing: aligned to bottom so feet stay planted on the floor when scaling */
 .stageActorFrame {
   position: relative;
   width: 100%;
   height: 100%;
   display: flex;
-  align-items: flex-start;
+  align-items: flex-end;
   justify-content: center;
+  transform-origin: center bottom;
   overflow: hidden;
 }
 
@@ -359,11 +385,12 @@
   width: 100%;
   height: 100%;
   object-fit: contain;
-  object-position: center top;
+  object-position: center bottom;
   display: block;
 }
 
 .stageActorMonogram {
+  align-self: flex-start;
   width: min(144px, 55%);
   aspect-ratio: 1;
   max-height: 70%;
@@ -1529,7 +1556,6 @@
     bottom: 0;
     width: clamp(260px, 78vw, 360px);
     height: auto;
-    transform-origin: center top;
   }
 
   .stageFooterBar {

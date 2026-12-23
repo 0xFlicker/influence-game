@@ -180,9 +180,10 @@ interface MeasuredHeadAnchor {
   /** Stable head center X and radius computed at the invariant desktop beside-layout height so below-vs-beside placement never oscillates. */
   besideHeadX: number;
   besideHeadRadius: number;
-  /** Unscaled top-pinned cast coordinates used to scale portraits and position bubbles cleanly below faces without feedback loops. */
+  /** Unscaled cast coordinates used to position bubbles cleanly below faces without feedback loops. */
   belowCastTopOffset: number;
   belowChinFromCastTop: number;
+  belowChinFromCastTopBottomPlanted: number;
   belowActorCenterOffset: number;
   belowLocalHeadOffsetX: number;
   anchorWidth: number;
@@ -707,13 +708,15 @@ export function HomepageBroadcastStage({
     return { side, left, width, maxHeight };
   }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
 
-  // Compute below-head portrait scale & clearance from unscaled top-pinned geometry.
-  // Scaling uses the beat's widest tail gap (thinking when present) so the speaker holds one
-  // steady scale across thinking -> speaking while never allowing bubbles or tails to cover faces.
+  // Compute below-head framing & clearance.
+  // Keep full-body feet planted on the floor (transform-origin: center bottom, object-position: center bottom)
+  // whenever an unscaled bottom-planted speaker leaves enough clearance below the chin; only fall back to
+  // top-pinned portrait scaling (data-below-pin-top="true") for square avatars or ultra-cramped viewports.
   const belowLayout = useMemo(() => {
     if (!measuredHead) {
       return {
         actorScale: BELOW_ACTOR_SCALE,
+        pinTop: false,
         belowHeadX: null as number | null,
         belowHeadBottomY: null as number | null,
         belowHeadClearance: BELOW_HEAD_MIN_CLEARANCE,
@@ -724,6 +727,18 @@ export function HomepageBroadcastStage({
     const regularWorstTailGap = activeBeat?.thinking
       ? BELOW_HEAD_THINKING_GAP
       : BELOW_HEAD_SPEECH_GAP;
+    const crampedWorstTailGap = activeBeat?.thinking
+      ? CRAMPED_BELOW_THINKING_GAP
+      : CRAMPED_BELOW_SPEECH_GAP;
+
+    const unscaledBottomPlantedRegularClearance =
+      measuredHead.belowCastTopOffset
+      + measuredHead.belowChinFromCastTopBottomPlanted
+      + regularWorstTailGap;
+    const bottomPlantedFitsRegular =
+      measuredHead.anchorHeight >= CRAMPED_BELOW_ANCHOR_MAX_HEIGHT
+      && measuredHead.anchorHeight - unscaledBottomPlantedRegularClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+
     const regularMinClearance = Math.max(
       0,
       Math.ceil(
@@ -732,9 +747,42 @@ export function HomepageBroadcastStage({
           + regularWorstTailGap,
       ),
     );
-    const regularFits =
-      measuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
-    const cramped = measuredHead.anchorHeight < CRAMPED_BELOW_ANCHOR_MAX_HEIGHT || !regularFits;
+    const regularFitsTopPinned =
+      measuredHead.anchorHeight >= CRAMPED_BELOW_ANCHOR_MAX_HEIGHT
+      && measuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+
+    const unscaledBottomPlantedCrampedClearance =
+      measuredHead.belowCastTopOffset
+      + measuredHead.belowChinFromCastTopBottomPlanted
+      + crampedWorstTailGap;
+    const bottomPlantedFitsCramped =
+      !regularFitsTopPinned
+      && measuredHead.anchorHeight - unscaledBottomPlantedCrampedClearance - 6 >= CRAMPED_BELOW_BUBBLE_MIN_HEIGHT;
+
+    if (bottomPlantedFitsRegular || bottomPlantedFitsCramped) {
+      const cramped = !bottomPlantedFitsRegular;
+      const bottomPad = cramped ? 6 : 10;
+      const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
+      const speechGap = cramped ? CRAMPED_BELOW_SPEECH_GAP : BELOW_HEAD_SPEECH_GAP;
+      const currentTailGap = isThinkingSubPhase ? thinkingGap : speechGap;
+      const belowHeadBottomY =
+        measuredHead.belowCastTopOffset + measuredHead.belowChinFromCastTopBottomPlanted;
+      const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
+      const belowHeadX =
+        measuredHead.belowActorCenterOffset + measuredHead.belowLocalHeadOffsetX * BELOW_ACTOR_SCALE;
+      const belowAvailableHeight = Math.floor(measuredHead.anchorHeight - belowHeadClearance - bottomPad);
+      return {
+        actorScale: BELOW_ACTOR_SCALE,
+        pinTop: false,
+        belowHeadX,
+        belowHeadBottomY,
+        belowHeadClearance,
+        belowAvailableHeight,
+        cramped,
+      };
+    }
+
+    const cramped = !regularFitsTopPinned;
     const bottomPad = cramped ? 6 : 10;
     const minBubbleH = cramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_MIN_HEIGHT;
     const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
@@ -767,6 +815,7 @@ export function HomepageBroadcastStage({
     const belowAvailableHeight = Math.floor(measuredHead.anchorHeight - belowHeadClearance - bottomPad);
     return {
       actorScale,
+      pinTop: true,
       belowHeadX,
       belowHeadBottomY,
       belowHeadClearance,
@@ -2195,6 +2244,7 @@ export function HomepageBroadcastStage({
       const renderedW = Math.min(boxW, boxH * aspect);
       const renderedH = renderedW / aspect;
       const imgLeft = (boxW - renderedW) / 2;
+      const imgTopBottomPlanted = boxH - renderedH;
 
       const head = isDisplayingCutout
         ? (activeActor.headRectangle ?? DEFAULT_CUTOUT_HEAD)
@@ -2202,7 +2252,8 @@ export function HomepageBroadcastStage({
 
       const actorCenterX = castRect.left + (spotX / 100) * castRect.width;
       const localHeadOffsetX = imgLeft + (head.x + head.width / 2) * renderedW - boxW / 2;
-      const localHeadY = (head.y + head.height / 2) * renderedH;
+      // Match object-position: center bottom + transform-origin: center bottom so feet stay planted
+      const localHeadY = imgTopBottomPlanted + (head.y + head.height / 2) * renderedH;
       const originY = castRect.bottom - actorH + ACTIVE_ACTOR_ORIGIN_Y_RATIO * actorH;
 
       const headScreenX = actorCenterX + localHeadOffsetX * ACTIVE_ACTOR_SCALE;
@@ -2236,9 +2287,11 @@ export function HomepageBroadcastStage({
         Math.min(165, stableDesktopRenderedW * 0.44),
       );
 
-      // Record unscaled top-pinned cast coordinates so belowLayout can size & clear the face cleanly.
+      // Record both bottom-planted and top-pinned cast coordinates so belowLayout keeps full-body
+      // feet planted at the bottom whenever possible and falls back to top-pinned scaling only when needed.
       const belowCastTopOffset = castRect.top - anchorRect.top;
       const belowChinFromCastTop = (head.y + head.height) * renderedH;
+      const belowChinFromCastTopBottomPlanted = imgTopBottomPlanted + belowChinFromCastTop;
       const belowActorCenterOffset = actorCenterX - anchorRect.left;
 
       const next: MeasuredHeadAnchor = {
@@ -2249,6 +2302,7 @@ export function HomepageBroadcastStage({
         besideHeadRadius,
         belowCastTopOffset,
         belowChinFromCastTop,
+        belowChinFromCastTopBottomPlanted,
         belowActorCenterOffset,
         belowLocalHeadOffsetX: localHeadOffsetX,
         anchorWidth: anchorRect.width,
@@ -2263,6 +2317,7 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
         && Math.abs(prev.belowCastTopOffset - next.belowCastTopOffset) < 0.5
         && Math.abs(prev.belowChinFromCastTop - next.belowChinFromCastTop) < 0.5
+        && Math.abs(prev.belowChinFromCastTopBottomPlanted - next.belowChinFromCastTopBottomPlanted) < 0.5
         && Math.abs(prev.belowActorCenterOffset - next.belowActorCenterOffset) < 0.5
         && Math.abs(prev.belowLocalHeadOffsetX - next.belowLocalHeadOffsetX) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
@@ -2495,6 +2550,7 @@ export function HomepageBroadcastStage({
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
       data-bubble-below={bubbleSide === "below" ? "true" : undefined}
+      data-below-pin-top={bubbleSide === "below" && belowLayout.pinTop ? "true" : undefined}
       data-cramped-below={bubbleBudget.isCrampedBelow ? "true" : undefined}
       data-cramped-bubble={bubbleBudget.isCramped ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
