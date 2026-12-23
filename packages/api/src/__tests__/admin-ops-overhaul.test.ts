@@ -1,0 +1,254 @@
+import { afterEach, beforeAll, beforeEach, describe, expect, test } from "bun:test";
+import { randomUUID } from "node:crypto";
+import { Hono } from "hono";
+import { sql } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../db/index.js";
+import { seedRBAC } from "../db/rbac-seed.js";
+import { createSessionToken } from "../middleware/auth.js";
+import { createAdminRoutes } from "../routes/admin.js";
+import { createAccountInferenceRoutes } from "../routes/account-inference.js";
+import { createModerationRoutes } from "../routes/moderation.js";
+import {
+  setCloudRateLimitsTransportForTests,
+  type CloudRateLimitsTransport,
+} from "../lib/aws-dynamodb-rate-limits.js";
+import { setupTestDB } from "./test-utils.js";
+import { storeFields } from "../services/payload-storage.js";
+
+const ADMIN_WALLET = "0xadminops00000000000000000000000000000001";
+const MOD_WALLET = "0xmodops0000000000000000000000000000000002";
+const GAMER_WALLET = "0xgamerops00000000000000000000000000000003";
+
+let db: DrizzleDB;
+let app: Hono;
+let adminToken: string;
+let modToken: string;
+let gamerToken: string;
+let adminUserId: string;
+let gamerUserId: string;
+
+async function assignRole(database: DrizzleDB, userId: string, roleName: string) {
+  const [role] = await database
+    .select({ id: schema.roles.id })
+    .from(schema.roles)
+    .where(sql`${schema.roles.name} = ${roleName}`);
+  if (!role) throw new Error(`Missing role ${roleName}`);
+  await database
+    .insert(schema.userRoles)
+    .values({ userId, roleId: role.id })
+    .onConflictDoNothing();
+}
+
+beforeAll(() => {
+  process.env.JWT_SECRET = "test-jwt-secret-admin-ops-overhaul";
+});
+
+beforeEach(async () => {
+  db = await setupTestDB();
+  await seedRBAC(db);
+
+  adminUserId = randomUUID();
+  const modUserId = randomUUID();
+  gamerUserId = randomUUID();
+
+  await db.insert(schema.users).values([
+    { id: adminUserId, walletAddress: ADMIN_WALLET, displayName: "Ops Admin", handle: "ops-admin" },
+    { id: modUserId, walletAddress: MOD_WALLET, displayName: "Queue Mod", handle: "queue-mod" },
+    { id: gamerUserId, walletAddress: GAMER_WALLET, displayName: "Active Gamer", handle: "active-gamer", gamesPlayed: 5, gamesWon: 2 },
+  ]);
+
+  await assignRole(db, adminUserId, "admin");
+  await assignRole(db, modUserId, "moderator");
+  await assignRole(db, gamerUserId, "gamer");
+
+  adminToken = await createSessionToken(adminUserId);
+  modToken = await createSessionToken(modUserId);
+  gamerToken = await createSessionToken(gamerUserId);
+
+  app = new Hono();
+  app.route("/", createAdminRoutes(db));
+  app.route("/", createAccountInferenceRoutes(db));
+  app.route("/", createModerationRoutes(db));
+});
+
+afterEach(() => {
+  setCloudRateLimitsTransportForTests(null);
+});
+
+describe("admin operations UX overhaul APIs", () => {
+  test("GET /api/moderation/pending-count scopes ordinary vs escalated queues and enforces RBAC", async () => {
+    const agentId = randomUUID();
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: gamerUserId,
+      name: "ModTestAgent",
+      personality: "Observant",
+      moderationRequired: true,
+    });
+    const rev1 = randomUUID();
+    const rev2 = randomUUID();
+    const rev3 = randomUUID();
+    await db.insert(schema.agentContentRevisions).values([
+      await storeFields(
+        { id: rev1, agentProfileId: agentId, userId: gamerUserId, fingerprint: "fp1", snapshot: { name: "ModTestAgent" } },
+        { snapshot: "json-gzip" },
+      ),
+      await storeFields(
+        { id: rev2, agentProfileId: agentId, userId: gamerUserId, fingerprint: "fp2", snapshot: { name: "ModTestAgent" } },
+        { snapshot: "json-gzip" },
+      ),
+      await storeFields(
+        { id: rev3, agentProfileId: agentId, userId: gamerUserId, fingerprint: "fp3", snapshot: { name: "ModTestAgent" } },
+        { snapshot: "json-gzip" },
+      ),
+    ]);
+    await db.insert(schema.agentModerationReviews).values([
+      { id: randomUUID(), contentRevisionId: rev1, status: "pending", route: "ordinary", flagged: true },
+      { id: randomUUID(), contentRevisionId: rev2, status: "pending", route: "escalated", flagged: false },
+      { id: randomUUID(), contentRevisionId: rev3, status: "resolved", route: "ordinary", flagged: false },
+    ]);
+
+    const denied = await app.request("/api/moderation/pending-count", {
+      headers: { Authorization: `Bearer ${gamerToken}` },
+    });
+    expect(denied.status).toBe(403);
+
+    const modRes = await app.request("/api/moderation/pending-count", {
+      headers: { Authorization: `Bearer ${modToken}` },
+    });
+    expect(modRes.status).toBe(200);
+    const modBody = (await modRes.json()) as Record<string, unknown>;
+    expect(modBody.pendingCount).toBe(1);
+    expect(modBody.ordinaryPendingCount).toBe(1);
+    expect(modBody.escalatedPendingCount).toBe(0);
+    expect(modBody.flaggedPendingCount).toBe(1);
+
+    const adminRes = await app.request("/api/moderation/pending-count", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminRes.status).toBe(200);
+    const adminBody = (await adminRes.json()) as Record<string, unknown>;
+    expect(adminBody.pendingCount).toBe(2);
+    expect(adminBody.ordinaryPendingCount).toBe(1);
+    expect(adminBody.escalatedPendingCount).toBe(1);
+    expect(adminBody.flaggedPendingCount).toBe(1);
+  });
+
+  test("GET /api/admin/inference/usage merges cloud DynamoDB anonymous usage and returns windowTotals", async () => {
+    await db.insert(schema.accountTextOperations).values({
+      id: randomUUID(),
+      userId: gamerUserId,
+      requestKey: "req-1",
+      inputHash: "hash-1",
+      kind: "creation_assistant",
+      model: "gpt-test",
+      state: "succeeded",
+      promptTokens: 120,
+      completionTokens: 80,
+      estimatedCostMicrousd: 4500,
+    });
+
+    const mockTransport: Partial<CloudRateLimitsTransport> = {
+      async scanAnonymousUsage() {
+        return {
+          visitors: 3,
+          textRequests: 7,
+          failures: 1,
+          pending: 0,
+          unpriced: 0,
+          estimatedMicrousd: 1200,
+          lastActivity: "2026-12-23T12:00:00.000Z",
+          operations: [
+            {
+              id: "cloud:abc12345:req-cloud",
+              visitorHashPrefix: "abc12345",
+              model: "gpt-anon",
+              state: "succeeded",
+              promptTokens: 50,
+              completionTokens: 40,
+              estimatedCostMicrousd: 1200,
+              createdAt: "2026-12-23T12:00:00.000Z",
+            },
+          ],
+          truncated: false,
+        };
+      },
+    };
+    setCloudRateLimitsTransportForTests(mockTransport as CloudRateLimitsTransport);
+
+    const res = await app.request("/api/admin/inference/usage?window=30d&activity=active&dir=desc", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as {
+      accounts: Array<{ id: string; public_id: string; agent_count: number; estimated_microusd: number }>;
+      windowTotals: { active_accounts: number; estimated_microusd: number };
+      anonymous: { visitors: number; text_requests: number; failures: number };
+      anonymousSource: string;
+      anonymousOperations: Array<{ visitor_prefix: string; source: string }>;
+    };
+
+    expect(body.accounts).toHaveLength(1);
+    expect(body.accounts[0]!.id).toBe(gamerUserId);
+    expect(body.accounts[0]!.public_id).toBeTruthy();
+    expect(body.windowTotals.active_accounts).toBe(1);
+    expect(body.windowTotals.estimated_microusd).toBe(4500);
+    expect(body.anonymousSource).toBe("cloud_dynamodb");
+    expect(body.anonymous.visitors).toBe(3);
+    expect(body.anonymous.text_requests).toBe(7);
+    expect(body.anonymousOperations[0]!.visitor_prefix).toBe("abc12345");
+    expect(body.anonymousOperations[0]!.source).toBe("cloud_dynamodb");
+
+    const overviewRes = await app.request("/api/admin/anonymous-overview", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(overviewRes.status).toBe(200);
+    const overview = (await overviewRes.json()) as { last7d: { visitors: number; text_requests: number }; source: string };
+    expect(overview.last7d.visitors).toBe(3);
+    expect(overview.last7d.text_requests).toBe(7);
+    expect(overview.source).toBe("cloud_dynamodb");
+  });
+
+  test("GET /api/admin/users and /api/admin/agents return enriched activity and cross-link fields", async () => {
+    const agentId = randomUUID();
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: gamerUserId,
+      name: "EnrichedAgent",
+      personality: "Curious",
+      gamesPlayed: 3,
+      gamesWon: 1,
+    });
+
+    const [usersRes, agentsRes] = await Promise.all([
+      app.request("/api/admin/users", { headers: { Authorization: `Bearer ${adminToken}` } }),
+      app.request("/api/admin/agents", { headers: { Authorization: `Bearer ${adminToken}` } }),
+    ]);
+    expect(usersRes.status).toBe(200);
+    expect(agentsRes.status).toBe(200);
+
+    const users = (await usersRes.json()) as Array<{
+      id: string;
+      agentCount: number;
+      gamesPlayed: number;
+      lastActivityAt: string | null;
+    }>;
+    const gamer = users.find((u) => u.id === gamerUserId)!;
+    expect(gamer.agentCount).toBe(1);
+    expect(gamer.gamesPlayed).toBe(5);
+    expect(gamer.lastActivityAt).toBeTruthy();
+
+    const agents = (await agentsRes.json()) as Array<{
+      id: string;
+      ownerPublicId: string;
+      ownerHandle: string | null;
+      moderationStatus: string;
+      lastActivityAt: string;
+    }>;
+    const agent = agents.find((a) => a.id === agentId)!;
+    expect(agent.ownerPublicId).toBeTruthy();
+    expect(agent.ownerHandle).toBe("active-gamer");
+    expect(agent.moderationStatus).toBe("approved");
+    expect(agent.lastActivityAt).toBeTruthy();
+  });
+});

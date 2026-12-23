@@ -234,6 +234,42 @@ async function receipt(tx: Tx, userId: string, actionId: string, requestHash: st
   return result;
 }
 
+export async function readModerationPendingCount(db: DrizzleDB, userId: string) {
+  const authority = await moderationAuthority(db, userId);
+  const rows = await db
+    .select({
+      route: reviews.route,
+      total: count(),
+      flagged: sql<number>`count(*) FILTER (WHERE ${reviews.flagged})::int`,
+    })
+    .from(reviews)
+    .where(and(
+      eq(reviews.status, "pending"),
+      authority.canEscalateReview ? undefined : eq(reviews.route, "ordinary"),
+    ))
+    .groupBy(reviews.route);
+
+  let ordinaryPendingCount = 0;
+  let escalatedPendingCount = 0;
+  let flaggedPendingCount = 0;
+  for (const row of rows) {
+    const total = Number(row.total ?? 0);
+    const flagged = Number(row.flagged ?? 0);
+    if (row.route === "escalated") escalatedPendingCount += total;
+    else ordinaryPendingCount += total;
+    flaggedPendingCount += flagged;
+  }
+
+  return {
+    pendingCount: ordinaryPendingCount + (authority.canEscalateReview ? escalatedPendingCount : 0),
+    ordinaryPendingCount,
+    escalatedPendingCount: authority.canEscalateReview ? escalatedPendingCount : 0,
+    flaggedPendingCount,
+    scope: authority.canEscalateReview ? ("all_queues" as const) : ("ordinary" as const),
+    asOf: await databaseTime(db),
+  };
+}
+
 /** Operational metadata only; never hydrate private screening or revision payloads. */
 export async function readScreeningOverview(db: DrizzleDB, userId: string) {
   const authority = await moderationAuthority(db, userId);

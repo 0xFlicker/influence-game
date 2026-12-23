@@ -1,8 +1,10 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { QueryClientContext } from "@tanstack/react-query";
 import { ApiError, apiFetch, getAuthToken, resolveApiUrl } from "@/lib/api";
+import { MODERATION_PENDING_COUNT_QUERY_KEY } from "@/hooks/use-moderation-pending-count";
 
 type Route = "ordinary" | "escalated";
 type Filter = "all" | "available" | "mine" | "flagged" | "ai_review" | "screening_incomplete" | "legacy_unscreened";
@@ -514,6 +516,7 @@ export function AgentScreening({ screening, latest, reviewId }: { screening: Scr
 }
 
 export function ModerationInbox() {
+  const queryClient = useContext(QueryClientContext);
   const [queue, setQueue] = useState<Queue | null>(null);
   const [overview, setOverview] = useState<ScreeningOverviewData | null>(null);
   const [route, setRoute] = useState<Route>("ordinary");
@@ -568,7 +571,8 @@ export function ModerationInbox() {
     const request = ++inboxRequest.current;
     const [next, counts] = await fetchInbox();
     if (request === inboxRequest.current) { setQueue(next); setOverview(counts); }
-  }, [fetchInbox]);
+    void queryClient?.invalidateQueries({ queryKey: MODERATION_PENDING_COUNT_QUERY_KEY });
+  }, [fetchInbox, queryClient]);
 
   async function refreshInbox() {
     const request = ++inboxRequest.current;
@@ -580,6 +584,7 @@ export function ModerationInbox() {
     ]);
     if (request !== inboxRequest.current || selectedRequest !== detailRequest.current) return;
     setQueue(next); setOverview(counts); setDetail(selected);
+    void queryClient?.invalidateQueries({ queryKey: MODERATION_PENDING_COUNT_QUERY_KEY });
   }
 
   useEffect(() => {

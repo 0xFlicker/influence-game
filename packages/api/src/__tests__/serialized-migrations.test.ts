@@ -237,7 +237,10 @@ test("migrations 0217-0219 converge cleanly when replayed over pre-renumbered lo
   const receiptsAfterFirst = await f.observer<{ created_at: string; hash: string }[]>`
     SELECT created_at::text, hash FROM drizzle.__drizzle_migrations ORDER BY id
   `;
-  const replayedReceipts = receiptsAfterFirst.slice(-3);
+  const replayedReceipts = receiptsAfterFirst.slice(
+    priorEntries.length,
+    priorEntries.length + branch217to219.length,
+  );
   expect(replayedReceipts.map(row => Number(row.created_at))).toEqual(branch217to219.map(entry => entry.when));
 
   await applyMigrationsSerialized(f.url, full);

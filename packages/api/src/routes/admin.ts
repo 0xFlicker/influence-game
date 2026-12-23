@@ -82,6 +82,7 @@ import {
   lockAndLoadImportedAgentProfileNameNamespace,
 } from "../services/imported-agent-profile-names.js";
 import { createAdminAccountRoutes } from "./admin-accounts.js";
+import { readAnonymousUsageOverview } from "../services/account-spending.js";
 import { ordinaryGameFilter } from "../services/game-visibility";
 import { requireRole } from "../middleware/auth.js";
 
@@ -482,25 +483,94 @@ export function createAdminRoutes(
   });
 
   // -------------------------------------------------------------------------
-  // GET /api/admin/users — list all users with their resolved roles
+  // GET /api/admin/users — list all users with their resolved roles and operational metrics
   // -------------------------------------------------------------------------
 
   app.get("/api/admin/users", (c, next) =>
     c.get("userPermissions").includes("manage_roles") ? next() : requireRole("admin", "sysop")(c, next), async (c) => {
     c.header("Cache-Control", "private, no-store");
     const canManageRoles = c.get("userPermissions").includes("manage_roles");
-    const allUsers = await db.select({
-      id: schema.users.id,
-      publicId: schema.users.publicId,
-      handle: schema.users.handle,
-      deletedAt: schema.users.deletedAt,
-      bannedAt: schema.users.bannedAt,
-      walletAddress: schema.users.walletAddress,
-      displayName: schema.users.displayName,
-      createdAt: schema.users.createdAt,
-      serviceId: schema.servicePrincipals.userId,
-    }).from(schema.users)
-      .leftJoin(schema.servicePrincipals, eq(schema.servicePrincipals.userId, schema.users.id));
+    const since30dIso = new Date(Date.now() - 30 * 86_400_000).toISOString();
+
+    const [allUsers, agentStatsRows, inferenceStatsRows, inferenceAccountRows] = await Promise.all([
+      db.select({
+        id: schema.users.id,
+        publicId: schema.users.publicId,
+        handle: schema.users.handle,
+        deletedAt: schema.users.deletedAt,
+        bannedAt: schema.users.bannedAt,
+        walletAddress: schema.users.walletAddress,
+        displayName: schema.users.displayName,
+        gamesPlayed: schema.users.gamesPlayed,
+        gamesWon: schema.users.gamesWon,
+        lastGameAt: schema.users.lastGameAt,
+        createdAt: schema.users.createdAt,
+        serviceId: schema.servicePrincipals.userId,
+      }).from(schema.users)
+        .leftJoin(schema.servicePrincipals, eq(schema.servicePrincipals.userId, schema.users.id)),
+      db.execute<{
+        user_id: string;
+        agent_count: number;
+        active_agent_count: number;
+        last_agent_at: string | null;
+      }>(sql`
+        SELECT user_id,
+          count(*)::int AS agent_count,
+          count(*) FILTER (WHERE archived_at IS NULL)::int AS active_agent_count,
+          max(greatest(created_at, updated_at)) AS last_agent_at
+        FROM agent_profiles
+        GROUP BY user_id
+      `),
+      db.execute<{
+        user_id: string;
+        requests_30d: number;
+        spend_microusd_30d: number;
+        last_inference_at: string | null;
+      }>(sql`
+        WITH inf AS (
+          SELECT user_id, created_at, coalesce(estimated_cost_microusd, 0)::float8 AS cost_microusd
+          FROM account_text_operations
+          UNION ALL
+          SELECT user_id, created_at::timestamptz,
+            CASE WHEN status IN ('queued','skipped') OR failure_code LIKE 'generation_%' THEN 0::float8 ELSE coalesce(estimated_cost_microusd, 0)::float8 END
+          FROM avatar_generation_requests
+          UNION ALL
+          SELECT o.user_id, a.created_at::timestamptz, coalesce(a.cost_microusd, 0)::float8
+          FROM visual_render_attempts a JOIN visual_render_operations o ON o.id = a.operation_id WHERE o.user_id IS NOT NULL
+          UNION ALL
+          SELECT r.owner_user_id, c.reserved_at::timestamptz, coalesce(c.actual_cost_microusd, c.estimated_cost_microusd, 0)::float8
+          FROM agent_learning_review_calls c JOIN agent_learning_reviews r ON r.id = c.review_id
+        )
+        SELECT user_id,
+          count(*) FILTER (WHERE created_at >= ${since30dIso}::timestamptz)::int AS requests_30d,
+          coalesce(sum(cost_microusd) FILTER (WHERE created_at >= ${since30dIso}::timestamptz), 0)::float8 AS spend_microusd_30d,
+          max(created_at) AS last_inference_at
+        FROM inf
+        GROUP BY user_id
+      `),
+      db.select({
+        userId: schema.inferenceAccounts.userId,
+        paused: schema.inferenceAccounts.paused,
+      }).from(schema.inferenceAccounts),
+    ]);
+
+    const agentStatsByUser = new Map(agentStatsRows.map((row) => [row.user_id, row]));
+    const inferenceStatsByUser = new Map(inferenceStatsRows.map((row) => [row.user_id, row]));
+    const pausedByUser = new Map(inferenceAccountRows.map((row) => [row.userId, row.paused]));
+
+    const maxIso = (...values: Array<string | null | undefined>): string | null => {
+      let best: string | null = null;
+      let bestMs = -Infinity;
+      for (const value of values) {
+        if (!value) continue;
+        const ms = Date.parse(value);
+        if (Number.isFinite(ms) && ms > bestMs) {
+          bestMs = ms;
+          best = value;
+        }
+      }
+      return best;
+    };
 
     const usersWithRoles = await Promise.all(allUsers.map(async (user) => {
       const {
@@ -512,17 +582,27 @@ export function createAdminRoutes(
 
       const isServiceAccount = Boolean(serviceId)
         || user.walletAddress?.toLowerCase() === "0x0000000000000000000000000000000000000000";
-      const isHuman = !isServiceAccount && !isImportedSyntheticPlayer(user.walletAddress);
+      const isSynthetic = isImportedSyntheticPlayer(user.walletAddress);
+      const isHuman = !isServiceAccount && !isSynthetic;
       const displayName = containsEmailLike(user.displayName)
         ? "Anonymous"
         : isHuman && !hasSafePublicDisplayName(user)
           ? null
           : user.displayName;
 
+      const ag = agentStatsByUser.get(user.id);
+      const inf = inferenceStatsByUser.get(user.id);
+      const lastActivityAt = maxIso(
+        user.createdAt,
+        user.lastGameAt,
+        ag?.last_agent_at,
+        inf?.last_inference_at,
+      );
+
       return {
         ...serializedUser,
         publicId,
-        publicProfileId: isImportedSyntheticPlayer(user.walletAddress) ? null : publicId,
+        publicProfileId: isSynthetic ? null : publicId,
         displayName,
         publicIdentityOnboarding: isHuman
           ? projectAuthenticatedPublicIdentity(user).publicIdentityOnboarding
@@ -530,6 +610,15 @@ export function createAdminRoutes(
         canManageRoles: canManageRoles && !user.deletedAt && !user.bannedAt && !isServiceAccount,
         roles: resolved.roles,
         permissions: resolved.permissions,
+        isServiceAccount,
+        isSynthetic,
+        agentCount: Number(ag?.agent_count ?? 0),
+        activeAgentCount: Number(ag?.active_agent_count ?? 0),
+        inferenceRequests30d: Number(inf?.requests_30d ?? 0),
+        inferenceSpendMicrousd30d: Number(inf?.spend_microusd_30d ?? 0),
+        lastInferenceAt: inf?.last_inference_at ?? null,
+        inferencePaused: pausedByUser.get(user.id) ?? false,
+        lastActivityAt,
       };
     }));
 
@@ -537,48 +626,108 @@ export function createAdminRoutes(
   });
 
   // -------------------------------------------------------------------------
+  // GET /api/admin/anonymous-overview — lightweight anonymous usage summary
+  // -------------------------------------------------------------------------
+
+  app.get("/api/admin/anonymous-overview", requireAdminRead, async (c) => {
+    c.header("Cache-Control", "private, no-store");
+    return c.json(await readAnonymousUsageOverview(db));
+  });
+
+  // -------------------------------------------------------------------------
   // GET /api/admin/agents — list all agent profiles across all users
   // -------------------------------------------------------------------------
 
   app.get("/api/admin/agents", requireAdminRead, async (c) => {
-    const profiles = await db
-      .select({
-        id: schema.agentProfiles.id,
-        userId: schema.agentProfiles.userId,
-        name: schema.agentProfiles.name,
-        backstory: schema.agentProfiles.backstory,
-        personality: schema.agentProfiles.personality,
-        strategyStyle: schema.agentProfiles.strategyStyle,
-        modelPreference: schema.agentProfiles.modelPreference,
-        personaKey: schema.agentProfiles.personaKey,
-        avatarUrl: schema.agentProfiles.avatarUrl,
-        gamesPlayed: schema.agentProfiles.gamesPlayed,
-        gamesWon: schema.agentProfiles.gamesWon,
-        createdAt: schema.agentProfiles.createdAt,
-        updatedAt: schema.agentProfiles.updatedAt,
-        ownerWallet: schema.users.walletAddress,
-        ownerDisplayName: schema.users.displayName,
-        archivedAt: schema.agentProfiles.archivedAt,
-        latestContentRevisionId: schema.agentProfiles.latestContentRevisionId,
-        moderationRequired: schema.agentProfiles.moderationRequired,
-        contentRevisionId: schema.agentProfiles.contentRevisionId,
-      })
-      .from(schema.agentProfiles)
-      .innerJoin(schema.users, sql`${schema.agentProfiles.userId} = ${schema.users.id}`);
+    c.header("Cache-Control", "private, no-store");
+    const [profiles, lastGameRows, pendingReviewRows] = await Promise.all([
+      db
+        .select({
+          id: schema.agentProfiles.id,
+          userId: schema.agentProfiles.userId,
+          name: schema.agentProfiles.name,
+          backstory: schema.agentProfiles.backstory,
+          personality: schema.agentProfiles.personality,
+          strategyStyle: schema.agentProfiles.strategyStyle,
+          modelPreference: schema.agentProfiles.modelPreference,
+          personaKey: schema.agentProfiles.personaKey,
+          avatarUrl: schema.agentProfiles.avatarUrl,
+          gamesPlayed: schema.agentProfiles.gamesPlayed,
+          gamesWon: schema.agentProfiles.gamesWon,
+          createdAt: schema.agentProfiles.createdAt,
+          updatedAt: schema.agentProfiles.updatedAt,
+          ownerWallet: schema.users.walletAddress,
+          ownerDisplayName: schema.users.displayName,
+          ownerPublicId: schema.users.publicId,
+          ownerHandle: schema.users.handle,
+          ownerBannedAt: schema.users.bannedAt,
+          archivedAt: schema.agentProfiles.archivedAt,
+          latestContentRevisionId: schema.agentProfiles.latestContentRevisionId,
+          moderationRequired: schema.agentProfiles.moderationRequired,
+          contentRevisionId: schema.agentProfiles.contentRevisionId,
+        })
+        .from(schema.agentProfiles)
+        .innerJoin(schema.users, sql`${schema.agentProfiles.userId} = ${schema.users.id}`),
+      db.execute<{ agent_profile_id: string; last_game_at: string | null }>(sql`
+        SELECT gp.agent_profile_id, max(g.created_at) AS last_game_at
+        FROM game_players gp
+        JOIN games g ON g.id = gp.game_id
+        WHERE gp.agent_profile_id IS NOT NULL
+        GROUP BY gp.agent_profile_id
+      `),
+      db.execute<{
+        agent_profile_id: string;
+        review_id: string;
+        status: string;
+        disposition: string;
+      }>(sql`
+        SELECT DISTINCT ON (r.agent_profile_id)
+          r.agent_profile_id,
+          m.id AS review_id,
+          m.status,
+          m.disposition
+        FROM agent_moderation_reviews m
+        JOIN agent_content_revisions r ON r.id = m.content_revision_id
+        ORDER BY r.agent_profile_id, (m.status = 'pending') DESC, m.created_at DESC, m.id DESC
+      `),
+    ]);
+
+    const lastGameByAgent = new Map(lastGameRows.map((row) => [row.agent_profile_id, row.last_game_at]));
+    const reviewByAgent = new Map(pendingReviewRows.map((row) => [row.agent_profile_id, row]));
 
     return c.json(profiles.map((profile) => {
       const {
-        archivedAt,
-        moderationRequired,
         latestContentRevisionId,
         contentRevisionId,
         ...serializedProfile
       } = profile;
+      const review = reviewByAgent.get(profile.id);
+      const pendingModerationReviewId = review?.status === "pending" ? review.review_id : null;
+      const moderationStatus: "approved" | "pending" | "rejected" | "unscreened" =
+        review?.status === "pending"
+          ? "pending"
+          : review?.disposition === "rejected"
+            ? "rejected"
+            : contentRevisionId || !profile.moderationRequired
+              ? "approved"
+              : "unscreened";
+      const lastGameAt = lastGameByAgent.get(profile.id) ?? null;
+      const candidates = [profile.createdAt, profile.updatedAt, lastGameAt].filter((v): v is string => Boolean(v));
+      const lastActivityAt = candidates.sort((a, b) => Date.parse(b) - Date.parse(a))[0] ?? profile.updatedAt;
+
       return {
         ...serializedProfile,
-        publicProfileAvailable: hasEligibleAgentContent({ archivedAt, moderationRequired, contentRevisionId,latestContentRevisionId })
-          && !isImportedSyntheticPlayer(profile.ownerWallet),
+        publicProfileAvailable: hasEligibleAgentContent({
+          archivedAt: profile.archivedAt,
+          moderationRequired: profile.moderationRequired,
+          contentRevisionId,
+          latestContentRevisionId,
+        }) && !isImportedSyntheticPlayer(profile.ownerWallet),
         ownerDisplayName: containsEmailLike(profile.ownerDisplayName) ? "Anonymous" : profile.ownerDisplayName,
+        moderationStatus,
+        pendingModerationReviewId,
+        lastGameAt,
+        lastActivityAt,
       };
     }));
   });

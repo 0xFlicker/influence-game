@@ -36,6 +36,37 @@ export type CloudAnonymousRequestClaimResult =
   | { status: "failed" }
   | { status: "conflict" };
 
+export interface CloudAnonymousRequestMetadata {
+  model?: string;
+  promptTokens?: number | null;
+  completionTokens?: number | null;
+  estimatedCostMicrousd?: number | null;
+  createdAt?: string;
+}
+
+export interface CloudAnonymousUsageOperation {
+  id: string;
+  visitorHashPrefix: string;
+  model: string | null;
+  state: string;
+  promptTokens: number | null;
+  completionTokens: number | null;
+  estimatedCostMicrousd: number | null;
+  createdAt: string;
+}
+
+export interface CloudAnonymousUsageSummary {
+  visitors: number;
+  textRequests: number;
+  failures: number;
+  pending: number;
+  unpriced: number;
+  estimatedMicrousd: number;
+  lastActivity: string | null;
+  operations: CloudAnonymousUsageOperation[];
+  truncated: boolean;
+}
+
 export interface CloudRateLimitsTransport {
   consumeFixedWindow(
     bucket: FixedWindowBucketSpec,
@@ -69,7 +100,14 @@ export interface CloudRateLimitsTransport {
     resultJson: string | undefined,
     ttlMs: number,
     nowMs: number,
+    metadata?: CloudAnonymousRequestMetadata,
   ): Promise<void>;
+  scanAnonymousUsage?(options: {
+    nowMs: number;
+    sinceMs: number | null;
+    allowanceWindowMs: number;
+    maxItems?: number;
+  }): Promise<CloudAnonymousUsageSummary>;
   claimSingleUseKey(key: string, ttlMs: number, nowMs: number): Promise<boolean>;
   putSignupCampaignMirror(campaign: CloudSignupCampaignMirror, nowMs: number): Promise<void>;
   putSignupCampaignSharePointer(shareCode: string, campaignId: string, endsAtMs: number): Promise<void>;
@@ -572,7 +610,7 @@ export function createAwsSigV4RateLimitsTransport(
       return { status: "in_flight" };
     },
 
-    async completeAnonymousRequest(visitorHash, requestKey, state, resultJson, ttlMs, nowMs) {
+    async completeAnonymousRequest(visitorHash, requestKey, state, resultJson, ttlMs, nowMs, metadata) {
       const pk = `anon:req:${visitorHash}:${requestKey}`;
       const expiresAtMs = Math.floor(nowMs) + Math.max(60_000, Math.floor(ttlMs));
       const ttlEpochSeconds = Math.ceil(expiresAtMs / 1_000) + 60;
@@ -580,11 +618,32 @@ export function createAwsSigV4RateLimitsTransport(
         ":state": { S: state },
         ":exp": { N: String(expiresAtMs) },
         ":ttl": { N: String(ttlEpochSeconds) },
+        ":updatedAt": { S: new Date(nowMs).toISOString() },
       };
-      let expr = "SET #state = :state, expiresAtMs = :exp, #ttl = :ttl";
+      let expr = "SET #state = :state, expiresAtMs = :exp, #ttl = :ttl, updatedAt = :updatedAt";
       if (typeof resultJson === "string") {
         expr += ", resultJson = :resultJson";
         values[":resultJson"] = { S: resultJson };
+      }
+      if (metadata?.model) {
+        expr += ", model = :model";
+        values[":model"] = { S: metadata.model };
+      }
+      if (typeof metadata?.promptTokens === "number" && Number.isFinite(metadata.promptTokens)) {
+        expr += ", promptTokens = :promptTokens";
+        values[":promptTokens"] = { N: String(Math.floor(metadata.promptTokens)) };
+      }
+      if (typeof metadata?.completionTokens === "number" && Number.isFinite(metadata.completionTokens)) {
+        expr += ", completionTokens = :completionTokens";
+        values[":completionTokens"] = { N: String(Math.floor(metadata.completionTokens)) };
+      }
+      if (typeof metadata?.estimatedCostMicrousd === "number" && Number.isFinite(metadata.estimatedCostMicrousd)) {
+        expr += ", estimatedCostMicrousd = :estimatedCostMicrousd";
+        values[":estimatedCostMicrousd"] = { N: String(Math.floor(metadata.estimatedCostMicrousd)) };
+      }
+      if (metadata?.createdAt) {
+        expr += ", createdAt = :createdAt";
+        values[":createdAt"] = { S: metadata.createdAt };
       }
       await ddbRequest("UpdateItem", {
         TableName: config.tableName,
@@ -593,6 +652,124 @@ export function createAwsSigV4RateLimitsTransport(
         ExpressionAttributeNames: { "#state": "state", "#ttl": "ttl" },
         ExpressionAttributeValues: values,
       });
+    },
+
+    async scanAnonymousUsage({ nowMs, sinceMs, allowanceWindowMs, maxItems = 1_000 }) {
+      const maxPages = 5;
+      let exclusiveStartKey: Record<string, unknown> | undefined;
+      let pages = 0;
+      let collected = 0;
+      let truncated = false;
+      let visitors = 0;
+      let visitorTurns = 0;
+      let lastActivityMs: number | null = null;
+      const operations: CloudAnonymousUsageOperation[] = [];
+      let reqFailures = 0;
+      let reqPending = 0;
+      let reqUnpriced = 0;
+      let reqEstimatedMicrousd = 0;
+
+      while (pages < maxPages && collected < maxItems) {
+        pages += 1;
+        const response = await ddbRequest<{
+          Items?: Array<Record<string, { S?: string; N?: string; BOOL?: boolean; L?: Array<{ N?: string }> }>>;
+          LastEvaluatedKey?: Record<string, unknown>;
+        }>("Scan", {
+          TableName: config.tableName,
+          FilterExpression: "begins_with(pk, :visitorPrefix) OR begins_with(pk, :reqPrefix)",
+          ProjectionExpression: "pk, turnExpiries, #count, used, expiresAtMs, updatedAt, createdAt, #state, model, promptTokens, completionTokens, estimatedCostMicrousd",
+          ExpressionAttributeNames: { "#count": "count", "#state": "state" },
+          ExpressionAttributeValues: {
+            ":visitorPrefix": { S: "anon:visitor:" },
+            ":reqPrefix": { S: "anon:req:" },
+          },
+          Limit: Math.min(250, Math.max(1, maxItems - collected)),
+          ...(exclusiveStartKey ? { ExclusiveStartKey: exclusiveStartKey } : {}),
+        });
+
+        const items = response.Items ?? [];
+        for (const item of items) {
+          collected += 1;
+          const pk = item.pk?.S ?? "";
+          if (pk.startsWith("anon:visitor:")) {
+            const turnTimestamps: number[] = [];
+            if (Array.isArray(item.turnExpiries?.L)) {
+              for (const entry of item.turnExpiries.L) {
+                const expMs = Number(entry?.N ?? "0");
+                if (Number.isFinite(expMs) && expMs > nowMs) {
+                  turnTimestamps.push(expMs - allowanceWindowMs);
+                }
+              }
+            } else {
+              const expMs = Number(item.expiresAtMs?.N ?? "0");
+              const updatedMs = item.updatedAt?.S ? Date.parse(item.updatedAt.S) : Number.NaN;
+              const fallbackTs = Number.isFinite(updatedMs)
+                ? updatedMs
+                : (Number.isFinite(expMs) && expMs > nowMs ? expMs - allowanceWindowMs : nowMs);
+              if (!(Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs)) {
+                const legacyCount = Math.max(0, Math.floor(Number(item.count?.N ?? (item.used?.BOOL ? "1" : "0"))));
+                for (let i = 0; i < legacyCount; i += 1) turnTimestamps.push(fallbackTs);
+              }
+            }
+            const matchingTurns = sinceMs === null
+              ? turnTimestamps
+              : turnTimestamps.filter((ts) => ts >= sinceMs);
+            if (matchingTurns.length > 0) {
+              visitors += 1;
+              visitorTurns += matchingTurns.length;
+              const maxTurn = Math.max(...matchingTurns);
+              if (lastActivityMs === null || maxTurn > lastActivityMs) lastActivityMs = maxTurn;
+            }
+          } else if (pk.startsWith("anon:req:")) {
+            const expMs = Number(item.expiresAtMs?.N ?? "0");
+            if (Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) continue;
+            const rawRest = pk.slice("anon:req:".length);
+            const sepIndex = rawRest.indexOf(":");
+            const visitorHashPrefix = (sepIndex > 0 ? rawRest.slice(0, sepIndex) : rawRest).slice(0, 8);
+            const createdIso = item.createdAt?.S ?? item.updatedAt?.S ?? new Date(nowMs).toISOString();
+            const createdMs = Date.parse(createdIso);
+            if (sinceMs !== null && Number.isFinite(createdMs) && createdMs < sinceMs) continue;
+            if (Number.isFinite(createdMs) && (lastActivityMs === null || createdMs > lastActivityMs)) {
+              lastActivityMs = createdMs;
+            }
+            const state = item.state?.S ?? "dispatched";
+            const promptTokens = item.promptTokens?.N ? Number(item.promptTokens.N) : null;
+            const completionTokens = item.completionTokens?.N ? Number(item.completionTokens.N) : null;
+            const estimatedCostMicrousd = item.estimatedCostMicrousd?.N ? Number(item.estimatedCostMicrousd.N) : null;
+            if (state === "failed") reqFailures += 1;
+            if (state === "dispatched" || state === "uncertain") reqPending += 1;
+            if (estimatedCostMicrousd === null) reqUnpriced += 1;
+            else if (Number.isFinite(estimatedCostMicrousd)) reqEstimatedMicrousd += estimatedCostMicrousd;
+            operations.push({
+              id: `cloud:${pk.slice("anon:req:".length)}`,
+              visitorHashPrefix,
+              model: item.model?.S ?? null,
+              state,
+              promptTokens: promptTokens !== null && Number.isFinite(promptTokens) ? promptTokens : null,
+              completionTokens: completionTokens !== null && Number.isFinite(completionTokens) ? completionTokens : null,
+              estimatedCostMicrousd: estimatedCostMicrousd !== null && Number.isFinite(estimatedCostMicrousd) ? estimatedCostMicrousd : null,
+              createdAt: createdIso,
+            });
+          }
+        }
+
+        exclusiveStartKey = response.LastEvaluatedKey;
+        if (!exclusiveStartKey) break;
+      }
+      if (exclusiveStartKey) truncated = true;
+
+      operations.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      return {
+        visitors,
+        textRequests: Math.max(visitorTurns, operations.length),
+        failures: reqFailures,
+        pending: reqPending,
+        unpriced: reqUnpriced,
+        estimatedMicrousd: reqEstimatedMicrousd,
+        lastActivity: lastActivityMs !== null ? new Date(lastActivityMs).toISOString() : null,
+        operations: operations.slice(0, 25),
+        truncated,
+      };
     },
 
     async claimSingleUseKey(key, ttlMs, nowMs) {
@@ -911,12 +1088,33 @@ export async function completeCloudAnonymousRequest(
   state: "succeeded" | "failed" | "uncertain",
   resultJson: string | undefined,
   ttlMs: number,
-  options: { nowMs?: number; env?: NodeJS.ProcessEnv } = {},
+  options: { nowMs?: number; env?: NodeJS.ProcessEnv; metadata?: CloudAnonymousRequestMetadata } = {},
 ): Promise<boolean> {
   const transport = resolveTransport(options.env);
   if (!transport) return false;
-  await transport.completeAnonymousRequest(visitorHash, requestKey, state, resultJson, ttlMs, options.nowMs ?? Date.now());
+  await transport.completeAnonymousRequest(
+    visitorHash,
+    requestKey,
+    state,
+    resultJson,
+    ttlMs,
+    options.nowMs ?? Date.now(),
+    options.metadata,
+  );
   return true;
+}
+
+export async function readCloudAnonymousUsageSummary(
+  options: { nowMs?: number; sinceMs: number | null; allowanceWindowMs: number; maxItems?: number; env?: NodeJS.ProcessEnv },
+): Promise<CloudAnonymousUsageSummary | null> {
+  const transport = resolveTransport(options.env);
+  if (!transport?.scanAnonymousUsage) return null;
+  return transport.scanAnonymousUsage({
+    nowMs: options.nowMs ?? Date.now(),
+    sinceMs: options.sinceMs,
+    allowanceWindowMs: options.allowanceWindowMs,
+    maxItems: options.maxItems,
+  });
 }
 
 export async function claimCloudSingleUseKey(

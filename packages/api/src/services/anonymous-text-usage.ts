@@ -178,7 +178,15 @@ export async function runAnonymousText<T>(
         );
       }
 
-      const attempts = textProviderAttempts(2, async () => {});
+      let latestUsage: { promptTokens?: number; completionTokens?: number; estimatedCostMicrousd?: number | null } = {};
+      const startedAtIso = new Date(nowMs).toISOString();
+      const attempts = textProviderAttempts(2, async (usage) => {
+        latestUsage = {
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          estimatedCostMicrousd: usage.estimatedCostMicrousd,
+        };
+      });
       try {
         const result = await run(attempts.attempt);
         await completeCloudAnonymousRequest(
@@ -187,7 +195,16 @@ export async function runAnonymousText<T>(
           "succeeded",
           JSON.stringify(result),
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          {
+            nowMs,
+            metadata: {
+              model: input.model,
+              promptTokens: latestUsage.promptTokens ?? null,
+              completionTokens: latestUsage.completionTokens ?? null,
+              estimatedCostMicrousd: latestUsage.estimatedCostMicrousd ?? null,
+              createdAt: startedAtIso,
+            },
+          },
         ).catch(() => {});
         return result;
       } catch (error) {
@@ -198,7 +215,16 @@ export async function runAnonymousText<T>(
           state,
           undefined,
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          {
+            nowMs,
+            metadata: {
+              model: input.model,
+              promptTokens: latestUsage.promptTokens ?? null,
+              completionTokens: latestUsage.completionTokens ?? null,
+              estimatedCostMicrousd: latestUsage.estimatedCostMicrousd ?? null,
+              createdAt: startedAtIso,
+            },
+          },
         ).catch(() => {});
         if (state === "failed") {
           await decrementCloudAnonymousVisitorCount(input.visitorHash, { nowMs }).catch(() => {});

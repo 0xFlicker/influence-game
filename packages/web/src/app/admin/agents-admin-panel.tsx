@@ -1,31 +1,113 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
+import { useState, useEffect, useCallback, useMemo } from "react";
 import Link from "next/link";
-import { listAdminAgents, type AdminAgent } from "@/lib/api";
+import {
+  getAdminAnonymousOverview,
+  listAdminAgents,
+  type AdminAgent,
+  type AdminAnonymousOverview,
+} from "@/lib/api";
 import { PERSONAS } from "@/lib/personas";
 import { TruncatedAddress } from "@/components/truncated-address";
 import { AgentAvatarPreview } from "@/components/agent-avatar-preview";
 import { AgentModelLabel } from "@/components/agent-model-label";
-import { compareSortValues, SortableColumnHeader, type SortDirection } from "./sortable-column-header";
+import {
+  compareSortValues,
+  SortableColumnHeader,
+  type SortDirection,
+} from "./sortable-column-header";
+import {
+  AdminFilterBar,
+  AdminKpiCard,
+  AdminKpiStrip,
+  AdminPageHeader,
+  AdminStatusPill,
+  AdminTableSkeleton,
+  RelativeTime,
+  opsButtonClass,
+  opsControlClass,
+  opsPanelClass,
+} from "./admin-ops-primitives";
 
-type AgentSortKey = "name" | "archetype" | "owner" | "games" | "wins" | "winRate" | "created";
+type AgentSortKey =
+  | "name"
+  | "archetype"
+  | "owner"
+  | "games"
+  | "wins"
+  | "winRate"
+  | "activity"
+  | "created";
+type AgentStatusFilter = "all" | "active" | "archived" | "moderation_pending" | "public_only";
+type ActivityWindowFilter = "all" | "24h" | "7d" | "30d";
 
-function agentSortValue(agent: AdminAgent, key: AgentSortKey): string | number | null {
-  switch (key) {
-    case "name": return agent.name;
-    case "archetype": return getPersonaInfo(agent.personaKey)?.name ?? null;
-    case "owner": return agent.ownerDisplayName ?? agent.ownerWallet;
-    case "games": return agent.gamesPlayed;
-    case "wins": return agent.gamesWon;
-    case "winRate": return agent.gamesPlayed > 0 ? agent.gamesWon / agent.gamesPlayed : null;
-    case "created": return agent.createdAt;
-  }
-}
+const WINDOW_MS: Record<Exclude<ActivityWindowFilter, "all">, number> = {
+  "24h": 86_400_000,
+  "7d": 7 * 86_400_000,
+  "30d": 30 * 86_400_000,
+};
 
 function getPersonaInfo(key: string | null) {
   if (!key) return undefined;
   return PERSONAS.find((p) => p.key === key);
+}
+
+function agentActivityTimestamp(agent: AdminAgent): string {
+  return agent.lastActivityAt ?? agent.lastGameAt ?? agent.updatedAt ?? agent.createdAt;
+}
+
+function agentSortValue(agent: AdminAgent, key: AgentSortKey): string | number | null {
+  switch (key) {
+    case "name":
+      return agent.name;
+    case "archetype":
+      return getPersonaInfo(agent.personaKey)?.name ?? null;
+    case "owner":
+      return agent.ownerDisplayName ?? agent.ownerHandle ?? agent.ownerWallet;
+    case "games":
+      return agent.gamesPlayed;
+    case "wins":
+      return agent.gamesWon;
+    case "winRate":
+      return agent.gamesPlayed > 0 ? agent.gamesWon / agent.gamesPlayed : null;
+    case "activity":
+      return agentActivityTimestamp(agent);
+    case "created":
+      return agent.createdAt;
+  }
+}
+
+function readInitialQueryParam(name: string): string {
+  if (typeof window === "undefined") return "";
+  try {
+    return new URLSearchParams(window.location.search).get(name) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function AgentStatusBadge({ agent }: { agent: AdminAgent }) {
+  if (agent.archivedAt) {
+    return <AdminStatusPill tone="muted">Archived</AdminStatusPill>;
+  }
+  if (agent.moderationStatus === "pending") {
+    if (agent.pendingModerationReviewId) {
+      return (
+        <Link
+          href={`/moderation?review=${encodeURIComponent(agent.pendingModerationReviewId)}`}
+          className="inline-flex items-center gap-1 rounded-md border border-amber-400/35 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200 transition-colors hover:bg-amber-500/25"
+        >
+          Pending review →
+        </Link>
+      );
+    }
+    return <AdminStatusPill tone="amber">Pending review</AdminStatusPill>;
+  }
+  if (agent.moderationStatus === "rejected") {
+    return <AdminStatusPill tone="rose">Rejected</AdminStatusPill>;
+  }
+  return <AdminStatusPill tone="emerald">Active</AdminStatusPill>;
 }
 
 // ---------------------------------------------------------------------------
@@ -41,20 +123,18 @@ function AgentDetailModal({
 }) {
   const persona = getPersonaInfo(agent.personaKey);
   const winRate =
-    agent.gamesPlayed > 0
-      ? Math.round((agent.gamesWon / agent.gamesPlayed) * 100)
-      : 0;
+    agent.gamesPlayed > 0 ? Math.round((agent.gamesWon / agent.gamesPlayed) * 100) : 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div
-        className="absolute inset-0 bg-black/70 backdrop-blur-sm"
+        className="absolute inset-0 bg-black/75 backdrop-blur-sm"
         onClick={onClose}
       />
-      <div className="relative bg-[#111] border border-white/15 rounded-2xl w-full max-w-lg shadow-2xl p-6 max-h-[80vh] overflow-y-auto">
+      <div className="relative max-h-[85vh] w-full max-w-lg overflow-y-auto rounded-2xl border border-white/15 bg-[#101116] p-6 shadow-2xl">
         {/* Header */}
-        <div className="flex items-start justify-between gap-4 mb-5">
-          <div className="flex items-start gap-3 min-w-0">
+        <div className="mb-5 flex items-start justify-between gap-4">
+          <div className="flex min-w-0 items-start gap-3">
             <AgentAvatarPreview
               avatarUrl={agent.avatarUrl}
               personaKey={agent.personaKey}
@@ -66,42 +146,69 @@ function AgentDetailModal({
               size="12"
             />
             <div className="min-w-0">
-              <h2 className="text-white font-semibold text-lg truncate">
-                {agent.name}
-              </h2>
-              {persona && (
-                <span className="text-white/40 text-sm">{persona.name}</span>
-              )}
-              <AgentModelLabel preference={agent.modelPreference} className="ml-2 text-sm text-text-secondary" />
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="truncate text-lg font-semibold text-white">{agent.name}</h2>
+                <AgentStatusBadge agent={agent} />
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2 text-sm">
+                {persona && <span className="text-white/50">{persona.name}</span>}
+                <AgentModelLabel preference={agent.modelPreference} className="text-sm text-text-secondary" />
+              </div>
             </div>
           </div>
           <button
+            type="button"
             onClick={onClose}
-            className="text-white/30 hover:text-white text-xl transition-colors shrink-0"
+            aria-label="Close agent details"
+            className="shrink-0 rounded-lg px-2 py-1 text-xl text-white/40 transition-colors hover:bg-white/5 hover:text-white"
           >
             &times;
           </button>
         </div>
 
+        {/* Quick cross-links */}
+        <div className="mb-5 flex flex-wrap gap-2">
+          {agent.publicProfileAvailable && (
+            <Link href={`/agents/${encodeURIComponent(agent.id)}`} className={opsButtonClass}>
+              Public profile
+            </Link>
+          )}
+          {agent.ownerPublicId && (
+            <Link href={`/admin/users/${encodeURIComponent(agent.ownerPublicId)}`} className={opsButtonClass}>
+              Owner account
+            </Link>
+          )}
+          <Link
+            href={`/admin/inference?userId=${encodeURIComponent(agent.userId)}`}
+            className={opsButtonClass}
+          >
+            Owner inference
+          </Link>
+          {agent.pendingModerationReviewId && (
+            <Link
+              href={`/moderation?review=${encodeURIComponent(agent.pendingModerationReviewId)}`}
+              className="inline-flex min-h-10 items-center rounded-lg border border-amber-400/40 bg-amber-500/15 px-3.5 text-sm font-medium text-amber-200 hover:bg-amber-500/25"
+            >
+              Open moderation review
+            </Link>
+          )}
+        </div>
+
         {/* Stats */}
-        <div className="grid grid-cols-3 gap-3 mb-5">
-          <div className="bg-white/5 rounded-lg p-3 text-center">
-            <div className="text-white font-semibold text-lg">
-              {agent.gamesPlayed}
-            </div>
-            <div className="text-white/40 text-xs">Games</div>
+        <div className="mb-5 grid grid-cols-3 gap-3">
+          <div className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-center">
+            <div className="text-lg font-semibold tabular-nums text-white">{agent.gamesPlayed}</div>
+            <div className="text-xs text-white/45">Games</div>
           </div>
-          <div className="bg-white/5 rounded-lg p-3 text-center">
-            <div className="text-white font-semibold text-lg">
-              {agent.gamesWon}
-            </div>
-            <div className="text-white/40 text-xs">Wins</div>
+          <div className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-center">
+            <div className="text-lg font-semibold tabular-nums text-white">{agent.gamesWon}</div>
+            <div className="text-xs text-white/45">Wins</div>
           </div>
-          <div className="bg-white/5 rounded-lg p-3 text-center">
-            <div className="text-white font-semibold text-lg">
+          <div className="rounded-lg border border-white/10 bg-white/[0.03] p-3 text-center">
+            <div className="text-lg font-semibold tabular-nums text-white">
               {agent.gamesPlayed > 0 ? `${winRate}%` : "—"}
             </div>
-            <div className="text-white/40 text-xs">Win Rate</div>
+            <div className="text-xs text-white/45">Win Rate</div>
           </div>
         </div>
 
@@ -109,72 +216,72 @@ function AgentDetailModal({
         <div className="space-y-4">
           {agent.backstory && (
             <div>
-              <h3 className="text-xs font-semibold text-white/40 uppercase tracking-wider mb-1">
+              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wider text-white/40">
                 Backstory
               </h3>
-              <p className="text-white/70 text-sm">{agent.backstory}</p>
+              <p className="text-sm text-white/75">{agent.backstory}</p>
             </div>
           )}
 
           <div>
-            <h3 className="text-xs font-semibold text-white/40 uppercase tracking-wider mb-1">
+            <h3 className="mb-1 text-xs font-semibold uppercase tracking-wider text-white/40">
               Personality
             </h3>
-            <p className="text-white/70 text-sm">{agent.personality}</p>
+            <p className="text-sm text-white/75">{agent.personality || "—"}</p>
           </div>
 
           {agent.strategyStyle && (
             <div>
-              <h3 className="text-xs font-semibold text-white/40 uppercase tracking-wider mb-1">
+              <h3 className="mb-1 text-xs font-semibold uppercase tracking-wider text-white/40">
                 Strategy
               </h3>
-              <p className="text-white/70 text-sm">{agent.strategyStyle}</p>
+              <p className="text-sm text-white/75">{agent.strategyStyle}</p>
             </div>
           )}
 
           {/* Owner info */}
           <div className="border-t border-white/10 pt-4">
-            <h3 className="text-xs font-semibold text-white/40 uppercase tracking-wider mb-2">
+            <h3 className="mb-2 text-xs font-semibold uppercase tracking-wider text-white/40">
               Owner
             </h3>
-            <div className="text-sm space-y-1">
-              {agent.ownerDisplayName && (
-                <div className="text-white/60">
-                  {agent.ownerDisplayName.startsWith("0x") ? (
-                    <TruncatedAddress
-                      address={agent.ownerDisplayName}
-                      maxWidth="16ch"
-                    />
-                  ) : (
-                    agent.ownerDisplayName
-                  )}
-                </div>
-              )}
+            <div className="space-y-1 text-sm">
+              <div className="flex flex-wrap items-center gap-2">
+                {agent.ownerPublicId ? (
+                  <Link
+                    href={`/admin/users/${encodeURIComponent(agent.ownerPublicId)}`}
+                    className="font-medium text-indigo-300 hover:underline"
+                  >
+                    {agent.ownerDisplayName || (agent.ownerHandle ? `@${agent.ownerHandle}` : agent.ownerPublicId)}
+                  </Link>
+                ) : (
+                  <span className="text-white/70">{agent.ownerDisplayName ?? "—"}</span>
+                )}
+                {agent.ownerHandle && (
+                  <span className="text-xs text-white/45">@{agent.ownerHandle}</span>
+                )}
+                {agent.ownerBannedAt && <AdminStatusPill tone="rose">Owner banned</AdminStatusPill>}
+              </div>
               {agent.ownerWallet && (
-                <div className="text-white/40 font-mono text-xs">
-                  <TruncatedAddress
-                    address={agent.ownerWallet}
-                    maxWidth="16ch"
-                  />
+                <div className="font-mono text-xs text-white/40">
+                  <TruncatedAddress address={agent.ownerWallet} maxWidth="16ch" />
                 </div>
               )}
             </div>
           </div>
 
           {/* Timestamps */}
-          <div className="text-xs text-white/25">
-            Created:{" "}
-            {new Date(agent.createdAt).toLocaleDateString("en-US", {
-              month: "short",
-              day: "numeric",
-              year: "numeric",
-            })}
-            {" | "}Updated:{" "}
-            {new Date(agent.updatedAt).toLocaleDateString("en-US", {
-              month: "short",
-              day: "numeric",
-              year: "numeric",
-            })}
+          <div className="flex flex-wrap gap-x-4 gap-y-1 border-t border-white/10 pt-3 text-xs text-white/45">
+            <span>
+              Created: <RelativeTime value={agent.createdAt} />
+            </span>
+            <span>
+              Updated: <RelativeTime value={agent.updatedAt} />
+            </span>
+            {agent.lastGameAt && (
+              <span>
+                Last game: <RelativeTime value={agent.lastGameAt} />
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -195,14 +302,15 @@ export function AgentRow({
 }) {
   const persona = getPersonaInfo(agent.personaKey);
   const winRate =
-    agent.gamesPlayed > 0
-      ? Math.round((agent.gamesWon / agent.gamesPlayed) * 100)
-      : null;
+    agent.gamesPlayed > 0 ? Math.round((agent.gamesWon / agent.gamesPlayed) * 100) : null;
+  const ownerLabel =
+    agent.ownerDisplayName ??
+    (agent.ownerHandle ? `@${agent.ownerHandle}` : null);
 
   return (
-    <tr className="border-t border-white/5 hover:bg-white/[0.02] transition-colors">
-      <td className="py-3 px-4">
-        <div className="flex items-center gap-2">
+    <tr className="border-t border-white/5 transition-colors hover:bg-white/[0.025]">
+      <td className="px-4 py-3">
+        <div className="flex items-center gap-2.5">
           <AgentAvatarPreview
             avatarUrl={agent.avatarUrl}
             personaKey={agent.personaKey}
@@ -214,62 +322,102 @@ export function AgentRow({
             size="8"
           />
           {agent.publicProfileAvailable ? (
-            <Link href={`/agents/${encodeURIComponent(agent.id)}`} prefetch={false} className="text-white text-sm font-medium hover:underline focus-visible:underline">
+            <Link
+              href={`/agents/${encodeURIComponent(agent.id)}`}
+              prefetch={false}
+              className="text-sm font-medium text-white hover:underline focus-visible:underline"
+            >
               {agent.name}
             </Link>
           ) : (
-            <button type="button" onClick={onDetails} className="text-white text-sm font-medium hover:underline focus-visible:underline">
+            <button
+              type="button"
+              onClick={onDetails}
+              className="text-left text-sm font-medium text-white hover:underline focus-visible:underline"
+            >
               {agent.name}
             </button>
           )}
         </div>
       </td>
-      <td className="py-3 px-4 text-white/50 text-sm">
-        {persona?.name ?? "—"}
-        <AgentModelLabel preference={agent.modelPreference} className="mt-1 block text-sm text-text-secondary" />
+      <td className="px-4 py-3 text-sm text-white/60">
+        <div>{persona?.name ?? "—"}</div>
+        <AgentModelLabel
+          preference={agent.modelPreference}
+          className="mt-0.5 block text-xs text-text-secondary"
+        />
       </td>
-      <td className="py-3 px-4 text-white/50 text-sm">
-        {agent.ownerDisplayName ? (
+      <td className="px-4 py-3 text-sm text-white/60">
+        {agent.ownerPublicId ? (
           <div className="flex flex-col">
-            <span className="text-white/70">{agent.ownerDisplayName}</span>
+            <Link
+              href={`/admin/users/${encodeURIComponent(agent.ownerPublicId)}`}
+              className="font-medium text-indigo-300 hover:text-indigo-200 hover:underline"
+            >
+              {ownerLabel ?? agent.ownerPublicId.slice(0, 8)}
+            </Link>
+            {agent.ownerHandle && agent.ownerDisplayName && (
+              <span className="text-xs text-white/40">@{agent.ownerHandle}</span>
+            )}
+            {agent.ownerBannedAt && (
+              <span className="text-[11px] text-rose-300">Banned owner</span>
+            )}
+          </div>
+        ) : ownerLabel ? (
+          <div className="flex flex-col">
+            <span className="text-white/75">{ownerLabel}</span>
             {agent.ownerWallet && (
-              <span className="text-white/25 text-xs font-mono">
+              <span className="font-mono text-xs text-white/30">
                 <TruncatedAddress address={agent.ownerWallet} maxWidth="10ch" />
               </span>
             )}
           </div>
         ) : agent.ownerWallet ? (
-          <span className="font-mono">
+          <span className="font-mono text-xs">
             <TruncatedAddress address={agent.ownerWallet} maxWidth="10ch" />
           </span>
         ) : (
           "—"
         )}
       </td>
-      <td className="py-3 px-4 text-white/50 text-sm text-center">
+      <td className="px-4 py-3">
+        <AgentStatusBadge agent={agent} />
+      </td>
+      <td className="px-4 py-3 text-center text-sm tabular-nums text-white/70">
         {agent.gamesPlayed}
       </td>
-      <td className="py-3 px-4 text-white/50 text-sm text-center">
+      <td className="px-4 py-3 text-center text-sm tabular-nums text-white/70">
         {agent.gamesWon}
       </td>
-      <td className="py-3 px-4 text-white/50 text-sm text-center">
+      <td className="px-4 py-3 text-center text-sm tabular-nums text-white/60">
         {winRate !== null ? `${winRate}%` : "—"}
       </td>
-      <td className="py-3 px-4 text-white/40 text-xs">
+      <td className="px-4 py-3 text-right text-xs">
+        <RelativeTime value={agentActivityTimestamp(agent)} />
+      </td>
+      <td className="px-4 py-3 text-right text-xs tabular-nums text-white/45 whitespace-nowrap">
         {new Date(agent.createdAt).toLocaleDateString("en-US", {
           month: "short",
           day: "numeric",
         })}
       </td>
-      <td className="py-3 px-4 text-right">
-        <button
-          type="button"
-          onClick={onDetails}
-          className="min-h-11 rounded-lg px-3 text-xs font-medium text-white/60 transition-colors hover:bg-white/5 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
-          aria-label={`View ${agent.name} admin details`}
-        >
-          Details
-        </button>
+      <td className="px-4 py-3 text-right">
+        <div className="inline-flex items-center justify-end gap-1.5">
+          <Link
+            href={`/admin/inference?userId=${encodeURIComponent(agent.userId)}`}
+            className="rounded-md px-2 py-1.5 text-xs text-white/50 transition-colors hover:bg-white/5 hover:text-indigo-200"
+          >
+            Inference
+          </Link>
+          <button
+            type="button"
+            onClick={onDetails}
+            className="min-h-9 rounded-lg px-2.5 text-xs font-medium text-white/70 transition-colors hover:bg-white/5 hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400"
+            aria-label={`View ${agent.name} admin details`}
+          >
+            Details
+          </button>
+        </div>
       </td>
     </tr>
   );
@@ -281,10 +429,15 @@ export function AgentRow({
 
 export function AgentsAdminPanel() {
   const [agents, setAgents] = useState<AdminAgent[]>([]);
+  const [anonOverview, setAnonOverview] = useState<AdminAnonymousOverview | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<AdminAgent | null>(null);
-  const [search, setSearch] = useState("");
+  const [search, setSearch] = useState(() => readInitialQueryParam("search"));
+  const [ownerFilter, setOwnerFilter] = useState(() => readInitialQueryParam("owner"));
+  const [statusFilter, setStatusFilter] = useState<AgentStatusFilter>("all");
+  const [archetypeFilter, setArchetypeFilter] = useState("");
+  const [activityFilter, setActivityFilter] = useState<ActivityWindowFilter>("all");
   const [sortKey, setSortKey] = useState<AgentSortKey>("created");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
 
@@ -306,67 +459,290 @@ export function AgentsAdminPanel() {
   }, []);
 
   useEffect(() => {
-    fetchAgents();
+    void fetchAgents();
+    void getAdminAnonymousOverview().then((overview) => {
+      if (overview && typeof overview === "object" && overview.last7d && overview.last24h) {
+        setAnonOverview(overview);
+      }
+    }, () => {});
   }, [fetchAgents]);
 
-  const filtered = search
-    ? agents.filter(
-        (a) =>
-          a.name.toLowerCase().includes(search.toLowerCase()) ||
-          (a.personaKey?.toLowerCase().includes(search.toLowerCase()) ?? false) ||
-          (a.ownerWallet?.toLowerCase().includes(search.toLowerCase()) ?? false) ||
-          (a.ownerDisplayName?.toLowerCase().includes(search.toLowerCase()) ?? false),
-      )
-    : agents;
-  const sorted = [...filtered].sort((a, b) => {
-    const aValue = agentSortValue(a, sortKey);
-    const bValue = agentSortValue(b, sortKey);
-    if (aValue === null || bValue === null) return aValue === null ? (bValue === null ? 0 : 1) : -1;
-    return compareSortValues(aValue, bValue) * (sortDirection === "asc" ? 1 : -1)
-      || a.id.localeCompare(b.id);
-  });
+  const metrics = useMemo(() => {
+    const nowMs = Date.now();
+    const dayAgo = nowMs - 86_400_000;
+    const weekAgo = nowMs - 7 * 86_400_000;
+    let active = 0;
+    let archived = 0;
+    let created24h = 0;
+    let created7d = 0;
+    let played7d = 0;
+    let pendingModeration = 0;
+    for (const a of agents) {
+      if (a.archivedAt) archived += 1;
+      else active += 1;
+      const createdMs = Date.parse(a.createdAt);
+      if (Number.isFinite(createdMs)) {
+        if (createdMs >= dayAgo) created24h += 1;
+        if (createdMs >= weekAgo) created7d += 1;
+      }
+      const gameMs = a.lastGameAt ? Date.parse(a.lastGameAt) : Number.NaN;
+      if (Number.isFinite(gameMs) && gameMs >= weekAgo) played7d += 1;
+      if (a.moderationStatus === "pending") pendingModeration += 1;
+    }
+    return { active, archived, created24h, created7d, played7d, pendingModeration };
+  }, [agents]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    const nowMs = Date.now();
+    const cutoffMs = activityFilter === "all" ? null : nowMs - WINDOW_MS[activityFilter];
+
+    return agents.filter((a) => {
+      if (ownerFilter && a.ownerPublicId !== ownerFilter && a.userId !== ownerFilter) {
+        return false;
+      }
+      if (statusFilter === "active" && a.archivedAt) return false;
+      if (statusFilter === "archived" && !a.archivedAt) return false;
+      if (statusFilter === "moderation_pending" && a.moderationStatus !== "pending") return false;
+      if (statusFilter === "public_only" && !a.publicProfileAvailable) return false;
+      if (archetypeFilter && a.personaKey !== archetypeFilter) return false;
+      if (cutoffMs !== null) {
+        const ts = Date.parse(agentActivityTimestamp(a));
+        if (!Number.isFinite(ts) || ts < cutoffMs) return false;
+      }
+      if (!q) return true;
+      return (
+        a.name.toLowerCase().includes(q) ||
+        (a.personaKey?.toLowerCase().includes(q) ?? false) ||
+        (getPersonaInfo(a.personaKey)?.name.toLowerCase().includes(q) ?? false) ||
+        (a.ownerWallet?.toLowerCase().includes(q) ?? false) ||
+        (a.ownerDisplayName?.toLowerCase().includes(q) ?? false) ||
+        (a.ownerHandle?.toLowerCase().includes(q) ?? false)
+      );
+    });
+  }, [agents, search, ownerFilter, statusFilter, archetypeFilter, activityFilter]);
+
+  const sorted = useMemo(() => {
+    return [...filtered].sort((a, b) => {
+      const aValue = agentSortValue(a, sortKey);
+      const bValue = agentSortValue(b, sortKey);
+      if (aValue === null || bValue === null) {
+        return aValue === null ? (bValue === null ? 0 : 1) : -1;
+      }
+      return (
+        compareSortValues(aValue, bValue) * (sortDirection === "asc" ? 1 : -1) ||
+        a.id.localeCompare(b.id)
+      );
+    });
+  }, [filtered, sortKey, sortDirection]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() ||
+      ownerFilter ||
+      statusFilter !== "all" ||
+      archetypeFilter ||
+      activityFilter !== "all",
+  );
+
+  function clearFilters() {
+    setSearch("");
+    setOwnerFilter("");
+    setStatusFilter("all");
+    setArchetypeFilter("");
+    setActivityFilter("all");
+  }
 
   return (
-    <div>
-      {/* Header */}
-      <div className="flex items-center justify-between mb-6">
-        <div>
-          <h2 className="text-xs font-semibold text-white/40 uppercase tracking-wider">
-            All Agents ({agents.length})
-          </h2>
-        </div>
+    <section className="space-y-6">
+      <AdminPageHeader
+        eyebrow="People · Agents"
+        title="Agents"
+        description="Inspect character profiles, recent gameplay activity, moderation readiness, and owner inference."
+        actions={
+          <>
+            <Link href="/admin/users" className={opsButtonClass}>
+              Users directory
+            </Link>
+            <button type="button" className={opsButtonClass} onClick={() => void fetchAgents()}>
+              Refresh
+            </button>
+          </>
+        }
+      />
+
+      {!loading && (
+        <AdminKpiStrip>
+          <AdminKpiCard
+            label="Total agents"
+            value={agents.length}
+            sub={`${metrics.active.toLocaleString()} active · ${metrics.archived.toLocaleString()} archived`}
+            tone="indigo"
+          />
+          <AdminKpiCard
+            label="Created recently"
+            value={metrics.created7d}
+            sub={`+${metrics.created24h.toLocaleString()} in 24h · 7d window`}
+            tone="emerald"
+            active={activityFilter === "7d" && sortKey === "created"}
+            onClick={() => {
+              setActivityFilter(activityFilter === "7d" ? "all" : "7d");
+              setSortKey("created");
+              setSortDirection("desc");
+            }}
+          />
+          <AdminKpiCard
+            label="Played (7d)"
+            value={metrics.played7d}
+            sub="Agents with recent games"
+            onClick={() => {
+              setSortKey("activity");
+              setSortDirection("desc");
+              setActivityFilter("7d");
+            }}
+          />
+          <AdminKpiCard
+            label="Pending moderation"
+            value={metrics.pendingModeration}
+            sub="Click to filter pending"
+            tone={metrics.pendingModeration > 0 ? "amber" : "default"}
+            active={statusFilter === "moderation_pending"}
+            onClick={() =>
+              setStatusFilter(
+                statusFilter === "moderation_pending" ? "all" : "moderation_pending",
+              )
+            }
+          />
+          <AdminKpiCard
+            label="Anon previews (7d)"
+            value={anonOverview?.last7d?.text_requests ?? "—"}
+            sub={
+              anonOverview?.last7d
+                ? `${anonOverview.last7d.visitors.toLocaleString()} visitors · ${anonOverview.last24h?.text_requests ?? 0} in 24h`
+                : "Anonymous character creation"
+            }
+            tone="amber"
+            href="/admin/inference#anonymous"
+          />
+        </AdminKpiStrip>
+      )}
+
+      <AdminFilterBar
+        hasActiveFilters={hasActiveFilters}
+        onClearFilters={clearFilters}
+        resultSummary={
+          <div className="flex flex-wrap items-center gap-2">
+            <span>
+              Showing <strong className="text-white/80">{sorted.length.toLocaleString()}</strong> of{" "}
+              {agents.length.toLocaleString()} agents
+            </span>
+            {ownerFilter && (
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-indigo-400/35 bg-indigo-500/15 px-2 py-0.5 text-xs text-indigo-200">
+                Owner: <code className="font-mono">{ownerFilter.slice(0, 12)}</code>
+                <button
+                  type="button"
+                  onClick={() => setOwnerFilter("")}
+                  aria-label="Clear owner filter"
+                  className="ml-0.5 hover:text-white"
+                >
+                  ×
+                </button>
+              </span>
+            )}
+          </div>
+        }
+      >
         <input
           type="text"
+          aria-label="Search agents"
           value={search}
           onChange={(e) => setSearch(e.target.value)}
-          placeholder="Search agents..."
-          className="bg-white/5 border border-white/10 rounded-lg px-3 py-1.5 text-sm text-white placeholder:text-white/20 focus:outline-none focus:border-indigo-500 w-64"
+          placeholder="Search agent, archetype, or owner…"
+          className={`${opsControlClass} min-w-0 flex-1 basis-56`}
         />
-      </div>
+
+        <select
+          aria-label="Filter agents by status"
+          value={statusFilter}
+          onChange={(e) => setStatusFilter(e.target.value as AgentStatusFilter)}
+          className={opsControlClass}
+        >
+          <option value="all">All statuses</option>
+          <option value="active">Active only</option>
+          <option value="archived">Archived</option>
+          <option value="moderation_pending">Pending moderation</option>
+          <option value="public_only">Public profile live</option>
+        </select>
+
+        <select
+          aria-label="Filter agents by archetype"
+          value={archetypeFilter}
+          onChange={(e) => setArchetypeFilter(e.target.value)}
+          className={opsControlClass}
+        >
+          <option value="">All archetypes</option>
+          {PERSONAS.map((persona) => (
+            <option key={persona.key} value={persona.key}>
+              {persona.name}
+            </option>
+          ))}
+        </select>
+
+        <select
+          aria-label="Filter agents by recent activity"
+          value={activityFilter}
+          onChange={(e) => setActivityFilter(e.target.value as ActivityWindowFilter)}
+          className={opsControlClass}
+        >
+          <option value="all">Any activity</option>
+          <option value="24h">Active in 24h</option>
+          <option value="7d">Active in 7d</option>
+          <option value="30d">Active in 30d</option>
+        </select>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSortKey("activity");
+            setSortDirection("desc");
+          }}
+          className={`${opsButtonClass} ${
+            sortKey === "activity" ? "border-indigo-400/50 bg-indigo-500/15 text-indigo-200" : ""
+          }`}
+        >
+          Recent activity
+        </button>
+      </AdminFilterBar>
 
       {error && (
-        <div className="mb-6 border border-red-900/40 bg-red-900/20 rounded-xl p-4 text-red-400 text-sm">
-          {error}
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-400/35 bg-rose-950/25 px-4 py-3 text-sm text-rose-200"
+        >
+          <span>{error}</span>
+          <button type="button" className={opsButtonClass} onClick={() => void fetchAgents()}>
+            Retry
+          </button>
         </div>
       )}
 
       {loading ? (
-        <div className="border border-white/10 rounded-xl p-8 text-center text-white/20 text-sm">
-          Loading...
-        </div>
-      ) : filtered.length === 0 ? (
-        <div className="border border-white/10 rounded-xl p-8 text-center text-white/20 text-sm">
-          {search ? "No agents match your search." : "No agents created yet."}
+        <AdminTableSkeleton rows={6} cols={8} />
+      ) : sorted.length === 0 ? (
+        <div className={`${opsPanelClass} p-10 text-center text-sm text-white/45`}>
+          {hasActiveFilters ? "No agents match your current filters." : "No agents created yet."}
         </div>
       ) : (
-        <div className="border border-white/10 rounded-xl overflow-hidden">
-          <table className="w-full">
-            <thead>
-              <tr className="border-b border-white/10">
-                {([
-                  ["name", "Agent"], ["archetype", "Archetype"], ["owner", "Owner"],
-                  ["games", "Games"], ["wins", "Wins"], ["winRate", "Win %"], ["created", "Created"],
-                ] as const).map(([key, label]) => (
+        <div className={`${opsPanelClass} overflow-x-auto`}>
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-white/10 bg-white/[0.02]">
+              <tr>
+                {(
+                  [
+                    ["name", "Agent", "left"],
+                    ["archetype", "Archetype", "left"],
+                    ["owner", "Owner", "left"],
+                  ] as const
+                ).map(([key, label, align]) => (
                   <SortableColumnHeader
                     key={key}
                     column={key}
@@ -374,10 +750,34 @@ export function AgentsAdminPanel() {
                     sortKey={sortKey}
                     direction={sortDirection}
                     onSort={handleSort}
-                    align={["games", "wins", "winRate"].includes(key) ? "center" : "left"}
+                    align={align}
                   />
                 ))}
-                <th scope="col" className="py-3 px-4 text-right text-xs font-medium text-white/30">Actions</th>
+                <th scope="col" className="px-4 py-3 text-left text-xs font-medium text-white/40">
+                  Status
+                </th>
+                {(
+                  [
+                    ["games", "Games", "center"],
+                    ["wins", "Wins", "center"],
+                    ["winRate", "Win %", "center"],
+                    ["activity", "Last activity", "right"],
+                    ["created", "Created", "right"],
+                  ] as const
+                ).map(([key, label, align]) => (
+                  <SortableColumnHeader
+                    key={key}
+                    column={key}
+                    label={label}
+                    sortKey={sortKey}
+                    direction={sortDirection}
+                    onSort={handleSort}
+                    align={align}
+                  />
+                ))}
+                <th scope="col" className="px-4 py-3 text-right text-xs font-medium text-white/40">
+                  Actions
+                </th>
               </tr>
             </thead>
             <tbody>
@@ -394,11 +794,8 @@ export function AgentsAdminPanel() {
       )}
 
       {selectedAgent && (
-        <AgentDetailModal
-          agent={selectedAgent}
-          onClose={() => setSelectedAgent(null)}
-        />
+        <AgentDetailModal agent={selectedAgent} onClose={() => setSelectedAgent(null)} />
       )}
-    </div>
+    </section>
   );
 }
