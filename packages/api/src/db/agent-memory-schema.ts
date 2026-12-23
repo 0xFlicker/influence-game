@@ -38,6 +38,7 @@ export const agentMemoryNotebooks = pgTable(
       .notNull()
       .references(() => users.id),
     version: integer("version").notNull().default(0),
+    v2WriteSeq: integer("v2_write_seq").notNull().default(0),
     compactedGameCount: integer("compacted_game_count").notNull().default(0),
     pendingInfluenceCount: integer("pending_influence_count").notNull().default(0),
     pendingWerewolfCount: integer("pending_werewolf_count").notNull().default(0),

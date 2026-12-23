@@ -1569,6 +1569,13 @@
       "when": 1797666000000,
       "tag": "0223_agent_memory_public_quote_opponents",
       "breakpoints": true
+    },
+    {
+      "idx": 224,
+      "version": "7",
+      "when": 1797667000000,
+      "tag": "0224_agent_memory_v2_writer_fence",
+      "breakpoints": true
     }
   ]
 }

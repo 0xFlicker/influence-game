@@ -19,8 +19,10 @@ import { readAgentTransparentBodies } from "./agent-transparent-bodies.js";
 import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
 import { computePublicArtworkVersion } from "./public-agent-artwork.js";
 import {
+  getPublicAgentPreviewsByProfileIds,
   getPublicReplayAgentPreviewsByProfileIds,
   publicAgentFullBodyHref,
+  type PublicAgentPreview,
   type PublicReplayAgentPreview,
 } from "./public-agent-preview.js";
 import { isImportedSyntheticPlayer, type PublicPlayerIdentityRef } from "./public-player-identity.js";
@@ -164,9 +166,10 @@ export async function readPublicAgentImpressions(
         .filter((id): id is string => Boolean(id)),
     ),
   ];
+  // Use public discovery visibility (excludes banned/deleted owners, archived, restricted, and synthetic profiles) (F-002).
   const publicOpponentPreviews = opponentProfileIds.length > 0
-    ? await getPublicReplayAgentPreviewsByProfileIds(db, opponentProfileIds)
-    : new Map<string, PublicReplayAgentPreview>();
+    ? await getPublicAgentPreviewsByProfileIds(db, opponentProfileIds)
+    : new Map<string, PublicAgentPreview>();
 
   const out: PublicAgentImpressionQuote[] = [];
   for (const q of rawQuotes) {

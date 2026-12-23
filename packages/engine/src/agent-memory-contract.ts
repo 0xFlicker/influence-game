@@ -215,6 +215,9 @@ export interface AgentMemoryPass1Output {
   outcomeSummary: string;
   gameTakeaway: string;
   suggestedLessons: string[];
+}
+
+export interface AgentMemoryPublicImpactOutput {
   opponentImpactScores: AgentMemoryOpponentImpactScore[];
 }
 
@@ -225,7 +228,10 @@ export interface AgentMemoryPass2QuotesOutput {
   }>;
 }
 
-/** Provider-native strict JSON Schema for Pass 1: strategy lesson suggestions + opponent impact scoring. */
+/**
+ * Provider-native strict JSON Schema for Pass 1: strictly private strategy lesson suggestions.
+ * Completely isolated from public cast quote scoring so private evidence can never influence public outputs (F-001).
+ */
 export const AGENT_MEMORY_PASS1_JSON_SCHEMA: Record<string, unknown> = {
   type: "object",
   additionalProperties: false,
@@ -233,7 +239,6 @@ export const AGENT_MEMORY_PASS1_JSON_SCHEMA: Record<string, unknown> = {
     "outcomeSummary",
     "gameTakeaway",
     "suggestedLessons",
-    "opponentImpactScores",
   ],
   properties: {
     outcomeSummary: {
@@ -260,6 +265,18 @@ export const AGENT_MEMORY_PASS1_JSON_SCHEMA: Record<string, unknown> = {
       description:
         "1 to 2 crisp, actionable, non-duplicate strategy suggestions distilled from this match (0 only if the match produced zero new signal).",
     },
+  },
+};
+
+/**
+ * Provider-native strict JSON Schema for Public Impact Scoring:
+ * Runs ONLY on public-only game highlights to score opponents 0-10 and determine public stance (F-001).
+ */
+export const AGENT_MEMORY_PUBLIC_IMPACT_JSON_SCHEMA: Record<string, unknown> = {
+  type: "object",
+  additionalProperties: false,
+  required: ["opponentImpactScores"],
+  properties: {
     opponentImpactScores: {
       type: "array",
       maxItems: 16,
@@ -278,23 +295,23 @@ export const AGENT_MEMORY_PASS1_JSON_SCHEMA: Record<string, unknown> = {
             minimum: 0,
             maximum: 10,
             description:
-              "0 = they had no impact on my game, 10 = they decisively shaped whether I won or lost.",
+              "0 = they had no public impact on my game, 10 = their public moves decisively shaped whether I won or lost.",
           },
           stance: {
             type: "string",
             enum: [...AGENT_MEMORY_PUBLIC_QUOTE_STANCES],
-            description: "Whether this opponent mainly helped or hindered my path to winning.",
+            description: "Whether this opponent's public play mainly helped or hindered my path to winning.",
           },
           reason: {
             type: "string",
             minLength: 1,
             maxLength: AGENT_MEMORY_MAX_IMPACT_REASON_CHARS,
-            description: "Short factual reason anchored in what happened during the game.",
+            description: "Short factual reason anchored strictly in public game events.",
           },
         },
       },
       description:
-        "Impact score (0-10) for EVERY opponent present in the canonical opponent allowlist.",
+        "Public impact score (0-10) for EVERY opponent present in the canonical opponent allowlist.",
     },
   },
 };
@@ -337,15 +354,10 @@ export type DecodedAgentMemoryPass1 =
   | { status: "invalid"; reason: string };
 
 /**
- * Strictly validates Pass 1 output against the closed schema and requires
- * exact, complete coverage of all allowed opponent keys from the roster.
+ * Strictly validates private Pass 1 strategy compaction output against the closed schema.
  */
 export function decodeAgentMemoryPass1Output(
   rawText: string,
-  context: {
-    selfOpponentKey: string;
-    allowedOpponentKeys: ReadonlySet<string>;
-  },
 ): DecodedAgentMemoryPass1 {
   let parsed: unknown;
   try {
@@ -365,7 +377,6 @@ export function decodeAgentMemoryPass1Output(
     "outcomeSummary",
     "gameTakeaway",
     "suggestedLessons",
-    "opponentImpactScores",
   ]);
   for (const key of Object.keys(obj)) {
     if (!allowedKeys.has(key)) {
@@ -401,6 +412,53 @@ export function decodeAgentMemoryPass1Output(
       seenLessons.add(key);
       suggestedLessons.push(clean);
     }
+  }
+
+  return {
+    status: "valid",
+    value: {
+      outcomeSummary: normalizeBoundedText(obj.outcomeSummary, AGENT_MEMORY_MAX_OUTCOME_CHARS),
+      gameTakeaway: normalizeBoundedText(obj.gameTakeaway, AGENT_MEMORY_MAX_TAKEAWAY_CHARS),
+      suggestedLessons,
+    },
+  };
+}
+
+export type DecodedAgentMemoryPublicImpact =
+  | { status: "valid"; value: AgentMemoryPublicImpactOutput }
+  | { status: "invalid"; reason: string };
+
+/**
+ * Strictly validates public-only opponent impact scoring output against the closed schema
+ * and requires exact, complete coverage of every opponent key in the canonical roster.
+ */
+export function decodeAgentMemoryPublicImpactOutput(
+  rawText: string,
+  context: {
+    selfOpponentKey: string;
+    allowedOpponentKeys: ReadonlySet<string>;
+  },
+): DecodedAgentMemoryPublicImpact {
+  let parsed: unknown;
+  try {
+    parsed = parseStructuredDocument(rawText);
+  } catch (error) {
+    return {
+      status: "invalid",
+      reason: `Malformed Public Impact JSON: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    return { status: "invalid", reason: "Public impact output must be a JSON object." };
+  }
+
+  const obj = parsed as Record<string, unknown>;
+  const keys = Object.keys(obj);
+  if (keys.length !== 1 || keys[0] !== "opponentImpactScores") {
+    return {
+      status: "invalid",
+      reason: "Public impact output must contain only the opponentImpactScores field.",
+    };
   }
 
   if (!Array.isArray(obj.opponentImpactScores)) {
@@ -488,12 +546,7 @@ export function decodeAgentMemoryPass1Output(
 
   return {
     status: "valid",
-    value: {
-      outcomeSummary: normalizeBoundedText(obj.outcomeSummary, AGENT_MEMORY_MAX_OUTCOME_CHARS),
-      gameTakeaway: normalizeBoundedText(obj.gameTakeaway, AGENT_MEMORY_MAX_TAKEAWAY_CHARS),
-      suggestedLessons,
-      opponentImpactScores,
-    },
+    value: { opponentImpactScores },
   };
 }
 

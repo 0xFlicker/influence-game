@@ -80,7 +80,6 @@ export function OwnerLearningEntryView({
 }: OwnerLearningEntryViewProps) {
   const [showOlderGames, setShowOlderGames] = useState(false);
 
-  const uniqueAgents = dedupeAgentOptions(eligible.profiles);
   // Keep the explicitly selected agent anchored even if it has zero eligible coaching games (F-007).
   const resolvedAgentId = selectedProfileId || eligible.profiles[0]?.agentProfileId || "";
   const influenceProfile = eligible.profiles.find(
@@ -105,6 +104,7 @@ export function OwnerLearningEntryView({
           gameKind: activeGameKind,
         }
       : null);
+  const uniqueAgents = dedupeAgentOptions(eligible.profiles, agentIdentity);
 
   const openReviewBanner = eligible.openReview ? (
     <section
@@ -787,9 +787,14 @@ function describeGameCard(
 
 function dedupeAgentOptions(
   profiles: OwnerLearningEligibleInputs["profiles"],
+  activeAgent?: { agentProfileId: string; name: string } | null,
 ): Array<{ agentProfileId: string; name: string }> {
   const seen = new Set<string>();
   const options: Array<{ agentProfileId: string; name: string }> = [];
+  if (activeAgent?.agentProfileId) {
+    seen.add(activeAgent.agentProfileId);
+    options.push({ agentProfileId: activeAgent.agentProfileId, name: activeAgent.name });
+  }
   for (const profile of profiles) {
     if (seen.has(profile.agentProfileId)) continue;
     seen.add(profile.agentProfileId);

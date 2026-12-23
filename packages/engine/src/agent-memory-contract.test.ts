@@ -8,6 +8,7 @@ import {
   AGENT_MEMORY_MAX_RECENT_GAMES,
   decodeAgentMemoryPass1Output,
   decodeAgentMemoryPass2QuotesOutput,
+  decodeAgentMemoryPublicImpactOutput,
   emptyAgentMemoryNotebook,
   formatCrossGameMemoryPrompt,
   mergeAgentMemoryPass1,
@@ -19,13 +20,8 @@ import {
   type AgentMemoryPublicQuote,
 } from "./agent-memory-contract.js";
 
-describe("agent-memory-contract Pass 1 strict structured output decoding", () => {
-  const ctx = {
-    selfOpponentKey: "profile:agent-self",
-    allowedOpponentKeys: new Set(["profile:opp-1", "house:lyra"]),
-  };
-
-  test("accepts exact strict JSON and single-fenced JSON with complete opponent coverage", () => {
+describe("agent-memory-contract Pass 1 private strategy strict structured output decoding", () => {
+  test("accepts exact strict JSON and single-fenced JSON", () => {
     const valid = JSON.stringify({
       outcomeSummary: "Finished 2nd in an 8-player Influence match.",
       gameTakeaway: "Don't reveal endgame targets before the shield round.",
@@ -33,74 +29,36 @@ describe("agent-memory-contract Pass 1 strict structured output decoding", () =>
         "Lock one quiet Round 1 partner before making public accusations.",
         "Hold endgame targets private until shields lock.",
       ],
-      opponentImpactScores: [
-        {
-          opponentKey: "profile:opp-1",
-          impactScore: 9,
-          stance: "hindered",
-          reason: "Flipped the Round 3 council vote against me.",
-        },
-        {
-          opponentKey: "house:lyra",
-          impactScore: 7,
-          stance: "helped",
-          reason: "Backed my nomination in Round 2 and kept our whisper pact.",
-        },
-      ],
     });
 
-    const direct = decodeAgentMemoryPass1Output(valid, ctx);
+    const direct = decodeAgentMemoryPass1Output(valid);
     expect(direct.status).toBe("valid");
     if (direct.status === "valid") {
       expect(direct.value.suggestedLessons).toHaveLength(2);
-      expect(direct.value.opponentImpactScores).toHaveLength(2);
     }
 
-    const fenced = decodeAgentMemoryPass1Output(`\`\`\`json\n${valid}\n\`\`\``, ctx);
+    const fenced = decodeAgentMemoryPass1Output(`\`\`\`json\n${valid}\n\`\`\``);
     expect(fenced.status).toBe("valid");
 
-    // Empty allowed roster accepts empty opponentImpactScores
-    const emptyRoster = decodeAgentMemoryPass1Output(
+    const emptyLessons = decodeAgentMemoryPass1Output(
       JSON.stringify({
         outcomeSummary: "Solo test",
         gameTakeaway: "Takeaway",
         suggestedLessons: [],
-        opponentImpactScores: [],
       }),
-      { selfOpponentKey: "profile:agent-self", allowedOpponentKeys: new Set() },
     );
-    expect(emptyRoster.status).toBe("valid");
+    expect(emptyLessons.status).toBe("valid");
   });
 
-  test("rejects malformed JSON, missing/partial opponent coverage, extra fields, too many lessons, self/unknown keys, duplicates, and out-of-range scores", () => {
+  test("rejects malformed JSON, extra fields, and too many lessons", () => {
     const invalidInputs = [
       "Not JSON prose at all",
       '{"outcomeSummary": "broken',
       "{}",
-      // Empty opponentImpactScores when roster has opponents (F-012)
       JSON.stringify({
         outcomeSummary: "Won",
         gameTakeaway: "Good",
         suggestedLessons: ["Tip 1"],
-        opponentImpactScores: [],
-      }),
-      // Partial opponentImpactScores missing house:lyra (F-012)
-      JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
-        opponentImpactScores: [
-          { opponentKey: "profile:opp-1", impactScore: 8, stance: "hindered", reason: "Only one" },
-        ],
-      }),
-      JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
-        opponentImpactScores: [
-          { opponentKey: "profile:opp-1", impactScore: 8, stance: "hindered", reason: "A" },
-          { opponentKey: "house:lyra", impactScore: 5, stance: "helped", reason: "B" },
-        ],
         extraField: true,
       }),
       JSON.stringify({
@@ -110,58 +68,102 @@ describe("agent-memory-contract Pass 1 strict structured output decoding", () =>
           { length: AGENT_MEMORY_MAX_LESSONS_PER_GAME + 1 },
           (_, i) => `Tip ${i}`,
         ),
+      }),
+    ];
+
+    for (const raw of invalidInputs) {
+      expect(decodeAgentMemoryPass1Output(raw).status).toBe("invalid");
+    }
+  });
+});
+
+describe("agent-memory-contract Public Impact strict structured output decoding", () => {
+  const ctx = {
+    selfOpponentKey: "profile:agent-self",
+    allowedOpponentKeys: new Set(["profile:opp-1", "house:lyra"]),
+  };
+
+  test("accepts exact strict JSON and single-fenced JSON with complete opponent coverage", () => {
+    const valid = JSON.stringify({
+      opponentImpactScores: [
+        {
+          opponentKey: "profile:opp-1",
+          impactScore: 9,
+          stance: "hindered",
+          reason: "Flipped the Round 3 public council vote against me.",
+        },
+        {
+          opponentKey: "house:lyra",
+          impactScore: 7,
+          stance: "helped",
+          reason: "Backed my nomination publicly in Round 2.",
+        },
+      ],
+    });
+
+    const direct = decodeAgentMemoryPublicImpactOutput(valid, ctx);
+    expect(direct.status).toBe("valid");
+    if (direct.status === "valid") {
+      expect(direct.value.opponentImpactScores).toHaveLength(2);
+    }
+
+    const fenced = decodeAgentMemoryPublicImpactOutput(`\`\`\`json\n${valid}\n\`\`\``, ctx);
+    expect(fenced.status).toBe("valid");
+
+    const emptyRoster = decodeAgentMemoryPublicImpactOutput(
+      JSON.stringify({ opponentImpactScores: [] }),
+      { selfOpponentKey: "profile:agent-self", allowedOpponentKeys: new Set() },
+    );
+    expect(emptyRoster.status).toBe("valid");
+  });
+
+  test("rejects malformed JSON, missing/partial opponent coverage, extra fields, self/unknown keys, duplicates, and out-of-range scores", () => {
+    const invalidInputs = [
+      "Not JSON prose at all",
+      '{"opponentImpactScores": [',
+      "{}",
+      JSON.stringify({ opponentImpactScores: [] }),
+      JSON.stringify({
+        opponentImpactScores: [
+          { opponentKey: "profile:opp-1", impactScore: 8, stance: "hindered", reason: "Only one" },
+        ],
+      }),
+      JSON.stringify({
         opponentImpactScores: [
           { opponentKey: "profile:opp-1", impactScore: 8, stance: "hindered", reason: "A" },
           { opponentKey: "house:lyra", impactScore: 5, stance: "helped", reason: "B" },
         ],
+        extraField: true,
       }),
       JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
         opponentImpactScores: [
           { opponentKey: "profile:agent-self", impactScore: 8, stance: "helped", reason: "Self" },
         ],
       }),
       JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
         opponentImpactScores: [
           { opponentKey: "house:unknown", impactScore: 8, stance: "hindered", reason: "Not in game" },
         ],
       }),
       JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
         opponentImpactScores: [
           { opponentKey: "profile:opp-1", impactScore: 11, stance: "hindered", reason: "Too high" },
           { opponentKey: "house:lyra", impactScore: 5, stance: "helped", reason: "B" },
         ],
       }),
       JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
         opponentImpactScores: [
           { opponentKey: "profile:opp-1", impactScore: 7.5, stance: "hindered", reason: "Non-int" },
           { opponentKey: "house:lyra", impactScore: 5, stance: "helped", reason: "B" },
         ],
       }),
       JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
         opponentImpactScores: [
           { opponentKey: "profile:opp-1", impactScore: 8, stance: "neutral", reason: "Bad stance" },
           { opponentKey: "house:lyra", impactScore: 5, stance: "helped", reason: "B" },
         ],
       }),
       JSON.stringify({
-        outcomeSummary: "Won",
-        gameTakeaway: "Good",
-        suggestedLessons: ["Tip 1"],
         opponentImpactScores: [
           { opponentKey: "profile:opp-1", impactScore: 8, stance: "hindered", reason: "First" },
           { opponentKey: "profile:opp-1", impactScore: 7, stance: "helped", reason: "Dup" },
@@ -170,7 +172,7 @@ describe("agent-memory-contract Pass 1 strict structured output decoding", () =>
     ];
 
     for (const raw of invalidInputs) {
-      expect(decodeAgentMemoryPass1Output(raw, ctx).status).toBe("invalid");
+      expect(decodeAgentMemoryPublicImpactOutput(raw, ctx).status).toBe("invalid");
     }
   });
 });
@@ -249,7 +251,6 @@ describe("agent-memory-contract merging, separated pending arrays (F-008), and p
         outcomeSummary: "Finished 3rd",
         gameTakeaway: "Avoid leading Round 1 nominations.",
         suggestedLessons: ["Avoid leading Round 1 nominations."],
-        opponentImpactScores: [],
       },
     });
     expect(doc.influencePlaybook).toHaveLength(0);
@@ -268,7 +269,6 @@ describe("agent-memory-contract merging, separated pending arrays (F-008), and p
         outcomeSummary: "Won Influence",
         gameTakeaway: "Quiet coalitions beat loud front-runners.",
         suggestedLessons: ["Quiet coalitions beat loud front-runners."],
-        opponentImpactScores: [],
       },
     });
     expect(doc.influencePlaybook).toHaveLength(1);
@@ -368,7 +368,6 @@ describe("agent-memory-contract merging, separated pending arrays (F-008), and p
           outcomeSummary: `Summary ${i}`,
           gameTakeaway: `Takeaway ${i}`,
           suggestedLessons: [`Approved lesson ${i}`],
-          opponentImpactScores: [],
         },
       });
       doc = mergeAgentMemoryPass1(doc, {
@@ -381,7 +380,6 @@ describe("agent-memory-contract merging, separated pending arrays (F-008), and p
           outcomeSummary: `Pending summary ${i}`,
           gameTakeaway: `Pending takeaway ${i}`,
           suggestedLessons: [`Pending lesson ${i}`],
-          opponentImpactScores: [],
         },
       });
     }

@@ -560,6 +560,10 @@ describe("owner learning activation", () => {
     expect(html).toContain('data-testid="owner-learning-open-review-banner"');
     expect(html).toContain("Resume open review");
     expect(html).toContain('href="/dashboard/agents/agent-no-games/review"');
+    // F-016: The agent selector includes and selects the zero-game agent alongside eligible agents
+    expect(html).toContain('<option value="agent-no-games" selected="">Newcomer</option>');
+    expect(html).toContain('<option value="agent-1">Atlas</option>');
+    expect(html).toContain('<option value="agent-2">Mira</option>');
   });
 });
 

@@ -3340,6 +3340,19 @@ async function invalidateStaleKeysAfterFailure(
     } catch {
       // Best-effort lookup; static keys are still deleted below.
     }
+    try {
+      const quotingRows = await db
+        .select({ agentProfileId: schema.agentMemoryPublicQuoteOpponents.agentProfileId })
+        .from(schema.agentMemoryPublicQuoteOpponents)
+        .where(eq(schema.agentMemoryPublicQuoteOpponents.opponentProfileId, transition.agentId));
+      for (const row of quotingRows) {
+        if (row.agentProfileId !== transition.agentId && isValidPublicAgentId(row.agentProfileId)) {
+          keys.add(PROJECTION_KEYS.agentProfileById(row.agentProfileId));
+        }
+      }
+    } catch {
+      // Best-effort lookup; static keys are still deleted below.
+    }
     if (transition.kind === "agent_visibility_changed") {
       addPlayerPublicId(transition.ownerPublicId);
       try {
@@ -3415,6 +3428,19 @@ async function invalidateStaleKeysAfterFailure(
         await purgeCompletedGameIdentityViewsForAgents(db, store, [...affectedAgentIds], {
           bestEffort: true,
         });
+        try {
+          const quotingRows = await db
+            .select({ agentProfileId: schema.agentMemoryPublicQuoteOpponents.agentProfileId })
+            .from(schema.agentMemoryPublicQuoteOpponents)
+            .where(inArray(schema.agentMemoryPublicQuoteOpponents.opponentProfileId, [...affectedAgentIds]));
+          for (const row of quotingRows) {
+            if (!affectedAgentIds.has(row.agentProfileId) && isValidPublicAgentId(row.agentProfileId)) {
+              keys.add(PROJECTION_KEYS.agentProfileById(row.agentProfileId));
+            }
+          }
+        } catch {
+          // Best-effort lookup; static keys are still deleted below.
+        }
       }
     } catch {
       // Best-effort lookup; statically known keys are still deleted below.

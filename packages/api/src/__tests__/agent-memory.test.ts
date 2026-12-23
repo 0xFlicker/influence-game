@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
@@ -24,11 +24,9 @@ import {
   updateAgentMemorySettings,
   type AgentMemoryCompactionProvider,
 } from "../services/agent-memory.js";
-import { fingerprintOwnerLearningValue } from "../services/owner-learning-contracts.js";
 import { getOwnerLearningEligibleInputs } from "../services/owner-learning-eligibility.js";
 import { quoteOwnerLearningReviewCredits } from "../services/owner-learning-models.js";
 import { claimOwnerLearningReview, runClaimedOwnerLearningReview } from "../services/owner-learning-worker.js";
-import { storeFields } from "../services/payload-storage.js";
 import { readPublicAgentImpressions } from "../services/public-agent-profile.js";
 import {
   readPublicAgentProfileSnapshot,
@@ -36,7 +34,10 @@ import {
 } from "../services/public-profile-projections.js";
 import {
   createMemoryPublicProjectionStore,
+  PROJECTION_KEYS,
+  refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
+  type PublicProjectionStore,
 } from "../services/public-read-projections.js";
 import {
   fakeOwnerLearningProjection,
@@ -47,11 +48,12 @@ import { acceptTestAgent, applyAcceptedTestReview, setupTestDB } from "./test-ut
 const TEST_JWT_SECRET = "agent-memory-test-jwt-secret-at-least-32-chars";
 
 describe("Agent Memory migration policy", () => {
-  test("0221, 0222, and 0223 migrations pass additive release migration checks", () => {
+  test("0221, 0222, 0223, and 0224 migrations pass additive release migration checks", () => {
     const migrations = [
       path.resolve(import.meta.dir, "../../drizzle/0221_agent_memory_notebooks.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0222_agent_memory_v2_and_public_quotes.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0223_agent_memory_public_quote_opponents.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0224_agent_memory_v2_writer_fence.sql"),
     ];
     expect(inspectReleaseMigrationFiles(migrations)).toEqual([]);
   });
@@ -276,20 +278,30 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     expect(claim).not.toBeNull();
 
     const capturedPass1Prompts: string[] = [];
+    const capturedPublicImpactPrompts: Array<{ system: string; user: string }> = [];
     const capturedPass2Prompts: Array<{ system: string; user: string }> = [];
     let callCount = 0;
+    let publicImpactAttempts = 0;
     const provider: AgentMemoryCompactionProvider = {
       modelName: "gpt-6.1-terra",
       async compact(input) {
         callCount += 1;
         if (input.schemaName === "agent_memory_pass1") {
           capturedPass1Prompts.push(input.userPrompt);
-          if (callCount === 1) {
+          return JSON.stringify({
+            outcomeSummary: "Won 1st place in a 3-player Influence match.",
+            gameTakeaway: "Securing early public promises gave leverage in Round 3.",
+            suggestedLessons: [
+              "Lock down public commitments before Round 3 power shifts.",
+            ],
+          });
+        }
+        if (input.schemaName === "agent_memory_public_impact") {
+          publicImpactAttempts += 1;
+          capturedPublicImpactPrompts.push({ system: input.systemPrompt, user: input.userPrompt });
+          if (publicImpactAttempts === 1) {
             // Partial opponent coverage rejected by F-012
             return JSON.stringify({
-              outcomeSummary: "Won",
-              gameTakeaway: "Partial",
-              suggestedLessons: ["Test"],
               opponentImpactScores: [
                 {
                   opponentKey: `profile:${rivalOwner.agentId}`,
@@ -301,23 +313,18 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
             });
           }
           return JSON.stringify({
-            outcomeSummary: "Won 1st place in a 3-player Influence match.",
-            gameTakeaway: "Securing early public promises gave leverage in Round 3.",
-            suggestedLessons: [
-              "Lock down public commitments before Round 3 power shifts.",
-            ],
             opponentImpactScores: [
               {
                 opponentKey: `profile:${rivalOwner.agentId}`,
                 impactScore: 9,
                 stance: "hindered",
-                reason: "PRIVATE_PASS1_REASON_ABOUT_WHISPER_BETRAYAL",
+                reason: "Publicly pivoted at the council vote.",
               },
               {
                 opponentKey: `house:${botSeatId}`,
                 impactScore: 8,
                 stance: "helped",
-                reason: "PRIVATE_PASS1_REASON_ABOUT_ALLIANCE",
+                reason: "Backed the public floor coalition.",
               },
             ],
           });
@@ -343,21 +350,24 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
 
     const outcome = await runClaimedAgentMemoryCompactionJob(db, claim!, { provider });
     expect(outcome.status).toBe("completed");
-    expect(callCount).toBe(3);
+    expect(callCount).toBe(4);
 
-    // F-001: Pass 1 receives player-visible excerpts (not rival secrets); Pass 2 receives ONLY strictly public excerpts!
+    // F-001: Pass 1 receives player-visible excerpts (not rival secrets);
+    // BOTH Public Impact Scoring AND Pass 2 Quote Writing receive ONLY strictly public excerpts!
     expect(capturedPass1Prompts[0]).toContain("PRIVATE_SELF_WHISPER_MARKER_NEVER_PUBLIC");
     expect(capturedPass1Prompts[0]).not.toContain("SECRET_RIVAL_WHISPER_DO_NOT_LEAK");
     expect(capturedPass1Prompts[0]).not.toContain("SECRET_RIVAL_THINKING_DO_NOT_LEAK");
 
+    expect(capturedPublicImpactPrompts).toHaveLength(2);
     expect(capturedPass2Prompts).toHaveLength(1);
-    const pass2Combined = `${capturedPass2Prompts[0]!.system}\n${capturedPass2Prompts[0]!.user}`;
-    expect(pass2Combined).toContain("PUBLIC_FLOOR_SPEECH_I_WILL_BACK_PASSAGENT");
-    expect(pass2Combined).not.toContain("PRIVATE_SELF_WHISPER_MARKER_NEVER_PUBLIC");
-    expect(pass2Combined).not.toContain("PRIVATE_SELF_DIARY_MARKER_NEVER_PUBLIC");
-    expect(pass2Combined).not.toContain("PRIVATE_PLAYBOOK_MARKER_SECRET_RULE");
-    expect(pass2Combined).not.toContain("PRIVATE_PASS1_REASON_ABOUT_WHISPER_BETRAYAL");
-    expect(pass2Combined).not.toContain("PRIVATE_PERSONALITY_MARKER_DO_NOT_LEAK_PUBLIC");
+    for (const captured of [capturedPublicImpactPrompts[0]!, capturedPass2Prompts[0]!]) {
+      const combined = `${captured.system}\n${captured.user}`;
+      expect(combined).toContain("PUBLIC_FLOOR_SPEECH_I_WILL_BACK_PASSAGENT");
+      expect(combined).not.toContain("PRIVATE_SELF_WHISPER_MARKER_NEVER_PUBLIC");
+      expect(combined).not.toContain("PRIVATE_SELF_DIARY_MARKER_NEVER_PUBLIC");
+      expect(combined).not.toContain("PRIVATE_PLAYBOOK_MARKER_SECRET_RULE");
+      expect(combined).not.toContain("PRIVATE_PERSONALITY_MARKER_DO_NOT_LEAK_PUBLIC");
+    }
 
     // F-008: Pending lesson lives in pendingInfluencePlaybook (NOT influencePlaybook!)
     const afterCompaction = await readAgentMemoryNotebook(db, {
@@ -590,7 +600,6 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
             outcomeSummary: "Completed test game.",
             gameTakeaway: "Pending tactical lesson.",
             suggestedLessons: ["Pending lesson included in review."],
-            opponentImpactScores: [],
           });
         },
       },
@@ -645,46 +654,76 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       [unchangedApproved.id, noteToEdit.id, pendingNote.id].sort(),
     );
 
-    // Run worker and capture provider request to verify memoryNotes are delivered to the coach!
+    // Run worker and have the provider return a genuine change proposal so the worker itself
+    // transitions the review to `ready` with a real server-authored proposalFingerprint (F-013)!
     const claimedReview = await claimOwnerLearningReview(db, {
       targetReviewId: started.reviewId,
       now,
     });
     expect(claimedReview).not.toBeNull();
     let capturedProviderPayload = "";
-    await runClaimedOwnerLearningReview(db, claimedReview!, {
+    const workerCompleted = await runClaimedOwnerLearningReview(db, claimedReview!, {
       projector,
+      now: () => new Date(now.getTime() + 1_000),
       provider: {
         async invoke(request) {
           capturedProviderPayload = JSON.stringify(request.input);
+          await request.observer.onDispatchIntent({
+            transportOrdinal: 1,
+            attemptedTier: "auto",
+            dispatchedAtMs: now.getTime() + 200,
+          });
+          await request.observer.onTerminalOutcome({
+            transportOrdinal: 1,
+            attemptedTier: "auto",
+            httpStatus: 200,
+            latencyMs: 120,
+            providerRequestId: "req-mem-lifecycle",
+            completedAtMs: now.getTime() + 320,
+          });
+          const turnOutput = {
+            provisionalThemes: ["Fold cross-game commitments into durable strategy"],
+            selectedMomentHandles: [],
+            findings: [],
+            finalResult: {
+              diagnosis: "Cross-game notes show the agent needs an explicit commitment check before voting.",
+              analysisTrack: "evidence_rich",
+              strategyHealthClassification: null,
+              scorecard: [
+                { dimension: "Positioning", rating: "strong", summary: "Held table position." },
+                { dimension: "Alliances", rating: "solid", summary: "Built trust cleanly." },
+                { dimension: "Endgame", rating: "mixed", summary: "Needs explicit commitment checkpoints." },
+              ],
+              strengths: [],
+              profileConflicts: [],
+              recommendations: [
+                {
+                  title: "Fold cross-game memory into commitment rule",
+                  disposition: "change",
+                  confidence: "high",
+                  rationale: "Durable strategy should encode explicit commitment verification before votes.",
+                  keepGuidance: null,
+                  evidenceHandles: ["g1:s"],
+                  proof: null,
+                },
+              ],
+              proposal: {
+                after: "Build trust before committing, and verify ally voting commitments before locking targets.",
+              },
+              noChange: null,
+            },
+          };
           return {
             effectiveTier: "auto",
             providerResponseId: "resp_mem_1",
-            outputText: JSON.stringify({
-              selectedMomentIds: [],
-              provisionalThemes: [],
-              findings: [],
-              finalResult: {
-                outcome: "no_change",
-                diagnosis: "Strong play.",
-                scorecard: [
-                  { dimension: "Positioning", rating: "strong", summary: "Held table position.", evidenceRefs: ["g1:s"] },
-                  { dimension: "Alliances", rating: "solid", summary: "Built trust.", evidenceRefs: ["g1:s"] },
-                  { dimension: "Endgame", rating: "solid", summary: "Closed cleanly.", evidenceRefs: ["g1:s"] },
-                ],
-                strengths: [
-                  { title: "Patient opener", summary: "Avoided early heat.", evidenceRefs: ["g1:s"] },
-                ],
-                recommendations: [],
-                proposal: null,
-              },
-            }),
+            output: turnOutput,
+            outputText: JSON.stringify(turnOutput),
             tokenReceipt: {
               inputTokens: 100,
               cachedInputTokens: 0,
-              outputTokens: 50,
+              outputTokens: 80,
               reasoningTokens: 0,
-              totalTokens: 150,
+              totalTokens: 180,
             },
             costReceipt: {
               costSource: "estimated",
@@ -694,10 +733,24 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
         },
       },
     });
+    expect(workerCompleted).toBe(true);
     expect(capturedProviderPayload).toContain("Approved note that will stay unchanged.");
     expect(capturedProviderPayload).toContain("Pending lesson included in review.");
 
-    // Now owner edits one of the included notes AFTER the review ran (F-005)
+    // Assert the worker itself persisted `analysisStatus: "ready"` and a real proposalFingerprint!
+    const [readyRow] = await db
+      .select({
+        analysisStatus: schema.agentLearningReviews.analysisStatus,
+        resolution: schema.agentLearningReviews.resolution,
+        proposalFingerprint: schema.agentLearningReviews.proposalFingerprint,
+      })
+      .from(schema.agentLearningReviews)
+      .where(eq(schema.agentLearningReviews.id, started.reviewId));
+    expect(readyRow?.analysisStatus).toBe("ready");
+    expect(readyRow?.resolution).toBeNull();
+    expect(readyRow?.proposalFingerprint).toBeTruthy();
+
+    // Now owner edits one of the included notes AFTER the review became ready (F-005)
     await editAgentMemoryNote(db, {
       agentProfileId: fixture.agentProfileId,
       actorUserId: fixture.ownerUserId,
@@ -706,51 +759,23 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       note: "OWNER_EDITED_TEXT_MUST_SURVIVE_APPLY",
     });
 
-    // Mark review ready with a real strategy proposal and apply through applyOwnedOwnerLearningReview
-    const [profileRow] = await db
-      .select()
-      .from(schema.agentProfiles)
-      .where(eq(schema.agentProfiles.id, fixture.agentProfileId));
-    const beforeStrategy = profileRow!.strategyStyle ?? "";
-    const afterStrategy = `${beforeStrategy}\nFolded memory lessons into durable strategy.`;
-    const proposal = {
-      field: "strategyStyle" as const,
-      before: beforeStrategy,
-      after: afterStrategy,
-    };
-    const result = {
-      diagnosis: "Fold memory lessons into strategy.",
-      analysisTrack: "evidence_rich" as const,
-      recommendations: [
-        {
-          id: "rec-1",
-          disposition: "change" as const,
-          title: "Fold lessons",
-          confidence: "high" as const,
-          rationale: "Formalizing memory keeps play consistent.",
-          evidenceRefs: [],
-        },
-      ],
-      proposal,
-    };
-    const proposalFingerprint = fingerprintOwnerLearningValue(proposal);
-    await db
-      .update(schema.agentLearningReviews)
-      .set({
-        analysisStatus: "ready",
-        stage: "complete",
-        resolution: null,
-        resolvedAt: null,
-        proposalFingerprint,
-        ...(await storeFields({ result }, { result: "json-gzip" })),
-      })
-      .where(eq(schema.agentLearningReviews.id, started.reviewId));
-
-    const applied = await applyAcceptedTestReview(db, {
-      ownerUserId: fixture.ownerUserId,
-      reviewId: started.reviewId,
-      proposalFingerprint,
-    });
+    // F-015: Run concurrent settings update (turning off public impressions + toggling auto-apply)
+    // alongside real coaching review application on the same profile — must complete without deadlock!
+    const [settingsOutcome, applied] = await Promise.all([
+      updateAgentMemorySettings(db, {
+        agentProfileId: fixture.agentProfileId,
+        actorUserId: fixture.ownerUserId,
+        memoryAutoApply: true,
+        publicImpressionsEnabled: false,
+      }),
+      applyAcceptedTestReview(db, {
+        ownerUserId: fixture.ownerUserId,
+        reviewId: started.reviewId,
+        proposalFingerprint: readyRow!.proposalFingerprint!,
+      }),
+    ]);
+    expect(settingsOutcome.memoryAutoApply).toBe(true);
+    expect(settingsOutcome.publicImpressionsEnabled).toBe(false);
     expect(applied.receipt.publication).toBe("published");
 
     // Verify unchanged approved note + included pending note were CLEARED, while owner-edited note SURVIVED!
@@ -885,14 +910,6 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       outcomeSummary: "Won 1st place.",
       gameTakeaway: "Watch anonymous rumors closely.",
       suggestedLessons: ["Stale model note that should NOT overwrite owner edit."],
-      opponentImpactScores: [
-        {
-          opponentKey: `profile:${rival.agentId}`,
-          impactScore: 5,
-          stance: "hindered",
-          reason: "Minor tension.",
-        },
-      ],
     });
 
     const outcomeAfterEdit = await runClaimedAgentMemoryCompactionJob(db, claim1!, {
@@ -975,26 +992,274 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       enqueueAgentMemoryCompactionsInTransaction(tx, { gameId: unlistedGameId, gameKind: "influence" }),
     );
     const unlistedClaim = await claimAgentMemoryCompactionJob(db, { targetJobId: unlistedJobId });
-    let pass2CalledForUnlisted = false;
+    let publicPipelineCalledForUnlisted = false;
     await runClaimedAgentMemoryCompactionJob(db, unlistedClaim!, {
       provider: {
         modelName: "gpt-6.1-terra",
         async compact(input) {
-          if (input.schemaName === "agent_memory_pass2_quotes") {
-            pass2CalledForUnlisted = true;
+          if (
+            input.schemaName === "agent_memory_public_impact"
+            || input.schemaName === "agent_memory_pass2_quotes"
+          ) {
+            publicPipelineCalledForUnlisted = true;
           }
           return JSON.stringify({
             outcomeSummary: "Finished unlisted game.",
             gameTakeaway: "Lesson from unlisted game.",
             suggestedLessons: ["Private lesson from unlisted game."],
-            opponentImpactScores: [
-              { opponentKey: `profile:${rival.agentId}`, impactScore: 10, stance: "hindered", reason: "High impact" },
-            ],
           });
         },
       },
     });
-    expect(pass2CalledForUnlisted).toBe(false);
+    expect(publicPipelineCalledForUnlisted).toBe(false);
     expect(await readPublicAgentImpressions(db, owner.agentId)).toHaveLength(0);
+  });
+
+  test("F-001, F-002 & F-014: isolates public quote pipeline from private assessments, hides banned opponents & purges stale caches on failed refresh, and fences legacy v1 writers", async () => {
+    const owner = await seedUserAndAgent("iso-owner", true);
+    const rival = await seedUserAndAgent("iso-rival", false);
+    const completedAt = new Date().toISOString();
+
+    const runScenario = async (privateWhisperText: string, privatePlaybookNote: string) => {
+      await updateAgentMemoryPlaybook(db, {
+        agentProfileId: owner.agentId,
+        actorUserId: owner.userId,
+        gameKind: "influence",
+        notes: [privatePlaybookNote],
+      });
+      const gameId = randomUUID();
+      const ownerSeatId = randomUUID();
+      const rivalSeatId = randomUUID();
+      await db.insert(schema.games).values({
+        id: gameId,
+        slug: `iso-${gameId.slice(0, 8)}`,
+        gameKind: "influence",
+        trackType: "free",
+        status: "completed",
+        minPlayers: 2,
+        maxPlayers: 2,
+        endedAt: completedAt,
+        config: JSON.stringify({ visibility: "public" }),
+      });
+      await db.insert(schema.gamePlayers).values([
+        {
+          id: ownerSeatId,
+          gameId,
+          userId: owner.userId,
+          agentProfileId: owner.agentId,
+          persona: JSON.stringify({ name: "IsoOwner" }),
+          agentConfig: "{}",
+        },
+        {
+          id: rivalSeatId,
+          gameId,
+          userId: rival.userId,
+          agentProfileId: rival.agentId,
+          persona: JSON.stringify({ name: "IsoRival" }),
+          agentConfig: "{}",
+        },
+      ]);
+      await db.insert(schema.gameResults).values({
+        id: randomUUID(),
+        gameId,
+        winnerId: ownerSeatId,
+        roundsPlayed: 3,
+        tokenUsage: "{}",
+        finishedAt: completedAt,
+      });
+      await db.insert(schema.transcripts).values([
+        {
+          gameId,
+          round: 1,
+          phase: "DISCUSSION",
+          fromPlayerId: rivalSeatId,
+          scope: "public",
+          text: "IDENTICAL_PUBLIC_FLOOR_STATEMENT.",
+          timestamp: Date.now(),
+        },
+        {
+          gameId,
+          round: 2,
+          phase: "WHISPER",
+          fromPlayerId: rivalSeatId,
+          scope: "whisper",
+          toPlayerIds: JSON.stringify([ownerSeatId]),
+          text: privateWhisperText,
+          timestamp: Date.now() + 1,
+        },
+      ]);
+
+      const [jobId] = await db.transaction((tx) =>
+        enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "influence" }),
+      );
+      const claim = await claimAgentMemoryCompactionJob(db, { targetJobId: jobId });
+      const captured: Record<string, { system: string; user: string }> = {};
+      await runClaimedAgentMemoryCompactionJob(db, claim!, {
+        provider: {
+          modelName: "gpt-6.1-terra",
+          async compact(input) {
+            captured[input.schemaName ?? "unknown"] = {
+              system: input.systemPrompt,
+              user: input.userPrompt,
+            };
+            if (input.schemaName === "agent_memory_pass1") {
+              return JSON.stringify({
+                outcomeSummary: "Won",
+                gameTakeaway: privateWhisperText.slice(0, 60),
+                suggestedLessons: [`Lesson from ${privateWhisperText.slice(0, 20)}`],
+              });
+            }
+            if (input.schemaName === "agent_memory_public_impact") {
+              return JSON.stringify({
+                opponentImpactScores: [
+                  {
+                    opponentKey: `profile:${rival.agentId}`,
+                    impactScore: 8,
+                    stance: "hindered",
+                    reason: "Opposed on the public floor.",
+                  },
+                ],
+              });
+            }
+            return JSON.stringify({
+              quotes: [
+                {
+                  opponentKey: `profile:${rival.agentId}`,
+                  quote: "Challenged me openly on the floor.",
+                },
+              ],
+            });
+          },
+          async moderateQuote() {
+            return true;
+          },
+        },
+      });
+      return captured;
+    };
+
+    // F-001: Identical public evidence + opposite private whispers/playbooks must feed
+    // byte-for-byte identical prompts into BOTH public impact scoring AND public quote writing!
+    const runA = await runScenario(
+      "SECRET_ALLY_WHISPER_I_AM_PROTECTING_YOU_PRIVATELY",
+      "PRIVATE_NOTE_RIVAL_IS_MY_SECRET_ALLY",
+    );
+    const runB = await runScenario(
+      "SECRET_BETRAYAL_WHISPER_I_WILL_ELIMINATE_YOU_NEXT",
+      "PRIVATE_NOTE_RIVAL_IS_MY_MORTAL_ENEMY",
+    );
+    expect(runA.agent_memory_pass1?.user).not.toBe(runB.agent_memory_pass1?.user);
+    expect(runA.agent_memory_public_impact).toEqual(runB.agent_memory_public_impact);
+    expect(runA.agent_memory_pass2_quotes).toEqual(runB.agent_memory_pass2_quotes);
+
+    // F-002 (ban + failed refresh): Both scenarios produced a quote for `rival` (2 total).
+    const backingStore = createMemoryPublicProjectionStore();
+    await refreshAgentProfileProjection(db, backingStore, owner.agentId, new Date());
+    const beforeBan = await readPublicAgentProfileSnapshot(db, owner.agentId, "all", {
+      store: backingStore,
+    });
+    expect(beforeBan.data.status).toBe("found");
+    if (beforeBan.data.status === "found") {
+      expect(beforeBan.data.profile.publicImpressions).toHaveLength(2);
+      expect(beforeBan.data.profile.publicImpressions?.[0]?.opponentProfileHref).toBe(`/agents/${rival.agentId}`);
+    }
+
+    const failingWriteStore: PublicProjectionStore = {
+      backend: backingStore.backend,
+      get: (key) => backingStore.get(key),
+      put: async () => {
+        throw new Error("simulated_projection_store_write_failure");
+      },
+      delete: (key) => backingStore.delete(key),
+    };
+    const quotingCacheKey = PROJECTION_KEYS.agentProfileById(owner.agentId);
+
+    // F-002 (failed refresh on agent_visibility_changed): stale quoting snapshot must be purged even when writes fail
+    expect(await backingStore.get(quotingCacheKey)).not.toBeNull();
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "agent_visibility_changed",
+        agentId: rival.agentId,
+        ownerUserId: rival.userId,
+      },
+      { store: failingWriteStore },
+    );
+    expect(await backingStore.get(quotingCacheKey)).toBeNull();
+
+    // Re-warm quoting snapshot, then ban rival's owner and verify failed refresh on player_visibility_changed purges it too
+    await refreshAgentProfileProjection(db, backingStore, owner.agentId, new Date());
+    expect(await backingStore.get(quotingCacheKey)).not.toBeNull();
+    await db
+      .update(schema.users)
+      .set({ bannedAt: new Date().toISOString() })
+      .where(eq(schema.users.id, rival.userId));
+
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "player_visibility_changed",
+        userId: rival.userId,
+        agentIds: [rival.agentId],
+      },
+      { store: failingWriteStore },
+    );
+    // Cached snapshot for the quoting agent was purged despite the write failure!
+    expect(await backingStore.get(quotingCacheKey)).toBeNull();
+    // Fresh read-through excludes the banned owner's agent completely (no name, link, or artwork)
+    const afterBan = await readPublicAgentProfileSnapshot(db, owner.agentId, "all", {
+      store: backingStore,
+    });
+    expect(afterBan.data.status).toBe("found");
+    if (afterBan.data.status === "found") {
+      expect(afterBan.data.profile.publicImpressions ?? []).toHaveLength(0);
+    }
+
+    // F-014: DB trigger fences legacy v1 writers (which omit v2_write_seq) from overwriting or inserting rows!
+    const snapshotBeforeLegacy = await readAgentMemoryNotebook(db, {
+      agentProfileId: owner.agentId,
+      viewerUserId: owner.userId,
+    });
+    const expectLegacyWriterRejected = async (fn: () => Promise<unknown>) => {
+      let caught: unknown = null;
+      try {
+        await fn();
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).not.toBeNull();
+      const errObj = caught as { message?: string; cause?: { message?: string } };
+      const combined = `${errObj.message ?? ""} ${errObj.cause?.message ?? ""}`;
+      expect(combined).toContain("agent_memory_v2_writer_required");
+    };
+
+    await expectLegacyWriterRejected(async () => {
+      await db.execute(sql`
+        UPDATE agent_memory_notebooks
+        SET version = version + 1, updated_at = NOW()
+        WHERE agent_profile_id = ${owner.agentId}
+      `);
+    });
+
+    const freshAgent = await seedUserAndAgent("legacy-insert", true);
+    await expectLegacyWriterRejected(async () => {
+      await db.execute(sql`
+        INSERT INTO agent_memory_notebooks (agent_profile_id, owner_user_id, version, compacted_game_count)
+        VALUES (${freshAgent.agentId}, ${freshAgent.userId}, 1, 1)
+      `);
+    });
+
+    // Verify v2 notebook, pending counts, and public quotes survived the blocked legacy write untouched
+    const snapshotAfterLegacy = await readAgentMemoryNotebook(db, {
+      agentProfileId: owner.agentId,
+      viewerUserId: owner.userId,
+    });
+    expect(snapshotAfterLegacy.version).toBe(snapshotBeforeLegacy.version);
+    expect(snapshotAfterLegacy.notebook.pendingInfluencePlaybook).toEqual(
+      snapshotBeforeLegacy.notebook.pendingInfluencePlaybook,
+    );
+    expect(snapshotAfterLegacy.notebook.publicQuotes).toEqual(
+      snapshotBeforeLegacy.notebook.publicQuotes,
+    );
   });
 });

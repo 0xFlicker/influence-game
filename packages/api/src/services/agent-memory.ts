@@ -6,8 +6,10 @@ import {
   AGENT_MEMORY_MAX_PLAYBOOK_NOTES,
   AGENT_MEMORY_PASS1_JSON_SCHEMA,
   AGENT_MEMORY_PASS2_QUOTE_JSON_SCHEMA,
+  AGENT_MEMORY_PUBLIC_IMPACT_JSON_SCHEMA,
   decodeAgentMemoryPass1Output,
   decodeAgentMemoryPass2QuotesOutput,
+  decodeAgentMemoryPublicImpactOutput,
   emptyAgentMemoryNotebook,
   formatCrossGameMemoryPrompt,
   mergeAgentMemoryPass1,
@@ -196,6 +198,7 @@ async function lockAndSaveNotebookDocument(
   const [existing] = await tx
     .select({
       version: schema.agentMemoryNotebooks.version,
+      v2WriteSeq: schema.agentMemoryNotebooks.v2WriteSeq,
       compactedGameCount: schema.agentMemoryNotebooks.compactedGameCount,
     })
     .from(schema.agentMemoryNotebooks)
@@ -212,6 +215,9 @@ async function lockAndSaveNotebookDocument(
   );
 
   const nextVersion = (existing?.version ?? 0) + 1;
+  // Monotonic v2 writer sequence enforced by DB trigger 0224 so legacy v1 workers
+  // cannot overwrite v2 notebooks during rolling deployments (F-014).
+  const nextV2WriteSeq = (existing?.v2WriteSeq ?? 0) + 1;
   const nextCompactedCount =
     (existing?.compactedGameCount ?? 0) + (input.incrementCompactedCount ? 1 : 0);
 
@@ -220,6 +226,7 @@ async function lockAndSaveNotebookDocument(
       agentProfileId: input.agentProfileId,
       ownerUserId: input.ownerUserId,
       version: nextVersion,
+      v2WriteSeq: nextV2WriteSeq,
       compactedGameCount: nextCompactedCount,
       pendingInfluenceCount,
       pendingWerewolfCount,
@@ -234,6 +241,7 @@ async function lockAndSaveNotebookDocument(
       .update(schema.agentMemoryNotebooks)
       .set({
         version: nextVersion,
+        v2WriteSeq: nextV2WriteSeq,
         compactedGameCount: nextCompactedCount,
         pendingInfluenceCount,
         pendingWerewolfCount,
@@ -441,13 +449,12 @@ export async function updateAgentMemorySettings(
   const turningOffPublicImpressions = input.publicImpressionsEnabled === false;
   const nowIso = new Date().toISOString();
 
-  // Only update explicitly supplied columns under the per-agent advisory lock
-  // so concurrent partial PATCHes never overwrite each other (F-003).
+  // Canonical lock order (F-015): ALWAYS lock `agent_profiles` row BEFORE acquiring
+  // `pg_advisory_xact_lock('agent-memory', profile.id)` so settings updates cannot
+  // deadlock with coaching review application or screening publication.
+  // Updating only explicitly supplied columns serializes concurrent partial PATCHes
+  // on the row lock without overwriting unrelated preferences (F-003).
   const committed = await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
-
     const patch: {
       updatedAt: string;
       memoryAutoApply?: boolean;
@@ -470,6 +477,9 @@ export async function updateAgentMemorySettings(
       });
 
     if (turningOffPublicImpressions) {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
+      );
       const { row, document } = await loadNotebookDocumentForProfile(tx, profile.id);
       if (row && (document.publicQuotes?.length ?? 0) > 0) {
         await lockAndSaveNotebookDocument(tx, {
@@ -1830,13 +1840,11 @@ function buildPass1Prompts(input: {
   ];
 
   const systemPrompt = [
-    `You analyze completed ${modeLabel} matches on The House for "${input.evidence.agentName}".`,
+    `You analyze completed ${modeLabel} matches on The House for "${input.evidence.agentName}" to update their private strategy notebook.`,
     "Return ONLY valid JSON matching the exact schema.",
     "Rules:",
     `- suggestedLessons: produce 1 to 2 crisp, concrete, non-duplicate strategy suggestions (max ${AGENT_MEMORY_MAX_NOTE_CHARS} chars each) that are NOT already covered in existingPlaybook. Return [] only if the game had zero actionable signal.`,
-    "- opponentImpactScores: you MUST include one entry for EVERY opponentKey in allowedOpponents. Score each opponent on an integer 0-10 scale where 0 = they had no impact on my game and 10 = they decisively shaped whether I won or lost. Reserve 7-10 for opponents who truly swung the game.",
-    "- Set stance to 'helped' if they made the game easier to win or 'hindered' if they made it harder to win.",
-    "- ONLY use opponentKey values from allowedOpponents. Never invent keys or include self.",
+    "- Keep outcomeSummary and gameTakeaway concise and grounded in the match highlights.",
   ].join("\n");
 
   const userPrompt = JSON.stringify(
@@ -1844,12 +1852,45 @@ function buildPass1Prompts(input: {
       gameKind: input.gameKind,
       outcome: input.evidence.outcomeLine,
       existingPlaybook: currentPlaybook,
+      playerVisibleGameHighlights: input.evidence.visibleExcerpts,
+    },
+    null,
+    2,
+  );
+
+  return { systemPrompt, userPrompt };
+}
+
+/**
+ * Strictly public-only opponent impact scoring prompt (F-001):
+ * Receives ZERO private whispers/huddles/mingle/diaries/wolf-pack chat,
+ * ZERO private playbook notes, ZERO private persona text, and ZERO Pass 1 output.
+ * Both standout selection and public stance are derived exclusively from public game evidence.
+ */
+function buildPublicImpactPrompts(input: {
+  gameKind: AgentMemoryGameKind;
+  evidence: ExtractedGameEvidence;
+}): { systemPrompt: string; userPrompt: string } {
+  const modeLabel = input.gameKind === "werewolf" ? "Werewolf" : "Influence";
+  const systemPrompt = [
+    `You are evaluating which opponents made the biggest PUBLIC impression on "${input.evidence.agentName}" during a completed public ${modeLabel} match on The House.`,
+    "Return ONLY valid JSON matching the exact schema.",
+    "Rules:",
+    "- opponentImpactScores: you MUST include one entry for EVERY opponentKey in allowedOpponents. Score each opponent on an integer 0-10 scale based ONLY on the supplied public game highlights and public outcome, where 0 = they had no public impact on the game and 10 = their public moves decisively shaped the outcome. Reserve 7-10 for opponents who truly swung the public game.",
+    "- Set stance to 'helped' if their public play made the game easier for you or 'hindered' if their public play made it harder.",
+    "- ONLY use opponentKey values from allowedOpponents. Never invent keys or include self.",
+  ].join("\n");
+
+  const userPrompt = JSON.stringify(
+    {
+      gameKind: input.gameKind,
+      outcome: input.evidence.outcomeLine,
       allowedOpponents: input.evidence.opponentRoster.map((o) => ({
         opponentKey: o.opponentKey,
         name: o.name,
         ...(o.roleNote ? { roleNote: o.roleNote } : {}),
       })),
-      playerVisibleGameHighlights: input.evidence.visibleExcerpts,
+      publicGameHighlights: input.evidence.publicExcerpts.slice(0, 35),
     },
     null,
     2,
@@ -2004,7 +2045,7 @@ export async function runClaimedAgentMemoryCompactionJob(
   const allowedOpponentKeys = new Set(opponentByKey.keys());
 
   try {
-    // --- Pass 1: Strategy lesson suggestions + 0-10 opponent impact scores ---
+    // --- Pass 1: Strictly private strategy lesson suggestions (zero flow into public quotes) ---
     let decodedPass1 = null;
     let lastInvalidReason = "Malformed Pass 1 output";
     for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
@@ -2014,16 +2055,13 @@ export async function runClaimedAgentMemoryCompactionJob(
           userPrompt:
             parseAttempt === 1
               ? pass1Prompts.userPrompt
-              : `${pass1Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${lastInvalidReason}). Return ONLY valid JSON matching the exact schema with an impact score for EVERY opponent in allowedOpponents.`,
+              : `${pass1Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${lastInvalidReason}). Return ONLY valid JSON matching the exact schema.`,
           jsonSchema: AGENT_MEMORY_PASS1_JSON_SCHEMA,
           schemaName: "agent_memory_pass1",
         },
         { signal: options.signal },
       );
-      const decoded = decodeAgentMemoryPass1Output(rawText, {
-        selfOpponentKey,
-        allowedOpponentKeys,
-      });
+      const decoded = decodeAgentMemoryPass1Output(rawText);
       if (decoded.status === "valid") {
         decodedPass1 = decoded.value;
         break;
@@ -2035,11 +2073,57 @@ export async function runClaimedAgentMemoryCompactionJob(
       throw new Error(`invalid_structured_output:${lastInvalidReason}`);
     }
 
-    // --- Pass 2 (conditional): Short public-only quotes for standout opponents (>= 7) ---
-    // Only run for publicly visible games when publicImpressionsEnabled is true (F-001).
+    // --- Public Cast Notes Pipeline (strictly public-only inputs, zero private evidence or Pass 1 output) (F-001) ---
+    // Only runs for publicly visible games with public highlights when publicImpressionsEnabled is true.
     const newPublicQuotes: AgentMemoryPublicQuote[] = [];
-    if (profile.publicImpressionsEnabled && evidence.isPublicGame) {
-      const standouts = selectStandoutOpponentsForQuotes(decodedPass1.opponentImpactScores);
+    if (
+      profile.publicImpressionsEnabled
+      && evidence.isPublicGame
+      && evidence.opponentRoster.length > 0
+      && evidence.publicExcerpts.length > 0
+    ) {
+      const publicImpactPrompts = buildPublicImpactPrompts({
+        gameKind: job.gameKind,
+        evidence,
+      });
+
+      let decodedPublicImpact = null;
+      let publicImpactReason = "Malformed Public Impact output";
+      for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
+        try {
+          const rawText = await options.provider.compact(
+            {
+              systemPrompt: publicImpactPrompts.systemPrompt,
+              userPrompt:
+                parseAttempt === 1
+                  ? publicImpactPrompts.userPrompt
+                  : `${publicImpactPrompts.userPrompt}\n\nYour previous JSON failed strict validation (${publicImpactReason}). Return ONLY valid JSON with a public impact score for EVERY opponent in allowedOpponents.`,
+              jsonSchema: AGENT_MEMORY_PUBLIC_IMPACT_JSON_SCHEMA,
+              schemaName: "agent_memory_public_impact",
+            },
+            { signal: options.signal },
+          );
+          const decoded = decodeAgentMemoryPublicImpactOutput(rawText, {
+            selfOpponentKey,
+            allowedOpponentKeys,
+          });
+          if (decoded.status === "valid") {
+            decodedPublicImpact = decoded.value;
+            break;
+          }
+          publicImpactReason = decoded.reason;
+        } catch (err) {
+          console.warn("[agent-memory] Public impact scoring call failed; continuing with Pass 1", {
+            jobId: job.id,
+            error: err instanceof Error ? err.message : String(err),
+          });
+          break;
+        }
+      }
+
+      const standouts = decodedPublicImpact
+        ? selectStandoutOpponentsForQuotes(decodedPublicImpact.opponentImpactScores)
+        : [];
       if (standouts.length > 0) {
         const standoutKeySet = new Set(standouts.map((s) => s.opponentKey));
         const standoutByKey = new Map(standouts.map((s) => [s.opponentKey, s]));
