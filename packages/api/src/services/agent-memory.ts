@@ -2107,18 +2107,28 @@ export async function runClaimedAgentMemoryCompactionJob(
   );
   const allowedOpponentKeys = new Set(opponentByKey.keys());
 
+  const isCancelledOrDraining = () =>
+    Boolean(options.signal?.aborted || (options.canDispatch && !options.canDispatch()));
+
   // Pre-dispatch cancellation/drain check: if shutdown or admission close happened during
   // preparation reads before the first provider request, release the lease without consuming an attempt.
-  if (options.signal?.aborted || (options.canDispatch && !options.canDispatch())) {
+  if (isCancelledOrDraining()) {
     await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
     return { status: "skipped" };
   }
+
+  const assertCanContinueProviderWork = () => {
+    if (isCancelledOrDraining()) {
+      throw new Error("compaction_aborted_during_drain");
+    }
+  };
 
   try {
     // --- Pass 1: Strictly private strategy lesson suggestions (zero flow into public quotes) ---
     let decodedPass1 = null;
     let lastInvalidReason = "Malformed Pass 1 output";
     for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
+      if (parseAttempt > 1) assertCanContinueProviderWork();
       const rawText = await options.provider.compact(
         {
           systemPrompt: pass1Prompts.systemPrompt,
@@ -2160,6 +2170,7 @@ export async function runClaimedAgentMemoryCompactionJob(
       let decodedPublicImpact = null;
       let publicImpactReason = "Malformed Public Impact output";
       for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
+        assertCanContinueProviderWork();
         try {
           const rawText = await options.provider.compact(
             {
@@ -2183,6 +2194,7 @@ export async function runClaimedAgentMemoryCompactionJob(
           }
           publicImpactReason = decoded.reason;
         } catch (err) {
+          if (isCancelledOrDraining()) throw err;
           console.warn("[agent-memory] Public impact scoring call failed; continuing with Pass 1", {
             jobId: job.id,
             error: err instanceof Error ? err.message : String(err),
@@ -2214,6 +2226,7 @@ export async function runClaimedAgentMemoryCompactionJob(
         let decodedPass2 = null;
         let pass2Reason = "Malformed Pass 2 output";
         for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
+          assertCanContinueProviderWork();
           try {
             const rawText = await options.provider.compact(
               {
@@ -2236,6 +2249,7 @@ export async function runClaimedAgentMemoryCompactionJob(
             }
             pass2Reason = decoded.reason;
           } catch (err) {
+            if (isCancelledOrDraining()) throw err;
             console.warn("[agent-memory] Pass 2 public quote call failed; continuing with Pass 1", {
               jobId: job.id,
               error: err instanceof Error ? err.message : String(err),
@@ -2251,6 +2265,7 @@ export async function runClaimedAgentMemoryCompactionJob(
             if (!meta || !score) continue;
 
             if (options.provider.moderateQuote) {
+              assertCanContinueProviderWork();
               const allowed = await options.provider.moderateQuote(entry.quote, {
                 signal: options.signal,
               });

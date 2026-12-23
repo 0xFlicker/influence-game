@@ -1890,5 +1890,52 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       .from(schema.agentMemoryCompactionJobs)
       .where(eq(schema.agentMemoryCompactionJobs.id, drainGame.jobId));
     expect(afterDrain).toEqual({ status: "queued", attempt: 1, leaseId: null });
+
+    // 6. Admission closing during the first provider request prevents any subsequent provider call
+    //    (e.g. public-impact / Pass 2 / moderation) BEFORE the next heartbeat fires, while preserving
+    //    bounded attempt accounting (attempt=2).
+    let betweenAllowClaim = true;
+    const betweenSchemas: string[] = [];
+    const betweenWorker = startAgentMemoryCompactionWorker(
+      db,
+      {
+        modelName: "test-between-calls-model",
+        async compact(input) {
+          betweenSchemas.push(input.schemaName ?? "unknown");
+          // Close admission during Pass 1 before returning valid JSON (heartbeat is 60s away).
+          betweenAllowClaim = false;
+          return JSON.stringify({
+            outcomeSummary: "Won 1st place.",
+            gameTakeaway: "Held early leverage.",
+            suggestedLessons: ["Should not trigger public-impact after drain closes."],
+          });
+        },
+      },
+      () => betweenAllowClaim,
+      { pollIntervalMs: 60_000, heartbeatIntervalMs: 60_000 },
+    );
+    try {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const [row] = await db
+          .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
+          .from(schema.agentMemoryCompactionJobs)
+          .where(eq(schema.agentMemoryCompactionJobs.id, drainGame.jobId));
+        if (row?.status === "queued" && row?.attempt === 2) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+    } finally {
+      await betweenWorker.stop();
+    }
+    expect(betweenSchemas).toEqual(["agent_memory_pass1"]);
+    const [afterBetweenDrain] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        attempt: schema.agentMemoryCompactionJobs.attempt,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, drainGame.jobId));
+    expect(afterBetweenDrain).toEqual({ status: "queued", attempt: 2, leaseId: null });
   });
 });
