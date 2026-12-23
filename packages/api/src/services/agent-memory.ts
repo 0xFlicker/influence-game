@@ -1378,9 +1378,17 @@ export interface AgentMemoryCompactionProvider {
 export function createOpenAIAgentMemoryCompactionProvider(options: {
   apiKey: string;
   model?: string;
+  maxRetries?: number;
+  fetch?: typeof fetch;
 }): AgentMemoryCompactionProvider {
   const modelName = options.model ?? AGENT_MEMORY_COMPACTION_MODEL;
-  const client = new OpenAI({ apiKey: options.apiKey });
+  // Default maxRetries to 0 so durable job retries and drain admission checks stay authoritative
+  // instead of allowing hidden OpenAI SDK retries after drain admission closes.
+  const client = new OpenAI({
+    apiKey: options.apiKey,
+    maxRetries: options.maxRetries ?? 0,
+    ...(options.fetch ? { fetch: options.fetch } : {}),
+  });
 
   return {
     modelName,
@@ -1416,7 +1424,8 @@ export function createOpenAIAgentMemoryCompactionProvider(options: {
           { signal: callOptions?.signal },
         );
         return !(res.results[0]?.flagged ?? true);
-      } catch {
+      } catch (err) {
+        if (callOptions?.signal?.aborted) throw err;
         // Fail closed: never publish an unmoderated quote to a public profile.
         return false;
       }

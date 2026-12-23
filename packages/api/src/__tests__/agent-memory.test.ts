@@ -16,6 +16,7 @@ import {
   buildFrozenCrossGameMemoryBySeat,
   claimAgentMemoryCompactionJob,
   clearAgentMemoryNotebook,
+  createOpenAIAgentMemoryCompactionProvider,
   editAgentMemoryNote,
   enqueueAgentMemoryCompactionsInTransaction,
   listOwnerPendingMemoryBadges,
@@ -1937,5 +1938,58 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       .from(schema.agentMemoryCompactionJobs)
       .where(eq(schema.agentMemoryCompactionJobs.id, drainGame.jobId));
     expect(afterBetweenDrain).toEqual({ status: "queued", attempt: 2, leaseId: null });
+
+    // 7. Transport-level OpenAI SDK retry suppression: when admission closes on a retryable
+    //    HTTP 503 response before the next heartbeat, the OpenAI provider dispatches ZERO hidden
+    //    SDK retries (fetchCalls === 1) and hands retry control back to the durable job queue.
+    const sdkRetryGame = await seedSimpleGame("sdk-no-retry");
+    // Mark drainGame skipped so sdkRetryGame is the sole queued job.
+    await db
+      .update(schema.agentMemoryCompactionJobs)
+      .set({ status: "skipped", completedAt: new Date().toISOString() })
+      .where(eq(schema.agentMemoryCompactionJobs.id, drainGame.jobId));
+    let sdkAllowClaim = true;
+    let sdkFetchCalls = 0;
+    const sdkProvider = createOpenAIAgentMemoryCompactionProvider({
+      apiKey: "test-openai-key",
+      fetch: (async () => {
+        sdkFetchCalls += 1;
+        sdkAllowClaim = false;
+        return new Response(JSON.stringify({ error: { message: "overloaded" } }), {
+          status: 503,
+          headers: { "content-type": "application/json", "retry-after-ms": "1" },
+        });
+      }) as unknown as typeof fetch,
+    });
+    const sdkWorker = startAgentMemoryCompactionWorker(
+      db,
+      sdkProvider,
+      () => sdkAllowClaim,
+      { pollIntervalMs: 60_000, heartbeatIntervalMs: 60_000 },
+    );
+    try {
+      const deadline = Date.now() + 2_000;
+      while (Date.now() < deadline) {
+        const [row] = await db
+          .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
+          .from(schema.agentMemoryCompactionJobs)
+          .where(eq(schema.agentMemoryCompactionJobs.id, sdkRetryGame.jobId));
+        if (row?.status === "queued" && row?.attempt === 1) break;
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    } finally {
+      await sdkWorker.stop();
+    }
+    expect(sdkFetchCalls).toBe(1);
+    const [afterSdk503] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        attempt: schema.agentMemoryCompactionJobs.attempt,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, sdkRetryGame.jobId));
+    expect(afterSdk503).toEqual({ status: "queued", attempt: 1, leaseId: null });
   });
 });
