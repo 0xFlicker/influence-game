@@ -89,12 +89,24 @@ describe("homepage broadcast revamp contract", () => {
     expect(belowActorRule).toContain("transform-origin: center bottom");
     expect(belowActorRule).toContain("translate3d(-50%, 0, 0)");
 
+    const belowActiveZoomRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowActiveZoomRule).toContain("transform 240ms");
+
+    const belowAwaitZoomRule =
+      homeCssSource.match(/\.headBubbleSlot\[data-side="below"\]\[data-await-zoom="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowAwaitZoomRule).toContain("240ms both");
+
     const belowPinTopActiveRule =
       homeCssSource.match(
-        /\.broadcastStage\[data-bubble-below="true"\]\[data-below-pin-top="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/,
+        /\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\[data-below-pin-top="true"\]\s*\{[^}]*\}/,
       )?.[0] ?? "";
+    expect(belowPinTopActiveRule).toContain("transform-origin: center top");
     expect(belowPinTopActiveRule).toContain("transition:");
     expect(belowPinTopActiveRule).not.toContain("transform 640ms");
+    expect(belowPinTopActiveRule).not.toContain("transform 240ms");
+    // Ensure top-pinning is never applied stage-wide onto background cast members (F-002)
+    expect(homeCssSource).not.toContain('.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"]');
 
     const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverRule).toContain("display: flex");

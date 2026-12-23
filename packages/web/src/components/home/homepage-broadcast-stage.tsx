@@ -381,6 +381,7 @@ function actorSlotPercent(index: number, total: number): number {
 function StageActorFigure({
   actor,
   active,
+  pinTop = false,
   slotIndex,
   totalActors,
   sceneKey,
@@ -390,6 +391,7 @@ function StageActorFigure({
 }: {
   actor: HomepageSceneActor;
   active: boolean;
+  pinTop?: boolean;
   slotIndex: number;
   totalActors: number;
   sceneKey: string;
@@ -431,6 +433,7 @@ function StageActorFigure({
       ref={actorRef}
       className={styles.stageActor}
       data-active={active}
+      data-below-pin-top={pinTop ? "true" : undefined}
       data-enter={enterSide}
       data-idle-slot={slotIndex % 3}
       style={{ ["--actor-x" as string]: `${actorSlotPercent(slotIndex, totalActors)}%` }}
@@ -2430,6 +2433,48 @@ export function HomepageBroadcastStage({
     && settledBackdropUrl !== backdropUrl
     && !isImageUrlReady(backdropUrl);
 
+  // Track in-scene speaker switches synchronously during render so below-head bubbles wait for
+  // an incoming bottom-planted speaker's 240ms zoom-up from planted feet before fading in (F-001),
+  // while initial paint and same-speaker thinking -> speaking transitions remain immediate.
+  const currentSceneId = activeScene?.id ?? null;
+  const currentSpeakerId = activeBeat?.speakerId ?? null;
+  const currentBeatKey = activeBeat ? `${activeBeat.id}:${effectiveSubPhase}` : null;
+  const [speakerTransition, setSpeakerTransition] = useState<{
+    sceneId: string | null;
+    speakerId: string | null;
+    beatKey: string | null;
+    switchedInScene: boolean;
+  }>({
+    sceneId: currentSceneId,
+    speakerId: currentSpeakerId,
+    beatKey: currentBeatKey,
+    switchedInScene: false,
+  });
+  if (
+    speakerTransition.sceneId !== currentSceneId
+    || speakerTransition.speakerId !== currentSpeakerId
+    || speakerTransition.beatKey !== currentBeatKey
+  ) {
+    const switchedInScene = Boolean(
+      currentSceneId
+      && speakerTransition.sceneId === currentSceneId
+      && speakerTransition.speakerId
+      && currentSpeakerId
+      && speakerTransition.speakerId !== currentSpeakerId,
+    );
+    setSpeakerTransition({
+      sceneId: currentSceneId,
+      speakerId: currentSpeakerId,
+      beatKey: currentBeatKey,
+      switchedInScene,
+    });
+  }
+
+  const awaitBelowSpeakerZoom =
+    bubbleSide === "below"
+    && !belowLayout.pinTop
+    && speakerTransition.switchedInScene;
+
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;
     const isThinking = effectiveSubPhase === "thinking" && Boolean(activeBeat.thinking);
@@ -2467,6 +2512,7 @@ export function HomepageBroadcastStage({
           key={`${activeScene.id}:${activeBeat.id}:${effectiveSubPhase}`}
           className={styles.headBubbleSlot}
           data-side={bubbleSide}
+          data-await-zoom={awaitBelowSpeakerZoom ? "true" : undefined}
           style={slotStyle}
           aria-live={paused || reducedMotion ? "polite" : "off"}
         >
@@ -2550,7 +2596,6 @@ export function HomepageBroadcastStage({
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
       data-bubble-below={bubbleSide === "below" ? "true" : undefined}
-      data-below-pin-top={bubbleSide === "below" && belowLayout.pinTop ? "true" : undefined}
       data-cramped-below={bubbleBudget.isCrampedBelow ? "true" : undefined}
       data-cramped-bubble={bubbleBudget.isCramped ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
@@ -2638,6 +2683,7 @@ export function HomepageBroadcastStage({
                 key={`${activeScene.id}:${actor.playerId}`}
                 actor={actor}
                 active={isActive}
+                pinTop={isActive && bubbleSide === "below" && belowLayout.pinTop}
                 slotIndex={idx}
                 totalActors={activeScene.actors.length}
                 sceneKey={activeScene.id}

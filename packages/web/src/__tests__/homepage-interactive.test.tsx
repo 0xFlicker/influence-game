@@ -1331,7 +1331,8 @@ describe("HomepageBroadcastStage", () => {
         Object.defineProperty(sqImg, "naturalWidth", { configurable: true, value: 1000 });
         Object.defineProperty(sqImg, "naturalHeight", { configurable: true, value: 1000 });
         fireEvent.load(sqImg);
-        expect(sqStage.getAttribute("data-below-pin-top")).toBe("true");
+        expect(sqActor.getAttribute("data-below-pin-top")).toBe("true");
+        expect(sqStage.getAttribute("data-below-pin-top")).toBeNull();
         expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
 
         // Simulate dock growth shrinking anchorHeight from 326 -> 290 while thinking stays active (F-002):
@@ -1364,10 +1365,28 @@ describe("HomepageBroadcastStage", () => {
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
 
-        // Full-body cutout on mobile (390x844, including 2:3 wider cutout where imgTop > 0) stays bottom-planted
+        // Full-body cutouts on mobile (390x844, including 2:3 wider cutout where imgTop > 0) stay bottom-planted
         // (no data-below-pin-top) so feet remain glued to the floor when zooming up/down from background,
         // and bubble clearance accounts for imgTop so the bubble sits cleanly below the bottom-planted chin.
-        const viewFeetPlanted = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
+        const twoCutoutSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              actors: [
+                SAMPLE_SCENES.influence[0]!.actors[0]!,
+                {
+                  playerId: "p2",
+                  name: "Milo",
+                  avatarUrl: "/avatars/milo-avatar.png",
+                  cutoutUrl: "/avatars/milo-cutout.png",
+                  personaKey: "milo",
+                },
+              ],
+            },
+          ],
+        };
+        const viewFeetPlanted = render(<HomepageBroadcastStage initialScenes={twoCutoutSnap} />);
         const fpStage = viewFeetPlanted.container.querySelector("section") as HTMLElement;
         const fpCast = viewFeetPlanted.container.querySelector("[data-cast-layer]") as HTMLDivElement;
         const fpAnchor = viewFeetPlanted.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
@@ -1386,13 +1405,102 @@ describe("HomepageBroadcastStage", () => {
         Object.defineProperty(fpImg, "naturalHeight", { configurable: true, value: 1500 });
         fireEvent.load(fpImg);
         expect(fpStage.getAttribute("data-bubble-below")).toBe("true");
-        expect(fpStage.getAttribute("data-below-pin-top")).toBeNull();
+        expect(fpActor.getAttribute("data-below-pin-top")).toBeNull();
         expect(Number.parseFloat(fpCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
         const fpImgTop = 519 - 304 / (1000 / 1500); // 63
         const fpExpectedChin = fpImgTop + (0.03 + 0.14) * (304 / (1000 / 1500));
         const fpClearance = Number.parseFloat(fpAnchor.style.getPropertyValue("--below-head-clearance"));
         expect(fpClearance).toBe(Math.ceil(fpExpectedChin + 44));
+
+        // F-001: Initial beat and same-speaker thinking -> speaking stay immediate (no data-await-zoom),
+        // while switching to another bottom-planted speaker in the same scene sets data-await-zoom="true"
+        // so the bubble waits for the incoming actor's 240ms zoom-up from planted feet, then clears on speaking.
+        const initialSlot = fpAnchor.querySelector('[data-side="below"]') as HTMLElement;
+        expect(initialSlot.getAttribute("data-await-zoom")).toBeNull();
+        clickStageSide(viewFeetPlanted.container, "right"); // Claudia thinking -> Claudia speaking
+        expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        const fpSecondActor = viewFeetPlanted.container.querySelector('[data-active="false"]') as HTMLDivElement;
+        Object.defineProperty(fpSecondActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(fpSecondActor, "offsetHeight", { configurable: true, value: 519 });
+        const fpSecondImg = viewFeetPlanted.getByAltText("Milo") as HTMLImageElement;
+        Object.defineProperty(fpSecondImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(fpSecondImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(fpSecondImg);
+        clickStageSide(viewFeetPlanted.container, "right"); // Claudia speaking -> Milo thinking (speaker switch!)
+        expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+        clickStageSide(viewFeetPlanted.container, "right"); // Milo thinking -> Milo speaking (same speaker)
+        expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
         viewFeetPlanted.unmount();
+
+        // F-002: Mixed full-body cutout + square-avatar cast switching speakers in BOTH directions must keep
+        // data-below-pin-top scoped strictly to the active square-avatar speaker so the background full-body
+        // actor never loses its bottom-planted floor alignment.
+        const mixedCastSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              actors: [
+                SAMPLE_SCENES.influence[0]!.actors[0]!,
+                {
+                  playerId: "p2",
+                  name: "Milo",
+                  avatarUrl: "/avatars/milo-square.png",
+                  cutoutUrl: null,
+                  personaKey: "milo",
+                  headRectangle: null,
+                },
+              ],
+            },
+          ],
+        };
+        const viewMixed = render(<HomepageBroadcastStage initialScenes={mixedCastSnap} />);
+        const mixedStage = viewMixed.container.querySelector("section") as HTMLElement;
+        const mixedCast = viewMixed.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const mixedAnchor = viewMixed.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const mixedActors = Array.from(mixedCast.children) as HTMLDivElement[];
+        const mixedFullBodyActor = mixedActors[0]!;
+        const mixedSquareActor = mixedActors[1]!;
+        mixedStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 390, height: 531, right: 390, bottom: 600, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        mixedCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 165, width: 390, height: 357, right: 390, bottom: 522, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+        mixedAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 197, width: 358, height: 290, right: 374, bottom: 487, x: 16, y: 197, toJSON: () => ({}) }) as DOMRect;
+        for (const el of mixedActors) {
+          Object.defineProperty(el, "offsetWidth", { configurable: true, value: 304 });
+          Object.defineProperty(el, "offsetHeight", { configurable: true, value: 357 });
+        }
+        const mixedFullImg = viewMixed.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(mixedFullImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(mixedFullImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(mixedFullImg);
+        const mixedSquareImg = viewMixed.getByAltText("Milo") as HTMLImageElement;
+        Object.defineProperty(mixedSquareImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(mixedSquareImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(mixedSquareImg);
+
+        // Beat 1: Full-body Claudia is active -> neither actor is top-pinned
+        expect(mixedFullBodyActor.getAttribute("data-active")).toBe("true");
+        expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
+
+        // Advance to Beat 2: Square-avatar Milo becomes active -> ONLY Milo gets data-below-pin-top="true",
+        // while background full-body Claudia stays bottom-planted (data-below-pin-top === null).
+        clickStageSide(viewMixed.container, "right"); // Claudia speaking
+        clickStageSide(viewMixed.container, "right"); // Milo thinking
+        expect(mixedSquareActor.getAttribute("data-active")).toBe("true");
+        expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBe("true");
+        expect(mixedFullBodyActor.getAttribute("data-active")).toBe("false");
+        expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+
+        // Reverse back to full-body Claudia -> Milo releases top-pin and Claudia stays bottom-planted
+        clickStageSide(viewMixed.container, "left"); // back to Claudia speaking
+        expect(mixedFullBodyActor.getAttribute("data-active")).toBe("true");
+        expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
+        viewMixed.unmount();
 
         // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)
         // cannot fit regular 0.28 min scale + 44px gap + 96px bubble, so it selects cramped styling directly

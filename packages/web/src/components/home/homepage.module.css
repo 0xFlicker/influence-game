@@ -241,15 +241,16 @@
 
 .broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"] {
   transform: translate3d(-50%, 0, 0) scale(1);
+  transition:
+    transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 460ms ease,
+    filter 500ms ease;
 }
 
-/* Fallback for square avatars or ultra-cramped viewports where bottom-planted feet cannot clear the bubble */
-.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActor {
+/* Fallback scoped strictly to the individual active actor (square avatar or ultra-cramped portrait)
+   so background full-body cast members ALWAYS stay bottom-planted on the floor (F-002). */
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] {
   transform-origin: center top;
-  transform: translate3d(-50%, 10px, 0) scale(calc(var(--below-actor-scale, 1) * 0.84));
-}
-
-.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActor[data-active="true"] {
   transform: translate3d(-50%, 0, 0) scale(var(--below-actor-scale, 1));
   /* Keep top-pinned cramped portrait scale in lockstep with immediate bubble clearance updates (no transient chin overlap) */
   transition:
@@ -257,16 +258,16 @@
     filter 500ms ease;
 }
 
-.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorDrift,
-.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorFrame {
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorDrift,
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorFrame {
   transform-origin: center top;
 }
 
-.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorFrame {
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorFrame {
   align-items: flex-start;
 }
 
-.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"] .stageActorImg {
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorImg {
   object-position: center top;
 }
 
@@ -438,6 +439,12 @@
   width: 100%;
   max-width: 720px;
   margin: 0 auto;
+}
+
+/* Wait for an incoming bottom-planted speaker's 240ms zoom-up from planted feet before revealing
+   the below-head bubble so the rising chin never passes behind the bubble or tail (F-001). */
+.headBubbleSlot[data-side="below"][data-await-zoom="true"] {
+  animation: bubblePopIn 240ms cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
 }
 
 .measuredThoughtDot {
