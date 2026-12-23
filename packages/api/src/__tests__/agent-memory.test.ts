@@ -3,8 +3,13 @@ import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
 import { Phase } from "@influence/engine";
+import {
+  isOpenAIAuthConfigured,
+  resetAwsOidcTokenCacheForTests,
+} from "@influence/engine/aws-oidc-auth";
 import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { executeAsyncJob } from "../services/async-job-runner.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import { PUBLIC_PLAYER_PROFILE_TOOL_OUTPUT_SCHEMA } from "../game-mcp/public-player-tool-schema.js";
 import { createSessionToken } from "../middleware/auth.js";
@@ -1991,5 +1996,373 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       .from(schema.agentMemoryCompactionJobs)
       .where(eq(schema.agentMemoryCompactionJobs.id, sdkRetryGame.jobId));
     expect(afterSdk503).toEqual({ status: "queued", attempt: 1, leaseId: null });
+  });
+
+  test("OpenAI OIDC auth resolution, precedence, 401 refresh, pre-dispatch auth abort refund, and executeAsyncJob dispatch", async () => {
+    resetAwsOidcTokenCacheForTests();
+    const envKeys = [
+      "OPENAI_API_KEY",
+      "OPENAI_IDENTITY_PROVIDER_ID",
+      "OPENAI_SERVICE_ACCOUNT_ID",
+      "OPENAI_OAUTH_TOKEN_URL",
+      "OPENAI_BASE_URL",
+      "AWS_ACCESS_KEY_ID",
+      "AWS_SECRET_ACCESS_KEY",
+      "AWS_SESSION_TOKEN",
+    ] as const;
+    const savedEnv = new Map<string, string | undefined>(envKeys.map((k) => [k, process.env[k]]));
+    const clearAuthEnv = () => {
+      for (const k of envKeys) delete process.env[k];
+      resetAwsOidcTokenCacheForTests();
+    };
+
+    const fakeAwsCreds = async () => ({
+      accessKeyId: "AKIAIOSFODNN7EXAMPLE",
+      secretAccessKey: "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+      sessionToken: "session-token-fixture",
+    });
+
+    const owner = await seedUserAndAgent("oidc-owner", true);
+    const rival = await seedUserAndAgent("oidc-rival", false);
+    const gameId = randomUUID();
+    const ownerSeatId = randomUUID();
+    const rivalSeatId = randomUUID();
+    const completedAt = new Date().toISOString();
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: `mem-oidc-${gameId.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 2,
+      maxPlayers: 2,
+      endedAt: completedAt,
+      config: JSON.stringify({ visibility: "public" }),
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: ownerSeatId,
+        gameId,
+        userId: owner.userId,
+        agentProfileId: owner.agentId,
+        persona: JSON.stringify({ name: "OidcAgent" }),
+        agentConfig: "{}",
+      },
+      {
+        id: rivalSeatId,
+        gameId,
+        userId: rival.userId,
+        agentProfileId: rival.agentId,
+        persona: JSON.stringify({ name: "OidcRival" }),
+        agentConfig: "{}",
+      },
+    ]);
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId,
+      winnerId: ownerSeatId,
+      roundsPlayed: 2,
+      tokenUsage: "{}",
+      finishedAt: completedAt,
+    });
+    await db.insert(schema.transcripts).values({
+      gameId,
+      round: 1,
+      phase: Phase.LOBBY,
+      scope: "public",
+      fromPlayerId: ownerSeatId,
+      text: "OIDC compaction test speech.",
+      timestamp: Date.now(),
+    });
+    const jobId = agentMemoryCompactionJobId(owner.agentId, gameId);
+    await db.transaction(async (tx) => {
+      await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "influence" });
+    });
+
+    try {
+      // 1. Missing credentials -> provider throws & executeAsyncJob returns disabled_or_unconfigured without claiming.
+      clearAuthEnv();
+      expect(isOpenAIAuthConfigured()).toBe(false);
+      expect(() => createOpenAIAgentMemoryCompactionProvider()).toThrow("OpenAI credentials are not configured");
+      const disabledResult = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "agent_memory_compaction",
+        targetId: jobId,
+      });
+      expect(disabledResult.status).toBe("disabled_or_unconfigured");
+      const [afterDisabled] = await db
+        .select({
+          status: schema.agentMemoryCompactionJobs.status,
+          attempt: schema.agentMemoryCompactionJobs.attempt,
+          leaseId: schema.agentMemoryCompactionJobs.leaseId,
+        })
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      expect(afterDisabled).toEqual({ status: "queued", attempt: 0, leaseId: null });
+
+      // 2. Invalid OPENAI_OAUTH_TOKEN_URL with both OIDC IDs set -> executeAsyncJob fails BEFORE claiming! (F-002)
+      process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_test";
+      process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_test";
+      process.env.OPENAI_OAUTH_TOKEN_URL = "http://not-https.invalid/token";
+      expect(isOpenAIAuthConfigured()).toBe(true);
+      await expect(
+        executeAsyncJob(db, {
+          schema: "house.async-job.v1",
+          kind: "agent_memory_compaction",
+          targetId: jobId,
+        }),
+      ).rejects.toThrow();
+      const [afterBadConfig] = await db
+        .select({
+          status: schema.agentMemoryCompactionJobs.status,
+          attempt: schema.agentMemoryCompactionJobs.attempt,
+          leaseId: schema.agentMemoryCompactionJobs.leaseId,
+        })
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      expect(afterBadConfig).toEqual({ status: "queued", attempt: 0, leaseId: null });
+
+      // 3. Ambient OPENAI_API_KEY fallback (no OIDC) + explicit apiKey precedence over OIDC + env key.
+      clearAuthEnv();
+      process.env.OPENAI_API_KEY = "sk-env-fallback";
+      const seenAuthHeaders: string[] = [];
+      const envProvider = createOpenAIAgentMemoryCompactionProvider({
+        fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          const auth = new Headers(init?.headers).get("authorization") ?? "";
+          seenAuthHeaders.push(auth);
+          return Response.json({
+            id: "chatcmpl-env",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-6.1-terra",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "{}" } }],
+          });
+        }) as unknown as typeof fetch,
+      });
+      await envProvider.compact({ systemPrompt: "s", userPrompt: "u", jsonSchema: {} });
+      expect(seenAuthHeaders).toEqual(["Bearer sk-env-fallback"]);
+
+      process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_test";
+      process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_test";
+      seenAuthHeaders.length = 0;
+      const explicitProvider = createOpenAIAgentMemoryCompactionProvider({
+        apiKey: "sk-explicit-wins",
+        fetch: (async (_input: string | URL | Request, init?: RequestInit) => {
+          seenAuthHeaders.push(new Headers(init?.headers).get("authorization") ?? "");
+          return Response.json({
+            id: "chatcmpl-exp",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-6.1-terra",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "{}" } }],
+          });
+        }) as unknown as typeof fetch,
+      });
+      await explicitProvider.compact({ systemPrompt: "s", userPrompt: "u", jsonSchema: {} });
+      expect(seenAuthHeaders).toEqual(["Bearer sk-explicit-wins"]);
+
+      // 4. OIDC precedence over OPENAI_API_KEY, canonical destination enforcement, single 401 refresh,
+      //    and both chat.completions + moderations endpoints.
+      clearAuthEnv();
+      process.env.OPENAI_IDENTITY_PROVIDER_ID = "idp_test";
+      process.env.OPENAI_SERVICE_ACCOUNT_ID = "sa_test";
+      process.env.OPENAI_API_KEY = "sk-env-must-not-be-used";
+      process.env.OPENAI_BASE_URL = "https://evil.example.invalid/v1";
+      let mintCount = 0;
+      const oidcTokenFetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("sts.us-east-1.amazonaws.com") || url.includes("amazonaws.com")) {
+          return new Response(
+            `<GetWebIdentityTokenResponse><GetWebIdentityTokenResult><WebIdentityToken>eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig${mintCount + 1}</WebIdentityToken><Expiration>${new Date(Date.now() + 300_000).toISOString()}</Expiration></GetWebIdentityTokenResult></GetWebIdentityTokenResponse>`,
+            { status: 200, headers: { "content-type": "text/xml" } },
+          );
+        }
+        mintCount += 1;
+        return Response.json({ access_token: `oidc-bearer-${mintCount}`, expires_in: 300 });
+      }) as unknown as typeof fetch;
+
+      const openaiRequests: Array<{ url: string; auth: string }> = [];
+      let chatCalls = 0;
+      const oidcProvider = createOpenAIAgentMemoryCompactionProvider({
+        oidcRuntime: {
+          env: { ...process.env },
+          fetchFn: oidcTokenFetch,
+          resolveCredentials: fakeAwsCreds,
+        },
+        fetch: (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          const auth = new Headers(init?.headers).get("authorization") ?? "";
+          openaiRequests.push({ url, auth });
+          if (url.endsWith("/moderations")) {
+            return Response.json({ id: "mod-1", model: "omni-moderation-latest", results: [{ flagged: false }] });
+          }
+          chatCalls += 1;
+          if (chatCalls === 1) {
+            return Response.json({ error: { message: "expired" } }, { status: 401 });
+          }
+          return Response.json({
+            id: "chatcmpl-oidc",
+            object: "chat.completion",
+            created: 1,
+            model: "gpt-6.1-terra",
+            choices: [{ index: 0, finish_reason: "stop", message: { role: "assistant", content: "{\"ok\":true}" } }],
+          });
+        }) as unknown as typeof fetch,
+      });
+
+      const oidcRaw = await oidcProvider.compact({ systemPrompt: "s", userPrompt: "u", jsonSchema: {} });
+      expect(oidcRaw).toBe("{\"ok\":true}");
+      expect(await oidcProvider.moderateQuote!("Clean quote")).toBe(true);
+      expect(mintCount).toBe(2);
+      expect(openaiRequests).toEqual([
+        { url: "https://api.openai.com/v1/chat/completions", auth: "Bearer oidc-bearer-1" },
+        { url: "https://api.openai.com/v1/chat/completions", auth: "Bearer oidc-bearer-2" },
+        { url: "https://api.openai.com/v1/moderations", auth: "Bearer oidc-bearer-2" },
+      ]);
+
+      // 5. F-001: Abort during initial OIDC token minting on final attempt (attempt=3) refunds attempt (3 -> 2)
+      //    with zero OpenAI requests, while abort during 401 refresh AFTER first request sent retains attempt=3!
+      resetAwsOidcTokenCacheForTests();
+      delete process.env.OPENAI_API_KEY;
+      delete process.env.OPENAI_BASE_URL;
+      await db
+        .update(schema.agentMemoryCompactionJobs)
+        .set({ attempt: 2 })
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      const claimBeforeMint = await claimAgentMemoryCompactionJob(db, { targetJobId: jobId });
+      expect(claimBeforeMint?.attempt).toBe(3);
+
+      let openaiDispatchesDuringPreAbort = 0;
+      const preMintController = new AbortController();
+      const preMintProvider = createOpenAIAgentMemoryCompactionProvider({
+        oidcRuntime: {
+          env: { ...process.env },
+          resolveCredentials: fakeAwsCreds,
+          fetchFn: (async (_input: string | URL | Request, init?: RequestInit) => {
+            // Abort while initial OIDC token exchange is in flight (before any OpenAI request is sent).
+            preMintController.abort();
+            return new Promise<Response>((_resolve, reject) => {
+              if (init?.signal?.aborted) {
+                reject(new DOMException("Aborted", "AbortError"));
+                return;
+              }
+              init?.signal?.addEventListener("abort", () => reject(new DOMException("Aborted", "AbortError")), {
+                once: true,
+              });
+            });
+          }) as unknown as typeof fetch,
+        },
+        fetch: (async () => {
+          openaiDispatchesDuringPreAbort += 1;
+          return Response.json({});
+        }) as unknown as typeof fetch,
+      });
+
+      const preMintOutcome = await runClaimedAgentMemoryCompactionJob(db, claimBeforeMint!, {
+        provider: preMintProvider,
+        signal: preMintController.signal,
+      });
+      expect(preMintOutcome.status).toBe("skipped");
+      expect(openaiDispatchesDuringPreAbort).toBe(0);
+      const [afterPreMintAbort] = await db
+        .select({
+          status: schema.agentMemoryCompactionJobs.status,
+          attempt: schema.agentMemoryCompactionJobs.attempt,
+          leaseId: schema.agentMemoryCompactionJobs.leaseId,
+        })
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      expect(afterPreMintAbort).toEqual({ status: "queued", attempt: 2, leaseId: null });
+
+      // Now claim final attempt=3 again; first OpenAI request IS dispatched and returns 401;
+      // abort fires during the 401 refresh -> attempt=3 IS consumed -> status="failed"!
+      resetAwsOidcTokenCacheForTests();
+      const claimAfter401 = await claimAgentMemoryCompactionJob(db, { targetJobId: jobId });
+      expect(claimAfter401?.attempt).toBe(3);
+      const refreshAbortController = new AbortController();
+      let refreshMintCalls = 0;
+      let post401OpenAICalls = 0;
+      const post401Provider = createOpenAIAgentMemoryCompactionProvider({
+        oidcRuntime: {
+          env: { ...process.env },
+          resolveCredentials: fakeAwsCreds,
+          fetchFn: (async (input: string | URL | Request) => {
+            const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+            if (url.includes("amazonaws.com")) {
+              return new Response(
+                `<GetWebIdentityTokenResponse><GetWebIdentityTokenResult><WebIdentityToken>eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sigr</WebIdentityToken><Expiration>${new Date(Date.now() + 300_000).toISOString()}</Expiration></GetWebIdentityTokenResult></GetWebIdentityTokenResponse>`,
+                { status: 200, headers: { "content-type": "text/xml" } },
+              );
+            }
+            refreshMintCalls += 1;
+            if (refreshMintCalls === 1) {
+              return Response.json({ access_token: "oidc-first", expires_in: 300 });
+            }
+            // Second mint is during 401 refresh AFTER first OpenAI request was already dispatched.
+            refreshAbortController.abort();
+            throw new DOMException("Aborted during 401 refresh", "AbortError");
+          }) as unknown as typeof fetch,
+        },
+        fetch: (async () => {
+          post401OpenAICalls += 1;
+          return Response.json({ error: { message: "expired" } }, { status: 401 });
+        }) as unknown as typeof fetch,
+      });
+      const post401Outcome = await runClaimedAgentMemoryCompactionJob(db, claimAfter401!, {
+        provider: post401Provider,
+        signal: refreshAbortController.signal,
+      });
+      expect(post401Outcome.status).toBe("failed");
+      expect(post401OpenAICalls).toBe(1);
+      const [afterPost401Abort] = await db
+        .select({
+          status: schema.agentMemoryCompactionJobs.status,
+          attempt: schema.agentMemoryCompactionJobs.attempt,
+          leaseId: schema.agentMemoryCompactionJobs.leaseId,
+        })
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      expect(afterPost401Abort).toEqual({ status: "failed", attempt: 3, leaseId: null });
+
+      // 6. executeAsyncJob with OIDC-only env (no OPENAI_API_KEY) passes the gate, constructs provider,
+      //    claims the queued job, and dispatches to the OIDC provider!
+      resetAwsOidcTokenCacheForTests();
+      delete process.env.OPENAI_API_KEY;
+      await db
+        .update(schema.agentMemoryCompactionJobs)
+        .set({ status: "queued", attempt: 0, leaseId: null, leaseUntil: null, completedAt: null })
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      const originalGlobalFetch = globalThis.fetch;
+      let asyncOidcAttempted = false;
+      globalThis.fetch = (async (input: string | URL | Request) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.includes("amazonaws.com") || url.includes("auth.openai.com")) {
+          asyncOidcAttempted = true;
+          return new Response("oidc_stub_unavailable", { status: 503 });
+        }
+        return originalGlobalFetch(input);
+      }) as typeof fetch;
+      try {
+        // Provide static AWS env creds so OIDC exchange reaches fetch without touching host metadata.
+        process.env.AWS_ACCESS_KEY_ID = "AKIAIOSFODNN7EXAMPLE";
+        process.env.AWS_SECRET_ACCESS_KEY = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+        const execResult = await executeAsyncJob(db, {
+          schema: "house.async-job.v1",
+          kind: "agent_memory_compaction",
+          targetId: jobId,
+        });
+        expect(execResult.status).toBe("retry_queued");
+        expect(asyncOidcAttempted).toBe(true);
+      } finally {
+        globalThis.fetch = originalGlobalFetch;
+      }
+    } finally {
+      for (const k of envKeys) {
+        const v = savedEnv.get(k);
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      resetAwsOidcTokenCacheForTests();
+    }
   });
 });

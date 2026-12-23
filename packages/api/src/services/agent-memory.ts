@@ -22,10 +22,13 @@ import {
   type AgentMemoryPublicQuote,
 } from "@influence/engine/agent-memory-contract";
 import {
+  AwsOidcAuthError,
   DEFAULT_OPENAI_API_BASE_URL,
   OPENAI_WIF_SENTINEL_API_KEY,
   createOpenAIOidcFetch,
   resolveOpenAIOidcConfig,
+  withPreDispatchAuthTracking,
+  type AwsOidcAuthRuntimeOptions,
 } from "@influence/engine/aws-oidc-auth";
 import { housePortraitUrl } from "@influence/engine/house-character-art";
 import { operationalError } from "@influence/engine/operational-errors";
@@ -1386,18 +1389,22 @@ export function createOpenAIAgentMemoryCompactionProvider(options: {
   model?: string;
   maxRetries?: number;
   fetch?: typeof fetch;
+  oidcRuntime?: AwsOidcAuthRuntimeOptions;
 } = {}): AgentMemoryCompactionProvider {
   const modelName = options.model ?? AGENT_MEMORY_COMPACTION_MODEL;
+  const env = options.oidcRuntime?.env ?? process.env;
   const explicitApiKey = options.apiKey?.trim() || "";
-  const oidcConfig = explicitApiKey ? null : resolveOpenAIOidcConfig();
+  const oidcConfig = explicitApiKey ? null : resolveOpenAIOidcConfig(env);
   const resolvedApiKey =
     explicitApiKey
-    || (oidcConfig ? OPENAI_WIF_SENTINEL_API_KEY : process.env.OPENAI_API_KEY?.trim() ?? "");
+    || (oidcConfig ? OPENAI_WIF_SENTINEL_API_KEY : env.OPENAI_API_KEY?.trim() ?? "");
   if (!resolvedApiKey) {
     throw new Error("OpenAI credentials are not configured");
   }
   const baseFetch = options.fetch ?? fetch;
-  const wireFetch = oidcConfig ? createOpenAIOidcFetch(oidcConfig, baseFetch) : options.fetch;
+  const wireFetch = oidcConfig
+    ? createOpenAIOidcFetch(oidcConfig, baseFetch, options.oidcRuntime)
+    : options.fetch;
   // Default maxRetries to 0 so durable job retries and drain admission checks stay authoritative
   // instead of allowing hidden OpenAI SDK retries after drain admission closes.
   const client = new OpenAI({
@@ -2149,24 +2156,39 @@ export async function runClaimedAgentMemoryCompactionJob(
     }
   };
 
+  let preDispatchAuthFailure: unknown = null;
+
   try {
     // --- Pass 1: Strictly private strategy lesson suggestions (zero flow into public quotes) ---
     let decodedPass1 = null;
     let lastInvalidReason = "Malformed Pass 1 output";
     for (let parseAttempt = 1; parseAttempt <= 2; parseAttempt += 1) {
       if (parseAttempt > 1) assertCanContinueProviderWork();
-      const rawText = await options.provider.compact(
-        {
-          systemPrompt: pass1Prompts.systemPrompt,
-          userPrompt:
-            parseAttempt === 1
-              ? pass1Prompts.userPrompt
-              : `${pass1Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${lastInvalidReason}). Return ONLY valid JSON matching the exact schema.`,
-          jsonSchema: AGENT_MEMORY_PASS1_JSON_SCHEMA,
-          schemaName: "agent_memory_pass1",
-        },
-        { signal: options.signal },
-      );
+      const invokePass1 = () =>
+        options.provider.compact(
+          {
+            systemPrompt: pass1Prompts.systemPrompt,
+            userPrompt:
+              parseAttempt === 1
+                ? pass1Prompts.userPrompt
+                : `${pass1Prompts.userPrompt}\n\nYour previous JSON failed strict validation (${lastInvalidReason}). Return ONLY valid JSON matching the exact schema.`,
+            jsonSchema: AGENT_MEMORY_PASS1_JSON_SCHEMA,
+            schemaName: "agent_memory_pass1",
+          },
+          { signal: options.signal },
+        );
+      const rawText =
+        parseAttempt === 1
+          ? await withPreDispatchAuthTracking(
+              {
+                signal: options.signal,
+                recordPreDispatchFailure: (authErr) => {
+                  preDispatchAuthFailure = authErr;
+                },
+              },
+              invokePass1,
+            )
+          : await invokePass1();
       const decoded = decodeAgentMemoryPass1Output(rawText);
       if (decoded.status === "valid") {
         decodedPass1 = decoded.value;
@@ -2473,6 +2495,16 @@ export async function runClaimedAgentMemoryCompactionJob(
     }
     return { status: "completed" };
   } catch (error) {
+    if (
+      preDispatchAuthFailure !== null
+      && (options.signal?.aborted
+        || (preDispatchAuthFailure instanceof AwsOidcAuthError && preDispatchAuthFailure.aborted === true))
+    ) {
+      // Cancellation during initial OIDC token minting before the first OpenAI request was sent:
+      // release the lease without consuming an attempt (even on the final attempt).
+      await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
+      return { status: "skipped" };
+    }
     const message = error instanceof Error ? error.message : String(error);
     const isStructuredError = message.startsWith("invalid_structured_output:");
     const errorCode = isStructuredError ? "invalid_structured_output" : "provider_error";

@@ -1541,13 +1541,15 @@ export async function executeAsyncJob(
       if (!isOpenAIAuthConfigured()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
       }
+      // Construct provider BEFORE claiming so invalid OIDC configuration fails clearly
+      // without stranding a claimed job under an active lease or consuming an attempt.
+      const provider = createOpenAIAgentMemoryCompactionProvider();
       const claim = await claimAgentMemoryCompactionJob(db, {
         targetJobId: envelope.targetId,
       });
       if (!claim) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "idle" };
       }
-      const provider = createOpenAIAgentMemoryCompactionProvider();
       const outcome = await runClaimedAgentMemoryCompactionJob(db, claim, {
         provider,
         signal,
