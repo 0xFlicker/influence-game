@@ -259,6 +259,7 @@ export function HomepageAiBar({
     const prevScrollPaddingBottom =
       typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
     let lastMeasuredDockHeight = 0;
+    let prevUsableBottom: number | null = null;
 
     const syncDockLayout = () => {
       let measured = Math.ceil(dockEl.getBoundingClientRect().height);
@@ -284,6 +285,10 @@ export function HomepageAiBar({
         const consentRaw = rootStyle?.getPropertyValue("--consent-banner-height") ?? "0";
         const consentHeight = Number.parseFloat(consentRaw) || 0;
         const availAboveConsent = window.innerHeight - consentHeight;
+        const usableBottom = Math.max(0, availAboveConsent);
+        const usableHeightShrank =
+          prevUsableBottom !== null && usableBottom < prevUsableBottom;
+        prevUsableBottom = usableBottom;
         const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
         // Compact 292px matches CSS --stage-min-hud-h (worst-case 96px top bar + 43px min square-avatar
         // chin at 0.18 scale + 28px thinking gap + 64px cramped bubble + 6px pad + 52px stacked footer)
@@ -316,8 +321,8 @@ export function HomepageAiBar({
           }
         } else {
           host.setAttribute("data-dock-flow", "static");
-          // Only restore scroll on an actual sticky -> static transition while a control inside
-          // the dock holds focus (never on already-static re-renders such as opening Ideas, F-015).
+          // Restore scroll on an actual sticky -> static transition while a dock control holds focus,
+          // or when usable viewport height shrinks (resize / consent banner) while already static (F-015, F-024).
           if (
             prevFlow !== "static"
             && typeof document !== "undefined"
@@ -326,7 +331,6 @@ export function HomepageAiBar({
           ) {
             const focusedEl = document.activeElement;
             const dockRect = dockEl.getBoundingClientRect();
-            const usableBottom = Math.max(0, availAboveConsent);
             const targetRect =
               dockRect.height <= usableBottom ? dockRect : focusedEl.getBoundingClientRect();
             if (targetRect.bottom > usableBottom || targetRect.top < 0) {
@@ -339,6 +343,13 @@ export function HomepageAiBar({
                 window.scrollTo({ top: targetTop, behavior: "auto" });
               }
             }
+          } else if (
+            usableHeightShrank
+            && typeof document !== "undefined"
+            && document.activeElement instanceof HTMLElement
+            && host.contains(document.activeElement)
+          ) {
+            ensureElementAboveBottomOcclusion(document.activeElement, 0);
           }
         }
       }

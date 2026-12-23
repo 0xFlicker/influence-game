@@ -992,6 +992,9 @@ describe("HomepageBroadcastStage", () => {
           };
           try {
             Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
             fireEvent.click(ideasBtn);
             expect(scrollCalls.length).toBe(2);
             // First option at 380..440 vs usableBottom = 510 - 144 = 366 -> delta = 440 - 366 + 12 = 86
@@ -1184,6 +1187,32 @@ describe("HomepageBroadcastStage", () => {
           expect(scrollCalls.length).toBe(11);
           // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
           expect(scrollCalls[10]!.top).toBe(987);
+
+          // F-024: While ALREADY in static flow (510px), a consent banner appearing (144px -> usableBottom = 366)
+          // or viewport shrinking obscures the focused textarea (ending at 427px) and must restore its visibility.
+          const origStaticInputRect = aiInput.getBoundingClientRect;
+          aiInput.getBoundingClientRect = () =>
+            ({ left: 106, top: 389, width: 500, height: 38, right: 606, bottom: 427, x: 106, y: 389, toJSON: () => ({}) }) as DOMRect;
+          try {
+            document.documentElement.style.setProperty("--consent-banner-height", "144px");
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(12);
+            // bottom = 427, usableBottom = 510 - 144 = 366 -> delta = 427 - 366 + 12 = 73
+            expect(scrollCalls[11]!.top).toBe(73);
+
+            // Further viewport shrink (510 -> 460 -> usableBottom = 316) also rechecks the focused textarea
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(13);
+            expect(scrollCalls[12]!.top).toBe(427 - 316 + 12);
+            document.documentElement.style.removeProperty("--consent-banner-height");
+          } finally {
+            aiInput.getBoundingClientRect = origStaticInputRect;
+          }
         } finally {
           window.scrollTo = prevScrollTo;
         }
