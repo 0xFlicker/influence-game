@@ -1572,11 +1572,36 @@ describe("HomepageBroadcastStage", () => {
         expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
         expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
 
-        // Reverse back to full-body Claudia -> Milo releases top-pin and Claudia stays bottom-planted
-        clickStageSide(viewMixed.container, "left"); // back to Claudia speaking
-        expect(mixedFullBodyActor.getAttribute("data-active")).toBe("true");
-        expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
-        expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
+        // Reverse back from top-pinned square Milo to bottom-planted full-body Claudia (F-001 + F-002):
+        // Milo's outgoing top-pin measurement must NOT prematurely clear Claudia's 240ms zoom hold!
+        const mixedTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+        const origMixedSetTimeout = window.setTimeout;
+        const origMixedClearTimeout = window.clearTimeout;
+        window.setTimeout = ((cb: TimerHandler, ms?: number) => {
+          const entry = { cb: typeof cb === "function" ? (cb as () => void) : () => {}, ms: Number(ms ?? 0), cleared: false };
+          mixedTimers.push(entry);
+          return mixedTimers.length as unknown as ReturnType<typeof window.setTimeout>;
+        }) as unknown as typeof window.setTimeout;
+        window.clearTimeout = ((id: number) => {
+          const entry = mixedTimers[id - 1];
+          if (entry) entry.cleared = true;
+        }) as unknown as typeof window.clearTimeout;
+        try {
+          clickStageSide(viewMixed.container, "left"); // back to Claudia speaking
+          expect(mixedFullBodyActor.getAttribute("data-active")).toBe("true");
+          expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
+          expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
+          expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          const returnZoomTimer = mixedTimers.find((entry) => entry.ms === 240 && !entry.cleared);
+          expect(returnZoomTimer).toBeTruthy();
+          act(() => {
+            returnZoomTimer!.cb();
+          });
+          expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        } finally {
+          window.setTimeout = origMixedSetTimeout;
+          window.clearTimeout = origMixedClearTimeout;
+        }
         viewMixed.unmount();
 
         // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)

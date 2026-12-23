@@ -202,6 +202,10 @@
   max-width: 1280px;
   margin: 0 auto;
   overflow: hidden;
+  --actor-enter-x: 44px;
+  --actor-enter-y: 24px;
+  --actor-enter-center-y: 32px;
+  --actor-enter-scale: 0.95;
 }
 
 .stageActor {
@@ -226,9 +230,15 @@
 }
 
 /* Keep full-body feet planted on the floor when speech/thought bubbles stack below heads;
-   background agents recede downward toward their planted feet and zoom up from their feet when speaking. */
+   background agents recede downward toward their planted feet and zoom up from their feet when speaking.
+   Zero vertical entrance offset/scale via CSS variables preserves completed entrance animations across
+   beside <-> below toggles without replaying from opacity 0 (F-003, F-004). */
 .broadcastStage[data-bubble-below="true"] .stageCastLayer {
   inset: 78px 0 80px;
+  --actor-enter-x: 36px;
+  --actor-enter-y: 0px;
+  --actor-enter-center-y: 0px;
+  --actor-enter-scale: 1;
 }
 
 .broadcastStage[data-bubble-below="true"] .stageActor {
@@ -356,47 +366,30 @@
 }
 
 @keyframes actorEnterLeft {
-  from { opacity: 0; transform: translate3d(-44px, 24px, 0) scale(0.95); }
+  from {
+    opacity: 0;
+    transform: translate3d(calc(-1 * var(--actor-enter-x, 44px)), var(--actor-enter-y, 24px), 0)
+      scale(var(--actor-enter-scale, 0.95));
+  }
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
 @keyframes actorEnterRight {
-  from { opacity: 0; transform: translate3d(44px, 24px, 0) scale(0.95); }
+  from {
+    opacity: 0;
+    transform: translate3d(var(--actor-enter-x, 44px), var(--actor-enter-y, 24px), 0)
+      scale(var(--actor-enter-scale, 0.95));
+  }
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
 @keyframes actorEnterCenter {
-  from { opacity: 0; transform: translate3d(0, 32px, 0) scale(0.95); }
+  from {
+    opacity: 0;
+    transform: translate3d(0, var(--actor-enter-center-y, 32px), 0)
+      scale(var(--actor-enter-scale, 0.95));
+  }
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
-}
-
-/* Below-head scene entrances keep feet on the floor and chin at its final Y on frame 0
-   so opening speech bubbles never overlap an entering speaker's face (F-003). */
-.broadcastStage[data-bubble-below="true"] .stageActor[data-enter="left"] .stageActorFrame {
-  animation: actorEnterBelowLeft 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.broadcastStage[data-bubble-below="true"] .stageActor[data-enter="right"] .stageActorFrame {
-  animation: actorEnterBelowRight 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-.broadcastStage[data-bubble-below="true"] .stageActor[data-enter="center"] .stageActorFrame {
-  animation: actorEnterBelowCenter 420ms ease-out both;
-}
-
-@keyframes actorEnterBelowLeft {
-  from { opacity: 0; transform: translate3d(-36px, 0, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-
-@keyframes actorEnterBelowRight {
-  from { opacity: 0; transform: translate3d(36px, 0, 0); }
-  to { opacity: 1; transform: translate3d(0, 0, 0); }
-}
-
-@keyframes actorEnterBelowCenter {
-  from { opacity: 0; }
-  to { opacity: 1; }
 }
 
 /* Full-body grounded framing: aligned to bottom so feet stay planted on the floor when scaling */

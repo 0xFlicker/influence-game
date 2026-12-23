@@ -98,12 +98,20 @@ describe("homepage broadcast revamp contract", () => {
     expect(belowAwaitZoomRule).toContain("opacity: 0");
     expect(belowAwaitZoomRule).toContain("visibility: hidden");
 
-    // Below-head scene entrances keep Y=0 and scale=1 so opening speech bubbles never overlap faces (F-003)
-    for (const keyframeName of ["actorEnterBelowLeft", "actorEnterBelowRight", "actorEnterBelowCenter"]) {
+    // Below-head scene entrances zero vertical offset & scale via CSS variables on the SAME
+    // entrance keyframes so opening speech bubbles clear faces AND toggling beside <-> below
+    // never swaps animation-name or replays completed entrances from opacity 0 (F-003, F-004).
+    const belowCastLayerRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageCastLayer\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowCastLayerRule).toContain("--actor-enter-y: 0px");
+    expect(belowCastLayerRule).toContain("--actor-enter-center-y: 0px");
+    expect(belowCastLayerRule).toContain("--actor-enter-scale: 1");
+    expect(homeCssSource).not.toContain("actorEnterBelowLeft");
+    expect(homeCssSource).not.toContain("actorEnterBelowRight");
+    expect(homeCssSource).not.toContain("actorEnterBelowCenter");
+    for (const keyframeName of ["actorEnterLeft", "actorEnterRight", "actorEnterCenter"]) {
       const kfBlock = homeCssSource.match(new RegExp(`@keyframes\\s+${keyframeName}\\s*\\{[\\s\\S]*?\\n\\}`))?.[0] ?? "";
-      expect(kfBlock.length).toBeGreaterThan(0);
-      expect(kfBlock).not.toContain("scale(");
-      expect(kfBlock).not.toMatch(/translate3d\([^,]+,\s*[1-9]/);
+      expect(kfBlock).toContain("--actor-enter-scale");
     }
 
     const belowPinTopActiveRule =
