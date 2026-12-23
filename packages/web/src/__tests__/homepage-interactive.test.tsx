@@ -747,8 +747,10 @@ describe("HomepageBroadcastStage", () => {
       Object.defineProperty(f001Img, "naturalHeight", { configurable: true, value: 1000 });
       fireEvent.load(f001Img);
       expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
+      // Assert after EVERY individual callback so paired callbacks cannot hide below <-> beside oscillation (F-006)
       for (let i = 0; i < 4; i++) {
         dispatchResizeFor(f001Cast);
+        expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
         dispatchResizeFor(f001Actor);
         expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
       }
@@ -974,6 +976,50 @@ describe("HomepageBroadcastStage", () => {
         expect(speechBubbleTopY - 8).toBeGreaterThanOrEqual(scaledChinScreenY);
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
+
+        // F-007: Cramped mobile viewport (anchorHeight = 110px) must reserve at least one full body line
+        // (>= Math.ceil(13 * 1.4)) so ordinary short dialogue never splits character-by-character in either phase.
+        const shortCrampedSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              beats: [
+                {
+                  ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                  thinking: "I trust Nova.",
+                  speech: "I trust Nova.",
+                },
+              ],
+            },
+          ],
+        };
+        const viewCrampedShort = render(<HomepageBroadcastStage initialScenes={shortCrampedSnap} />);
+        const csStage = viewCrampedShort.container.querySelector("section") as HTMLElement;
+        const csCast = viewCrampedShort.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const csAnchor = viewCrampedShort.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const csActor = viewCrampedShort.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        csStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 390, height: 363, right: 390, bottom: 432, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        csCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 145, width: 390, height: 209, right: 390, bottom: 354, x: 0, y: 145, toJSON: () => ({}) }) as DOMRect;
+        csAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 145, width: 358, height: 110, right: 374, bottom: 255, x: 16, y: 145, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(csActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(csActor, "offsetHeight", { configurable: true, value: 209 });
+        const csImg = viewCrampedShort.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(csImg, "naturalWidth", { configurable: true, value: 560 });
+        Object.defineProperty(csImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(csImg);
+
+        expect(csStage.getAttribute("data-cramped-below")).toBe("true");
+        expect(viewCrampedShort.getByText("I trust Nova.")).toBeTruthy();
+        expect(viewCrampedShort.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
+
+        clickStageSide(viewCrampedShort.container, "right");
+        expect(viewCrampedShort.getByText("I trust Nova.")).toBeTruthy();
+        expect(viewCrampedShort.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
+        viewCrampedShort.unmount();
       } finally {
         globalThis.ResizeObserver = prevResizeObserver;
       }

@@ -91,7 +91,7 @@ const BUBBLE_MIN_HEIGHT = 180;
 const BELOW_BUBBLE_MIN_HEIGHT = 96;
 const BELOW_BUBBLE_FLOOR_HEIGHT = 72;
 const CRAMPED_BELOW_ANCHOR_MAX_HEIGHT = 145;
-const CRAMPED_BELOW_BUBBLE_MIN_HEIGHT = 56;
+const CRAMPED_BELOW_BUBBLE_MIN_HEIGHT = 64;
 const CRAMPED_BELOW_THINKING_GAP = 28;
 const CRAMPED_BELOW_SPEECH_GAP = 12;
 const BELOW_HEAD_MIN_CLEARANCE = 88;
@@ -776,7 +776,23 @@ export function HomepageBroadcastStage({
     const belowHeadClearance = belowLayout.belowHeadClearance;
     const belowAvailableHeight = belowLayout.belowAvailableHeight;
     const belowCap = compactViewport ? MOBILE_BUBBLE_MAX_HEIGHT : 260;
-    const belowFloor = isCrampedBelow ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_FLOOR_HEIGHT;
+    const contentWidth = Math.max(120, width - paddingX * 2 - 4);
+    const speakerLabel = activeBeat?.speakerName ?? "";
+    const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
+    const headerFontSize = isCrampedBelow ? 12 : (isThinkingSubPhase ? 13.5 : 14);
+    const headerFontWeight = isThinkingSubPhase ? "500" : "600";
+    const headerMarginBottom = isCrampedBelow ? 3 : 6;
+    // Reserve ~44px for the optional inline "88/88" page indicator + gap when estimating wrapped header height.
+    const estimatedHeaderHeight =
+      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + headerMarginBottom;
+    const chromeHeight = paddingY * 2 + 4 + estimatedHeaderHeight;
+    // Always reserve at least one full body line (+1px rounding margin) so paginateSpeech never splits
+    // ordinary short dialogue character-by-character on cramped viewports (F-007).
+    const singleLineTextHeight = Math.ceil(fontSize * lineHeight) + 1;
+    const minTextFloor = isCrampedBelow ? singleLineTextHeight : Math.max(36, singleLineTextHeight);
+    const belowFloor = isCrampedBelow
+      ? Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, chromeHeight + singleLineTextHeight)
+      : BELOW_BUBBLE_FLOOR_HEIGHT;
     const maxHeight = desktopBubbleGeometry
       ? desktopBubbleGeometry.maxHeight
       : belowAvailableHeight !== null
@@ -788,17 +804,6 @@ export function HomepageBroadcastStage({
         : !compactViewport
           ? Math.max(BUBBLE_MIN_HEIGHT, 220)
           : MOBILE_BUBBLE_MAX_HEIGHT;
-    const contentWidth = Math.max(120, width - paddingX * 2 - 4);
-    const speakerLabel = activeBeat?.speakerName ?? "";
-    const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
-    const headerFontSize = isCrampedBelow ? 12 : (isThinkingSubPhase ? 13.5 : 14);
-    const headerFontWeight = isThinkingSubPhase ? "500" : "600";
-    const headerMarginBottom = isCrampedBelow ? 3 : 6;
-    // Reserve ~44px for the optional inline "88/88" page indicator + gap when estimating wrapped header height.
-    const estimatedHeaderHeight =
-      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + headerMarginBottom;
-    const chromeHeight = paddingY * 2 + 4 + estimatedHeaderHeight;
-    const minTextFloor = isCrampedBelow ? 18 : 36;
     const maxTextHeight = Math.max(minTextFloor, maxHeight - chromeHeight);
     return {
       fontSize,
