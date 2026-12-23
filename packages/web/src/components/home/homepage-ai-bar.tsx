@@ -77,6 +77,8 @@ export function HomepageAiBar({
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const dockRef = useRef<HTMLDivElement>(null);
+  const dockFlowRef = useRef<"sticky" | "static" | null>(null);
+  const syncDockLayoutRef = useRef<() => void>(() => {});
   const shellRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const ideasDialogRef = useRef<HTMLDivElement>(null);
@@ -201,8 +203,9 @@ export function HomepageAiBar({
   // Publish the live sticky dock height (including optional draft pill, multiline composer growth,
   // error alert, and safe-area inset) onto the enclosing homepage container so the stage HUD keeps
   // playback controls and the Ideas popover strictly clear of the dock. When the viewport is too
-  // short to hold both the minimum playable HUD and the expanded dock/consent banner, drop the dock
-  // back into normal document flow (data-dock-flow="static") so controls and Ideas stay reachable (F-008, F-012).
+  // short (<= 520px matching CSS @media, or insufficient height for HUD + dock + consent banner),
+  // drop the dock into normal document flow (data-dock-flow="static") so controls and Ideas stay
+  // reachable (F-008, F-012, F-013, F-014, F-015).
   useEffect(() => {
     const dockEl = dockRef.current;
     if (!dockEl) return;
@@ -235,28 +238,37 @@ export function HomepageAiBar({
         const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
         const minHudNeeded = isCompact ? 204 : 260;
         const hudGap = isCompact ? 8 : 12;
-        const fitsSticky = availAboveConsent >= 69 + minHudNeeded + measured + hudGap;
-        const wasStatic = host.getAttribute("data-dock-flow") === "static";
+        // Align with the CSS @media (max-height: 520px) static-flow breakpoint (F-014).
+        const fitsSticky =
+          window.innerHeight > 520
+          && availAboveConsent >= 69 + minHudNeeded + measured + hudGap;
+        const prevFlow = dockFlowRef.current;
+        const nextFlow: "sticky" | "static" = fitsSticky ? "sticky" : "static";
+        dockFlowRef.current = nextFlow;
+
         if (fitsSticky) {
           host.removeAttribute("data-dock-flow");
         } else {
           host.setAttribute("data-dock-flow", "static");
-          // If a sticky -> static transition moves an actively focused dock control outside the
-          // usable viewport (e.g., pasting multiline text on 844x600 with a consent banner),
-          // keep the focused composer visible above the consent banner without scrolling when focus is elsewhere (F-013).
+          // Only restore scroll on an actual sticky -> static transition while a control inside
+          // the dock holds focus (never on already-static re-renders such as opening Ideas, F-015).
           if (
-            !wasStatic
+            prevFlow !== "static"
             && typeof document !== "undefined"
-            && document.activeElement
+            && document.activeElement instanceof HTMLElement
             && dockEl.contains(document.activeElement)
           ) {
+            const focusedEl = document.activeElement;
             const dockRect = dockEl.getBoundingClientRect();
             const usableBottom = Math.max(0, availAboveConsent);
-            if (dockRect.bottom > usableBottom || dockRect.top < 0) {
-              const targetTop = Math.max(
-                0,
-                (window.scrollY || 0) + dockRect.bottom - usableBottom + 12,
-              );
+            const targetRect =
+              dockRect.height <= usableBottom ? dockRect : focusedEl.getBoundingClientRect();
+            if (targetRect.bottom > usableBottom || targetRect.top < 0) {
+              const delta =
+                targetRect.top < 0
+                  ? targetRect.top - 12
+                  : targetRect.bottom - usableBottom + 12;
+              const targetTop = Math.max(0, (window.scrollY || 0) + delta);
               if (typeof window.scrollTo === "function") {
                 window.scrollTo({ top: targetTop, behavior: "auto" });
               }
@@ -266,6 +278,7 @@ export function HomepageAiBar({
       }
     };
 
+    syncDockLayoutRef.current = syncDockLayout;
     syncDockLayout();
     const onResize = () => syncDockLayout();
     if (typeof window !== "undefined") {
@@ -285,6 +298,8 @@ export function HomepageAiBar({
       });
     }
     return () => {
+      syncDockLayoutRef.current = () => {};
+      dockFlowRef.current = null;
       if (typeof window !== "undefined") {
         window.removeEventListener("resize", onResize);
       }
@@ -293,6 +308,11 @@ export function HomepageAiBar({
       host.style.removeProperty("--ai-dock-height");
       host.removeAttribute("data-dock-flow");
     };
+  }, []);
+
+  // Re-measure when dock content changes without tearing down observers or resetting dockFlowRef (F-015).
+  useEffect(() => {
+    syncDockLayoutRef.current();
   }, [existingDraft, idea, error, busy, ideasOpen]);
 
   const proceedToCreator = useCallback(

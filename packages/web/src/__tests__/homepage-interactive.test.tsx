@@ -960,7 +960,38 @@ describe("HomepageBroadcastStage", () => {
           expect(scrollCalls.length).toBe(1);
           // bottom = 1383 + 164 = 1547; usableBottom = 600 - 144 = 456 -> targetTop = 1547 - 456 + 12 = 1103
           expect(scrollCalls[0]!.top).toBe(1103);
+
+          // F-015: Opening Ideas while ALREADY in static flow must preserve data-dock-flow="static"
+          // and must NOT trigger a spurious scrollTo that pushes the newly focused first option offscreen.
+          const ideasBtn = fullHome.getByRole("button", { name: "Ideas" });
+          fireEvent.click(ideasBtn);
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(fullHome.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+          expect(scrollCalls.length).toBe(1);
+          fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
           document.documentElement.style.removeProperty("--consent-banner-height");
+
+          // F-014: Resizing across the 520px CSS breakpoint (844x530 -> 844x510, no consent banner)
+          // must also trigger static flow AND restore scroll for the focused textarea.
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 530 });
+          mockDockHeight = 82;
+          mockDockTop = 448;
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+          mockDockTop = 1403;
+          aiInput.focus();
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(scrollCalls.length).toBe(2);
+          // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
+          expect(scrollCalls[1]!.top).toBe(987);
         } finally {
           window.scrollTo = prevScrollTo;
         }
