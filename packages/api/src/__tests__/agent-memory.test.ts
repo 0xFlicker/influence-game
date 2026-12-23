@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import { eq, sql } from "drizzle-orm";
+import { Phase } from "@influence/engine";
 import { Hono } from "hono";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
@@ -1079,13 +1080,84 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
         },
         {
           gameId,
+          round: 1,
+          phase: "ELIMINATION",
+          fromPlayerId: null,
+          scope: "system",
+          entrySequence: 1,
+          audiencePlayerIds: [],
+          captureVersion: 1,
+          dialogueKind: "system_elimination",
+          safeContext: { version: 1 },
+          text: "AUTHORIZED_SYSTEM_ELIMINATION_BANNER.",
+          timestamp: Date.now() + 1,
+        },
+        {
+          gameId,
+          round: 1,
+          phase: "DIARY_ROOM",
+          fromPlayerId: null,
+          scope: "system",
+          entrySequence: 2,
+          audiencePlayerIds: [],
+          captureVersion: 1,
+          dialogueKind: "system_announcement",
+          safeContext: {
+            version: 1,
+            diaryHighlight: {
+              highlightId: "diary:1:DISCUSSION:rival:1",
+              role: "answer",
+              playerId: rivalSeatId,
+              precedingPhase: Phase.FORMAT_MINGLE,
+              exchangeIndex: 1,
+            },
+          },
+          text: `SYSTEM_DIARY_HIGHLIGHT_SECRET_${privateWhisperText}`,
+          timestamp: Date.now() + 2,
+        },
+        {
+          gameId,
+          round: 1,
+          phase: "ALLIANCE",
+          fromPlayerId: null,
+          scope: "system",
+          entrySequence: 3,
+          audiencePlayerIds: [],
+          captureVersion: 1,
+          dialogueKind: "system_announcement",
+          safeContext: {
+            version: 1,
+            allianceIntroduction: {
+              sessionId: "hud-1",
+              allianceId: "al-1",
+              allianceName: "Secret Pact",
+              memberIds: [ownerSeatId, rivalSeatId],
+              beforeEntrySequence: 4,
+            },
+          },
+          text: `SYSTEM_ALLIANCE_INTRO_SECRET_${privateWhisperText}`,
+          timestamp: Date.now() + 3,
+        },
+        {
+          gameId,
+          round: 1,
+          phase: "SYSTEM",
+          fromPlayerId: null,
+          scope: "system",
+          captureVersion: null,
+          dialogueKind: null,
+          text: `UNVERSIONED_SYSTEM_ROW_SECRET_${privateWhisperText}`,
+          timestamp: Date.now() + 4,
+        },
+        {
+          gameId,
           round: 2,
           phase: "WHISPER",
           fromPlayerId: rivalSeatId,
           scope: "whisper",
           toPlayerIds: JSON.stringify([ownerSeatId]),
           text: privateWhisperText,
-          timestamp: Date.now() + 1,
+          timestamp: Date.now() + 5,
         },
       ]);
 
@@ -1135,11 +1207,12 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
           },
         },
       });
-      return captured;
+      return { captured, gameId };
     };
 
-    // F-001: Identical public evidence + opposite private whispers/playbooks must feed
-    // byte-for-byte identical prompts into BOTH public impact scoring AND public quote writing!
+    // F-001: Identical public evidence + opposite private whispers, playbooks, AND system-shaped
+    // diaryHighlight / allianceIntroduction / unversioned system rows must feed byte-for-byte
+    // identical prompts into BOTH public impact scoring AND public quote writing!
     const runA = await runScenario(
       "SECRET_ALLY_WHISPER_I_AM_PROTECTING_YOU_PRIVATELY",
       "PRIVATE_NOTE_RIVAL_IS_MY_SECRET_ALLY",
@@ -1148,9 +1221,16 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       "SECRET_BETRAYAL_WHISPER_I_WILL_ELIMINATE_YOU_NEXT",
       "PRIVATE_NOTE_RIVAL_IS_MY_MORTAL_ENEMY",
     );
-    expect(runA.agent_memory_pass1?.user).not.toBe(runB.agent_memory_pass1?.user);
-    expect(runA.agent_memory_public_impact).toEqual(runB.agent_memory_public_impact);
-    expect(runA.agent_memory_pass2_quotes).toEqual(runB.agent_memory_pass2_quotes);
+    expect(runA.captured.agent_memory_pass1?.user).not.toBe(runB.captured.agent_memory_pass1?.user);
+    expect(runA.captured.agent_memory_public_impact).toEqual(runB.captured.agent_memory_public_impact);
+    expect(runA.captured.agent_memory_pass2_quotes).toEqual(runB.captured.agent_memory_pass2_quotes);
+    for (const stage of [runA.captured.agent_memory_public_impact, runA.captured.agent_memory_pass2_quotes]) {
+      expect(stage?.user).toContain("IDENTICAL_PUBLIC_FLOOR_STATEMENT.");
+      expect(stage?.user).toContain("AUTHORIZED_SYSTEM_ELIMINATION_BANNER.");
+      expect(stage?.user).not.toContain("SYSTEM_DIARY_HIGHLIGHT_SECRET_");
+      expect(stage?.user).not.toContain("SYSTEM_ALLIANCE_INTRO_SECRET_");
+      expect(stage?.user).not.toContain("UNVERSIONED_SYSTEM_ROW_SECRET_");
+    }
 
     // F-002 (ban + failed refresh): Both scenarios produced a quote for `rival` (2 total).
     const backingStore = createMemoryPublicProjectionStore();
@@ -1215,11 +1295,13 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       expect(afterBan.data.profile.publicImpressions ?? []).toHaveLength(0);
     }
 
-    // F-014: DB trigger fences legacy v1 writers (which omit v2_write_seq) from overwriting or inserting rows!
+    // F-014: DB trigger fences legacy v1 writers (which omit v2_write_seq) from overwriting v2 rows!
     const snapshotBeforeLegacy = await readAgentMemoryNotebook(db, {
       agentProfileId: owner.agentId,
       viewerUserId: owner.userId,
     });
+    expect(snapshotBeforeLegacy.lastCompactedGameId).toBe(runB.gameId);
+
     const expectLegacyWriterRejected = async (fn: () => Promise<unknown>) => {
       let caught: unknown = null;
       try {
@@ -1241,24 +1323,35 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       `);
     });
 
-    const freshAgent = await seedUserAndAgent("legacy-insert", true);
-    await expectLegacyWriterRejected(async () => {
-      await db.execute(sql`
-        INSERT INTO agent_memory_notebooks (agent_profile_id, owner_user_id, version, compacted_game_count)
-        VALUES (${freshAgent.agentId}, ${freshAgent.userId}, 1, 1)
-      `);
-    });
+    // F-018: Untouched legacy v1 rows (v2_write_seq = 0) remain writable during migration-first rollout
+    // before v2 compute takes over so in-flight v1 compaction jobs do not exhaust retries.
+    const freshAgent = await seedUserAndAgent("legacy-rollout", true);
+    await db.execute(sql`
+      INSERT INTO agent_memory_notebooks (agent_profile_id, owner_user_id, version, compacted_game_count)
+      VALUES (${freshAgent.agentId}, ${freshAgent.userId}, 1, 1)
+    `);
+    await db.execute(sql`
+      UPDATE agent_memory_notebooks
+      SET version = version + 1, updated_at = NOW()
+      WHERE agent_profile_id = ${freshAgent.agentId}
+    `);
 
-    // Verify v2 notebook, pending counts, and public quotes survived the blocked legacy write untouched
-    const snapshotAfterLegacy = await readAgentMemoryNotebook(db, {
+    // F-017: Deleting a game referenced by last_compacted_game_id succeeds via ON DELETE SET NULL
+    // without tripping the writer fence, preserving the notebook with lastCompactedGameId = null!
+    await db.delete(schema.transcripts).where(eq(schema.transcripts.gameId, runB.gameId));
+    await db.delete(schema.gameResults).where(eq(schema.gameResults.gameId, runB.gameId));
+    await db.delete(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, runB.gameId));
+    await db.delete(schema.games).where(eq(schema.games.id, runB.gameId));
+    const snapshotAfterGameDelete = await readAgentMemoryNotebook(db, {
       agentProfileId: owner.agentId,
       viewerUserId: owner.userId,
     });
-    expect(snapshotAfterLegacy.version).toBe(snapshotBeforeLegacy.version);
-    expect(snapshotAfterLegacy.notebook.pendingInfluencePlaybook).toEqual(
+    expect(snapshotAfterGameDelete.lastCompactedGameId).toBeNull();
+    expect(snapshotAfterGameDelete.version).toBe(snapshotBeforeLegacy.version);
+    expect(snapshotAfterGameDelete.notebook.pendingInfluencePlaybook).toEqual(
       snapshotBeforeLegacy.notebook.pendingInfluencePlaybook,
     );
-    expect(snapshotAfterLegacy.notebook.publicQuotes).toEqual(
+    expect(snapshotAfterGameDelete.notebook.publicQuotes).toEqual(
       snapshotBeforeLegacy.notebook.publicQuotes,
     );
   });

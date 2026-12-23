@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { act, cleanup, fireEvent, render, type RenderResult } from "@testing-library/react";
 import { Window as HappyDOMWindow } from "happy-dom";
+import { AgentBrainMemoryPanel } from "../app/dashboard/agents/[id]/agent-memory-notebook";
 import { AgentSeasonAnalysisView } from "../app/dashboard/agents/[id]/agent-season-analysis";
 import { OwnerLearningReviewWorkspace } from "../app/dashboard/agents/[id]/review/owner-learning-workspace";
 import {
@@ -457,6 +458,98 @@ describe("owner learning workspace lifecycle", () => {
         fireEvent.click(mounted.getByRole("button", { name: "Dismiss update notification" }));
       });
       expect(mounted.queryByTestId("agent-review-outcome-toast")).toBeNull();
+    } finally {
+      await act(async () => mounted.unmount());
+    }
+  });
+
+  test("dismisses open Clear notes confirmation when switching between Influence and Werewolf (F-019)", async () => {
+    const deleteCalls: string[] = [];
+    globalThis.fetch = (async (request, init) => {
+      const url = String(request);
+      if (url.includes("/api/agent-profiles/agent-1/memory") && init?.method === "DELETE") {
+        deleteCalls.push(url);
+      }
+      if (url.includes("/api/agent-profiles/agent-1/memory")) {
+        return jsonResponse({
+          agentProfileId: "agent-1",
+          agentName: "Atlas",
+          memoryEnabled: true,
+          memoryAutoApply: false,
+          publicImpressionsEnabled: true,
+          entitled: true,
+          hasGameMasterPass: true,
+          privileged: false,
+          paused: false,
+          version: 1,
+          compactedGameCount: 2,
+          lastCompactedGameId: "game-1",
+          lastCompactedAt: "2026-08-04T12:00:00.000Z",
+          pendingCounts: { total: 0, influence: 0, werewolf: 0 },
+          notebook: {
+            schemaVersion: 2,
+            influencePlaybook: [
+              {
+                id: "inf-note-1",
+                note: "Influence note one.",
+                status: "approved",
+                sourceGameId: "game-1",
+                updatedAt: "2026-08-04T12:00:00.000Z",
+              },
+            ],
+            werewolfPlaybook: [
+              {
+                id: "ww-note-1",
+                note: "Werewolf note one.",
+                status: "approved",
+                sourceGameId: "game-2",
+                updatedAt: "2026-08-04T12:00:00.000Z",
+              },
+            ],
+            pendingInfluencePlaybook: [],
+            pendingWerewolfPlaybook: [],
+            opponents: [],
+            publicQuotes: [],
+            recentGames: [],
+          },
+          recentJobs: [],
+        });
+      }
+      return jsonResponse({});
+    }) as typeof fetch;
+
+    let mounted!: RenderResult;
+    await act(async () => {
+      mounted = render(<AgentBrainMemoryPanel agentId="agent-1" gameKind="influence" />);
+      await settlePromises();
+      await settlePromises();
+    });
+
+    try {
+      // Open Clear Influence notes confirmation
+      await act(async () => {
+        fireEvent.click(mounted.getByRole("button", { name: "Clear Influence notes" }));
+      });
+      expect(mounted.container.textContent).toContain(
+        "Clear all Influence memory notes for this agent?",
+      );
+
+      // Switching mode to Werewolf must dismiss the open Influence confirmation!
+      await act(async () => {
+        mounted.rerender(<AgentBrainMemoryPanel agentId="agent-1" gameKind="werewolf" />);
+      });
+      expect(mounted.container.textContent).not.toContain(
+        "Clear all Werewolf memory notes for this agent?",
+      );
+      expect(mounted.queryByRole("button", { name: "Clear notes" })).toBeNull();
+      expect(mounted.getByRole("button", { name: "Clear Werewolf notes" })).toBeTruthy();
+
+      // Switching back to Influence keeps it dismissed rather than resurrecting the abandoned confirmation
+      await act(async () => {
+        mounted.rerender(<AgentBrainMemoryPanel agentId="agent-1" gameKind="influence" />);
+      });
+      expect(mounted.queryByRole("button", { name: "Clear notes" })).toBeNull();
+      expect(deleteCalls).toHaveLength(0);
     } finally {
       await act(async () => mounted.unmount());
     }

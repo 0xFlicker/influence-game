@@ -47,9 +47,17 @@ export function AgentBrainMemoryPanel({
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [editingDraft, setEditingDraft] = useState("");
   const [confirmDisablePublic, setConfirmDisablePublic] = useState(false);
-  const [confirmClearMode, setConfirmClearMode] = useState(false);
+  const [confirmClearMode, setConfirmClearMode] = useState<AgentMemoryGameKind | null>(null);
+  const [prevGameKind, setPrevGameKind] = useState<AgentMemoryGameKind>(gameKind);
   const mountedRef = useRef(true);
   const requestSeqRef = useRef(0);
+
+  // Dismiss any open mode-scoped confirmation or inline edit whenever gameKind switches (F-019).
+  if (prevGameKind !== gameKind) {
+    setPrevGameKind(gameKind);
+    setConfirmClearMode(null);
+    setEditingNoteId(null);
+  }
 
   useEffect(() => {
     mountedRef.current = true;
@@ -214,12 +222,13 @@ export function AgentBrainMemoryPanel({
   }
 
   async function handleClearModeNotes() {
-    if (!view || busyKey) return;
+    if (!view || confirmClearMode !== gameKind || busyKey) return;
+    const targetKind = confirmClearMode;
     setBusyKey("clear-mode");
     setError(null);
     try {
-      const updated = await clearAgentMemoryNotebook(agentId, gameKind);
-      setConfirmClearMode(false);
+      const updated = await clearAgentMemoryNotebook(agentId, targetKind);
+      setConfirmClearMode(null);
       applyNextView(updated);
     } catch (err) {
       setError(
@@ -543,10 +552,10 @@ export function AgentBrainMemoryPanel({
             <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-text-muted">
               Active memory ({approvedNotes.length} / 8)
             </p>
-            {allNotes.length > 0 && !confirmClearMode && (
+            {allNotes.length > 0 && confirmClearMode !== gameKind && (
               <button
                 type="button"
-                onClick={() => setConfirmClearMode(true)}
+                onClick={() => setConfirmClearMode(gameKind)}
                 className="text-[11px] text-text-muted underline-offset-4 hover:text-red-300 hover:underline"
               >
                 Clear {modeLabel} notes
@@ -554,13 +563,13 @@ export function AgentBrainMemoryPanel({
             )}
           </div>
 
-          {confirmClearMode && (
+          {confirmClearMode === gameKind && (
             <div className="mt-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-red-400/35 bg-red-400/10 px-3 py-2 text-xs text-red-200">
               <span>Clear all {modeLabel} memory notes for this agent?</span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  onClick={() => setConfirmClearMode(false)}
+                  onClick={() => setConfirmClearMode(null)}
                   className="rounded px-2 py-1 text-text-secondary hover:text-text-primary"
                 >
                   Cancel

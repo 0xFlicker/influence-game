@@ -33,6 +33,7 @@ import { isViewerGame, storedGameVisibility } from "./game-visibility.js";
 import { loadPayloads, storeFields } from "./payload-storage.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { hasActiveGameMasterSubscription } from "./stripe-billing.js";
+import { isAuthorizedSystemTranscriptRow } from "./transcript-visibility-policy.js";
 
 export const AGENT_MEMORY_COMPACTION_MODEL = "gpt-6.1-terra";
 const AGENT_MEMORY_MAX_ATTEMPTS = 3;
@@ -1517,6 +1518,8 @@ async function extractInfluencePlayerVisibleEvidence(
         scope: schema.transcripts.scope,
         toPlayerIds: schema.transcripts.toPlayerIds,
         audiencePlayerIds: schema.transcripts.audiencePlayerIds,
+        captureVersion: schema.transcripts.captureVersion,
+        dialogueKind: schema.transcripts.dialogueKind,
         safeContext: schema.transcripts.safeContext,
         text: schema.transcripts.text,
       })
@@ -1603,6 +1606,9 @@ async function extractInfluencePlayerVisibleEvidence(
 
   for (const row of transcripts) {
     if (row.scope === "thinking") continue;
+    // Exclude system-shaped diary highlights and alliance introductions before building
+    // any evidence so diary answers never enter public prompts or cross-player context (F-001).
+    if (row.safeContext?.diaryHighlight || row.safeContext?.allianceIntroduction) continue;
     const canonicalSpeakerId = row.speakerPlayerId ?? row.fromPlayerId;
     const isSelfSender =
       canonicalSpeakerId === selfSeat.id || row.fromPlayerId === agentName;
@@ -1649,12 +1655,17 @@ async function extractInfluencePlayerVisibleEvidence(
       visibleCharBudget += snippet.length + 1;
     }
 
-    // Strictly public projection for Pass 2 quotes (F-001):
-    // ONLY public/system floor speech with zero audience restrictions and zero anonymous attribution.
+    // Strictly public projection for Public Cast Notes (F-001):
+    // ONLY non-anonymous public floor speech or policy-authorized viewer-safe system rows
+    // with zero audience restrictions (excludes diaryHighlight, allianceIntroduction, and
+    // unversioned/unknown system rows).
     const isStrictlyPublic =
-      (row.scope === "public" || row.scope === "system")
-      && canonicalAudience.length === 0
-      && !isAnonymous;
+      canonicalAudience.length === 0
+      && !isAnonymous
+      && (
+        row.scope === "public"
+        || (row.scope === "system" && isAuthorizedSystemTranscriptRow(row))
+      );
     if (isStrictlyPublic && publicCharBudget + snippet.length <= MAX_EVIDENCE_TRANSCRIPT_CHARS) {
       publicExcerpts.push(snippet);
       publicCharBudget += snippet.length + 1;
