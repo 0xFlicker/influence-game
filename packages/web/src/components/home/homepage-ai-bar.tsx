@@ -158,34 +158,37 @@ export function HomepageAiBar({
     }
   }, []);
 
-  // Focus first spark when Ideas popover opens; close on outside click or Escape.
-  // In static flow, also ensure the newly focused first option isn't obscured by a fixed consent banner (F-016).
-  useEffect(() => {
-    if (!ideasOpen) return;
-    const firstOption = firstIdeaOptionRef.current;
-    firstOption?.focus();
+  // In static flow (short/landscape viewports), ensure a focused control inside the inline Ideas
+  // dialog isn't obscured by a fixed consent banner or scrolled above the viewport (F-016, F-017).
+  const ensureStaticElementVisible = useCallback((el: HTMLElement | null) => {
     if (
-      firstOption
-      && dockFlowRef.current === "static"
-      && typeof window !== "undefined"
-      && window.innerHeight > 0
+      !el
+      || dockFlowRef.current !== "static"
+      || typeof window === "undefined"
+      || window.innerHeight <= 0
     ) {
-      const rootStyle =
-        typeof window.getComputedStyle === "function"
-          ? window.getComputedStyle(document.documentElement)
-          : null;
-      const consentHeight =
-        Number.parseFloat(rootStyle?.getPropertyValue("--consent-banner-height") ?? "0") || 0;
-      const usableBottom = Math.max(0, window.innerHeight - consentHeight);
-      const optRect = firstOption.getBoundingClientRect();
-      if (optRect.height > 0 && (optRect.bottom > usableBottom || optRect.top < 0)) {
-        const delta =
-          optRect.top < 0 ? optRect.top - 12 : optRect.bottom - usableBottom + 12;
-        if (typeof window.scrollTo === "function") {
-          window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + delta), behavior: "auto" });
-        }
+      return;
+    }
+    const rootStyle =
+      typeof window.getComputedStyle === "function"
+        ? window.getComputedStyle(document.documentElement)
+        : null;
+    const consentHeight =
+      Number.parseFloat(rootStyle?.getPropertyValue("--consent-banner-height") ?? "0") || 0;
+    const usableBottom = Math.max(0, window.innerHeight - consentHeight);
+    const rect = el.getBoundingClientRect();
+    if (rect.height > 0 && (rect.bottom > usableBottom || rect.top < 0)) {
+      const delta = rect.top < 0 ? rect.top - 12 : rect.bottom - usableBottom + 12;
+      if (typeof window.scrollTo === "function") {
+        window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + delta), behavior: "auto" });
       }
     }
+  }, []);
+
+  // Focus first spark when Ideas popover opens (onFocus handles static-flow visibility); close on outside click or Escape.
+  useEffect(() => {
+    if (!ideasOpen) return;
+    firstIdeaOptionRef.current?.focus();
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;
@@ -456,6 +459,11 @@ export function HomepageAiBar({
               role="dialog"
               aria-label="Character ideas"
               className={styles.ideasPopover}
+              onFocus={(event) => {
+                if (event.target instanceof HTMLElement) {
+                  ensureStaticElementVisible(event.target);
+                }
+              }}
             >
               <div className={styles.ideasPopoverHead}>
                 <span>Ideas</span>

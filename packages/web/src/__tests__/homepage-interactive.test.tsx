@@ -970,12 +970,23 @@ describe("HomepageBroadcastStage", () => {
           expect(scrollCalls.length).toBe(1);
           fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
 
-          // F-016: Opening inline Ideas in static flow when the first option lands behind the consent banner
-          // (e.g., 844x510 with 144px banner -> usableBottom = 366, option at 380..440) scrolls it into view.
+          // F-016 & F-017: Opening inline Ideas AND tabbing across rows in static flow must scroll
+          // obscured options cleanly above the consent banner (and back down if Shift+Tab hits an above-viewport option),
+          // while leaving already-visible options un-scrolled.
           const prevGetBoundingClientRect = Element.prototype.getBoundingClientRect;
+          let optionRectsByIndex: Record<number, { top: number; bottom: number }> = {
+            0: { top: 380, bottom: 440 },
+            1: { top: 100, bottom: 160 },
+            4: { top: 438, bottom: 510 },
+          };
           Element.prototype.getBoundingClientRect = function patchedRect() {
             if (this.tagName === "BUTTON" && this.hasAttribute("aria-pressed") && this.closest('[role="dialog"]')) {
-              return { left: 20, top: 380, width: 340, height: 60, right: 360, bottom: 440, x: 20, y: 380, toJSON: () => ({}) } as DOMRect;
+              const all = Array.from(this.closest('[role="dialog"]')!.querySelectorAll('button[aria-pressed]'));
+              const idx = all.indexOf(this);
+              const bounds = optionRectsByIndex[idx];
+              if (bounds) {
+                return { left: 20, top: bounds.top, width: 340, height: bounds.bottom - bounds.top, right: 360, bottom: bounds.bottom, x: 20, y: bounds.top, toJSON: () => ({}) } as DOMRect;
+              }
             }
             return prevGetBoundingClientRect.call(this);
           };
@@ -983,8 +994,30 @@ describe("HomepageBroadcastStage", () => {
             Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
             fireEvent.click(ideasBtn);
             expect(scrollCalls.length).toBe(2);
-            // bottom = 440, usableBottom = 510 - 144 = 366 -> delta = 440 - 366 + 12 = 86
+            // First option at 380..440 vs usableBottom = 510 - 144 = 366 -> delta = 440 - 366 + 12 = 86
             expect(scrollCalls[1]!.top).toBe(86);
+
+            const optionBtns = Array.from(
+              fullHome.getByRole("dialog", { name: "Character ideas" }).querySelectorAll("button[aria-pressed]"),
+            ) as HTMLElement[];
+            // Focusing already-visible option #1 (100..160) must NOT scroll
+            fireEvent.focus(optionBtns[1]!);
+            expect(scrollCalls.length).toBe(2);
+
+            // Tabbing to row-3 option #4 obscured behind consent banner (438..510) scrolls it into view
+            fireEvent.focus(optionBtns[4]!);
+            expect(scrollCalls.length).toBe(3);
+            expect(scrollCalls[2]!.top).toBe(510 - 366 + 12);
+
+            // Shift+Tabbing back to an above-viewport option (-40..20) scrolls upward cleanly
+            optionRectsByIndex = { ...optionRectsByIndex, 0: { top: -40, bottom: 20 } };
+            const prevScrollY = window.scrollY;
+            Object.defineProperty(window, "scrollY", { configurable: true, value: 200 });
+            fireEvent.focus(optionBtns[0]!);
+            expect(scrollCalls.length).toBe(4);
+            expect(scrollCalls[3]!.top).toBe(200 - 40 - 12);
+            Object.defineProperty(window, "scrollY", { configurable: true, value: prevScrollY });
+
             fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
           } finally {
             Element.prototype.getBoundingClientRect = prevGetBoundingClientRect;
@@ -1009,9 +1042,9 @@ describe("HomepageBroadcastStage", () => {
             window.dispatchEvent(new Event("resize"));
           });
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
-          expect(scrollCalls.length).toBe(3);
+          expect(scrollCalls.length).toBe(5);
           // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
-          expect(scrollCalls[2]!.top).toBe(987);
+          expect(scrollCalls[4]!.top).toBe(987);
         } finally {
           window.scrollTo = prevScrollTo;
         }
