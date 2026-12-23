@@ -77,7 +77,7 @@ type AnonymousOperation = {
   prompt_tokens: number | null;
   completion_tokens: number | null;
   estimated_cost_microusd: number | null;
-  created_at: string;
+  created_at: string | null;
   source?: "postgres" | "cloud_dynamodb";
 };
 type WindowTotals = {
@@ -103,8 +103,10 @@ type Usage = {
   windowTotals?: WindowTotals | null;
   anonymous?: AnonymousUsage;
   anonymousOperations?: AnonymousOperation[];
-  anonymousSource?: "postgres" | "cloud_dynamodb" | "merged";
+  anonymousSource?: "postgres" | "cloud_dynamodb" | "merged" | "cloud_unavailable";
   anonymousTruncated?: boolean;
+  anonymousCloudError?: string | null;
+  anonymousDetailRetentionMinutes?: number | null;
   anonymousPolicy?: {
     freeTurnsPerVisitor: number;
     windowDays: number;
@@ -146,7 +148,8 @@ function stateTone(state: string): "emerald" | "rose" | "amber" | "muted" {
   return "muted";
 }
 
-function sourceLabel(source?: "postgres" | "cloud_dynamodb" | "merged") {
+function sourceLabel(source?: "postgres" | "cloud_dynamodb" | "merged" | "cloud_unavailable") {
+  if (source === "cloud_unavailable") return "Cloud unavailable";
   if (source === "cloud_dynamodb") return "Live DynamoDB";
   if (source === "merged") return "Live DynamoDB + Postgres";
   return "Postgres";
@@ -322,13 +325,19 @@ export function AccountInferencePanel() {
           />
           <AdminKpiCard
             label={`Anon pool (${windowParam})`}
-            value={data.anonymous?.text_requests ?? 0}
-            sub={
-              data.anonymous
-                ? `${data.anonymous.visitors.toLocaleString()} visitors · ${formatCompactUsd(data.anonymous.estimated_microusd)} est.`
-                : undefined
+            value={
+              data.anonymousSource === "cloud_unavailable"
+                ? "Unavailable"
+                : (data.anonymous?.text_requests ?? 0)
             }
-            tone="amber"
+            sub={
+              data.anonymousSource === "cloud_unavailable"
+                ? "Cloud scan failed — see details below"
+                : data.anonymous
+                  ? `${data.anonymous.visitors.toLocaleString()} visitors · ${formatCompactUsd(data.anonymous.estimated_microusd)} est.${data.anonymous.unpriced > 0 ? ` · ${data.anonymous.unpriced} unpriced` : ""}`
+                  : undefined
+            }
+            tone={data.anonymousSource === "cloud_unavailable" ? "rose" : "amber"}
             href="#anonymous"
           />
         </AdminKpiStrip>
@@ -456,7 +465,9 @@ export function AccountInferencePanel() {
         )}
       </AdminFilterBar>
 
-      {userId && <AccountInferenceControls key={userId} userId={userId} />}
+      {userId && data?.accountMeta?.id && (
+        <AccountInferenceControls key={data.accountMeta.id} userId={data.accountMeta.id} />
+      )}
 
       {error && (
         <div
@@ -490,6 +501,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <th scope="col" className="px-4 py-3 text-right text-xs font-medium text-white/40">
                         Actual
@@ -504,6 +516,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <SortableColumnHeader
                         column="images"
@@ -512,6 +525,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <SortableColumnHeader
                         column="attempts"
@@ -520,6 +534,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <SortableColumnHeader
                         column="failures"
@@ -528,6 +543,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <SortableColumnHeader
                         column="agents"
@@ -536,6 +552,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <SortableColumnHeader
                         column="activity"
@@ -544,6 +561,7 @@ export function AccountInferencePanel() {
                         direction={dirParam}
                         onSort={handleHeaderSort}
                         align="right"
+                        defaultDirection="desc"
                       />
                       <th scope="col" className="px-4 py-3 text-right text-xs font-medium text-white/40">
                         Links
@@ -822,7 +840,9 @@ export function AccountInferencePanel() {
                 <div>
                   <div className="flex flex-wrap items-center gap-2">
                     <h2 className="text-base font-semibold text-amber-100">Anonymous inference pool</h2>
-                    <AdminStatusPill tone="amber">{sourceLabel(data.anonymousSource)}</AdminStatusPill>
+                    <AdminStatusPill tone={data.anonymousSource === "cloud_unavailable" ? "rose" : "amber"}>
+                      {sourceLabel(data.anonymousSource)}
+                    </AdminStatusPill>
                     {data.anonymousTruncated && (
                       <AdminStatusPill tone="muted">Sampled cap reached</AdminStatusPill>
                     )}
@@ -832,6 +852,16 @@ export function AccountInferencePanel() {
                       ? `${data.anonymousPolicy.freeTurnsPerVisitor} free text messages / ${data.anonymousPolicy.windowDays}d per browser · ${data.anonymousPolicy.globalPerMinute}/min global · ${data.anonymousPolicy.campaignPerMinute}/min campaign · account required for images`
                       : "3 free text messages / 30d per browser · account required for images"}
                   </p>
+                  {data.anonymousDetailRetentionMinutes && data.anonymousSource !== "cloud_unavailable" && (
+                    <p className="mt-1 text-xs text-amber-200/70">
+                      Visitor &amp; turn counts cover up to {data.anonymousPolicy?.windowDays ?? 30}d; per-request model, failure, and cost details are retained for {data.anonymousDetailRetentionMinutes} minutes in DynamoDB (older turns count as unpriced).
+                    </p>
+                  )}
+                  {data.anonymousCloudError && (
+                    <p role="alert" className="mt-2 rounded-lg border border-rose-400/35 bg-rose-950/30 px-3 py-2 text-xs text-rose-200">
+                      Cloud anonymous usage could not be read ({data.anonymousCloudError}). Showing Postgres fallback records only.
+                    </p>
+                  )}
                 </div>
                 <div className="text-right text-xs text-white/50">
                   Last anonymous activity:{" "}

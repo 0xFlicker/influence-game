@@ -9,6 +9,7 @@ import { createAdminRoutes } from "../routes/admin.js";
 import { createAccountInferenceRoutes } from "../routes/account-inference.js";
 import { createModerationRoutes } from "../routes/moderation.js";
 import {
+  createAwsSigV4RateLimitsTransport,
   setCloudRateLimitsTransportForTests,
   type CloudRateLimitsTransport,
 } from "../lib/aws-dynamodb-rate-limits.js";
@@ -250,5 +251,129 @@ describe("admin operations UX overhaul APIs", () => {
     expect(agent.ownerHandle).toBe("active-gamer");
     expect(agent.moderationStatus).toBe("approved");
     expect(agent.lastActivityAt).toBeTruthy();
+  });
+
+  test("surfaces cloud_unavailable on DynamoDB scan failure, sanitizes email labels, and reflects env rate limits", async () => {
+    const emailUserId = randomUUID();
+    await db.insert(schema.users).values({
+      id: emailUserId,
+      displayName: "leaked.email@example.com",
+      handle: "safe-handle",
+    });
+
+    const failingTransport: Partial<CloudRateLimitsTransport> = {
+      async scanAnonymousUsage() {
+        throw new Error("DynamoDB AccessDeniedException");
+      },
+    };
+    setCloudRateLimitsTransportForTests(failingTransport as CloudRateLimitsTransport);
+
+    const prevGlobal = process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN;
+    const prevCampaign = process.env.ANONYMOUS_PREVIEW_CAMPAIGN_LIMIT_PER_MIN;
+    process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN = "42";
+    process.env.ANONYMOUS_PREVIEW_CAMPAIGN_LIMIT_PER_MIN = "84";
+    try {
+      const [usageRes, detailRes, overviewRes] = await Promise.all([
+        app.request("/api/admin/inference/usage?window=30d", {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        app.request(`/api/admin/inference/usage?userId=${encodeURIComponent(emailUserId)}`, {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+        app.request("/api/admin/anonymous-overview", {
+          headers: { Authorization: `Bearer ${adminToken}` },
+        }),
+      ]);
+      expect(usageRes.status).toBe(200);
+      expect(detailRes.status).toBe(200);
+      expect(overviewRes.status).toBe(200);
+
+      const usage = (await usageRes.json()) as {
+        accounts: Array<{ id: string; label: string }>;
+        anonymousSource: string;
+        anonymousCloudError: string | null;
+        anonymousPolicy: { globalPerMinute: number; campaignPerMinute: number };
+      };
+      expect(usage.anonymousSource).toBe("cloud_unavailable");
+      expect(usage.anonymousCloudError).toContain("AccessDeniedException");
+      expect(usage.anonymousPolicy.globalPerMinute).toBe(42);
+      expect(usage.anonymousPolicy.campaignPerMinute).toBe(84);
+      const emailAccount = usage.accounts.find((a) => a.id === emailUserId);
+      expect(emailAccount?.label).toBe("@safe-handle");
+
+      const detail = (await detailRes.json()) as { accountMeta: { label: string } };
+      expect(detail.accountMeta.label).toBe("@safe-handle");
+
+      const overview = (await overviewRes.json()) as { source: string; cloudError: string | null };
+      expect(overview.source).toBe("cloud_unavailable");
+      expect(overview.cloudError).toContain("AccessDeniedException");
+    } finally {
+      if (prevGlobal === undefined) delete process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN;
+      else process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN = prevGlobal;
+      if (prevCampaign === undefined) delete process.env.ANONYMOUS_PREVIEW_CAMPAIGN_LIMIT_PER_MIN;
+      else process.env.ANONYMOUS_PREVIEW_CAMPAIGN_LIMIT_PER_MIN = prevCampaign;
+    }
+  });
+
+  test("DynamoDB scanAnonymousUsage uses opaque IDs, counts refunded failures & unpriced expired turns, and stabilizes pending timestamps", async () => {
+    const nowMs = Date.parse("2026-12-23T12:00:00.000Z");
+    const allowanceWindowMs = 30 * 86_400_000;
+    const replayTtlMs = 15 * 60_000;
+    const fullVisitorA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const fullVisitorB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const secretReqKey = "secret-request-key-999";
+
+    const mockItems = [
+      // Visitor A had 1 successful turn 2 hours ago (replay expired, still in 30d allowance)
+      {
+        pk: { S: `anon:visitor:${fullVisitorA}` },
+        turnExpiries: { L: [{ N: String(nowMs - 2 * 3_600_000 + allowanceWindowMs) }] },
+      },
+      // Visitor B had 1 failed request 2 minutes ago (allowance refunded, so not in anon:visitor)
+      {
+        pk: { S: `anon:req:${fullVisitorB}:${secretReqKey}` },
+        state: { S: "failed" },
+        model: { S: "gpt-anon" },
+        expiresAtMs: { N: String(nowMs - 120_000 + replayTtlMs) },
+      },
+    ];
+
+    const transport = createAwsSigV4RateLimitsTransport(
+      { region: "us-west-1", tableName: "test-rate-limits" },
+      {
+        resolveCredentials: async () => ({
+          accessKeyId: "AKIA_TEST",
+          secretAccessKey: "SECRET_TEST",
+        }),
+        fetchFn: (async () =>
+          new Response(JSON.stringify({ Items: mockItems }), {
+            status: 200,
+            headers: { "Content-Type": "application/x-amz-json-1.0" },
+          })) as unknown as typeof fetch,
+      },
+    );
+
+    const first = await transport.scanAnonymousUsage!({
+      nowMs,
+      sinceMs: nowMs - 86_400_000,
+      allowanceWindowMs,
+      replayTtlMs,
+    });
+    const second = await transport.scanAnonymousUsage!({
+      nowMs: nowMs + 60_000,
+      sinceMs: nowMs - 86_400_000,
+      allowanceWindowMs,
+      replayTtlMs,
+    });
+
+    expect(first.visitors).toBe(2);
+    expect(first.textRequests).toBe(2);
+    expect(first.failures).toBe(1);
+    expect(first.unpriced).toBe(2);
+    expect(first.operations).toHaveLength(1);
+    expect(first.operations[0]!.id).not.toContain(fullVisitorB);
+    expect(first.operations[0]!.id).not.toContain(secretReqKey);
+    expect(first.operations[0]!.visitorHashPrefix).toBe("bbbbbbbb");
+    expect(first.operations[0]!.createdAt).toBe(second.operations[0]!.createdAt);
   });
 });

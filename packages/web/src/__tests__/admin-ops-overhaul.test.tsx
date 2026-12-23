@@ -133,6 +133,54 @@ describe("ModerationNavLink pending badge", () => {
       ).toBe("99+"),
     );
   });
+
+  test("isolates cached moderation counts across principal scope switches", async () => {
+    setupDom("http://localhost/admin/games");
+    let call = 0;
+    globalThis.fetch = (async () => {
+      call += 1;
+      const payload = call === 1
+        ? {
+            pendingCount: 9,
+            ordinaryPendingCount: 2,
+            escalatedPendingCount: 7,
+            flaggedPendingCount: 1,
+            scope: "all_queues",
+            asOf: "2026-12-23T00:00:00Z",
+          }
+        : {
+            pendingCount: 2,
+            ordinaryPendingCount: 2,
+            escalatedPendingCount: 0,
+            flaggedPendingCount: 0,
+            scope: "ordinary",
+            asOf: "2026-12-23T00:00:00Z",
+          };
+      return new Response(JSON.stringify(payload), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const mounted = render(
+      <QueryClientProvider client={client}>
+        <ModerationNavLink onClick={() => {}} enabled principalScope="admin-1:admin:esc" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(mounted.container.querySelector("[data-moderation-pending-badge]")?.textContent).toBe("9"),
+    );
+
+    mounted.rerender(
+      <QueryClientProvider client={client}>
+        <ModerationNavLink onClick={() => {}} enabled principalScope="mod-2:moderator:ord" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() =>
+      expect(mounted.container.querySelector("[data-moderation-pending-badge]")?.textContent).toBe("2"),
+    );
+  });
 });
 
 describe("AgentsAdminPanel filters and cross-links", () => {
@@ -221,5 +269,108 @@ describe("AgentsAdminPanel filters and cross-links", () => {
     // Clear owner filter -> both agents appear
     fireEvent.click(mounted.getByRole("button", { name: "Clear owner filter" }));
     await waitFor(() => expect(within(table).getByText("Bramble")).not.toBeNull());
+  });
+
+  test("Created recently and Played (7d) KPI cards filter strictly by their own dates", async () => {
+    setupDom("http://localhost/admin/agents");
+    const now = Date.now();
+    const recentIso = new Date(now - 2 * 3_600_000).toISOString();
+    const oldIso = new Date(now - 40 * 86_400_000).toISOString();
+    const agents: AdminAgent[] = [
+      {
+        id: "new-agent",
+        userId: "u1",
+        name: "NewlyCreated",
+        publicProfileAvailable: true,
+        backstory: null,
+        personality: "",
+        strategyStyle: null,
+        personaKey: null,
+        avatarUrl: null,
+        gamesPlayed: 0,
+        gamesWon: 0,
+        ownerWallet: null,
+        ownerDisplayName: "Alice",
+        ownerPublicId: "pub-1",
+        lastGameAt: null,
+        lastActivityAt: recentIso,
+        createdAt: recentIso,
+        updatedAt: recentIso,
+      },
+      {
+        id: "played-agent",
+        userId: "u2",
+        name: "RecentlyPlayedOld",
+        publicProfileAvailable: true,
+        backstory: null,
+        personality: "",
+        strategyStyle: null,
+        personaKey: null,
+        avatarUrl: null,
+        gamesPlayed: 3,
+        gamesWon: 1,
+        ownerWallet: null,
+        ownerDisplayName: "Bob",
+        ownerPublicId: "pub-2",
+        lastGameAt: recentIso,
+        lastActivityAt: recentIso,
+        createdAt: oldIso,
+        updatedAt: oldIso,
+      },
+      {
+        id: "edited-only-agent",
+        userId: "u3",
+        name: "EditedOnlyOld",
+        publicProfileAvailable: true,
+        backstory: null,
+        personality: "",
+        strategyStyle: null,
+        personaKey: null,
+        avatarUrl: null,
+        gamesPlayed: 0,
+        gamesWon: 0,
+        ownerWallet: null,
+        ownerDisplayName: "Cara",
+        ownerPublicId: "pub-3",
+        lastGameAt: null,
+        lastActivityAt: recentIso,
+        createdAt: oldIso,
+        updatedAt: recentIso,
+      },
+    ];
+
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/admin/anonymous-overview")) {
+        return new Response(
+          JSON.stringify({
+            last24h: { text_requests: 0, visitors: 0, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+            last7d: { text_requests: 0, visitors: 0, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+            last30d: { text_requests: 0, visitors: 0, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+            source: "postgres",
+            truncated: false,
+            asOf: recentIso,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify(agents), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const mounted = render(<AgentsAdminPanel />);
+    await waitFor(() => expect(mounted.getByRole("table")).not.toBeNull());
+    const table = mounted.getByRole("table");
+
+    fireEvent.click(mounted.getByRole("button", { name: /Created recently/i }));
+    expect(within(table).getByText("NewlyCreated")).not.toBeNull();
+    expect(within(table).queryByText("RecentlyPlayedOld")).toBeNull();
+    expect(within(table).queryByText("EditedOnlyOld")).toBeNull();
+
+    fireEvent.click(mounted.getByRole("button", { name: /Played \(7d\)/i }));
+    expect(within(table).getByText("RecentlyPlayedOld")).not.toBeNull();
+    expect(within(table).queryByText("NewlyCreated")).toBeNull();
+    expect(within(table).queryByText("EditedOnlyOld")).toBeNull();
   });
 });

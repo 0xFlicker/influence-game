@@ -517,7 +517,7 @@ export function createAdminRoutes(
         SELECT user_id,
           count(*)::int AS agent_count,
           count(*) FILTER (WHERE archived_at IS NULL)::int AS active_agent_count,
-          max(greatest(created_at, updated_at)) AS last_agent_at
+          max(greatest(created_at::timestamptz, updated_at::timestamptz))::text AS last_agent_at
         FROM agent_profiles
         GROUP BY user_id
       `),
@@ -669,7 +669,7 @@ export function createAdminRoutes(
         .from(schema.agentProfiles)
         .innerJoin(schema.users, sql`${schema.agentProfiles.userId} = ${schema.users.id}`),
       db.execute<{ agent_profile_id: string; last_game_at: string | null }>(sql`
-        SELECT gp.agent_profile_id, max(g.created_at) AS last_game_at
+        SELECT gp.agent_profile_id, max(g.created_at::timestamptz)::text AS last_game_at
         FROM game_players gp
         JOIN games g ON g.id = gp.game_id
         WHERE gp.agent_profile_id IS NOT NULL

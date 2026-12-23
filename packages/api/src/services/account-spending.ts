@@ -5,12 +5,14 @@ import {
   isCloudRateLimitsActive,
   readCloudAnonymousUsageSummary,
 } from "../lib/aws-dynamodb-rate-limits.js";
+import { containsEmailLike, hasSafePublicDisplayName } from "../lib/display-name.js";
 import {
   ANONYMOUS_ALLOWANCE_WINDOW_DAYS,
   ANONYMOUS_ALLOWANCE_WINDOW_MS,
-  ANONYMOUS_CAMPAIGN_PREVIEW_LIMIT,
   ANONYMOUS_FREE_TURN_LIMIT,
-  ANONYMOUS_GLOBAL_PREVIEW_LIMIT,
+  ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+  resolveAnonymousCampaignLimit,
+  resolveAnonymousGlobalLimit,
 } from "./anonymous-text-usage.js";
 import { GenerationAdmissionError } from "./generation-admission-error.js";
 
@@ -20,6 +22,25 @@ export async function requireAccountAdmin(db: Pick<DrizzleDB, "select">, userId:
     throw new GenerationAdmissionError("admin_required", "Admin access is required.", 403);
   }
   return { sysop };
+}
+
+function safeInferenceLabel(input: {
+  display_name?: string | null;
+  handle?: string | null;
+  wallet_address?: string | null;
+  public_id?: string | null;
+}): string {
+  const rawName = input.display_name?.trim() || null;
+  if (
+    rawName &&
+    !containsEmailLike(rawName) &&
+    hasSafePublicDisplayName({ displayName: rawName, walletAddress: input.wallet_address ?? null })
+  ) {
+    return rawName;
+  }
+  if (input.handle?.trim()) return `@${input.handle.trim()}`;
+  if (input.wallet_address?.trim()) return input.wallet_address.trim();
+  return input.public_id ?? "Account";
 }
 
 /** Source identities are disjoint; game spend is deliberately absent. No raw prompts or responses. */
@@ -75,9 +96,11 @@ export interface AnonymousOperationItem {
   prompt_tokens: number | null;
   completion_tokens: number | null;
   estimated_cost_microusd: number | null;
-  created_at: string;
+  created_at: string | null;
   source: "postgres" | "cloud_dynamodb";
 }
+
+export type AnonymousUsageSource = "postgres" | "cloud_dynamodb" | "merged" | "cloud_unavailable";
 
 function maxIso(a: string | null, b: string | null): string | null {
   if (!a) return b;
@@ -94,8 +117,9 @@ export async function readAnonymousUsageForWindow(
   const sinceMs = days === null ? null : nowMs - days * 86_400_000;
   const sinceIso = sinceMs === null ? null : new Date(sinceMs).toISOString();
   const filter = sql`(${sinceIso}::timestamptz IS NULL OR created_at >= ${sinceIso}::timestamptz)`;
+  const cloudActive = isCloudRateLimitsActive();
 
-  const [pgSummaryRows, pgOperationsRows, cloudSummary] = await Promise.all([
+  const [pgSummaryRows, pgOperationsRows, cloudResult] = await Promise.all([
     db.execute<AnonymousUsageRow>(sql`
       SELECT count(*)::int AS text_requests, count(DISTINCT visitor_hash)::int AS visitors,
         count(*) FILTER (WHERE state = 'failed')::int AS failures,
@@ -117,13 +141,20 @@ export async function readAnonymousUsageForWindow(
       SELECT id, left(visitor_hash, 8) AS visitor_prefix, model, state,
         prompt_tokens, completion_tokens, estimated_cost_microusd, created_at
       FROM anonymous_text_operations WHERE ${filter} ORDER BY created_at DESC, id LIMIT 25`),
-    isCloudRateLimitsActive()
+    cloudActive
       ? readCloudAnonymousUsageSummary({
           nowMs,
           sinceMs,
           allowanceWindowMs: ANONYMOUS_ALLOWANCE_WINDOW_MS,
-        }).catch(() => null)
-      : Promise.resolve(null),
+          replayTtlMs: ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+        }).then(
+          (summary) => ({ ok: true as const, summary }),
+          (error) => ({
+            ok: false as const,
+            error: error instanceof Error ? error.message : "Cloud anonymous usage read failed.",
+          }),
+        )
+      : Promise.resolve({ ok: true as const, summary: null }),
   ]);
 
   const pgSummary: AnonymousUsageRow = pgSummaryRows[0] ?? {
@@ -140,12 +171,26 @@ export async function readAnonymousUsageForWindow(
     source: "postgres",
   }));
 
+  if (!cloudResult.ok) {
+    return {
+      anonymous: pgSummary,
+      anonymousOperations: pgOps,
+      anonymousSource: "cloud_unavailable" as AnonymousUsageSource,
+      anonymousTruncated: false,
+      anonymousCloudError: cloudResult.error,
+      anonymousDetailRetentionMinutes: Math.round(ANONYMOUS_REQUEST_REPLAY_TTL_MS / 60_000),
+    };
+  }
+
+  const cloudSummary = cloudResult.summary;
   if (!cloudSummary) {
     return {
       anonymous: pgSummary,
       anonymousOperations: pgOps,
-      anonymousSource: "postgres" as const,
+      anonymousSource: "postgres" as AnonymousUsageSource,
       anonymousTruncated: false,
+      anonymousCloudError: null,
+      anonymousDetailRetentionMinutes: null,
     };
   }
 
@@ -172,14 +217,20 @@ export async function readAnonymousUsageForWindow(
     last_activity: maxIso(pgSummary.last_activity, cloudSummary.lastActivity),
   };
   const mergedOps = [...cloudOps, ...pgOps]
-    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))
+    .sort((a, b) => {
+      const aMs = a.created_at ? Date.parse(a.created_at) : -Infinity;
+      const bMs = b.created_at ? Date.parse(b.created_at) : -Infinity;
+      return bMs - aMs || a.id.localeCompare(b.id);
+    })
     .slice(0, 25);
 
   return {
     anonymous: mergedSummary,
     anonymousOperations: mergedOps,
-    anonymousSource: hasPg ? ("merged" as const) : ("cloud_dynamodb" as const),
+    anonymousSource: (hasPg ? "merged" : "cloud_dynamodb") as AnonymousUsageSource,
     anonymousTruncated: cloudSummary.truncated,
+    anonymousCloudError: null,
+    anonymousDetailRetentionMinutes: Math.round(ANONYMOUS_REQUEST_REPLAY_TTL_MS / 60_000),
   };
 }
 
@@ -190,12 +241,17 @@ export async function readAnonymousUsageOverview(db: DrizzleDB) {
     readAnonymousUsageForWindow(db, "7d", nowMs),
     readAnonymousUsageForWindow(db, "30d", nowMs),
   ]);
+  const cloudError = day.anonymousCloudError ?? week.anonymousCloudError ?? month.anonymousCloudError;
+  const source: AnonymousUsageSource = cloudError
+    ? "cloud_unavailable"
+    : month.anonymousSource;
   return {
     last24h: day.anonymous,
     last7d: week.anonymous,
     last30d: month.anonymous,
-    source: month.anonymousSource,
-    truncated: month.anonymousTruncated,
+    source,
+    truncated: day.anonymousTruncated || week.anonymousTruncated || month.anonymousTruncated,
+    cloudError,
     asOf: new Date(nowMs).toISOString(),
   };
 }
@@ -241,13 +297,19 @@ export async function readAccountSpending(db: DrizzleDB, actor: string, query: R
   const anonymousPolicy = {
     freeTurnsPerVisitor: ANONYMOUS_FREE_TURN_LIMIT,
     windowDays: ANONYMOUS_ALLOWANCE_WINDOW_DAYS,
-    globalPerMinute: ANONYMOUS_GLOBAL_PREVIEW_LIMIT,
-    campaignPerMinute: ANONYMOUS_CAMPAIGN_PREVIEW_LIMIT,
+    globalPerMinute: resolveAnonymousGlobalLimit(),
+    campaignPerMinute: resolveAnonymousCampaignLimit(),
   };
 
   if (query.userId) {
-    const [accountRow] = await db.execute<{ id: string; public_id: string; handle: string | null; label: string }>(sql`
-      SELECT id, public_id, handle, coalesce(display_name, handle, wallet_address, id) AS label
+    const [accountRow] = await db.execute<{
+      id: string;
+      public_id: string;
+      handle: string | null;
+      display_name: string | null;
+      wallet_address: string | null;
+    }>(sql`
+      SELECT id, public_id, handle, display_name, wallet_address
       FROM users WHERE id = ${query.userId} OR public_id::text = ${query.userId} LIMIT 1`);
     const resolvedUserId = accountRow?.id ?? query.userId;
     const summary = await db.execute(sql`${sources} SELECT ${totals} FROM usage WHERE user_id = ${resolvedUserId} AND ${filter}`);
@@ -256,7 +318,14 @@ export async function readAccountSpending(db: DrizzleDB, actor: string, query: R
       ? await db.execute(sql`${sources} SELECT id, operation_id, kind, model, state, created_at, estimated, actual, prompt_tokens, completion_tokens, pricing_source FROM usage WHERE user_id = ${resolvedUserId} AND operation_id = ${query.operationId} ORDER BY created_at, id LIMIT 100`)
       : [];
     return {
-      accountMeta: accountRow ?? null,
+      accountMeta: accountRow
+        ? {
+            id: accountRow.id,
+            public_id: accountRow.public_id,
+            handle: accountRow.handle,
+            label: safeInferenceLabel(accountRow),
+          }
+        : null,
       summary: summary[0],
       operations: operations.slice(0, 25),
       nextOffset: operations.length > 25 ? offset + 25 : null,
@@ -278,12 +347,17 @@ export async function readAccountSpending(db: DrizzleDB, actor: string, query: R
   `;
 
   const [rows, windowTotalsRows, anonymousData] = await Promise.all([
-    db.execute(sql`${sources}, totals AS (SELECT user_id, ${totals} FROM usage WHERE ${filter} GROUP BY user_id)
-      SELECT u.id, u.public_id, u.handle,
+    db.execute<Record<string, unknown> & {
+      id: string;
+      public_id: string;
+      handle: string | null;
+      display_name: string | null;
+      wallet_address: string | null;
+    }>(sql`${sources}, totals AS (SELECT user_id, ${totals} FROM usage WHERE ${filter} GROUP BY user_id)
+      SELECT u.id, u.public_id, u.handle, u.display_name, u.wallet_address,
         coalesce(p.name,'Free') AS plan_name, coalesce(a.paused,false) AS generation_paused,
         coalesce(r.pending_generations,0) AS pending_generations, coalesce(r.uncertain_generations,0) AS uncertain_generations,
         coalesce(ag.agent_count, 0)::int AS agent_count,
-        coalesce(u.display_name,u.handle,u.wallet_address,u.id) AS label,
         coalesce(t.text_requests,0) AS text_requests, coalesce(t.images,0) AS images, coalesce(t.attempts,0) AS attempts,
         coalesce(t.actual_cost_records,0) AS actual_cost_records, coalesce(t.failures,0) AS failures,
         coalesce(t.actual_microusd,0) AS actual_microusd, coalesce(t.estimated_microusd,0) AS estimated_microusd,
@@ -332,13 +406,28 @@ export async function readAccountSpending(db: DrizzleDB, actor: string, query: R
     readAnonymousUsageForWindow(db, window, nowMs),
   ]);
 
+  const sanitizedAccounts = rows.slice(0, 25).map((row) => {
+    const { display_name, wallet_address, ...rest } = row;
+    return {
+      ...rest,
+      label: safeInferenceLabel({
+        display_name,
+        handle: row.handle,
+        wallet_address,
+        public_id: row.public_id,
+      }),
+    };
+  });
+
   return {
-    accounts: rows.slice(0, 25),
+    accounts: sanitizedAccounts,
     windowTotals: windowTotalsRows[0] ?? null,
     anonymous: anonymousData.anonymous,
     anonymousOperations: anonymousData.anonymousOperations,
     anonymousSource: anonymousData.anonymousSource,
     anonymousTruncated: anonymousData.anonymousTruncated,
+    anonymousCloudError: anonymousData.anonymousCloudError,
+    anonymousDetailRetentionMinutes: anonymousData.anonymousDetailRetentionMinutes,
     anonymousPolicy,
     nextOffset: rows.length > 25 ? offset + 25 : null,
     coverage,

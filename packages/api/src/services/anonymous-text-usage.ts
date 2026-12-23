@@ -18,7 +18,7 @@ import { textProviderAttempts, type TextProviderAttempt } from "./text-provider-
 export const ANONYMOUS_FREE_TURN_LIMIT = 3;
 export const ANONYMOUS_ALLOWANCE_WINDOW_DAYS = 30;
 export const ANONYMOUS_ALLOWANCE_WINDOW_MS = ANONYMOUS_ALLOWANCE_WINDOW_DAYS * 24 * 60 * 60 * 1_000;
-const ANONYMOUS_REQUEST_REPLAY_TTL_MS = 15 * 60 * 1_000;
+export const ANONYMOUS_REQUEST_REPLAY_TTL_MS = 15 * 60 * 1_000;
 const ANONYMOUS_PREVIEW_RATE_WINDOW_MS = 60_000;
 export const ANONYMOUS_GLOBAL_PREVIEW_LIMIT = 25;
 export const ANONYMOUS_CAMPAIGN_PREVIEW_LIMIT = 60;
@@ -53,11 +53,11 @@ function parsePositiveIntEnv(raw: string | undefined, fallback: number): number 
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function resolveAnonymousGlobalLimit(): number {
+export function resolveAnonymousGlobalLimit(): number {
   return parsePositiveIntEnv(process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN, ANONYMOUS_GLOBAL_PREVIEW_LIMIT);
 }
 
-function resolveAnonymousCampaignLimit(): number {
+export function resolveAnonymousCampaignLimit(): number {
   return parsePositiveIntEnv(process.env.ANONYMOUS_PREVIEW_CAMPAIGN_LIMIT_PER_MIN, ANONYMOUS_CAMPAIGN_PREVIEW_LIMIT);
 }
 

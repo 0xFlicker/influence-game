@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import {
   resolveAwsRuntimeCredentials,
   signAwsV4Request,
@@ -52,7 +53,7 @@ export interface CloudAnonymousUsageOperation {
   promptTokens: number | null;
   completionTokens: number | null;
   estimatedCostMicrousd: number | null;
-  createdAt: string;
+  createdAt: string | null;
 }
 
 export interface CloudAnonymousUsageSummary {
@@ -106,6 +107,7 @@ export interface CloudRateLimitsTransport {
     nowMs: number;
     sinceMs: number | null;
     allowanceWindowMs: number;
+    replayTtlMs?: number;
     maxItems?: number;
   }): Promise<CloudAnonymousUsageSummary>;
   claimSingleUseKey(key: string, ttlMs: number, nowMs: number): Promise<boolean>;
@@ -572,6 +574,7 @@ export function createAwsSigV4RateLimitsTransport(
             pk: { S: pk },
             inputHash: { S: inputHash },
             state: { S: "dispatched" },
+            createdAt: { S: new Date(nowMs).toISOString() },
             expiresAtMs: { N: String(expiresAtMs) },
             ttl: { N: String(ttlEpochSeconds) },
           },
@@ -654,19 +657,21 @@ export function createAwsSigV4RateLimitsTransport(
       });
     },
 
-    async scanAnonymousUsage({ nowMs, sinceMs, allowanceWindowMs, maxItems = 1_000 }) {
+    async scanAnonymousUsage({ nowMs, sinceMs, allowanceWindowMs, replayTtlMs = 15 * 60 * 1_000, maxItems = 1_000 }) {
       const maxPages = 5;
       let exclusiveStartKey: Record<string, unknown> | undefined;
       let pages = 0;
       let collected = 0;
       let truncated = false;
-      let visitors = 0;
+      const allowanceVisitors = new Set<string>();
+      const failedOrPendingVisitors = new Set<string>();
       let visitorTurns = 0;
       let lastActivityMs: number | null = null;
       const operations: CloudAnonymousUsageOperation[] = [];
       let reqFailures = 0;
       let reqPending = 0;
-      let reqUnpriced = 0;
+      let reqPricedSucceeded = 0;
+      let reqPricedFailed = 0;
       let reqEstimatedMicrousd = 0;
 
       while (pages < maxPages && collected < maxItems) {
@@ -692,6 +697,7 @@ export function createAwsSigV4RateLimitsTransport(
           collected += 1;
           const pk = item.pk?.S ?? "";
           if (pk.startsWith("anon:visitor:")) {
+            const visitorHash = pk.slice("anon:visitor:".length);
             const turnTimestamps: number[] = [];
             if (Array.isArray(item.turnExpiries?.L)) {
               for (const entry of item.turnExpiries.L) {
@@ -705,8 +711,8 @@ export function createAwsSigV4RateLimitsTransport(
               const updatedMs = item.updatedAt?.S ? Date.parse(item.updatedAt.S) : Number.NaN;
               const fallbackTs = Number.isFinite(updatedMs)
                 ? updatedMs
-                : (Number.isFinite(expMs) && expMs > nowMs ? expMs - allowanceWindowMs : nowMs);
-              if (!(Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs)) {
+                : (Number.isFinite(expMs) && expMs > nowMs ? expMs - allowanceWindowMs : Number.NaN);
+              if (!(Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) && Number.isFinite(fallbackTs)) {
                 const legacyCount = Math.max(0, Math.floor(Number(item.count?.N ?? (item.used?.BOOL ? "1" : "0"))));
                 for (let i = 0; i < legacyCount; i += 1) turnTimestamps.push(fallbackTs);
               }
@@ -715,7 +721,7 @@ export function createAwsSigV4RateLimitsTransport(
               ? turnTimestamps
               : turnTimestamps.filter((ts) => ts >= sinceMs);
             if (matchingTurns.length > 0) {
-              visitors += 1;
+              allowanceVisitors.add(visitorHash);
               visitorTurns += matchingTurns.length;
               const maxTurn = Math.max(...matchingTurns);
               if (lastActivityMs === null || maxTurn > lastActivityMs) lastActivityMs = maxTurn;
@@ -725,9 +731,13 @@ export function createAwsSigV4RateLimitsTransport(
             if (Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) continue;
             const rawRest = pk.slice("anon:req:".length);
             const sepIndex = rawRest.indexOf(":");
-            const visitorHashPrefix = (sepIndex > 0 ? rawRest.slice(0, sepIndex) : rawRest).slice(0, 8);
-            const createdIso = item.createdAt?.S ?? item.updatedAt?.S ?? new Date(nowMs).toISOString();
-            const createdMs = Date.parse(createdIso);
+            const visitorHash = sepIndex > 0 ? rawRest.slice(0, sepIndex) : rawRest;
+            const visitorHashPrefix = visitorHash.slice(0, 8);
+            const inferredCreatedMs = Number.isFinite(expMs) && expMs > 0 ? expMs - replayTtlMs : Number.NaN;
+            const createdIso = item.createdAt?.S
+              ?? item.updatedAt?.S
+              ?? (Number.isFinite(inferredCreatedMs) ? new Date(inferredCreatedMs).toISOString() : null);
+            const createdMs = createdIso ? Date.parse(createdIso) : Number.NaN;
             if (sinceMs !== null && Number.isFinite(createdMs) && createdMs < sinceMs) continue;
             if (Number.isFinite(createdMs) && (lastActivityMs === null || createdMs > lastActivityMs)) {
               lastActivityMs = createdMs;
@@ -736,18 +746,27 @@ export function createAwsSigV4RateLimitsTransport(
             const promptTokens = item.promptTokens?.N ? Number(item.promptTokens.N) : null;
             const completionTokens = item.completionTokens?.N ? Number(item.completionTokens.N) : null;
             const estimatedCostMicrousd = item.estimatedCostMicrousd?.N ? Number(item.estimatedCostMicrousd.N) : null;
-            if (state === "failed") reqFailures += 1;
-            if (state === "dispatched" || state === "uncertain") reqPending += 1;
-            if (estimatedCostMicrousd === null) reqUnpriced += 1;
-            else if (Number.isFinite(estimatedCostMicrousd)) reqEstimatedMicrousd += estimatedCostMicrousd;
+            const hasPrice = estimatedCostMicrousd !== null && Number.isFinite(estimatedCostMicrousd);
+            if (state === "failed") {
+              reqFailures += 1;
+              failedOrPendingVisitors.add(visitorHash);
+              if (hasPrice) reqPricedFailed += 1;
+            } else if (state === "dispatched" || state === "uncertain") {
+              reqPending += 1;
+              failedOrPendingVisitors.add(visitorHash);
+            } else if (hasPrice) {
+              reqPricedSucceeded += 1;
+            }
+            if (hasPrice) reqEstimatedMicrousd += estimatedCostMicrousd;
+            const opaqueId = `cloud:${createHash("sha256").update(pk).digest("hex").slice(0, 16)}`;
             operations.push({
-              id: `cloud:${pk.slice("anon:req:".length)}`,
+              id: opaqueId,
               visitorHashPrefix,
               model: item.model?.S ?? null,
               state,
               promptTokens: promptTokens !== null && Number.isFinite(promptTokens) ? promptTokens : null,
               completionTokens: completionTokens !== null && Number.isFinite(completionTokens) ? completionTokens : null,
-              estimatedCostMicrousd: estimatedCostMicrousd !== null && Number.isFinite(estimatedCostMicrousd) ? estimatedCostMicrousd : null,
+              estimatedCostMicrousd: hasPrice ? estimatedCostMicrousd : null,
               createdAt: createdIso,
             });
           }
@@ -758,13 +777,24 @@ export function createAwsSigV4RateLimitsTransport(
       }
       if (exclusiveStartKey) truncated = true;
 
-      operations.sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt));
+      operations.sort((a, b) => {
+        const aMs = a.createdAt ? Date.parse(a.createdAt) : -Infinity;
+        const bMs = b.createdAt ? Date.parse(b.createdAt) : -Infinity;
+        return bMs - aMs || a.id.localeCompare(b.id);
+      });
+
+      const allVisitors = new Set([...allowanceVisitors, ...failedOrPendingVisitors]);
+      // Allowance turns track succeeded + in-flight/uncertain turns (failed turns are decremented).
+      const totalRequests = visitorTurns + reqFailures;
+      const totalPriced = Math.min(visitorTurns, reqPricedSucceeded) + reqPricedFailed;
+      const unpriced = Math.max(0, totalRequests - totalPriced);
+
       return {
-        visitors,
-        textRequests: Math.max(visitorTurns, operations.length),
+        visitors: allVisitors.size,
+        textRequests: totalRequests,
         failures: reqFailures,
         pending: reqPending,
-        unpriced: reqUnpriced,
+        unpriced,
         estimatedMicrousd: reqEstimatedMicrousd,
         lastActivity: lastActivityMs !== null ? new Date(lastActivityMs).toISOString() : null,
         operations: operations.slice(0, 25),
@@ -1105,7 +1135,7 @@ export async function completeCloudAnonymousRequest(
 }
 
 export async function readCloudAnonymousUsageSummary(
-  options: { nowMs?: number; sinceMs: number | null; allowanceWindowMs: number; maxItems?: number; env?: NodeJS.ProcessEnv },
+  options: { nowMs?: number; sinceMs: number | null; allowanceWindowMs: number; replayTtlMs?: number; maxItems?: number; env?: NodeJS.ProcessEnv },
 ): Promise<CloudAnonymousUsageSummary | null> {
   const transport = resolveTransport(options.env);
   if (!transport?.scanAnonymousUsage) return null;
@@ -1113,6 +1143,7 @@ export async function readCloudAnonymousUsageSummary(
     nowMs: options.nowMs ?? Date.now(),
     sinceMs: options.sinceMs,
     allowanceWindowMs: options.allowanceWindowMs,
+    replayTtlMs: options.replayTtlMs,
     maxItems: options.maxItems,
   });
 }

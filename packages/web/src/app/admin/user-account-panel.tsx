@@ -175,6 +175,8 @@ export function UserDirectory() {
   const [banError, setBanError] = useState("");
   const [banStatus, setBanStatus] = useState("");
   const [banBusy, setBanBusy] = useState(false);
+  const usersRequestRef = useRef(0);
+  const anonRequestRef = useRef(0);
 
   function handleSort(column: UserSortKey) {
     setSortDirection(column === sortKey && sortDirection === "desc" ? "asc" : "desc");
@@ -218,26 +220,43 @@ export function UserDirectory() {
     }
   }, [operator]);
 
-  const reloadUsers = useCallback(async () => {
-    setLoadError("");
+  const reloadAnonOverview = useCallback(async () => {
+    const req = ++anonRequestRef.current;
     try {
-      const rows = await listAdminUsers();
-      setUsers(rows);
-    } catch (error) {
-      setLoadError(message(error));
+      const overview = await getAdminAnonymousOverview();
+      if (req === anonRequestRef.current && overview && typeof overview === "object" && overview.last7d && overview.last24h) {
+        setAnonOverview(overview);
+      }
+    } catch {
+      // Non-blocking secondary KPI card
     }
   }, []);
 
-  useEffect(() => {
-    let current = true;
-    void listAdminUsers().then(rows => { if (current) setUsers(rows); }, error => { if (current) setLoadError(message(error)); });
-    void getAdminAnonymousOverview().then(overview => {
-      if (current && overview && typeof overview === "object" && overview.last7d && overview.last24h) {
-        setAnonOverview(overview);
-      }
-    }, () => {});
-    return () => { current = false; };
+  const reloadUsers = useCallback(async () => {
+    const req = ++usersRequestRef.current;
+    setLoadError("");
+    try {
+      const rows = await listAdminUsers();
+      if (req === usersRequestRef.current) setUsers(rows);
+    } catch (error) {
+      if (req === usersRequestRef.current) setLoadError(message(error));
+    }
   }, []);
+
+  const refreshDirectory = useCallback(() => {
+    void reloadUsers();
+    void reloadAnonOverview();
+  }, [reloadUsers, reloadAnonOverview]);
+
+  useEffect(() => {
+    refreshDirectory();
+    const usersReq = usersRequestRef;
+    const anonReq = anonRequestRef;
+    return () => {
+      usersReq.current += 1;
+      anonReq.current += 1;
+    };
+  }, [refreshDirectory]);
 
   function changeModEventsOutcome(nextOutcome: "" | "rejected" | "unavailable") {
     modEventsFilterRef.current = { offset: 0, outcome: nextOutcome };
@@ -326,7 +345,7 @@ export function UserDirectory() {
       );
       await Promise.all([
         loadIdentityBans(),
-        listAdminUsers().then(setUsers, () => {}),
+        reloadUsers(),
       ]);
     } catch (error) {
       setBanError(message(error));
@@ -460,7 +479,7 @@ export function UserDirectory() {
             <Link href="/admin/agents" className={opsButtonClass}>
               Agents
             </Link>
-            <button type="button" className={opsButtonClass} onClick={() => void reloadUsers()}>
+            <button type="button" className={opsButtonClass} onClick={refreshDirectory}>
               Refresh
             </button>
           </>
@@ -505,13 +524,19 @@ export function UserDirectory() {
           />
           <AdminKpiCard
             label="Anon visitors (7d)"
-            value={anonOverview?.last7d?.visitors ?? "—"}
-            sub={
-              anonOverview?.last7d
-                ? `${anonOverview.last7d.text_requests} previews · ${anonOverview.last24h?.visitors ?? 0} in 24h`
-                : "View anonymous pool"
+            value={
+              anonOverview?.source === "cloud_unavailable"
+                ? "Unavailable"
+                : (anonOverview?.last7d?.visitors ?? "—")
             }
-            tone="amber"
+            sub={
+              anonOverview?.source === "cloud_unavailable"
+                ? "Cloud scan failed — open Inference"
+                : anonOverview?.last7d
+                  ? `${anonOverview.last7d.text_requests} previews · ${anonOverview.last24h?.visitors ?? 0} in 24h`
+                  : "View anonymous pool"
+            }
+            tone={anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
             href="/admin/inference#anonymous"
           />
         </AdminKpiStrip>
@@ -711,6 +736,7 @@ export function UserDirectory() {
                   sortKey={sortKey}
                   direction={sortDirection}
                   onSort={handleSort}
+                  defaultDirection="desc"
                 />
                 <th scope="col" className="px-4 py-3 text-xs font-medium text-white/40">
                   Status &amp; Roles
@@ -722,6 +748,7 @@ export function UserDirectory() {
                   direction={sortDirection}
                   onSort={handleSort}
                   align="right"
+                  defaultDirection="desc"
                 />
                 <SortableColumnHeader
                   column="games"
@@ -730,6 +757,7 @@ export function UserDirectory() {
                   direction={sortDirection}
                   onSort={handleSort}
                   align="right"
+                  defaultDirection="desc"
                 />
                 <SortableColumnHeader
                   column="inference"
@@ -738,6 +766,7 @@ export function UserDirectory() {
                   direction={sortDirection}
                   onSort={handleSort}
                   align="right"
+                  defaultDirection="desc"
                 />
                 <SortableColumnHeader
                   column="activity"
@@ -746,6 +775,7 @@ export function UserDirectory() {
                   direction={sortDirection}
                   onSort={handleSort}
                   align="right"
+                  defaultDirection="desc"
                 />
                 <SortableColumnHeader
                   column="created"
@@ -754,6 +784,7 @@ export function UserDirectory() {
                   direction={sortDirection}
                   onSort={handleSort}
                   align="right"
+                  defaultDirection="desc"
                 />
                 <th scope="col" className="px-4 py-3 text-right text-xs font-medium text-white/40">
                   Actions
@@ -894,7 +925,8 @@ export function UserDirectory() {
                               publicId={user.publicId}
                               accountName={name}
                               assigned={user.roles}
-                              onChange={(role, assigned) =>
+                              onChange={(role, assigned) => {
+                                usersRequestRef.current += 1;
                                 setUsers(
                                   (current) =>
                                     current?.map((candidate) =>
@@ -902,8 +934,8 @@ export function UserDirectory() {
                                         ? { ...candidate, roles: updateRoles(candidate.roles, role, assigned) }
                                         : candidate,
                                     ) ?? null,
-                                )
-                              }
+                                );
+                              }}
                             />
                           </div>
                         </td>

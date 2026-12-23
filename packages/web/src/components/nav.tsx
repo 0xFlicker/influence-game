@@ -39,8 +39,16 @@ function PuzzlerLink({ onClick }: { onClick: () => void }) {
   return allowed ? <Link href="/admin/puzzler" className="influence-copy hover:text-text-primary transition-colors" onClick={onClick}>Puzzler</Link> : null;
 }
 
-function ModerationNavLinkWithQuery({ onClick, enabled }: { onClick: () => void; enabled: boolean }) {
-  const { data } = useModerationPendingCount(enabled);
+function ModerationNavLinkWithQuery({
+  onClick,
+  enabled,
+  principalScope,
+}: {
+  onClick: () => void;
+  enabled: boolean;
+  principalScope: string;
+}) {
+  const { data } = useModerationPendingCount(enabled, principalScope);
   const count = data?.pendingCount ?? 0;
   const badgeText = count > 99 ? "99+" : String(count);
   const detailParts = data
@@ -76,7 +84,15 @@ function ModerationNavLinkWithQuery({ onClick, enabled }: { onClick: () => void;
   );
 }
 
-export function ModerationNavLink({ onClick, enabled = true }: { onClick: () => void; enabled?: boolean }) {
+export function ModerationNavLink({
+  onClick,
+  enabled = true,
+  principalScope = "default",
+}: {
+  onClick: () => void;
+  enabled?: boolean;
+  principalScope?: string;
+}) {
   const queryClient = useContext(QueryClientContext);
   if (!queryClient) {
     return (
@@ -85,13 +101,14 @@ export function ModerationNavLink({ onClick, enabled = true }: { onClick: () => 
       </Link>
     );
   }
-  return <ModerationNavLinkWithQuery onClick={onClick} enabled={enabled} />;
+  return <ModerationNavLinkWithQuery onClick={onClick} enabled={enabled} principalScope={principalScope} />;
 }
 
 export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu?: boolean; createAgentHref?: string }) {
   const [mobileOpen, setMobileOpen] = useState(false);
-  const { ready, authenticated, openSignIn, logout, loggingOut } = useAuth();
-  const { isAdmin, roles = [], loading: permissionsLoading, hasPermission } = usePermissions();
+  const { ready, authenticated, account, tokenClaims, openSignIn, logout, loggingOut } = useAuth();
+  const { isAdmin, roles = [], permissions = [], loading: permissionsLoading, hasPermission } = usePermissions();
+  const moderationScope = `${account?.id ?? tokenClaims?.userId ?? "guest"}:${[...roles].sort().join(",")}:${permissions.includes("escalate_agent_moderation") ? "esc" : "ord"}`;
   const canAccessAdmin = isAdmin || hasPermission("manage_invites");
   const pathname = usePathname();
   const { suppressWebsiteAuthChrome, isMiniApp, contextUser } = useMiniApp();
@@ -139,7 +156,11 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
       )}
 
       {authenticated && hasPermission("review_agent_content") && (
-        <ModerationNavLink onClick={() => setMobileOpen(false)} enabled={authenticated && !isSigningOut} />
+        <ModerationNavLink
+          onClick={() => setMobileOpen(false)}
+          enabled={authenticated && !isSigningOut}
+          principalScope={moderationScope}
+        />
       )}
       {authenticated && canAccessAdmin && (
         <Link href="/admin" className="influence-copy hover:text-text-primary transition-colors" onClick={() => setMobileOpen(false)}>

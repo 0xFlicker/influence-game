@@ -12,6 +12,7 @@ export function SortableColumnHeader<Key extends string>({
   direction,
   onSort,
   align = "left",
+  defaultDirection = "asc",
 }: {
   column: Key;
   label: string;
@@ -19,8 +20,12 @@ export function SortableColumnHeader<Key extends string>({
   direction: SortDirection;
   onSort: (column: Key) => void;
   align?: "left" | "center" | "right";
+  defaultDirection?: SortDirection;
 }) {
   const active = column === sortKey;
+  const nextDirection: SortDirection = active
+    ? (direction === "asc" ? "desc" : "asc")
+    : defaultDirection;
   const alignClass =
     align === "center"
       ? "text-center"
@@ -37,7 +42,7 @@ export function SortableColumnHeader<Key extends string>({
         type="button"
         onClick={() => onSort(column)}
         className={`inline-flex min-h-8 items-center gap-1 rounded text-inherit hover:text-white focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-400 ${align === "right" ? "justify-end" : ""}`}
-        aria-label={`Sort by ${label} ${active && direction === "asc" ? "descending" : "ascending"}`}
+        aria-label={`Sort by ${label} ${nextDirection === "asc" ? "ascending" : "descending"}`}
       >
         {label}{" "}
         <span aria-hidden="true" className={active ? "text-indigo-300" : "text-white/25"}>

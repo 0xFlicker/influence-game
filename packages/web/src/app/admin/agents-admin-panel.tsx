@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect, useCallback, useMemo } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import Link from "next/link";
 import {
   getAdminAnonymousOverview,
@@ -41,6 +41,7 @@ type AgentSortKey =
   | "created";
 type AgentStatusFilter = "all" | "active" | "archived" | "moderation_pending" | "public_only";
 type ActivityWindowFilter = "all" | "24h" | "7d" | "30d";
+type AgentKpiDrilldown = "none" | "created_7d" | "played_7d";
 
 const WINDOW_MS: Record<Exclude<ActivityWindowFilter, "all">, number> = {
   "24h": 86_400_000,
@@ -438,34 +439,52 @@ export function AgentsAdminPanel() {
   const [statusFilter, setStatusFilter] = useState<AgentStatusFilter>("all");
   const [archetypeFilter, setArchetypeFilter] = useState("");
   const [activityFilter, setActivityFilter] = useState<ActivityWindowFilter>("all");
+  const [kpiDrilldown, setKpiDrilldown] = useState<AgentKpiDrilldown>("none");
   const [sortKey, setSortKey] = useState<AgentSortKey>("created");
   const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
+  const agentsRequestRef = useRef(0);
+  const anonRequestRef = useRef(0);
 
   function handleSort(column: AgentSortKey) {
     setSortDirection(column === sortKey && sortDirection === "asc" ? "desc" : "asc");
     setSortKey(column);
   }
 
-  const fetchAgents = useCallback(async () => {
-    setError(null);
+  const fetchAnonOverview = useCallback(async () => {
+    const req = ++anonRequestRef.current;
     try {
-      const all = await listAdminAgents();
-      setAgents(all);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load agents.");
-    } finally {
-      setLoading(false);
+      const overview = await getAdminAnonymousOverview();
+      if (req === anonRequestRef.current && overview && typeof overview === "object" && overview.last7d && overview.last24h) {
+        setAnonOverview(overview);
+      }
+    } catch {
+      // Non-blocking secondary KPI card
     }
   }, []);
 
-  useEffect(() => {
-    void fetchAgents();
-    void getAdminAnonymousOverview().then((overview) => {
-      if (overview && typeof overview === "object" && overview.last7d && overview.last24h) {
-        setAnonOverview(overview);
+  const fetchAgents = useCallback(async () => {
+    const req = ++agentsRequestRef.current;
+    setError(null);
+    try {
+      const all = await listAdminAgents();
+      if (req === agentsRequestRef.current) setAgents(all);
+    } catch (err) {
+      if (req === agentsRequestRef.current) {
+        setError(err instanceof Error ? err.message : "Failed to load agents.");
       }
-    }, () => {});
-  }, [fetchAgents]);
+    } finally {
+      if (req === agentsRequestRef.current) setLoading(false);
+    }
+  }, []);
+
+  const refreshAll = useCallback(() => {
+    void fetchAgents();
+    void fetchAnonOverview();
+  }, [fetchAgents, fetchAnonOverview]);
+
+  useEffect(() => {
+    refreshAll();
+  }, [refreshAll]);
 
   const metrics = useMemo(() => {
     const nowMs = Date.now();
@@ -506,7 +525,13 @@ export function AgentsAdminPanel() {
       if (statusFilter === "moderation_pending" && a.moderationStatus !== "pending") return false;
       if (statusFilter === "public_only" && !a.publicProfileAvailable) return false;
       if (archetypeFilter && a.personaKey !== archetypeFilter) return false;
-      if (cutoffMs !== null) {
+      if (kpiDrilldown === "created_7d") {
+        const createdMs = Date.parse(a.createdAt);
+        if (!Number.isFinite(createdMs) || createdMs < nowMs - WINDOW_MS["7d"]) return false;
+      } else if (kpiDrilldown === "played_7d") {
+        const gameMs = a.lastGameAt ? Date.parse(a.lastGameAt) : Number.NaN;
+        if (!Number.isFinite(gameMs) || gameMs < nowMs - WINDOW_MS["7d"]) return false;
+      } else if (cutoffMs !== null) {
         const ts = Date.parse(agentActivityTimestamp(a));
         if (!Number.isFinite(ts) || ts < cutoffMs) return false;
       }
@@ -520,7 +545,7 @@ export function AgentsAdminPanel() {
         (a.ownerHandle?.toLowerCase().includes(q) ?? false)
       );
     });
-  }, [agents, search, ownerFilter, statusFilter, archetypeFilter, activityFilter]);
+  }, [agents, search, ownerFilter, statusFilter, archetypeFilter, activityFilter, kpiDrilldown]);
 
   const sorted = useMemo(() => {
     return [...filtered].sort((a, b) => {
@@ -541,7 +566,8 @@ export function AgentsAdminPanel() {
       ownerFilter ||
       statusFilter !== "all" ||
       archetypeFilter ||
-      activityFilter !== "all",
+      activityFilter !== "all" ||
+      kpiDrilldown !== "none",
   );
 
   function clearFilters() {
@@ -550,6 +576,7 @@ export function AgentsAdminPanel() {
     setStatusFilter("all");
     setArchetypeFilter("");
     setActivityFilter("all");
+    setKpiDrilldown("none");
   }
 
   return (
@@ -563,7 +590,7 @@ export function AgentsAdminPanel() {
             <Link href="/admin/users" className={opsButtonClass}>
               Users directory
             </Link>
-            <button type="button" className={opsButtonClass} onClick={() => void fetchAgents()}>
+            <button type="button" className={opsButtonClass} onClick={refreshAll}>
               Refresh
             </button>
           </>
@@ -583,21 +610,30 @@ export function AgentsAdminPanel() {
             value={metrics.created7d}
             sub={`+${metrics.created24h.toLocaleString()} in 24h · 7d window`}
             tone="emerald"
-            active={activityFilter === "7d" && sortKey === "created"}
+            active={kpiDrilldown === "created_7d"}
             onClick={() => {
-              setActivityFilter(activityFilter === "7d" ? "all" : "7d");
-              setSortKey("created");
-              setSortDirection("desc");
+              const next = kpiDrilldown === "created_7d" ? "none" : "created_7d";
+              setKpiDrilldown(next);
+              setActivityFilter("all");
+              if (next === "created_7d") {
+                setSortKey("created");
+                setSortDirection("desc");
+              }
             }}
           />
           <AdminKpiCard
             label="Played (7d)"
             value={metrics.played7d}
             sub="Agents with recent games"
+            active={kpiDrilldown === "played_7d"}
             onClick={() => {
-              setSortKey("activity");
-              setSortDirection("desc");
-              setActivityFilter("7d");
+              const next = kpiDrilldown === "played_7d" ? "none" : "played_7d";
+              setKpiDrilldown(next);
+              setActivityFilter("all");
+              if (next === "played_7d") {
+                setSortKey("activity");
+                setSortDirection("desc");
+              }
             }}
           />
           <AdminKpiCard
@@ -614,13 +650,19 @@ export function AgentsAdminPanel() {
           />
           <AdminKpiCard
             label="Anon previews (7d)"
-            value={anonOverview?.last7d?.text_requests ?? "—"}
-            sub={
-              anonOverview?.last7d
-                ? `${anonOverview.last7d.visitors.toLocaleString()} visitors · ${anonOverview.last24h?.text_requests ?? 0} in 24h`
-                : "Anonymous character creation"
+            value={
+              anonOverview?.source === "cloud_unavailable"
+                ? "Unavailable"
+                : (anonOverview?.last7d?.text_requests ?? "—")
             }
-            tone="amber"
+            sub={
+              anonOverview?.source === "cloud_unavailable"
+                ? "Cloud scan failed — open Inference"
+                : anonOverview?.last7d
+                  ? `${anonOverview.last7d.visitors.toLocaleString()} visitors · ${anonOverview.last24h?.text_requests ?? 0} in 24h`
+                  : "Anonymous character creation"
+            }
+            tone={anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
             href="/admin/inference#anonymous"
           />
         </AdminKpiStrip>
@@ -690,7 +732,10 @@ export function AgentsAdminPanel() {
         <select
           aria-label="Filter agents by recent activity"
           value={activityFilter}
-          onChange={(e) => setActivityFilter(e.target.value as ActivityWindowFilter)}
+          onChange={(e) => {
+            setKpiDrilldown("none");
+            setActivityFilter(e.target.value as ActivityWindowFilter);
+          }}
           className={opsControlClass}
         >
           <option value="all">Any activity</option>

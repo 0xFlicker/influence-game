@@ -4320,8 +4320,9 @@ export interface AdminAnonymousOverview {
   last24h: AdminAnonymousWindowStats;
   last7d: AdminAnonymousWindowStats;
   last30d: AdminAnonymousWindowStats;
-  source: "postgres" | "cloud_dynamodb" | "merged";
+  source: "postgres" | "cloud_dynamodb" | "merged" | "cloud_unavailable";
   truncated: boolean;
+  cloudError?: string | null;
   asOf: string;
 }
 
