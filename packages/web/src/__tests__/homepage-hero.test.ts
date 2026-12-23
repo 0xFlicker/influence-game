@@ -61,4 +61,10 @@ describe("homepage broadcast revamp contract", () => {
     expect(speechRule).not.toContain("overflow: hidden");
     expect(homeCssSource).not.toMatch(/\.thoughtBubbleText,\s*\.speechBubbleQuote p\s*\{[^}]*-webkit-line-clamp/);
   });
+
+  it("docks the AI assistant bar to the bottom of the viewport with consent-banner awareness", () => {
+    const dockRule = homeCssSource.match(/\.aiDockBand\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(dockRule).toContain("position: sticky");
+    expect(dockRule).toContain("bottom: var(--consent-banner-height, 0px)");
+  });
 });

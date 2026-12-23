@@ -32,7 +32,7 @@
   --stage-mood-rgb: 139 92 246;
   position: relative;
   isolation: isolate;
-  height: clamp(580px, 76svh, 710px);
+  height: clamp(580px, calc(100svh - 69px - var(--consent-banner-height, 0px)), 820px);
   overflow: hidden;
   background: #09070d;
   transition:
@@ -212,9 +212,34 @@
     filter 500ms ease;
 }
 
-/* Reserve upper vertical clearance for full-width top bubbles on cramped desktop and mobile viewports (F-028) */
-.broadcastStage[data-bubble-top="true"] .stageActor {
-  height: 66%;
+/* Pin cast heads to the upper portrait zone when speech/thought bubbles stack below their heads */
+.broadcastStage[data-bubble-below="true"] .stageCastLayer {
+  inset: 78px 0 0;
+}
+
+.broadcastStage[data-bubble-below="true"] .stageActor {
+  top: 0;
+  bottom: auto;
+  height: clamp(240px, 54%, 360px);
+  transform-origin: center top;
+  transform: translate3d(-50%, 16px, 0) scale(0.84);
+}
+
+.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"] {
+  transform: translate3d(-50%, 0, 0) scale(1.06);
+}
+
+.broadcastStage[data-bubble-below="true"] .stageActorFrame {
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 96%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 58%, transparent 96%);
+}
+
+.broadcastStage[data-bubble-below="true"] .stageBubbleAnchor {
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  padding-top: var(--below-head-clearance, 168px);
+  padding-bottom: 10px;
 }
 
 /* Active speaker holds one steady, zoomed-in foreground plane across both thinking and speaking */
@@ -367,13 +392,14 @@
   right: min(calc(100% - var(--spot-x, 70%) + 76px), calc(100% - min(580px, 54vw) - 16px));
 }
 
-.headBubbleSlot[data-side="top"] {
+.headBubbleSlot[data-side="below"] {
   position: relative;
   top: auto;
   left: auto;
   right: auto;
   width: 100%;
-  margin-top: 12px;
+  max-width: 720px;
+  margin: 0 auto;
 }
 
 .measuredThoughtDot {
@@ -402,8 +428,8 @@
   flex-direction: row-reverse;
 }
 
-.thoughtBubbleWrap[data-side="top"] {
-  flex-direction: column-reverse;
+.thoughtBubbleWrap[data-side="below"] {
+  flex-direction: column;
   align-items: stretch;
 }
 
@@ -428,13 +454,18 @@
   flex-direction: row-reverse;
 }
 
-.thoughtTailDots[data-side="top"] {
-  top: calc(100% + 6px);
+.thoughtTailDots[data-side="below"] {
+  bottom: calc(100% + 3px);
   left: clamp(28px, var(--spot-x, 50%), calc(100% - 36px));
   transform: translateX(-50%);
-  flex-direction: column-reverse;
-  gap: 5px;
+  flex-direction: column;
+  align-items: center;
+  gap: 3px;
 }
+
+.thoughtTailDots[data-side="below"] .thoughtDotSm { width: 6px; height: 6px; }
+.thoughtTailDots[data-side="below"] .thoughtDotMd { width: 9px; height: 9px; }
+.thoughtTailDots[data-side="below"] .thoughtDotLg { width: 13px; height: 13px; }
 
 .thoughtDotSm,
 .thoughtDotMd,
@@ -543,7 +574,7 @@
   height: 100%;
   max-width: 1280px;
   margin: 0 auto;
-  padding: 26px clamp(20px, 3vw, 40px) 78px;
+  padding: 26px clamp(20px, 3vw, 40px) 104px;
   display: flex;
   flex-direction: column;
   pointer-events: none;
@@ -833,14 +864,22 @@
 }
 
 /* ---------------------------------------------------------------------------
-   Floating AI Assistant Bar (Overlaps Bottom Edge of Stage)
+   Sticky Bottom AI Assistant Bar (Docked to Bottom of Viewport)
    --------------------------------------------------------------------------- */
 
 .aiDockBand {
-  position: relative;
-  z-index: 20;
-  margin-top: -72px;
-  padding: 0 clamp(16px, 3vw, 40px) 16px;
+  position: sticky;
+  bottom: var(--consent-banner-height, 0px);
+  z-index: 30;
+  margin-top: -100px;
+  padding: 16px clamp(16px, 3vw, 40px) calc(14px + env(safe-area-inset-bottom, 0px));
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    transparent 0%,
+    rgba(11, 9, 14, 0.72) 44%,
+    rgba(11, 9, 14, 0.94) 100%
+  );
 }
 
 .aiDockForm {
@@ -848,14 +887,15 @@
   width: 100%;
   max-width: 800px;
   margin: 0 auto;
+  pointer-events: none;
 }
 
 .aiDraftSlot {
-  height: 36px;
-  margin-bottom: 6px;
+  min-height: 0;
   display: flex;
   align-items: flex-end;
   justify-content: flex-end;
+  pointer-events: none;
   transition:
     opacity 200ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 220ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -865,9 +905,11 @@
 .aiDraftRow {
   display: flex;
   justify-content: flex-end;
+  margin-bottom: 8px;
 }
 
 .aiDraftPill {
+  pointer-events: auto;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -891,6 +933,7 @@
 
 .aiComposerWrap {
   position: relative;
+  pointer-events: auto;
 }
 
 .aiDockShell {
@@ -1012,6 +1055,7 @@
 }
 
 .aiDockError {
+  pointer-events: auto;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1151,7 +1195,7 @@
 .inner {
   max-width: 1280px;
   margin: 0 auto;
-  padding: 28px clamp(20px, 3vw, 40px) 48px;
+  padding: 28px clamp(20px, 3vw, 40px) 128px;
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -1375,20 +1419,78 @@
 
 @media (max-width: 720px) {
   .broadcastStage {
-    height: 610px;
+    height: clamp(410px, calc(100svh - 69px - var(--consent-banner-height, 0px)), 840px);
   }
 
   .stageHud {
-    padding: 18px 16px 76px;
+    padding: 14px 16px 92px;
   }
 
-  .stageCastLayer {
-    inset: 68px 0 0;
+  .stageTopBar {
+    gap: 8px 12px;
   }
 
-  .stageActor {
-    width: clamp(230px, 60vw, 320px);
-    height: 68%;
+  .stageHeadline {
+    font-size: clamp(23px, 6.2vw, 30px);
+  }
+
+  .kindTab {
+    min-height: 32px;
+    padding: 4px 14px;
+  }
+
+  .stageCastLayer,
+  .broadcastStage[data-bubble-below="true"] .stageCastLayer {
+    inset: 96px 0 0;
+  }
+
+  .stageActor,
+  .broadcastStage[data-bubble-below="true"] .stageActor {
+    top: 0;
+    bottom: auto;
+    width: clamp(210px, 56vw, 290px);
+    height: clamp(235px, 44%, 330px);
+    transform-origin: center top;
+  }
+
+  .stageFooterBar {
+    flex-direction: row;
+    flex-wrap: nowrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+  }
+
+  .stageMetaRow {
+    flex: 1 1 auto;
+    min-width: 0;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 4px;
+  }
+
+  .stageGameTitle {
+    max-width: 100%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .stageControlsRow {
+    flex: none;
+    justify-content: flex-end;
+    gap: 4px;
+  }
+
+  .stageWatchBtn {
+    min-height: 36px;
+    padding: 6px 14px;
+    font-size: 13px;
+  }
+
+  .stageGhostIconBtn {
+    width: 36px;
+    height: 36px;
   }
 
   .thoughtBubble {
@@ -1413,13 +1515,14 @@
 
   .headBubbleSlot,
   .headBubbleSlot[data-side="right"],
-  .headBubbleSlot[data-side="left"] {
+  .headBubbleSlot[data-side="left"],
+  .headBubbleSlot[data-side="below"] {
     position: relative;
     top: auto;
     left: auto;
     right: auto;
     width: 100%;
-    margin-top: 12px;
+    margin-top: 0;
   }
 
   .ideasGrid {

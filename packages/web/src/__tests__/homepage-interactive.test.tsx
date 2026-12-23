@@ -603,17 +603,17 @@ describe("HomepageBroadcastStage", () => {
       Object.defineProperty(crampedImg, "naturalWidth", { configurable: true, value: 800 });
       Object.defineProperty(crampedImg, "naturalHeight", { configurable: true, value: 1400 });
       fireEvent.load(crampedImg);
-      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewCramped.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
 
-      // Stepping from thinking to speaking keeps top placement stable (no 66% -> 88% actor jump, F-028)
+      // Stepping from thinking to speaking keeps below-head placement stable (no below <-> beside actor jump, F-028)
       clickStageSide(viewCramped.container, "right");
-      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
-      expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+      expect(viewCramped.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
+      expect(crampedAnchor.querySelector('[data-side="below"]')).toBeTruthy();
 
-      // Resizing cast layer to wide (1280px) exits top mode; dispatching an actor-only resize event updates caret to 88% headY (F-033)
+      // Resizing cast layer to wide (1280px) exits below-head mode; dispatching an actor-only resize event updates caret to 88% headY (F-033)
       width = 1280;
       dispatchResizeFor(crampedCast);
-      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeNull();
+      expect(viewCramped.container.querySelector('section[data-bubble-below="true"]')).toBeNull();
       actorHeight = 568;
       dispatchResizeFor(crampedActor);
       const wideSlot = crampedAnchor.querySelector('[data-side="right"]') as HTMLElement;
@@ -654,13 +654,13 @@ describe("HomepageBroadcastStage", () => {
       Object.defineProperty(threshImg, "naturalWidth", { configurable: true, value: 450 });
       Object.defineProperty(threshImg, "naturalHeight", { configurable: true, value: 1000 });
       fireEvent.load(threshImg);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewThresh.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
 
-      threshActorH = 453; // 66% of 686
+      threshActorH = 340; // below-head top-pinned height
       dispatchResizeFor(threshActor);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewThresh.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
       dispatchResizeFor(threshActor);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewThresh.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
       viewThresh.unmount();
 
       // 7. Off-center headRectangle cutout (730x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
@@ -697,19 +697,19 @@ describe("HomepageBroadcastStage", () => {
       Object.defineProperty(offImg, "naturalWidth", { configurable: true, value: 400 });
       Object.defineProperty(offImg, "naturalHeight", { configurable: true, value: 1000 });
       fireEvent.load(offImg);
-      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewOffCenter.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
 
-      offActorH = 341; // 66% of 516
+      offActorH = 300; // below-head top-pinned height
       dispatchResizeFor(offActor);
-      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewOffCenter.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
       dispatchResizeFor(offActor);
-      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewOffCenter.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
     }
   });
 
-  test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {
+  test("renders mobile head bubble below top-pinned heads with upward caret/dots and head clearance (F-023)", () => {
     const prevMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({
       matches: query.includes("max-width: 720px"),
@@ -724,19 +724,39 @@ describe("HomepageBroadcastStage", () => {
 
     try {
       const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
-      const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]")!;
+      expect(view.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
+      const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]") as HTMLElement;
       expect(bubbleAnchor).toBeTruthy();
+      expect(bubbleAnchor.style.getPropertyValue("--below-head-clearance")).toMatch(/^\d+px$/);
       const thinkingEl = bubbleAnchor.querySelector("[data-in-scene-thinking]");
       expect(thinkingEl).toBeTruthy();
-      expect(bubbleAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+      expect(bubbleAnchor.querySelector('[data-side="below"]')).toBeTruthy();
       // Top bar precedes bubble anchor in DOM order inside the HUD flex column
       const topBar = view.getByRole("heading", { level: 1 }).closest("div")!;
       expect(Boolean(topBar.compareDocumentPosition(bubbleAnchor) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-      // Step to speaking sub-phase: bottom-pointing speech caret also renders inside bubbleAnchor
+      // Step to speaking sub-phase: upward-pointing speech caret renders on the top edge of the bubble
       clickStageSide(view.container, "right");
       expect(bubbleAnchor.querySelector("[data-speech-bubble]")).toBeTruthy();
-      expect(bubbleAnchor.querySelector("[data-speech-tail]")).toBeTruthy();
+      const tailEl = bubbleAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      expect(tailEl).toBeTruthy();
+      expect(tailEl.style.top).toBe("-8px");
+      expect(tailEl.style.borderTopWidth).toBe("2px");
+      expect(tailEl.style.borderLeftWidth).toBe("2px");
+
+      // Verify HomepageHero mounts the sticky AI bar as the trailing child of <main> (after below-the-fold sections)
+      const fullHome = render(
+        <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+            <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+      const mainEl = fullHome.container.querySelector("main")!;
+      const gamesSection = fullHome.getByLabelText("Games at The House");
+      const aiInput = fullHome.getByLabelText("Make your contestant");
+      expect(Boolean(gamesSection.compareDocumentPosition(aiInput) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+      expect(mainEl.lastElementChild?.contains(aiInput)).toBe(true);
     } finally {
       window.matchMedia = prevMatchMedia;
     }

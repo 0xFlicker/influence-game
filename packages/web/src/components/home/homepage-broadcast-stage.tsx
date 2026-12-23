@@ -76,14 +76,18 @@ const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffec
 const DEFAULT_CUTOUT_HEAD: HomepageHeadRectangle = { x: 0.39, y: 0.03, width: 0.22, height: 0.14 };
 const DEFAULT_AVATAR_HEAD: HomepageHeadRectangle = { x: 0.18, y: 0.22, width: 0.64, height: 0.44 };
 const ACTIVE_ACTOR_SCALE = 1.13;
+const BELOW_ACTOR_SCALE = 1.06;
 const ACTIVE_ACTOR_TRANSLATE_Y = -4;
 const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.2;
 const ACTOR_IMG_HEIGHT_RATIO = 1.48;
 const MIN_BESIDE_BUBBLE_WIDTH = 220;
 const DESKTOP_BUBBLE_MAX_WIDTH = 580;
-const DESKTOP_TOP_BUBBLE_MAX_WIDTH = 720;
-const MOBILE_BUBBLE_MAX_HEIGHT = 220;
+const DESKTOP_BELOW_BUBBLE_MAX_WIDTH = 720;
+const MOBILE_BUBBLE_MAX_HEIGHT = 216;
 const BUBBLE_MIN_HEIGHT = 180;
+const BELOW_BUBBLE_MIN_HEIGHT = 120;
+const BELOW_HEAD_MIN_CLEARANCE = 148;
+const BELOW_HEAD_TAIL_GAP = 38;
 
 function seekTimeForPageFraction(fraction: number, duration: number): number {
   if (fraction <= 0) return 0;
@@ -164,9 +168,12 @@ interface MeasuredHeadAnchor {
   headX: number;
   headY: number;
   headRadius: number;
-  /** Stable head center X and radius computed at the 88% beside-layout height so top-vs-beside placement never oscillates. */
+  /** Stable head center X and radius computed at the 88% beside-layout height so below-vs-beside placement never oscillates. */
   besideHeadX: number;
   besideHeadRadius: number;
+  /** Horizontal head center and vertical head+tail clearance when the bubble stacks below the top-pinned cast. */
+  belowHeadX: number;
+  belowHeadClearance: number;
   anchorWidth: number;
   anchorHeight: number;
 }
@@ -696,13 +703,22 @@ export function HomepageBroadcastStage({
     const width = desktopBubbleGeometry
       ? desktopBubbleGeometry.width
       : !compactViewport
-        ? Math.min(DESKTOP_TOP_BUBBLE_MAX_WIDTH, Math.max(260, Math.floor(measuredHead?.anchorWidth ?? 640)))
+        ? Math.min(DESKTOP_BELOW_BUBBLE_MAX_WIDTH, Math.max(260, Math.floor(measuredHead?.anchorWidth ?? 640)))
         : Math.max(240, Math.floor(measuredHead?.anchorWidth ?? 358));
+    const belowAvailableHeight = measuredHead
+      ? Math.floor(measuredHead.anchorHeight - measuredHead.belowHeadClearance - 10)
+      : null;
     const maxHeight = desktopBubbleGeometry
       ? desktopBubbleGeometry.maxHeight
-      : !compactViewport
-        ? Math.max(BUBBLE_MIN_HEIGHT, Math.floor((measuredHead?.anchorHeight ?? 380) * 0.58))
-        : MOBILE_BUBBLE_MAX_HEIGHT;
+      : belowAvailableHeight !== null
+        ? clamp(
+            belowAvailableHeight,
+            BELOW_BUBBLE_MIN_HEIGHT,
+            compactViewport ? MOBILE_BUBBLE_MAX_HEIGHT : 260,
+          )
+        : !compactViewport
+          ? Math.max(BUBBLE_MIN_HEIGHT, 220)
+          : MOBILE_BUBBLE_MAX_HEIGHT;
     const contentWidth = Math.max(120, width - paddingX * 2 - 4);
     const speakerLabel = activeBeat?.speakerName ?? "";
     const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
@@ -731,8 +747,7 @@ export function HomepageBroadcastStage({
     compactViewport,
     desktopBubbleGeometry,
     isThinkingSubPhase,
-    measuredHead?.anchorHeight,
-    measuredHead?.anchorWidth,
+    measuredHead,
   ]);
 
   const estimatedPagination = useMemo(() => {
@@ -2089,7 +2104,7 @@ export function HomepageBroadcastStage({
         Math.min(165, renderedW * 0.44),
       );
 
-      // Compute beside-vs-top clearance from stable 88% desktop height so 66% <-> 88% CSS changes cannot oscillate (F-033).
+      // Compute beside-vs-below clearance from stable 88% desktop height so below <-> beside CSS changes cannot oscillate (F-033).
       const stableDesktopBoxH = castRect.height * 0.88 * ACTOR_IMG_HEIGHT_RATIO;
       const stableDesktopRenderedW = Math.min(boxW, stableDesktopBoxH * aspect);
       const stableDesktopImgLeft = (boxW - stableDesktopRenderedW) / 2;
@@ -2102,12 +2117,27 @@ export function HomepageBroadcastStage({
         Math.min(165, stableDesktopRenderedW * 0.44),
       );
 
+      // When stacked below the speaker's head (mobile or narrow tablet), actors are pinned to the top
+      // of .stageCastLayer at BELOW_ACTOR_SCALE so faces sit cleanly above the bubble and never get covered.
+      const belowHeadX = actorCenterX + localHeadOffsetX * BELOW_ACTOR_SCALE - anchorRect.left;
+      const belowHeadBottomScreenY =
+        castRect.top + (head.y + head.height) * renderedH * BELOW_ACTOR_SCALE;
+      const belowMinClearance = Math.min(BELOW_HEAD_MIN_CLEARANCE, Math.max(96, Math.floor(anchorRect.height * 0.42)));
+      const belowMaxClearance = Math.max(belowMinClearance, Math.floor(anchorRect.height * 0.62));
+      const belowHeadClearance = clamp(
+        Math.ceil(belowHeadBottomScreenY - anchorRect.top + BELOW_HEAD_TAIL_GAP),
+        belowMinClearance,
+        belowMaxClearance,
+      );
+
       const next: MeasuredHeadAnchor = {
         headX: headScreenX - anchorRect.left,
         headY: headScreenY - anchorRect.top,
         headRadius,
         besideHeadX,
         besideHeadRadius,
+        belowHeadX,
+        belowHeadClearance,
         anchorWidth: anchorRect.width,
         anchorHeight: anchorRect.height,
       };
@@ -2118,6 +2148,8 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.headRadius - next.headRadius) < 0.5
         && Math.abs(prev.besideHeadX - next.besideHeadX) < 0.5
         && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
+        && Math.abs(prev.belowHeadX - next.belowHeadX) < 0.5
+        && Math.abs(prev.belowHeadClearance - next.belowHeadClearance) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
         && Math.abs(prev.anchorHeight - next.anchorHeight) < 0.5
           ? prev
@@ -2162,23 +2194,28 @@ export function HomepageBroadcastStage({
     return { side, left, top, width, tailTop, thoughtCircles };
   }, [desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
 
-  const bubbleSide: "left" | "right" | "top" = compactViewport
-    ? "top"
+  const bubbleSide: "left" | "right" | "below" = compactViewport
+    ? "below"
     : measuredHead
-      ? (desktopBubbleBox?.side ?? "top")
+      ? (desktopBubbleBox?.side ?? "below")
       : spotX <= 54
         ? "right"
         : "left";
 
-  const mobileTailLeft = measuredHead
-    ? `${clamp(Math.round(measuredHead.headX), 26, Math.max(26, Math.round(measuredHead.anchorWidth) - 42))}px`
-    : `clamp(26px, ${spotX}%, calc(100% - 42px))`;
+  const belowTailCenterX = measuredHead
+    ? clamp(Math.round(measuredHead.belowHeadX), 28, Math.max(28, Math.round(measuredHead.anchorWidth) - 28))
+    : null;
+
+  const belowCaretLeft =
+    belowTailCenterX !== null
+      ? `${Math.max(18, belowTailCenterX - 8)}px`
+      : `clamp(24px, calc(${spotX}% - 8px), calc(100% - 40px))`;
 
   const speechTail =
-    bubbleSide === "top"
+    bubbleSide === "below"
       ? {
-          side: "bottom" as const,
-          style: { left: mobileTailLeft },
+          side: "top" as const,
+          style: { left: belowCaretLeft },
         }
       : bubbleSide === "right"
         ? { side: "left" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } }
@@ -2218,7 +2255,10 @@ export function HomepageBroadcastStage({
           ["--spot-x" as string]: `${spotX}%`,
         }
       : {
-          ["--spot-x" as string]: measuredHead && bubbleSide === "top" ? mobileTailLeft : `${spotX}%`,
+          ["--spot-x" as string]:
+            bubbleSide === "below" && belowTailCenterX !== null
+              ? `${belowTailCenterX}px`
+              : `${spotX}%`,
         };
 
     return (
@@ -2314,7 +2354,7 @@ export function HomepageBroadcastStage({
       className={styles.broadcastStage}
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
-      data-bubble-top={bubbleSide === "top" ? "true" : undefined}
+      data-bubble-below={bubbleSide === "below" ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
       data-transitioning={transitioning || undefined}
       data-scene-loading={showLoadingHint ? "true" : undefined}
@@ -2442,7 +2482,16 @@ export function HomepageBroadcastStage({
           </div>
         </div>
 
-        <div ref={bubbleAnchorRef} className={styles.stageBubbleAnchor} data-bubble-anchor>
+        <div
+          ref={bubbleAnchorRef}
+          className={styles.stageBubbleAnchor}
+          data-bubble-anchor
+          style={
+            bubbleSide === "below"
+              ? { ["--below-head-clearance" as string]: `${measuredHead?.belowHeadClearance ?? BELOW_HEAD_MIN_CLEARANCE}px` }
+              : undefined
+          }
+        >
           {renderHeadBubble()}
         </div>
 
