@@ -22,6 +22,7 @@ import {
   type AgentMemoryPublicQuote,
 } from "@influence/engine/agent-memory-contract";
 import { housePortraitUrl } from "@influence/engine/house-character-art";
+import { operationalError } from "@influence/engine/operational-errors";
 import type { WerewolfEvent, WerewolfPlayer } from "@influence/engine/werewolf/types";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -2434,4 +2435,118 @@ export async function runClaimedAgentMemoryCompactionJob(
     }
     return { status: "failed" };
   }
+}
+
+/**
+ * Local/non-SQS polling worker for `agent_memory_compaction_jobs`.
+ * Run only on `game-worker` when `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset (localhost dev)
+ * so AWS production keeps zero idle Aurora polling and uses SQS -> Lambda instead.
+ */
+export function startAgentMemoryCompactionWorker(
+  db: DrizzleDB,
+  provider: AgentMemoryCompactionProvider,
+  canClaim: () => boolean,
+  options: { pollIntervalMs?: number; heartbeatIntervalMs?: number } = {},
+) {
+  const pollIntervalMs = options.pollIntervalMs ?? 5_000;
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+  let stopped = false;
+  let running: Promise<void> | null = null;
+  let controller: AbortController | null = null;
+
+  const tick = () => {
+    if (stopped || running || !canClaim()) return;
+    running = (async () => {
+      while (!stopped && canClaim()) {
+        const job = await claimAgentMemoryCompactionJob(db);
+        if (!job) return;
+        if (stopped || !canClaim()) {
+          // Pre-dispatch abort: release the lease without consuming an attempt.
+          await db
+            .update(schema.agentMemoryCompactionJobs)
+            .set({
+              status: "queued",
+              attempt: Math.max(0, job.attempt - 1),
+              leaseId: null,
+              leaseUntil: null,
+              updatedAt: new Date().toISOString(),
+            })
+            .where(
+              and(
+                eq(schema.agentMemoryCompactionJobs.id, job.id),
+                eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
+              ),
+            );
+          return;
+        }
+
+        const current = new AbortController();
+        controller = current;
+        const heartbeat = setInterval(() => {
+          if (stopped || !canClaim()) {
+            current.abort();
+            return;
+          }
+          const nextLeaseUntil = new Date(Date.now() + AGENT_MEMORY_LEASE_MS).toISOString();
+          void db
+            .update(schema.agentMemoryCompactionJobs)
+            .set({ leaseUntil: nextLeaseUntil, updatedAt: new Date().toISOString() })
+            .where(
+              and(
+                eq(schema.agentMemoryCompactionJobs.id, job.id),
+                eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
+              ),
+            )
+            .returning({ id: schema.agentMemoryCompactionJobs.id })
+            .then((rows) => {
+              if (!rows.length) current.abort();
+            })
+            .catch(() => current.abort());
+        }, heartbeatIntervalMs);
+        heartbeat.unref();
+
+        let outcome: { status: "completed" | "skipped" | "retry_queued" | "failed" };
+        try {
+          outcome = await runClaimedAgentMemoryCompactionJob(db, job, {
+            provider,
+            signal: current.signal,
+          });
+        } finally {
+          clearInterval(heartbeat);
+          if (controller === current) controller = null;
+        }
+
+        // Only drain immediately on success; yield until the next poll tick on retry/failure
+        // so transient provider errors back off instead of burning attempts in a tight loop.
+        if (outcome.status !== "completed") return;
+      }
+    })()
+      .catch((error) => {
+        console.error(
+          "[worker-error]",
+          operationalError(
+            "agent-memory-compaction-worker",
+            "compaction_iteration_failed",
+            "The agent memory compaction worker iteration failed.",
+            error,
+          ),
+        );
+      })
+      .finally(() => {
+        running = null;
+      });
+  };
+
+  const timer = setInterval(tick, pollIntervalMs);
+  timer.unref();
+  tick();
+
+  return {
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      controller?.abort();
+      await running;
+    },
+  };
 }

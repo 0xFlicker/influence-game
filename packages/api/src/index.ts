@@ -54,6 +54,10 @@ import { createAccountInferenceRoutes } from "./routes/account-inference.js";
 import { createBillingRoutes } from "./routes/billing.js";
 import { createCustomGameRoutes } from "./routes/custom-games.js";
 import { createAgentMemoryRoutes } from "./routes/agent-memory.js";
+import {
+  createOpenAIAgentMemoryCompactionProvider,
+  startAgentMemoryCompactionWorker,
+} from "./services/agent-memory.js";
 import { createModelPolicyRoutes } from "./routes/model-policy.js";
 import { createProductionUpgradeRoutes } from "./routes/production-upgrade.js";
 import { createModerationRoutes } from "./routes/moderation.js";
@@ -564,6 +568,20 @@ async function finishBackgroundRuntimeStartup(
   const agentScreeningWorker = gameExecutionWorker && !localEvaluation && openAIAuthConfigured && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
     ? startAgentScreeningWorker(db, createAgentScreeningProvider(), () => runtimeActivation.canClaimWork()) : null;
   if (gameExecutionWorker && !openAIAuthConfigured) console.warn("[agent-screening] OpenAI credentials missing; shadow work remains pending");
+  // Local/non-SQS compaction poller on game-worker (AWS uses SQS -> async-job-runner with zero idle Aurora polling).
+  const openAIMemoryApiKey = process.env.OPENAI_API_KEY?.trim() || "";
+  const agentMemoryCompactionWorker =
+    gameExecutionWorker
+    && !configuredAsyncJobsQueueUrl()
+    && !localEvaluation
+    && Boolean(openAIMemoryApiKey)
+    && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
+      ? startAgentMemoryCompactionWorker(
+          db,
+          createOpenAIAgentMemoryCompactionProvider({ apiKey: openAIMemoryApiKey }),
+          () => !isStopping() && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(),
+        )
+      : null;
   assertNotAborted();
   const ownerLearningFailureReconciliation = startOwnerLearningFailureReconciliationLoop(db, {
     canClaimWork: () => runtimeActivation.canClaimWork(),
@@ -688,6 +706,7 @@ async function finishBackgroundRuntimeStartup(
             visualMediaWorker?.stop(),
             localRenderPrepareDispatcher?.stop(),
             agentScreeningWorker?.stop(),
+            agentMemoryCompactionWorker?.stop(),
             puzzlerLibraryWorker?.stop(),
             accountDeletionWork ?? Promise.resolve(),
             conversionDeliveryWork ?? Promise.resolve(),

@@ -21,6 +21,7 @@ import {
   listOwnerPendingMemoryBadges,
   readAgentMemoryNotebook,
   runClaimedAgentMemoryCompactionJob,
+  startAgentMemoryCompactionWorker,
   updateAgentMemoryPlaybook,
   updateAgentMemorySettings,
   type AgentMemoryCompactionProvider,
@@ -1478,5 +1479,157 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     expect(snapshotAfterGameDelete.notebook.publicQuotes).toEqual(
       snapshotBeforeLegacy.notebook.publicQuotes,
     );
+  });
+
+  test("startAgentMemoryCompactionWorker respects canClaim, drains queued jobs, backs off on transient failure, and stops cleanly", async () => {
+    const owner = await seedUserAndAgent("worker-loop", true);
+    const rival = await seedUserAndAgent("worker-rival", false);
+
+    const gameId = randomUUID();
+    const ownerSeatId = randomUUID();
+    const rivalSeatId = randomUUID();
+    const completedAt = new Date().toISOString();
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug: `mem-worker-${gameId.slice(0, 8)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "completed",
+      minPlayers: 2,
+      maxPlayers: 2,
+      endedAt: completedAt,
+      config: JSON.stringify({ visibility: "public" }),
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: ownerSeatId,
+        gameId,
+        userId: owner.userId,
+        agentProfileId: owner.agentId,
+        persona: JSON.stringify({ name: "WorkerAgent" }),
+        agentConfig: "{}",
+      },
+      {
+        id: rivalSeatId,
+        gameId,
+        userId: rival.userId,
+        agentProfileId: rival.agentId,
+        persona: JSON.stringify({ name: "RivalWorker" }),
+        agentConfig: "{}",
+      },
+    ]);
+    await db.insert(schema.gameResults).values({
+      id: randomUUID(),
+      gameId,
+      winnerId: ownerSeatId,
+      roundsPlayed: 3,
+      tokenUsage: "{}",
+      finishedAt: completedAt,
+    });
+    await db.insert(schema.transcripts).values({
+      gameId,
+      round: 1,
+      phase: Phase.LOBBY,
+      scope: "public",
+      fromPlayerId: ownerSeatId,
+      text: "Let us coordinate the vote cleanly.",
+      timestamp: Date.now(),
+    });
+
+    const jobId = agentMemoryCompactionJobId(owner.agentId, gameId);
+    await db.transaction(async (tx) => {
+      await enqueueAgentMemoryCompactionsInTransaction(tx, {
+        gameId,
+        gameKind: "influence",
+      });
+    });
+
+    let allowClaim = false;
+    let compactAttempts = 0;
+    const provider: AgentMemoryCompactionProvider = {
+      modelName: "test-worker-model",
+      async compact(input) {
+        compactAttempts += 1;
+        // First attempt throws a transient error so we verify the loop yields instead of tight-looping.
+        if (compactAttempts === 1) {
+          throw new Error("transient_503");
+        }
+        if (input.schemaName === "agent_memory_pass1") {
+          return JSON.stringify({
+            outcomeSummary: "Won 1st place in a 2-player Influence match.",
+            gameTakeaway: "Early vote coordination carried cleanly to the finale.",
+            suggestedLessons: ["Anchor round-1 alliances before the first elimination."],
+          });
+        }
+        if (input.schemaName === "agent_memory_public_impact") {
+          return JSON.stringify({
+            opponentImpactScores: [
+              {
+                opponentKey: `profile:${rival.agentId}`,
+                impactScore: 8,
+                stance: "hindered",
+                reason: "Challenged every vote until the finale.",
+              },
+            ],
+          });
+        }
+        return JSON.stringify({
+          quotes: [
+            {
+              opponentKey: `profile:${rival.agentId}`,
+              quote: "RivalWorker made every vote tense until the finale.",
+            },
+          ],
+        });
+      },
+      async moderateQuote() {
+        return true;
+      },
+    };
+
+    const worker = startAgentMemoryCompactionWorker(db, provider, () => allowClaim, {
+      pollIntervalMs: 40,
+      heartbeatIntervalMs: 500,
+    });
+    try {
+      // While canClaim() is false, nothing is claimed.
+      await new Promise((r) => setTimeout(r, 90));
+      expect(compactAttempts).toBe(0);
+      const [stillQueued] = await db
+        .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+      expect(stillQueued).toEqual({ status: "queued", attempt: 0 });
+
+      // Enable claiming: first tick fails transiently (attempt=1, retry_queued) and yields;
+      // subsequent poll tick retries and completes (attempt=2, completed).
+      allowClaim = true;
+      const deadline = Date.now() + 5_000;
+      let finalStatus = "queued";
+      let finalAttempt = 0;
+      while (Date.now() < deadline) {
+        const [row] = await db
+          .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
+          .from(schema.agentMemoryCompactionJobs)
+          .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
+        finalStatus = row?.status ?? "missing";
+        finalAttempt = row?.attempt ?? 0;
+        if (finalStatus === "completed") break;
+        await new Promise((r) => setTimeout(r, 30));
+      }
+
+      expect(finalStatus).toBe("completed");
+      expect(finalAttempt).toBe(2);
+      const notebook = await readAgentMemoryNotebook(db, {
+        agentProfileId: owner.agentId,
+        viewerUserId: owner.userId,
+      });
+      expect((notebook.notebook.pendingInfluencePlaybook ?? []).map((n) => n.note)).toContain(
+        "Anchor round-1 alliances before the first elimination.",
+      );
+      expect(notebook.notebook.publicQuotes).toHaveLength(1);
+    } finally {
+      await worker.stop();
+    }
   });
 });
