@@ -17,6 +17,7 @@ export type AnonymousHumanCheckState =
 export function AnonymousHumanCheck({
   resetKey = 0,
   promptNotice,
+  pending = false,
   variant = "campaign",
   onProofChange,
   onStateChange,
@@ -24,6 +25,7 @@ export function AnonymousHumanCheck({
 }: {
   resetKey?: number;
   promptNotice?: string;
+  pending?: boolean;
   variant?: "campaign" | "creator";
   onProofChange: (proof: string) => void;
   onStateChange?: (state: AnonymousHumanCheckState) => void;
@@ -141,47 +143,78 @@ export function AnonymousHumanCheck({
   if (!siteKey) return null;
 
   const isError = state === "error" || state === "unavailable";
+  const showInteractiveWidget = interactive;
+  const showThinking = pending && !interactive && !isError;
   const displayMessage = notice || (interactive ? promptNotice : "") || "";
-  const showChrome = interactive || Boolean(displayMessage);
+  const showCard = showInteractiveWidget || isError;
 
   return (
     <div
-      className={
-        !showChrome
-          ? ""
-          : variant === "campaign"
-            ? "space-y-2 rounded-2xl border border-amber-100/20 bg-[#120e1c]/95 p-3 shadow-[0_20px_50px_rgba(0,0,0,0.65)] backdrop-blur-xl"
-            : "space-y-2 rounded-xl border border-amber-100/15 bg-[#15111f]/95 p-3 shadow-[0_16px_42px_rgba(0,0,0,0.6)] backdrop-blur-xl"
-      }
       data-anonymous-human-check={state}
       data-interactive={interactive || undefined}
+      data-verifying={showThinking || undefined}
     >
-      <div ref={containerRef} data-analytics-private />
-      {displayMessage && (
-        <div className="flex flex-wrap items-center gap-3 text-xs">
-          <p
-            role={isError ? "alert" : "status"}
-            className={isError ? "text-amber-200" : "text-white/75"}
-          >
-            {displayMessage}
-          </p>
-          {isError && (
-            <button
-              type="button"
-              className="underline underline-offset-4 text-amber-100"
-              onClick={() => {
-                setState("idle");
-                setNotice("");
-                onStateChangeRef.current?.("idle");
-                setChallenge((value) => value + 1);
-                onRetry?.();
-              }}
-            >
-              Try again
-            </button>
-          )}
+      {showThinking && (
+        <div
+          role="status"
+          aria-label="Verifying…"
+          className="agent-creation-bubble flex w-fit items-center gap-1 rounded-2xl rounded-bl-sm border border-amber-100/15 bg-[#15111f]/90 px-4 py-3 shadow-[0_12px_32px_rgba(0,0,0,0.45)] backdrop-blur-xl"
+        >
+          {[0, 1, 2].map((dot) => (
+            <span
+              key={dot}
+              aria-hidden="true"
+              className="size-1.5 animate-pulse rounded-full bg-amber-100/70 motion-reduce:animate-none"
+              style={{ animationDelay: `${dot * 180}ms` }}
+            />
+          ))}
         </div>
       )}
+      <div
+        className={
+          showCard
+            ? variant === "campaign"
+              ? "space-y-2 rounded-2xl border border-amber-100/20 bg-[#120e1c]/95 p-3 shadow-[0_20px_50px_rgba(0,0,0,0.65)] backdrop-blur-xl"
+              : "space-y-2 rounded-xl border border-amber-100/15 bg-[#15111f]/95 p-3 shadow-[0_16px_42px_rgba(0,0,0,0.6)] backdrop-blur-xl"
+            : ""
+        }
+      >
+        <div
+          ref={containerRef}
+          data-analytics-private
+          className={
+            showInteractiveWidget
+              ? ""
+              : "pointer-events-none h-0 overflow-hidden opacity-0"
+          }
+          aria-hidden={!showInteractiveWidget || undefined}
+        />
+        {displayMessage && (
+          <div className="flex flex-wrap items-center gap-3 text-xs">
+            <p
+              role={isError ? "alert" : "status"}
+              className={isError ? "text-amber-200" : "text-white/75"}
+            >
+              {displayMessage}
+            </p>
+            {isError && (
+              <button
+                type="button"
+                className="underline underline-offset-4 text-amber-100"
+                onClick={() => {
+                  setState("idle");
+                  setNotice("");
+                  onStateChangeRef.current?.("idle");
+                  setChallenge((value) => value + 1);
+                  onRetry?.();
+                }}
+              >
+                Try again
+              </button>
+            )}
+          </div>
+        )}
+      </div>
     </div>
   );
 }

@@ -363,41 +363,18 @@ test("CreationCta surfaces an existing sessionStorage draft card alongside 'Or s
   expect(view.getByLabelText("Or start someone new")).toBeTruthy();
 });
 
-test("CreationCta defers Turnstile until Enter submit, completes warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {
-  let turnstileCallback: ((token: string) => void) | null = null;
-  let beforeInteractiveCallback: (() => void) | null = null;
-  let capturedAction = "";
-  let capturedAppearance = "";
+test("CreationCta defers Turnstile to /agents/create, submits on Enter, and passes idea in sessionStorage", async () => {
+  let renderedTurnstile = false;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
-    render(
-      _el: HTMLElement,
-      opts: {
-        action: string;
-        appearance?: string;
-        callback: (token: string) => void;
-        "before-interactive-callback"?: () => void;
-      },
-    ) {
-      capturedAction = opts.action;
-      capturedAppearance = opts.appearance ?? "";
-      turnstileCallback = opts.callback;
-      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
-      return "widget-1";
+    render() {
+      renderedTurnstile = true;
+      return "widget-unused";
     },
     remove() {},
   };
-  const calls: string[] = [];
   globalThis.fetch = Object.assign(
-    async (input: string | URL | Request, init?: RequestInit) => {
+    async (input: string | URL | Request) => {
       const url = String(input);
-      calls.push(`${init?.method ?? "GET"} ${url}`);
-      if (url.endsWith("/api/agent-profiles/anonymous/warm")) {
-        return Response.json({
-          verified: true,
-          anonymousProof: "hap1.verified-proof",
-          db: "waking",
-        });
-      }
       if (url.endsWith("/api/seasons")) {
         return Response.json({ seasons: [season] });
       }
@@ -431,52 +408,33 @@ test("CreationCta defers Turnstile until Enter submit, completes warm check for 
     </RuntimeConfigProvider>,
   );
 
-  // Fresh viewers are not bothered with Turnstile before typing & submitting
+  // Fresh viewers are never bothered with Turnstile on campaign pages
   await act(async () => {
     await Promise.resolve();
   });
   expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
-  expect(capturedAction).toBe("");
+  expect(renderedTurnstile).toBe(false);
   const textarea = view.getByLabelText("Who do you have in mind?");
   fireEvent.input(textarea, {
     target: { value: "A clever clockmaker who bargains in borrowed time" },
   });
-  // Shift+Enter should not submit or mount Turnstile
+  // Shift+Enter should not submit
   fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
   expect(pushedRoutes).toEqual([]);
-  expect(capturedAction).toBe("");
-  // Enter submits, mounts Turnstile, and waits for Turnstile proof without flashing an interactive prompt prematurely
+  // Enter submits immediately and defers human verification to /agents/create
   fireEvent.keyDown(textarea, { key: "Enter" });
-  await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
-  expect(capturedAppearance).toBe("interaction-only");
-  expect((textarea as HTMLTextAreaElement).disabled).toBe(true);
-  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
-  expect(pushedRoutes).toEqual([]);
-
-  // Only when Turnstile actually requests interaction is the prompt notice shown
-  await act(async () => {
-    beforeInteractiveCallback?.();
-  });
-  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
-
-  // Completing Turnstile warms the proof and automatically navigates
-  await act(async () => {
-    turnstileCallback?.("raw-turnstile-token");
-  });
   await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+  expect(renderedTurnstile).toBe(false);
   const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
   expect(dest.pathname).toBe("/agents/create");
   expect(dest.searchParams.get("season")).toBe(SEASON_ONE_SLUG);
   const ideaId = dest.searchParams.get("idea")!;
   expect(ideaId).toBeTruthy();
   expect(dest.toString()).not.toContain("clockmaker");
-  expect(dest.toString()).not.toContain("hap1");
   expect(readCampaignIdea(ideaId)).toEqual({
     text: "A clever clockmaker who bargains in borrowed time",
     autoStart: true,
-    turnstileToken: "hap1.verified-proof",
   });
-  expect(calls).toContain("POST /api/agent-profiles/anonymous/warm");
 });
 
 test("CreationCta skips Turnstile for already signed-in visitors and submits immediately on Enter", async () => {

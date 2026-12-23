@@ -325,7 +325,7 @@ export function AgentCreationChat({
     !readyForDirectReveal &&
     Boolean(siteKey) &&
     !humanSessionValid &&
-    forceInlineHumanCheck;
+    (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
   const verifyingHuman = pendingDirectSend !== null && !working;
 
   const openingMessage: CharacterConversationMessage = {
@@ -855,7 +855,7 @@ export function AgentCreationChat({
           {!hasCharacter ? (
             <div className="agent-creation-empty mx-auto flex h-full w-full max-w-3xl flex-col items-center justify-center py-4 text-center">
               <div
-                data-updating={working || undefined}
+                data-updating={working || verifyingHuman || undefined}
                 className="agent-creation-empty-mark flex size-36 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/60 shadow-[0_0_90px_rgba(211,164,80,0.16)] sm:size-48"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element -- the existing House brand asset */}
@@ -961,11 +961,16 @@ export function AgentCreationChat({
           className="relative mx-auto w-full max-w-3xl"
         >
           {/* Floating zero-reflow human verification anchored above the composer */}
-          {showInlineHumanCheck && !ingredientsOpen && (
-            <div className="absolute bottom-[calc(100%+8px)] left-0 right-0 z-30">
+          {showInlineHumanCheck && (
+            <div
+              className={`absolute bottom-[calc(100%+8px)] left-0 right-0 z-30 ${
+                ingredientsOpen ? "invisible pointer-events-none" : ""
+              }`}
+            >
               <AnonymousHumanCheck
                 variant="creator"
                 resetKey={humanCheckResetKey}
+                pending={verifyingHuman}
                 promptNotice={
                   pendingDirectSend !== null && inlineHumanState !== "warming"
                     ? "Complete the quick human check to send your message."
@@ -991,7 +996,7 @@ export function AgentCreationChat({
                   ? "Look & style ingredients"
                   : "Character ideas"
               }
-              className="agent-creation-popover absolute bottom-[calc(100%+8px)] left-0 right-0 z-30 rounded-2xl p-3"
+              className="agent-creation-popover absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 rounded-2xl p-3"
             >
               <AgentCreationIngredients
                 key={ingredientMode}
@@ -1155,15 +1160,7 @@ export function AgentCreationChat({
                         ? "Look & style"
                         : "Character ideas"
                     }
-                    onClick={() => {
-                      setIngredientsOpen((open) => {
-                        const next = !open;
-                        if (next && pendingDirectSend === null) {
-                          setForceInlineHumanCheck(false);
-                        }
-                        return next;
-                      });
-                    }}
+                    onClick={() => setIngredientsOpen((open) => !open)}
                     className={`agent-composer-trigger inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
                       ingredientsOpen || hasIngredients
                         ? "border-amber-200/45 bg-amber-200/15 text-amber-100"

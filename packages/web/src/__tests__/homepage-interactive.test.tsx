@@ -4355,47 +4355,19 @@ describe("HomepageAiBar", () => {
     expect(sessionStorage.length).toBe(beforeStorageCount);
   });
 
-  test("defers Turnstile until submit, holds prompt without premature transition, and hands off prompt + proof once verified", async () => {
+  test("never mounts Turnstile on the homepage and hands off the prompt directly to /agents/create with transition", async () => {
     let renderCalls = 0;
-    let turnstileCallback: ((token: string) => void) | null = null;
-    let beforeInteractiveCallback: (() => void) | null = null;
-    let errorCallback: (() => void) | null = null;
     const win = window as unknown as { turnstile?: unknown };
     const previousTurnstile = win.turnstile;
     win.turnstile = {
-      render(
-        _el: HTMLElement,
-        opts: {
-          callback: (token: string) => void;
-          "before-interactive-callback"?: () => void;
-          "error-callback"?: () => void;
-        },
-      ) {
+      render() {
         renderCalls += 1;
-        turnstileCallback = opts.callback;
-        beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
-        errorCallback = opts["error-callback"] ?? null;
         return `home-widget-${renderCalls}`;
       },
       remove() {},
     };
 
     try {
-      globalThis.fetch = Object.assign(
-        async (input: string | URL | Request) => {
-          const url = String(input);
-          if (url.endsWith("/api/agent-profiles/anonymous/warm")) {
-            return Response.json({
-              verified: true,
-              anonymousProof: "hap1.home-verified",
-              db: "waking",
-            });
-          }
-          return new Response("not found", { status: 404 });
-        },
-        { preconnect: originalFetch.preconnect },
-      );
-
       let transitionStarts = 0;
       const view = render(
         <RuntimeConfigProvider
@@ -4407,159 +4379,23 @@ describe("HomepageAiBar", () => {
         </RuntimeConfigProvider>,
       );
 
-      // Fresh viewers are never shown or bothered with Turnstile on load
       await act(async () => {
         await Promise.resolve();
       });
       expect(renderCalls).toBe(0);
       expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
 
-      // Empty submit shows validation error and still does not mount Turnstile
-      fireEvent.click(view.getByRole("button", { name: "Create contestant" }));
-      expect(view.getByRole("alert").textContent).toContain("Type an idea or tap Ideas.");
-      expect(renderCalls).toBe(0);
-
-      // Typing and submitting mounts Turnstile, holds the prompt, and waits before starting transition
       const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
       fireEvent.input(textarea, { target: { value: "A charming saboteur with a velvet ledger" } });
-      expect(renderCalls).toBe(0);
-
       fireEvent.keyDown(textarea, { key: "Enter" });
-      await waitFor(() => expect(renderCalls).toBe(1));
-      expect(transitionStarts).toBe(0);
-      expect(pushedRoutes).toHaveLength(0);
-      expect(textarea.value).toBe("A charming saboteur with a velvet ledger");
-      expect(textarea.disabled).toBe(true);
-      // Do not show interactive prompt notice while Turnstile is silently verifying
-      expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
 
-      // If Turnstile errors, composer unlocks with prompt intact and stays mounted for retry
-      await act(async () => {
-        errorCallback?.();
-      });
-      expect(await view.findByRole("alert")).toBeTruthy();
-      expect(textarea.disabled).toBe(false);
-      expect(textarea.value).toBe("A charming saboteur with a velvet ledger");
-      expect(pushedRoutes).toHaveLength(0);
-
-      // Resubmitting via Enter retries Turnstile cleanly
-      fireEvent.keyDown(textarea, { key: "Enter" });
-      await waitFor(() => expect(renderCalls).toBe(2));
-      expect(textarea.disabled).toBe(true);
-
-      // Interactive prompt notice appears only when Cloudflare requests interaction
-      await act(async () => {
-        beforeInteractiveCallback?.();
-      });
-      expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
-
-      // Passing Turnstile warms proof, triggers transition animation, and routes with held prompt + proof
-      await act(async () => {
-        turnstileCallback?.("raw-home-token");
-      });
       await waitFor(() => expect(pushedRoutes).toHaveLength(1));
       expect(transitionStarts).toBe(1);
+      expect(renderCalls).toBe(0);
       const ideaId = new URL(pushedRoutes[0]!, "https://thehouse.game").searchParams.get("idea")!;
       expect(readCampaignIdea(ideaId)).toEqual({
         text: "A charming saboteur with a velvet ledger",
         autoStart: true,
-        turnstileToken: "hap1.home-verified",
-      });
-    } finally {
-      if (previousTurnstile === undefined) {
-        delete win.turnstile;
-      } else {
-        win.turnstile = previousTurnstile;
-      }
-    }
-  });
-
-  test("Try again button requeues held prompt without extra submit, and opening Ideas after error does not restart Turnstile (F-002, F-004)", async () => {
-    let renderCalls = 0;
-    let turnstileCallback: ((token: string) => void) | null = null;
-    let errorCallback: (() => void) | null = null;
-    const win = window as unknown as { turnstile?: unknown };
-    const previousTurnstile = win.turnstile;
-    win.turnstile = {
-      render(
-        _el: HTMLElement,
-        opts: {
-          callback: (token: string) => void;
-          "error-callback"?: () => void;
-        },
-      ) {
-        renderCalls += 1;
-        turnstileCallback = opts.callback;
-        errorCallback = opts["error-callback"] ?? null;
-        return `home-retry-widget-${renderCalls}`;
-      },
-      remove() {},
-    };
-
-    try {
-      globalThis.fetch = Object.assign(
-        async (input: string | URL | Request) => {
-          if (String(input).endsWith("/api/agent-profiles/anonymous/warm")) {
-            return Response.json({
-              verified: true,
-              anonymousProof: "hap1.retry-proof",
-              db: "waking",
-            });
-          }
-          return new Response("not found", { status: 404 });
-        },
-        { preconnect: originalFetch.preconnect },
-      );
-
-      const view = render(
-        <RuntimeConfigProvider
-          initialConfig={{ ...BASE_RUNTIME_CONFIG, TURNSTILE_SITE_KEY: "site-key-1" }}
-        >
-          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
-            <HomepageAiBar />
-          </InfluenceAuthContext.Provider>
-        </RuntimeConfigProvider>,
-      );
-
-      const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
-      fireEvent.input(textarea, { target: { value: "A smiling gambler" } });
-      fireEvent.keyDown(textarea, { key: "Enter" });
-      await waitFor(() => expect(renderCalls).toBe(1));
-
-      // Fail verification -> open and dismiss Ideas -> Turnstile must NOT remount without a new submit
-      await act(async () => {
-        errorCallback?.();
-      });
-      expect(await view.findByRole("button", { name: "Try again" })).toBeTruthy();
-      fireEvent.input(textarea, { target: { value: "" } });
-      fireEvent.click(view.getByRole("button", { name: "Ideas" }));
-      expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
-      fireEvent.keyDown(document, { key: "Escape" });
-      expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
-      expect(renderCalls).toBe(1);
-      expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
-
-      // Submit again, fail, and click Try again -> completing verification navigates automatically
-      fireEvent.input(textarea, { target: { value: "A smiling gambler" } });
-      fireEvent.keyDown(textarea, { key: "Enter" });
-      await waitFor(() => expect(renderCalls).toBe(2));
-      await act(async () => {
-        errorCallback?.();
-      });
-      const retryButton = await view.findByRole("button", { name: "Try again" });
-      fireEvent.click(retryButton);
-      await waitFor(() => expect(renderCalls).toBe(3));
-      expect(textarea.disabled).toBe(true);
-
-      await act(async () => {
-        turnstileCallback?.("raw-retry-token");
-      });
-      await waitFor(() => expect(pushedRoutes).toHaveLength(1));
-      const ideaId = new URL(pushedRoutes[0]!, "https://thehouse.game").searchParams.get("idea")!;
-      expect(readCampaignIdea(ideaId)).toEqual({
-        text: "A smiling gambler",
-        autoStart: true,
-        turnstileToken: "hap1.retry-proof",
       });
     } finally {
       if (previousTurnstile === undefined) {

@@ -207,27 +207,53 @@ test("campaign handoff with Turnstile proof immediately starts Act I generation,
   expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
 });
 
-test("direct anonymous visit to /agents/create defers Turnstile until submit and verifies inline before sending", async () => {
+test("direct anonymous visit to /agents/create starts Turnstile silently, shows thinking indicator on submit, swaps to checkbox if interactive, and sends once verified", async () => {
   let turnstileCallback: ((token: string) => void) | null = null;
+  let beforeInteractiveCallback: (() => void) | null = null;
+  let errorCallback: (() => void) | null = null;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
-    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+    render(
+      _el: HTMLElement,
+      opts: {
+        callback: (token: string) => void;
+        "before-interactive-callback"?: () => void;
+        "error-callback"?: () => void;
+      },
+    ) {
       turnstileCallback = opts.callback;
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+      errorCallback = opts["error-callback"] ?? null;
       return "inline-widget-1";
     },
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
-  await act(async () => {
-    await Promise.resolve();
-  });
-  expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
-  expect(turnstileCallback).toBeNull();
-  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A ruthless archivist" } });
-  expect(turnstileCallback).toBeNull();
-  fireEvent.click(view.getByRole("button", { name: "Send" }));
-  // Deferred Turnstile mounts only after submit and holds the message until verified
+  // Turnstile starts immediately in the background, visually hidden with no thinking indicator before submit
   await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
+
+  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A ruthless archivist" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  // Shows thinking indicator above composer while silently verifying
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
+
+  // If Turnstile needs a checkbox, the thinking animation is replaced by the interactive widget
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+
+  // If Turnstile fails, Try again requeues the held prompt and restores the thinking indicator
+  await act(async () => {
+    errorCallback?.();
+  });
+  fireEvent.click(await view.findByRole("button", { name: "Try again" }));
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+
   await act(async () => {
     turnstileCallback?.("raw-inline-token");
   });
@@ -238,6 +264,52 @@ test("direct anonymous visit to /agents/create defers Turnstile until submit and
   ]);
   expect(postBodies[1]).toEqual({
     message: "A ruthless archivist",
+    creationTraitIds: [],
+    turnstileToken: "hhs1.inline-proof",
+    stage: "soul",
+  });
+});
+
+test("handoff from homepage without turnstileToken starts Turnstile immediately on /agents/create with thinking animation and auto-sends once verified", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  let beforeInteractiveCallback: (() => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(
+      _el: HTMLElement,
+      opts: {
+        callback: (token: string) => void;
+        "before-interactive-callback"?: () => void;
+      },
+    ) {
+      turnstileCallback = opts.callback;
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+      return "handoff-widget-1";
+    },
+    remove() {},
+  };
+  writeCampaignIdea("home-handoff-test", {
+    text: "A velvet-tongued diplomat",
+    autoStart: true,
+  });
+  const view = mount("home-handoff-test", { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("A velvet-tongued diplomat");
+
+  // Interactive checkbox replaces thinking animation only if needed
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+
+  await act(async () => {
+    turnstileCallback?.("raw-handoff-token");
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(postBodies[1]).toEqual({
+    message: "A velvet-tongued diplomat",
     creationTraitIds: [],
     turnstileToken: "hhs1.inline-proof",
     stage: "soul",
@@ -315,7 +387,7 @@ test("generateAnonymousCharacter preserves Idempotency-Key across response-loss 
   expect(seenKeys[0]).toBe(seenKeys[1]);
 });
 
-test("ingredient-only direct submission with empty composer resumes once deferred inline Turnstile completes", async () => {
+test("ingredient-only direct submission with empty composer resumes once inline Turnstile completes", async () => {
   let turnstileCallback: ((token: string) => void) | null = null;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
     render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
@@ -325,17 +397,12 @@ test("ingredient-only direct submission with empty composer resumes once deferre
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
-  await act(async () => {
-    await Promise.resolve();
-  });
-  expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
-  expect(turnstileCallback).toBeNull();
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
   fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
   await act(async () => fireEvent.click(ingredient));
-  expect(turnstileCallback).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Send" }));
-  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
   expect((view.getByRole("button", { name: "Character ideas" }) as HTMLButtonElement).disabled).toBe(true);
   expect((view.getByRole("button", { name: /^Remove .* ingredient$/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
@@ -427,11 +494,14 @@ test("character revision and gender controls stay locked while deferred verifica
   const reviseName = await view.findByRole("button", { name: "Revise Name" });
   fireEvent.click(reviseName);
   fireEvent.click(view.getByRole("button", { name: "Change Name with AI" }));
+  const removeName = await view.findByRole("button", { name: "Remove change Name" });
+  expect((removeName as HTMLButtonElement).disabled).toBe(false);
   const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
   fireEvent.input(textarea, { target: { value: "Call her Vera instead" } });
   fireEvent.click(view.getByRole("button", { name: "Send" }));
 
   await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
   expect((view.getByRole("group", { name: "Gender" }) as HTMLFieldSetElement).disabled).toBe(true);
   expect((view.getByRole("button", { name: "Revise Name" }) as HTMLButtonElement).disabled).toBe(true);
   expect((view.getByRole("button", { name: "Remove change Name" }) as HTMLButtonElement).disabled).toBe(true);

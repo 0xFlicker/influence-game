@@ -9,10 +9,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useRouter } from "next/navigation";
-import {
-  AnonymousHumanCheck,
-  type AnonymousHumanCheckState,
-} from "@/components/anonymous-human-check";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch, listSeasons } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
@@ -68,26 +64,18 @@ export function CreationCta({
   const authenticated = auth ? auth.authenticated : false;
   const hydratedAccount = auth?.account ?? null;
   const accountId = hydratedAccount?.id ?? auth?.tokenClaims?.userId ?? null;
-  const { TURNSTILE_SITE_KEY: siteKey, SEASON_ONE_SLUG: configuredSeasonSlug } =
-    useRuntimeConfig();
+  const { SEASON_ONE_SLUG: configuredSeasonSlug } = useRuntimeConfig();
   const hydrated = useSyncExternalStore(
     subscribeHydration,
     isClientHydrated,
     isServerHydrated,
   );
-  const needsHumanCheck =
-    composer && authReady && !authenticated && Boolean(siteKey);
 
   const [idea, setIdea] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [sparks, setSparks] = useState<readonly CharacterSpark[]>(INITIAL_SPARKS);
-  const [humanProof, setHumanProof] = useState("");
-  const [humanCheckState, setHumanCheckState] =
-    useState<AnonymousHumanCheckState>("idle");
-  const [humanCheckRequested, setHumanCheckRequested] = useState(false);
-  const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
   const [pendingSubmit, setPendingSubmit] = useState(false);
   const [remoteDraft, setRemoteDraft] =
     useState<ExistingCreationDraftSummary | null>(null);
@@ -185,7 +173,7 @@ export function CreationCta({
   const existingDraft = localDraft ?? (authenticated ? remoteDraft : null);
 
   const proceedToCreator = useCallback(
-    async (proof?: string) => {
+    async () => {
       if (inFlight.current) return;
       inFlight.current = true;
       if (dock && textareaRef.current) {
@@ -200,7 +188,6 @@ export function CreationCta({
           : null;
       setBusy(true);
       setPendingSubmit(false);
-      setHumanCheckRequested(false);
       setIdeasOpen(false);
       setError("");
       onTransitionStart?.();
@@ -223,7 +210,6 @@ export function CreationCta({
             writeCampaignIdea(id, {
               text: idea.trim(),
               autoStart: true,
-              ...(proof ? { turnstileToken: proof } : {}),
             });
           } catch {
             throw new Error(
@@ -261,31 +247,8 @@ export function CreationCta({
   useEffect(() => {
     if (!pendingSubmit || inFlight.current) return;
     if (!authReady) return;
-    if (authenticated || !siteKey) {
-      void proceedToCreator();
-      return;
-    }
-    if (humanProof) {
-      void proceedToCreator(humanProof);
-      return;
-    }
-    if (!humanCheckRequested) {
-      setHumanCheckRequested(true);
-      return;
-    }
-    if (humanCheckState === "error" || humanCheckState === "unavailable") {
-      setPendingSubmit(false);
-    }
-  }, [
-    authReady,
-    authenticated,
-    humanCheckRequested,
-    humanCheckState,
-    humanProof,
-    pendingSubmit,
-    proceedToCreator,
-    siteKey,
-  ]);
+    void proceedToCreator();
+  }, [authReady, pendingSubmit, proceedToCreator]);
 
   async function start() {
     if (inFlight.current || pendingSubmit) return;
@@ -296,35 +259,14 @@ export function CreationCta({
     }
     setError("");
     setIdeasOpen(false);
-    if (composer) {
-      if (!authReady) {
-        setPendingSubmit(true);
-        return;
-      }
-      if (!authenticated && siteKey) {
-        if (!humanProof) {
-          if (humanCheckState === "error" || humanCheckState === "unavailable") {
-            setHumanCheckState("idle");
-            setHumanCheckResetKey((value) => value + 1);
-          }
-          setHumanCheckRequested(true);
-          setPendingSubmit(true);
-          return;
-        }
-        await proceedToCreator(humanProof);
-        return;
-      }
+    if (composer && !authReady) {
+      setPendingSubmit(true);
+      return;
     }
     await proceedToCreator();
   }
 
   const waitingForCheck = pendingSubmit && !busy;
-  const showHumanCheck =
-    needsHumanCheck && !busy && !ideasOpen && (waitingForCheck || humanCheckRequested);
-  const promptNotice =
-    waitingForCheck && humanCheckState !== "warming"
-      ? "Complete the quick human check to start creating."
-      : undefined;
 
   if (composer && dock) {
     const submitLabel = busy
@@ -366,21 +308,6 @@ export function CreationCta({
         </div>
 
         <div className={s.dockComposerWrap} ref={popoverRef}>
-          {showHumanCheck && (
-            <div className={s.humanCheckPopover}>
-              <AnonymousHumanCheck
-                variant="campaign"
-                resetKey={humanCheckResetKey}
-                promptNotice={promptNotice}
-                onProofChange={setHumanProof}
-                onStateChange={setHumanCheckState}
-                onRetry={() => {
-                  if (idea.trim()) setPendingSubmit(true);
-                }}
-              />
-            </div>
-          )}
-
           {ideasOpen && (
             <div
               role="dialog"
@@ -443,15 +370,7 @@ export function CreationCta({
               aria-label="Character ideas"
               data-active={ideasOpen || undefined}
               disabled={busy || waitingForCheck}
-              onClick={() => {
-                setIdeasOpen((open) => {
-                  const next = !open;
-                  if (next && !pendingSubmit) {
-                    setHumanCheckRequested(false);
-                  }
-                  return next;
-                });
-              }}
+              onClick={() => setIdeasOpen((open) => !open)}
             >
               <span aria-hidden="true">✦</span>
               <span>Ideas</span>
@@ -552,20 +471,6 @@ export function CreationCta({
       )}
       {composer && (
         <div className={s.dockComposerWrap}>
-          {showHumanCheck && (
-            <div className={s.humanCheckPopover}>
-              <AnonymousHumanCheck
-                variant="campaign"
-                resetKey={humanCheckResetKey}
-                promptNotice={promptNotice}
-                onProofChange={setHumanProof}
-                onStateChange={setHumanCheckState}
-                onRetry={() => {
-                  if (idea.trim()) setPendingSubmit(true);
-                }}
-              />
-            </div>
-          )}
           <label htmlFor="character-idea">
             {existingDraft ? "Or start someone new" : "Who do you have in mind?"}
           </label>
@@ -601,7 +506,6 @@ export function CreationCta({
                   if (busy || waitingForCheck) return;
                   setIdea(spark.prompt);
                   setError("");
-                  setHumanCheckRequested(false);
                 }}
               >
                 {spark.label}
