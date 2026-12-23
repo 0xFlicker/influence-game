@@ -1076,11 +1076,15 @@ describe("HomepageBroadcastStage", () => {
 
           expect(landStage.getAttribute("data-bubble-below")).toBeNull();
           expect(landStage.getAttribute("data-cramped-bubble")).toBe("true");
-          // Must paginate inside the ~99px available height rather than rendering the full 180px+ text behind the footer
+          // Must paginate inside the ~107px available height rather than rendering 180px+ behind the footer
           const landPageIndicator = viewLand.container.querySelector("[data-bubble-page-indicator]");
           expect(landPageIndicator?.textContent).toMatch(/^1\/[2-9]\d*$/);
           const landSlot = landAnchor.querySelector('[data-side="right"]') as HTMLElement;
-          expect(Number.parseFloat(landSlot.style.top)).toBe(8);
+          const landSlotTop = Number.parseFloat(landSlot.style.top);
+          expect(landSlotTop).toBe(4);
+          // Even at an expanded-composer / consent-banner 88px anchor (guaranteed >= 144px in CSS via --stage-min-hud-h),
+          // the clamped top + cramped bubble floor (64px) remains strictly within the anchor above the footer.
+          expect(landSlotTop + 64).toBeLessThanOrEqual(115);
           viewLand.unmount();
         } finally {
           window.matchMedia = prevLandscapeMatchMedia;

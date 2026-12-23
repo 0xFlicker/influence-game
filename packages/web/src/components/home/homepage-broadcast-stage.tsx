@@ -698,7 +698,8 @@ export function HomepageBroadcastStage({
     const availableRoom = side === "right" ? roomRight : roomLeft;
     const width = Math.min(DESKTOP_BUBBLE_MAX_WIDTH, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
     const left = side === "right" ? rightStart : leftEnd - width;
-    const availableHeight = Math.floor(measuredHead.anchorHeight - 16);
+    const verticalInset = measuredHead.anchorHeight < BUBBLE_MIN_HEIGHT ? 8 : 16;
+    const availableHeight = Math.floor(measuredHead.anchorHeight - verticalInset);
     const maxHeight =
       availableHeight < BUBBLE_MIN_HEIGHT
         ? Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, availableHeight)
@@ -2277,8 +2278,9 @@ export function HomepageBroadcastStage({
       bubbleBudget.isCramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : 96,
       effectiveBubbleHeight,
     );
-    const maxTop = Math.max(8, measuredHead.anchorHeight - bubbleHeight - 8);
-    const top = clamp(measuredHead.headY - 56, 8, maxTop);
+    const verticalEdge = bubbleBudget.isCramped ? 4 : 8;
+    const maxTop = Math.max(verticalEdge, measuredHead.anchorHeight - bubbleHeight - verticalEdge);
+    const top = clamp(measuredHead.headY - 56, verticalEdge, maxTop);
     // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
     const maxTailTop = Math.max(20, Math.min(bubbleHeight - 36, 280));
     const tailTop = clamp(measuredHead.headY - top - 10, 20, maxTailTop);

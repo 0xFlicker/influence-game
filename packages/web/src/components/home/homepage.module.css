@@ -32,7 +32,17 @@
   --stage-mood-rgb: 139 92 246;
   --stage-avail-h: calc(100svh - 69px - var(--consent-banner-height, 0px));
   --stage-min-h: 580px;
-  --stage-bottom-overshoot: max(0px, calc(var(--stage-min-h) - var(--stage-avail-h)));
+  --stage-min-hud-h: 260px;
+  --stage-dock-h: var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px)));
+  --stage-hud-pad-gap: 12px;
+  --stage-max-overshoot: max(
+    0px,
+    calc(var(--stage-min-h) - var(--stage-min-hud-h) - var(--stage-dock-h) - var(--stage-hud-pad-gap))
+  );
+  --stage-bottom-overshoot: min(
+    var(--stage-max-overshoot),
+    max(0px, calc(var(--stage-min-h) - var(--stage-avail-h)))
+  );
   position: relative;
   isolation: isolate;
   height: clamp(var(--stage-min-h), var(--stage-avail-h), 820px);
@@ -611,10 +621,7 @@
   max-width: 1280px;
   margin: 0 auto;
   padding: 26px clamp(20px, 3vw, 40px)
-    calc(
-      var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) +
-        var(--stage-bottom-overshoot, 0px) + 12px
-    );
+    calc(var(--stage-dock-h) + var(--stage-bottom-overshoot, 0px) + var(--stage-hud-pad-gap));
   display: flex;
   flex-direction: column;
   pointer-events: none;
@@ -1476,15 +1483,14 @@
 @media (max-width: 720px) {
   .broadcastStage {
     --stage-min-h: 340px;
+    --stage-min-hud-h: 204px;
+    --stage-hud-pad-gap: 8px;
     height: clamp(var(--stage-min-h), var(--stage-avail-h), 840px);
   }
 
   .stageHud {
     padding: 14px 16px
-      calc(
-        var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) +
-          var(--stage-bottom-overshoot, 0px) + 8px
-      );
+      calc(var(--stage-dock-h) + var(--stage-bottom-overshoot, 0px) + var(--stage-hud-pad-gap));
   }
 
   .stageTopBar {
