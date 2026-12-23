@@ -36,7 +36,8 @@ const game = { gameIdOrSlug: id };
 const scenes = { ...game, audience: { enum: ["public", "mystery", "omniscient"] } };
 const scene = { ...scenes, sceneKey: id };
 const imageRequest = { ...scene, requestId: id };
-const publicationAudience = { enum: ["public", "private"] };
+const publicationAudience = { enum: ["public"] };
+const historicalPublicationAudience = { enum: ["public", "private"] };
 const page = { offset: integer, limit: { type: "integer", minimum: 1, maximum: 50 } };
 
 const geminiDeliveryMode = { enum: [...GEMINI_AUDIO_DELIVERY_MODES] };
@@ -56,9 +57,12 @@ export const productionMediaInputs = {
     object({ ...imageRequest, action: { const: "missing" }, previewHash: hash }),
     object({ ...imageRequest, action: { const: "regenerate" }, expectedVersion: integer }),
   ] },
-  publish_production_image: object({
-    ...imageRequest, versionId: id, expectedVersion: integer, expectedPublication: integer, publicationAudience,
-  }),
+  publish_production_image: object(
+    {
+      ...imageRequest, versionId: id, expectedVersion: integer, expectedPublication: integer, publicationAudience,
+    },
+    ["gameIdOrSlug", "audience", "sceneKey", "requestId", "versionId", "expectedVersion", "expectedPublication"],
+  ),
 };
 
 const status = { status: { const: "ok" }, gameId: id };
@@ -102,7 +106,7 @@ export const productionMediaOutputs = {
     scene: sceneSummary, expectedVersion: nullable(integer), expectedPublication: integer,
     jobs: { type: "array", items: job }, versions: { type: "array", items: sceneVersion },
     selectedVersion: nullable(sceneVersion),
-    publications: { type: "array", items: object({ id, versionId: id, revision: integer, audience: publicationAudience }) },
+    publications: { type: "array", items: object({ id, versionId: id, revision: integer, audience: historicalPublicationAudience }) },
     nextOffset: nullable(integer),
   }),
   generate_production_image: output({ receipt }),
@@ -116,7 +120,7 @@ type MediaArgs = {
   offset?: number; limit?: number; previewHash: string; trackId: string; action?: "generate" | "retry" | "missing" | "regenerate";
   geminiDeliveryMode?: GeminiAudioDeliveryMode;
   requestId: string; expectedVersion: number; expectedPublication: number; versionId?: string; groupIndex?: number;
-  publicationAudience: "public" | "private";
+  publicationAudience?: "public";
 };
 
 function result(structuredContent: object, preview?: Buffer) {
@@ -211,13 +215,12 @@ export async function executeProductionMedia(db: DrizzleDB, userId: string, name
       return result({ ...ok, receipt: await controlVisualMedia(db, gameId, userId, { ...control, action: "regenerate" }, { isProducer }) });
     }
     // `readProductionScene` above already enforces Mystery vs. Omniscient inventory
-    // authorization (Mystery callers only see village scenes). Omniscient callers
-    // may publish village, pack, and hunt scenes with `audience: "public"` so replay
-    // and Studio render them (while `bindWerewolfScene` keeps Mystery spoiler-free),
-    // or `"private"` for unpublished Studio drafts.
+    // authorization (Mystery callers only see village scenes). Publishing always targets
+    // `audience: "public"` so replay and Studio render the scene, while `bindWerewolfScene`
+    // keeps Werewolf Mystery playback spoiler-free.
     const published = await controlVisualMedia(db, gameId, userId, {
       ...control, action: "publish", versionId: versionId!,
-      expectedPublication: args.expectedPublication, audience: args.publicationAudience,
+      expectedPublication: args.expectedPublication, audience: args.publicationAudience ?? "public",
     });
     return result({ ...ok, receipt: published });
   } catch (error) {

@@ -1060,7 +1060,6 @@ function SelectedScene({
           defaultImageModel={visualImageModel}
           apiPrefix={mediaPrefix}
           readApiPrefix={readPrefix}
-          publicationAudience="viewers"
           requirePublication={game.gameKind === "werewolf"}
           showQuickPublish
           refresh={refresh}

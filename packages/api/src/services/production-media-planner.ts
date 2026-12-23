@@ -320,7 +320,7 @@ function classifySceneStatus(
 
   // Both replay viewers (`publishedWerewolfScenes`) and Studio sources only load
   // `audience = "public"` publications; Werewolf Mystery vs. Omniscient gating happens
-  // in `bindWerewolfScene`. Never treat Studio-only `audience = "private"` drafts as ready.
+  // in `bindWerewolfScene`. Historical `audience = "private"` rows remain unpublished.
   const effectivePublishedVersion = summary?.publishedVersion ?? null;
   if (scene.originalFailed && effectivePublishedVersion === null) return "stale";
   const isAvailable = gameKind === "werewolf"

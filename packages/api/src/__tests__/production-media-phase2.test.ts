@@ -602,7 +602,6 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     await db.update(schema.games).set({ config: visualWolfConfig }).where(eq(schema.games.id, wolfId));
 
     const { renderMissingReplayScene } = await import("../services/visual-replay-production.js");
-    const { controlVisualMedia } = await import("../services/visual-media-repair.js");
     const { planStudioMedia } = await import("../services/production-media-planner.js");
     const { readGamesMediaProductionFlags } = await import("../services/production-upgrade.js");
     const { executeProductionMedia } = await import("../game-mcp/production-media-contracts.js");
@@ -632,17 +631,30 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     const omniscientSource = await readWerewolfProductionSource(db, wolfId, { audience: "omniscient", thinking: true });
     const allMomentIds = omniscientSource.catalog.moments.map(m => m.id);
 
-    // State A: private-only v1 must remain STALE in Omniscient planner and NOT ready in game flags
-    const privPub = await controlVisualMedia(db, wolfId, producerUserId, {
-      action: "publish",
+    // State A: historical private-only v1 DB row must remain STALE in Omniscient planner and NOT ready in game flags,
+    // and MCP rejects new publicationAudience="private" writes now that private visual publication is retired.
+    const privateMcpRes = await executeProductionMedia(db, producerUserId, "publish_production_image", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+      versionId: v1!.id,
+      expectedVersion: 1,
+      expectedPublication: 0,
+      publicationAudience: "private",
+      requestId: "mcp-private-retired-reject",
+    });
+    expect(privateMcpRes.structuredContent).toMatchObject({ status: "rejected", code: "invalid_input" });
+
+    await db.insert(schema.visualMediaPublications).values({
+      id: randomUUID(),
+      gameId: wolfId,
       audience: "private",
       sceneId: packSceneId,
-      expectedVersion: 1,
       versionId: v1!.id,
-      expectedPublication: 0,
-      requestId: "wolf-pack-private-v1",
+      revision: 1,
+      operatorId: producerUserId,
+      createdAt: new Date().toISOString(),
     });
-    expect(privPub.accepted).toBe(true);
 
     const planPrivateOnly = await planStudioMedia(db, wolfId, {
       momentIds: allMomentIds,

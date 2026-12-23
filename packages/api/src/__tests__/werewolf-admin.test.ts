@@ -153,7 +153,7 @@ test("admin discovery is Werewolf-only, includes hidden games, enforces current 
   expect((await app.request(`/api/admin/werewolf/${g.id}`, { headers })).status).toBe(403);
 });
 
-test("pack and lobby production use canonical membership and publish privately through shared jobs", async () => {
+test("pack and lobby production use canonical membership and keep historical private rows hidden until public publish", async () => {
   const g = await game(), before = await readWerewolfEvents(db, g.id);
   const inventory = await readReplayVisualProduction(db, g.id);
   const pack = inventory.scenes.find(s => s.roomId === "mingle-1")!;
@@ -171,7 +171,18 @@ test("pack and lobby production use canonical membership and publish privately t
   const anchors = job.plan.cast.map((p, i) => ({ playerId: p.id, label: i + 1, head: { x: .2 + i * .3, y: .2, width: .1, height: .1 }, confidence: "clear" as const }));
   await executeVisualMediaJob(db, job, new AbortController().signal, async () => ({ imageArtifactId: artifact, localization: { count: 2, verifiedParticipantIds: job.plan.cast.map(p => p.id), anchors } }), async (_db, _game, plan) => plan);
   const version = (await readVisualMedia(db, g.id)).versions[0]!;
-  expect((await controlVisualMedia(db, g.id, "user-producer", { action: "publish", audience: "private", sceneId: job.sceneId!, expectedVersion: version.version, versionId: version.id, expectedPublication: 0, requestId: "publish-pack" })).accepted).toBe(true);
+  // Private visual publication is retired on the write path, while historical DB rows remain unpublished.
+  expect((await app.request(`/api/admin/production/games/${g.id}/visual/media`, { method: "POST", headers, body: JSON.stringify({ action: "publish", audience: "private", sceneId: job.sceneId!, expectedVersion: version.version, versionId: version.id, expectedPublication: 0, requestId: "publish-pack-private-retired" }) })).status).toBe(400);
+  await db.insert(schema.visualMediaPublications).values({
+    id: crypto.randomUUID(),
+    gameId: g.id,
+    audience: "private",
+    sceneId: job.sceneId!,
+    versionId: version.id,
+    revision: 1,
+    operatorId: "user-producer",
+    createdAt: new Date().toISOString(),
+  });
   const events = await readWerewolfEvents(db, g.id);
   const omni = projectWerewolfView(replayWerewolf(events), "omniscient");
   const packCursor = omni.entries.findIndex(e => e.kind === "speech" && e.audience === "pack") + 1;

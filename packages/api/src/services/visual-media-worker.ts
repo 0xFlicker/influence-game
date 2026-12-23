@@ -532,8 +532,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         // Publish all verified scenes with audience = "public" (live viewer + Studio playback),
         // matching live Werewolf visual runtime (`werewolf-visual-runtime.ts`). Werewolf
         // Mystery vs. Omniscient spoiler gating is enforced at read/bind time in
-        // `bindWerewolfScene`, whereas `audience = "private"` is reserved exclusively for
-        // unpublished Studio drafts that never render in replay or Studio sources.
+        // `bindWerewolfScene`; legacy `audience = "private"` publication is retired.
         publishedAudience = "public";
         const [lastPub] = await tx
           .select({ revision: schema.visualMediaPublications.revision })

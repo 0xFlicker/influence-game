@@ -63,8 +63,8 @@ function VersionImages({version, label, annotated = false, ...props}: {
   </div>;
 }
 
-export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOperate, refresh, refreshError, onOpen, attempts, versionId, onVersionChange, apiPrefix = "/api/admin/games", readApiPrefix = apiPrefix, renderLabel = "Regenerate scene", publicationAudience = "viewers", requirePublication = false, wolfForms = false, defaultImageModel, onRequestPending, showQuickPublish = false }: {
-  wolfForms?: boolean; requirePublication?: boolean; apiPrefix?: string; readApiPrefix?: string; renderLabel?: string; publicationAudience?: "viewers" | "private production";
+export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOperate, refresh, refreshError, onOpen, attempts, versionId, onVersionChange, apiPrefix = "/api/admin/games", readApiPrefix = apiPrefix, renderLabel = "Regenerate scene", requirePublication = false, wolfForms = false, defaultImageModel, onRequestPending, showQuickPublish = false }: {
+  wolfForms?: boolean; requirePublication?: boolean; apiPrefix?: string; readApiPrefix?: string; renderLabel?: string;
   defaultImageModel?: VisualImageModelId;
   onRequestPending?: (pending: boolean) => void;
   showQuickPublish?: boolean;
@@ -78,7 +78,7 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
   const active = jobs.find(isActiveMediaJob);
   const versions = media.versions.filter(version => version.sceneId === sceneId);
   const publications = media.publications.filter(publication => publication.sceneId === sceneId);
-  const publication = publications.find(p => (p.audience ?? "public") === (publicationAudience === "viewers" ? "public" : "private"));
+  const publication = publications.find(p => (p.audience ?? "public") === "public");
   const published = versions.find(version => version.id === publication?.versionId) ?? (!requirePublication ? versions.find(version => version.version === 0) : undefined);
   const session = useAdminSession(), client = useQueryClient();
   const resource = `${apiPrefix}/${gameId}/visual`, operationKey = `operation:${resource}/media:${sceneId}`;
@@ -133,7 +133,7 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
     void send({ action: "regenerate", ...(wolfForms && regenerateForms ? { regenerateForms: true } : {}), ...imageModelOverride });
   };
   return <section aria-label="Scene repair" className="space-y-3 border-t border-white/15 pt-3">
-    <p className="text-xs text-white/60">{publicationAudience === "viewers" ? "Viewer version" : "Production version"}: {published ? `v${published.version}` : publicationAudience === "viewers" ? "Portraits" : "Unpublished"} · Publication {publications[0]?.revision ?? 0}</p>
+    <p className="text-xs text-white/60">Viewer version: {published ? `v${published.version}` : "Portraits"} · Publication {publications[0]?.revision ?? 0}</p>
     {canOperate && <StudioSelect label="Image model" value={imageModel} disabled={repairDisabled} onChange={value => setSelectedImageModel(value as VisualImageModelId)} options={VISUAL_IMAGE_MODEL_OPTIONS.map(option => ({ value: option.id, label: option.label }))} />}
     {canOperate && <div className="flex flex-wrap gap-2">
       {showQuickPublish && !review && versions[0] && versions[0].id !== published?.id && (
@@ -144,7 +144,7 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
           onClick={() =>
             void send({
               action: "publish",
-              ...(requirePublication ? { audience: publicationAudience === "viewers" ? "public" : "private" } : {}),
+              ...(requirePublication ? { audience: "public" } : {}),
               versionId: versions[0]!.id,
               expectedPublication: publications[0]?.revision ?? 0,
             })
@@ -181,7 +181,7 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
         <StudioSelect label="Candidate version" value={selected.id} onChange={id => {setSelection(id); onVersionChange?.(id);}} options={versions.map(version => ({value:version.id,label:`v${version.version}${version.version === 0 ? " · Original gameplay image" : " · Reviewed"}`}))} />
         <label className="flex gap-2 text-sm"><input type="checkbox" checked={annotated} onChange={event => setAnnotated(event.target.checked)} />Numbered annotations</label>
         <div className="grid gap-3 sm:grid-cols-2">
-          {published ? <VersionImages version={published} annotated={annotated} gameId={gameId} label={`Published v${published.version}`} onOpen={onOpen} apiPrefix={readApiPrefix} /> : <p>{publicationAudience === "viewers" ? "Viewers currently see portraits." : "No published production version yet."}</p>}
+          {published ? <VersionImages version={published} annotated={annotated} gameId={gameId} label={`Published v${published.version}`} onOpen={onOpen} apiPrefix={readApiPrefix} /> : <p>Viewers currently see portraits.</p>}
           <VersionImages version={selected} annotated={annotated} gameId={gameId} label={`Candidate v${selected.version}`} onOpen={onOpen} apiPrefix={readApiPrefix} />
         </div>
         {selected.plan?.cast.some(member => member.variant?.resolved) && <details><summary className="text-sm">Wolf forms used</summary><div className="grid gap-3 sm:grid-cols-2">{selected.plan.cast.filter(member => member.variant?.resolved).map(member => <VersionImage key={member.id} gameId={gameId} artifactId={member.referenceArtifactId} label={member.name} onOpen={onOpen} apiPrefix={readApiPrefix} />)}</div></details>}
@@ -193,7 +193,7 @@ export function SceneRepairPanel({ gameId, sceneId, originalFailed, media, canOp
         {canOperate && <div className="flex flex-wrap gap-2">
           {selected.shots && selected.shots.mode !== "portraits" && selected.shots.groups.length > 1 && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "harmonize", sourceVersionId: selected.id, ...imageModelOverride })}>Harmonize existing panels</button>}
           {(!selected.shots || selected.shots.mode === "scene") && <button className={button} disabled={repairDisabled} onClick={() => void send({ action: "verify", sourceVersionId: selected.id })}>Recheck image</button>}
-          <button className={button} disabled={busy || uncertain || selected.id === published?.id} onClick={() => void send({ action: "publish", ...(requirePublication ? { audience: publicationAudience === "viewers" ? "public" : "private" } : {}), versionId: selected.id, expectedPublication: publications[0]?.revision ?? 0 })}>{publications.some(p => p.versionId === selected.id && (p.audience ?? "public") === (publicationAudience === "viewers" ? "public" : "private")) || !requirePublication && selected.version === 0 ? `Restore for ${publicationAudience}` : `Publish for ${publicationAudience}`}</button>
+          <button className={button} disabled={busy || uncertain || selected.id === published?.id} onClick={() => void send({ action: "publish", ...(requirePublication ? { audience: "public" } : {}), versionId: selected.id, expectedPublication: publications[0]?.revision ?? 0 })}>{publications.some(p => p.versionId === selected.id && (p.audience ?? "public") === "public") || !requirePublication && selected.version === 0 ? "Restore for viewers" : "Publish for viewers"}</button>
         </div>}
         {selected.shots && selected.shots.mode !== "portraits" && selected.shots.groups.length > 1 && <p className="text-xs text-white/50">Harmonization uses this version’s saved panels. Only the composite and its verification incur new provider charges. Review and publish the candidate when ready.</p>}
       </>}

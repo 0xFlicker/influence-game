@@ -25,7 +25,7 @@ export function decodeVisualMediaControl(value: unknown): MediaControl | null {
     fields.push("sourceJobId", "imageModel");
   } else if (b.action === "publish") {
     if (!string("versionId") || !Number.isSafeInteger(b.expectedPublication) || Number(b.expectedPublication) < 0) return null;
-    if (b.audience !== undefined && b.audience !== "public" && b.audience !== "private") return null;
+    if (b.audience !== undefined && b.audience !== "public") return null;
     fields.push("versionId", "expectedPublication", "audience");
   } else if (b.action === "regenerate") {
     if (b.regenerateForms !== undefined && typeof b.regenerateForms !== "boolean") return null;
