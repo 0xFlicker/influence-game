@@ -698,7 +698,11 @@ export function HomepageBroadcastStage({
     const availableRoom = side === "right" ? roomRight : roomLeft;
     const width = Math.min(DESKTOP_BUBBLE_MAX_WIDTH, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
     const left = side === "right" ? rightStart : leftEnd - width;
-    const maxHeight = Math.max(BUBBLE_MIN_HEIGHT, Math.floor(measuredHead.anchorHeight - 16));
+    const availableHeight = Math.floor(measuredHead.anchorHeight - 16);
+    const maxHeight =
+      availableHeight < BUBBLE_MIN_HEIGHT
+        ? Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, availableHeight)
+        : availableHeight;
     return { side, left, width, maxHeight };
   }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
 
@@ -760,14 +764,18 @@ export function HomepageBroadcastStage({
   const bubbleBudget = useMemo(() => {
     const isDense = activeFullText.length > DENSE_EXCERPT_CHARS;
     const isCrampedBelow = !desktopBubbleGeometry && belowLayout.cramped;
+    const isCrampedBeside = Boolean(
+      desktopBubbleGeometry && measuredHead && measuredHead.anchorHeight < BUBBLE_MIN_HEIGHT,
+    );
+    const isCramped = isCrampedBelow || isCrampedBeside;
     const fontSize = compactViewport
       ? (isDense ? 12.25 : 13)
       : (isDense ? 13.5 : (isThinkingSubPhase ? 14.5 : 15));
     const lineHeight = compactViewport
       ? (isDense ? 1.36 : 1.4)
       : (isDense ? 1.4 : 1.44);
-    const paddingX = isCrampedBelow ? 14 : (compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18));
-    const paddingY = isCrampedBelow ? 8 : (compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14));
+    const paddingX = isCramped ? 14 : (compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18));
+    const paddingY = isCramped ? 8 : (compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14));
     const width = desktopBubbleGeometry
       ? desktopBubbleGeometry.width
       : !compactViewport
@@ -779,22 +787,23 @@ export function HomepageBroadcastStage({
     const contentWidth = Math.max(120, width - paddingX * 2 - 4);
     const speakerLabel = activeBeat?.speakerName ?? "";
     const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
-    const headerFontSize = isCrampedBelow ? 12 : (isThinkingSubPhase ? 13.5 : 14);
+    const headerFontSize = isCramped ? 12 : (isThinkingSubPhase ? 13.5 : 14);
     const headerFontWeight = isThinkingSubPhase ? "500" : "600";
-    const headerMarginBottom = isCrampedBelow ? 3 : 6;
+    const headerMarginBottom = isCramped ? 3 : 6;
     // Reserve ~44px for the optional inline "88/88" page indicator + gap when estimating wrapped header height.
     const estimatedHeaderHeight =
       estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + headerMarginBottom;
     const chromeHeight = paddingY * 2 + 4 + estimatedHeaderHeight;
     // Always reserve at least one full body line (+1px rounding margin) so paginateSpeech never splits
-    // ordinary short dialogue character-by-character on cramped viewports (F-007).
+    // ordinary short dialogue character-by-character on cramped viewports (F-007, F-008).
     const singleLineTextHeight = Math.ceil(fontSize * lineHeight) + 1;
-    const minTextFloor = isCrampedBelow ? singleLineTextHeight : Math.max(36, singleLineTextHeight);
-    const belowFloor = isCrampedBelow
-      ? Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, chromeHeight + singleLineTextHeight)
-      : BELOW_BUBBLE_FLOOR_HEIGHT;
+    const minTextFloor = isCramped ? singleLineTextHeight : Math.max(36, singleLineTextHeight);
+    const crampedMinHeight = Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, chromeHeight + singleLineTextHeight);
+    const belowFloor = isCrampedBelow ? crampedMinHeight : BELOW_BUBBLE_FLOOR_HEIGHT;
     const maxHeight = desktopBubbleGeometry
-      ? desktopBubbleGeometry.maxHeight
+      ? isCrampedBeside
+        ? Math.max(crampedMinHeight, desktopBubbleGeometry.maxHeight)
+        : desktopBubbleGeometry.maxHeight
       : belowAvailableHeight !== null
         ? clamp(
             belowAvailableHeight,
@@ -819,6 +828,7 @@ export function HomepageBroadcastStage({
       maxTextHeight,
       minTextFloor,
       belowHeadClearance,
+      isCramped,
       isCrampedBelow,
     };
   }, [
@@ -2263,7 +2273,10 @@ export function HomepageBroadcastStage({
   const desktopBubbleBox = useMemo(() => {
     if (!desktopBubbleGeometry || !measuredHead) return null;
     const { side, left, width } = desktopBubbleGeometry;
-    const bubbleHeight = Math.max(96, effectiveBubbleHeight);
+    const bubbleHeight = Math.max(
+      bubbleBudget.isCramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : 96,
+      effectiveBubbleHeight,
+    );
     const maxTop = Math.max(8, measuredHead.anchorHeight - bubbleHeight - 8);
     const top = clamp(measuredHead.headY - 56, 8, maxTop);
     // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
@@ -2284,7 +2297,7 @@ export function HomepageBroadcastStage({
           )
         : [];
     return { side, left, top, width, tailTop, thoughtCircles };
-  }, [desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
+  }, [bubbleBudget.isCramped, desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
 
   const bubbleSide: "left" | "right" | "below" = compactViewport
     ? "below"
@@ -2428,7 +2441,7 @@ export function HomepageBroadcastStage({
               style={{
                 position: "relative",
                 width: "100%",
-                padding: bubbleBudget.isCrampedBelow
+                padding: bubbleBudget.isCramped
                   ? "8px 14px"
                   : compactViewport
                     ? "12px 16px"
@@ -2468,6 +2481,7 @@ export function HomepageBroadcastStage({
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
       data-bubble-below={bubbleSide === "below" ? "true" : undefined}
       data-cramped-below={bubbleBudget.isCrampedBelow ? "true" : undefined}
+      data-cramped-bubble={bubbleBudget.isCramped ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
       data-transitioning={transitioning || undefined}
       data-scene-loading={showLoadingHint ? "true" : undefined}

@@ -977,8 +977,9 @@ describe("HomepageBroadcastStage", () => {
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
 
-        // F-007: Cramped mobile viewport (anchorHeight = 110px) must reserve at least one full body line
-        // (>= Math.ceil(13 * 1.4)) so ordinary short dialogue never splits character-by-character in either phase.
+        // F-007 & F-010: Cramped mobile viewport (anchorHeight = 110px) must reserve at least one full body line
+        // (>= Math.ceil(13 * 1.4)) so ordinary short dialogue never splits character-by-character in either phase,
+        // and verify distinct thinking -> speaking transition explicitly.
         const shortCrampedSnap: PublicHomepageScenesSnapshot = {
           ...SAMPLE_SCENES,
           influence: [
@@ -988,7 +989,7 @@ describe("HomepageBroadcastStage", () => {
                 {
                   ...SAMPLE_SCENES.influence[0]!.beats[0]!,
                   thinking: "I trust Nova.",
-                  speech: "I trust Nova.",
+                  speech: "Count me in.",
                 },
               ],
             },
@@ -1013,13 +1014,77 @@ describe("HomepageBroadcastStage", () => {
         fireEvent.load(csImg);
 
         expect(csStage.getAttribute("data-cramped-below")).toBe("true");
+        expect(csStage.getAttribute("data-subphase")).toBe("thinking");
         expect(viewCrampedShort.getByText("I trust Nova.")).toBeTruthy();
         expect(viewCrampedShort.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
 
         clickStageSide(viewCrampedShort.container, "right");
-        expect(viewCrampedShort.getByText("I trust Nova.")).toBeTruthy();
+        expect(csStage.getAttribute("data-subphase")).toBe("speaking");
+        expect(viewCrampedShort.getByText("Count me in.")).toBeTruthy();
         expect(viewCrampedShort.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
         viewCrampedShort.unmount();
+
+        // F-008: Landscape phone (844x390, desktop breakpoint) with short 115px anchor height must bound
+        // beside-head pagination by available anchor height instead of forcing 180px behind the footer.
+        const prevLandscapeMatchMedia = window.matchMedia;
+        window.matchMedia = ((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        })) as unknown as typeof window.matchMedia;
+        try {
+          const longLandscapeText =
+            "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+            + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
+          const landscapeSnap: PublicHomepageScenesSnapshot = {
+            ...SAMPLE_SCENES,
+            influence: [
+              {
+                ...SAMPLE_SCENES.influence[0]!,
+                beats: [
+                  {
+                    ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                    thinking: longLandscapeText,
+                    speech: longLandscapeText,
+                  },
+                ],
+              },
+            ],
+          };
+          const viewLand = render(<HomepageBroadcastStage initialScenes={landscapeSnap} />);
+          const landStage = viewLand.container.querySelector("section") as HTMLElement;
+          const landCast = viewLand.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+          const landAnchor = viewLand.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+          const landActor = viewLand.container.querySelector('[data-active="true"]') as HTMLDivElement;
+          landStage.getBoundingClientRect = () =>
+            ({ left: 0, top: 69, width: 844, height: 580, right: 844, bottom: 649, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+          landCast.getBoundingClientRect = () =>
+            ({ left: 0, top: 133, width: 844, height: 436, right: 844, bottom: 569, x: 0, y: 133, toJSON: () => ({}) }) as DOMRect;
+          landAnchor.getBoundingClientRect = () =>
+            ({ left: 25, top: 140, width: 794, height: 115, right: 819, bottom: 255, x: 25, y: 140, toJSON: () => ({}) }) as DOMRect;
+          Object.defineProperty(landActor, "offsetWidth", { configurable: true, value: 287 });
+          Object.defineProperty(landActor, "offsetHeight", { configurable: true, value: 410 });
+          const landImg = viewLand.getByAltText("Claudia") as HTMLImageElement;
+          Object.defineProperty(landImg, "naturalWidth", { configurable: true, value: 560 });
+          Object.defineProperty(landImg, "naturalHeight", { configurable: true, value: 1000 });
+          fireEvent.load(landImg);
+
+          expect(landStage.getAttribute("data-bubble-below")).toBeNull();
+          expect(landStage.getAttribute("data-cramped-bubble")).toBe("true");
+          // Must paginate inside the ~99px available height rather than rendering the full 180px+ text behind the footer
+          const landPageIndicator = viewLand.container.querySelector("[data-bubble-page-indicator]");
+          expect(landPageIndicator?.textContent).toMatch(/^1\/[2-9]\d*$/);
+          const landSlot = landAnchor.querySelector('[data-side="right"]') as HTMLElement;
+          expect(Number.parseFloat(landSlot.style.top)).toBe(8);
+          viewLand.unmount();
+        } finally {
+          window.matchMedia = prevLandscapeMatchMedia;
+        }
       } finally {
         globalThis.ResizeObserver = prevResizeObserver;
       }

@@ -354,9 +354,10 @@
 }
 
 .stageActorMonogram {
-  width: 144px;
-  height: 144px;
-  margin-top: 96px;
+  width: min(144px, 55%);
+  aspect-ratio: 1;
+  max-height: 70%;
+  margin-top: min(96px, 14%);
   border-radius: 50%;
   border: 1.5px solid rgba(222, 194, 148, 0.42);
   background: radial-gradient(circle at 35% 30%, rgba(44, 34, 62, 0.94), rgba(16, 12, 24, 0.96));
@@ -491,13 +492,13 @@
   height: 9px;
 }
 
-.broadcastStage[data-cramped-below="true"] .thoughtBubble {
+.broadcastStage[data-cramped-bubble="true"] .thoughtBubble {
   padding: 8px 14px;
   border-radius: 1.25rem;
 }
 
-.broadcastStage[data-cramped-below="true"] .thoughtBubbleHeader,
-.broadcastStage[data-cramped-below="true"] .speechBubbleHeader {
+.broadcastStage[data-cramped-bubble="true"] .thoughtBubbleHeader,
+.broadcastStage[data-cramped-bubble="true"] .speechBubbleHeader {
   margin-bottom: 3px;
   font-size: 12px;
 }
