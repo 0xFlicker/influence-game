@@ -373,4 +373,42 @@ describe("AgentsAdminPanel filters and cross-links", () => {
     expect(within(table).queryByText("NewlyCreated")).toBeNull();
     expect(within(table).queryByText("EditedOnlyOld")).toBeNull();
   });
+
+  test("clears stale anonymous KPI count and shows Unavailable when a refresh fails", async () => {
+    setupDom("http://localhost/admin/agents");
+    let overviewCalls = 0;
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      if (String(input).includes("/api/admin/anonymous-overview")) {
+        overviewCalls += 1;
+        if (overviewCalls === 1) {
+          return new Response(
+            JSON.stringify({
+              last24h: { text_requests: 3, visitors: 2, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+              last7d: { text_requests: 19, visitors: 8, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+              last30d: { text_requests: 40, visitors: 20, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+              source: "postgres",
+              truncated: false,
+              asOf: "2026-12-23T00:00:00Z",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "Upstream timeout" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify([]), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+
+    const mounted = render(<AgentsAdminPanel />);
+    await waitFor(() => expect(mounted.getByText("19")).not.toBeNull());
+
+    fireEvent.click(mounted.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(mounted.getByText("Unavailable")).not.toBeNull());
+    expect(mounted.queryByText("19")).toBeNull();
+  });
 });

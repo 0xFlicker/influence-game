@@ -108,7 +108,10 @@ export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu
   const [mobileOpen, setMobileOpen] = useState(false);
   const { ready, authenticated, account, tokenClaims, openSignIn, logout, loggingOut } = useAuth();
   const { isAdmin, roles = [], permissions = [], loading: permissionsLoading, hasPermission } = usePermissions();
-  const moderationScope = `${account?.id ?? tokenClaims?.userId ?? "guest"}:${[...roles].sort().join(",")}:${permissions.includes("escalate_agent_moderation") ? "esc" : "ord"}`;
+  const canEscalateModeration = permissions.includes("review_moderation_escalations")
+    || roles.includes("admin")
+    || roles.includes("sysop");
+  const moderationScope = `${account?.id ?? tokenClaims?.userId ?? "guest"}:${[...roles].sort().join(",")}:${canEscalateModeration ? "esc" : "ord"}`;
   const canAccessAdmin = isAdmin || hasPermission("manage_invites");
   const pathname = usePathname();
   const { suppressWebsiteAuthChrome, isMiniApp, contextUser } = useMiniApp();

@@ -151,7 +151,7 @@ export async function runAnonymousText<T>(
           "failed",
           undefined,
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          { nowMs, metadata: { failedBeforeDispatch: true, createdAt: new Date(nowMs).toISOString() } },
         ).catch(() => {});
         throw new AnonymousPoolBusyError(rateResult.retryAfterSeconds);
       }
@@ -169,7 +169,7 @@ export async function runAnonymousText<T>(
           "failed",
           undefined,
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          { nowMs, metadata: { failedBeforeDispatch: true, createdAt: new Date(nowMs).toISOString() } },
         ).catch(() => {});
         throw new GenerationAdmissionError(
           "anonymous_signup_required",

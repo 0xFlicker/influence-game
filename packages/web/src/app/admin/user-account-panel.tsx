@@ -140,6 +140,7 @@ export function UserDirectory() {
   const operator = roles.includes("admin") || roles.includes("sysop");
   const [users, setUsers] = useState<AdminUser[] | null>(null);
   const [anonOverview, setAnonOverview] = useState<AdminAnonymousOverview | null>(null);
+  const [anonError, setAnonError] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [email, setEmail] = useState("");
   const [lookupError, setLookupError] = useState("");
@@ -224,11 +225,19 @@ export function UserDirectory() {
     const req = ++anonRequestRef.current;
     try {
       const overview = await getAdminAnonymousOverview();
-      if (req === anonRequestRef.current && overview && typeof overview === "object" && overview.last7d && overview.last24h) {
+      if (req !== anonRequestRef.current) return;
+      if (overview && typeof overview === "object" && overview.last7d && overview.last24h) {
         setAnonOverview(overview);
+        setAnonError(false);
+      } else {
+        setAnonOverview(null);
+        setAnonError(true);
       }
     } catch {
-      // Non-blocking secondary KPI card
+      if (req === anonRequestRef.current) {
+        setAnonOverview(null);
+        setAnonError(true);
+      }
     }
   }, []);
 
@@ -525,18 +534,18 @@ export function UserDirectory() {
           <AdminKpiCard
             label="Anon visitors (7d)"
             value={
-              anonOverview?.source === "cloud_unavailable"
+              anonError || anonOverview?.source === "cloud_unavailable"
                 ? "Unavailable"
                 : (anonOverview?.last7d?.visitors ?? "—")
             }
             sub={
-              anonOverview?.source === "cloud_unavailable"
-                ? "Cloud scan failed — open Inference"
+              anonError || anonOverview?.source === "cloud_unavailable"
+                ? "Could not refresh — open Inference"
                 : anonOverview?.last7d
-                  ? `${anonOverview.last7d.text_requests} previews · ${anonOverview.last24h?.visitors ?? 0} in 24h`
+                  ? `${anonOverview.last7d.text_requests} previews · ${anonOverview.last24h?.visitors ?? 0} in 24h${anonOverview.truncated ? " · sampled" : ""}`
                   : "View anonymous pool"
             }
-            tone={anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
+            tone={anonError || anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
             href="/admin/inference#anonymous"
           />
         </AdminKpiStrip>
@@ -926,7 +935,6 @@ export function UserDirectory() {
                               accountName={name}
                               assigned={user.roles}
                               onChange={(role, assigned) => {
-                                usersRequestRef.current += 1;
                                 setUsers(
                                   (current) =>
                                     current?.map((candidate) =>
@@ -935,6 +943,7 @@ export function UserDirectory() {
                                         : candidate,
                                     ) ?? null,
                                 );
+                                void reloadUsers();
                               }}
                             />
                           </div>

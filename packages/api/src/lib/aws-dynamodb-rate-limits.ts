@@ -43,6 +43,7 @@ export interface CloudAnonymousRequestMetadata {
   completionTokens?: number | null;
   estimatedCostMicrousd?: number | null;
   createdAt?: string;
+  failedBeforeDispatch?: boolean;
 }
 
 export interface CloudAnonymousUsageOperation {
@@ -617,7 +618,7 @@ export function createAwsSigV4RateLimitsTransport(
       const pk = `anon:req:${visitorHash}:${requestKey}`;
       const expiresAtMs = Math.floor(nowMs) + Math.max(60_000, Math.floor(ttlMs));
       const ttlEpochSeconds = Math.ceil(expiresAtMs / 1_000) + 60;
-      const values: Record<string, { S?: string; N?: string }> = {
+      const values: Record<string, { S?: string; N?: string; BOOL?: boolean }> = {
         ":state": { S: state },
         ":exp": { N: String(expiresAtMs) },
         ":ttl": { N: String(ttlEpochSeconds) },
@@ -648,6 +649,10 @@ export function createAwsSigV4RateLimitsTransport(
         expr += ", createdAt = :createdAt";
         values[":createdAt"] = { S: metadata.createdAt };
       }
+      if (typeof metadata?.failedBeforeDispatch === "boolean") {
+        expr += ", failedBeforeDispatch = :failedBeforeDispatch";
+        values[":failedBeforeDispatch"] = { BOOL: metadata.failedBeforeDispatch };
+      }
       await ddbRequest("UpdateItem", {
         TableName: config.tableName,
         Key: { pk: { S: pk } },
@@ -663,15 +668,26 @@ export function createAwsSigV4RateLimitsTransport(
       let pages = 0;
       let collected = 0;
       let truncated = false;
-      const allowanceVisitors = new Set<string>();
-      const failedOrPendingVisitors = new Set<string>();
-      let visitorTurns = 0;
+      type VisitorLedger = {
+        allowanceTurns: number;
+        nonFailedReqs: number;
+        pricedNonFailedReqs: number;
+        failedReqs: number;
+        pricedFailedReqs: number;
+      };
+      const byVisitor = new Map<string, VisitorLedger>();
+      const getVisitor = (hash: string): VisitorLedger => {
+        let entry = byVisitor.get(hash);
+        if (!entry) {
+          entry = { allowanceTurns: 0, nonFailedReqs: 0, pricedNonFailedReqs: 0, failedReqs: 0, pricedFailedReqs: 0 };
+          byVisitor.set(hash, entry);
+        }
+        return entry;
+      };
       let lastActivityMs: number | null = null;
       const operations: CloudAnonymousUsageOperation[] = [];
       let reqFailures = 0;
       let reqPending = 0;
-      let reqPricedSucceeded = 0;
-      let reqPricedFailed = 0;
       let reqEstimatedMicrousd = 0;
 
       while (pages < maxPages && collected < maxItems) {
@@ -682,7 +698,7 @@ export function createAwsSigV4RateLimitsTransport(
         }>("Scan", {
           TableName: config.tableName,
           FilterExpression: "begins_with(pk, :visitorPrefix) OR begins_with(pk, :reqPrefix)",
-          ProjectionExpression: "pk, turnExpiries, #count, used, expiresAtMs, updatedAt, createdAt, #state, model, promptTokens, completionTokens, estimatedCostMicrousd",
+          ProjectionExpression: "pk, turnExpiries, #count, used, expiresAtMs, updatedAt, createdAt, #state, model, promptTokens, completionTokens, estimatedCostMicrousd, failedBeforeDispatch",
           ExpressionAttributeNames: { "#count": "count", "#state": "state" },
           ExpressionAttributeValues: {
             ":visitorPrefix": { S: "anon:visitor:" },
@@ -721,12 +737,13 @@ export function createAwsSigV4RateLimitsTransport(
               ? turnTimestamps
               : turnTimestamps.filter((ts) => ts >= sinceMs);
             if (matchingTurns.length > 0) {
-              allowanceVisitors.add(visitorHash);
-              visitorTurns += matchingTurns.length;
+              getVisitor(visitorHash).allowanceTurns += matchingTurns.length;
               const maxTurn = Math.max(...matchingTurns);
               if (lastActivityMs === null || maxTurn > lastActivityMs) lastActivityMs = maxTurn;
             }
           } else if (pk.startsWith("anon:req:")) {
+            // Exclude pre-dispatch admission denials (rate-limit / allowance exhaustion) from provider inference metrics.
+            if (item.failedBeforeDispatch?.BOOL === true) continue;
             const expMs = Number(item.expiresAtMs?.N ?? "0");
             if (Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) continue;
             const rawRest = pk.slice("anon:req:".length);
@@ -747,15 +764,15 @@ export function createAwsSigV4RateLimitsTransport(
             const completionTokens = item.completionTokens?.N ? Number(item.completionTokens.N) : null;
             const estimatedCostMicrousd = item.estimatedCostMicrousd?.N ? Number(item.estimatedCostMicrousd.N) : null;
             const hasPrice = estimatedCostMicrousd !== null && Number.isFinite(estimatedCostMicrousd);
+            const ledger = getVisitor(visitorHash);
             if (state === "failed") {
               reqFailures += 1;
-              failedOrPendingVisitors.add(visitorHash);
-              if (hasPrice) reqPricedFailed += 1;
-            } else if (state === "dispatched" || state === "uncertain") {
-              reqPending += 1;
-              failedOrPendingVisitors.add(visitorHash);
-            } else if (hasPrice) {
-              reqPricedSucceeded += 1;
+              ledger.failedReqs += 1;
+              if (hasPrice) ledger.pricedFailedReqs += 1;
+            } else {
+              if (state === "dispatched" || state === "uncertain") reqPending += 1;
+              ledger.nonFailedReqs += 1;
+              if (hasPrice) ledger.pricedNonFailedReqs += 1;
             }
             if (hasPrice) reqEstimatedMicrousd += estimatedCostMicrousd;
             const opaqueId = `cloud:${createHash("sha256").update(pk).digest("hex").slice(0, 16)}`;
@@ -783,18 +800,22 @@ export function createAwsSigV4RateLimitsTransport(
         return bMs - aMs || a.id.localeCompare(b.id);
       });
 
-      const allVisitors = new Set([...allowanceVisitors, ...failedOrPendingVisitors]);
-      // Allowance turns track succeeded + in-flight/uncertain turns (failed turns are decremented).
-      const totalRequests = visitorTurns + reqFailures;
-      const totalPriced = Math.min(visitorTurns, reqPricedSucceeded) + reqPricedFailed;
-      const unpriced = Math.max(0, totalRequests - totalPriced);
+      let totalRequests = 0;
+      let totalUnpriced = 0;
+      for (const ledger of byVisitor.values()) {
+        const nonFailed = Math.max(ledger.allowanceTurns, ledger.nonFailedReqs);
+        const visitorTotal = nonFailed + ledger.failedReqs;
+        const visitorPriced = Math.min(nonFailed, ledger.pricedNonFailedReqs) + ledger.pricedFailedReqs;
+        totalRequests += visitorTotal;
+        totalUnpriced += Math.max(0, visitorTotal - visitorPriced);
+      }
 
       return {
-        visitors: allVisitors.size,
+        visitors: byVisitor.size,
         textRequests: totalRequests,
         failures: reqFailures,
         pending: reqPending,
-        unpriced,
+        unpriced: totalUnpriced,
         estimatedMicrousd: reqEstimatedMicrousd,
         lastActivity: lastActivityMs !== null ? new Date(lastActivityMs).toISOString() : null,
         operations: operations.slice(0, 25),

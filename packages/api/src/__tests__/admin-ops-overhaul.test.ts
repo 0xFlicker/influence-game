@@ -321,20 +321,39 @@ describe("admin operations UX overhaul APIs", () => {
     const replayTtlMs = 15 * 60_000;
     const fullVisitorA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const fullVisitorB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const fullVisitorC = "cccccccccccccccccccccccccccccccc";
+    const fullVisitorD = "dddddddddddddddddddddddddddddddd";
     const secretReqKey = "secret-request-key-999";
 
     const mockItems = [
-      // Visitor A had 1 successful turn 2 hours ago (replay expired, still in 30d allowance)
+      // Visitor A had 1 successful turn 2 hours ago (replay expired, still in 30d allowance) -> unpriced
       {
         pk: { S: `anon:visitor:${fullVisitorA}` },
         turnExpiries: { L: [{ N: String(nowMs - 2 * 3_600_000 + allowanceWindowMs) }] },
       },
-      // Visitor B had 1 failed request 2 minutes ago (allowance refunded, so not in anon:visitor)
+      // Visitor B had 1 genuine provider failure 2 minutes ago (allowance refunded, not in anon:visitor) -> unpriced failure
       {
         pk: { S: `anon:req:${fullVisitorB}:${secretReqKey}` },
         state: { S: "failed" },
         model: { S: "gpt-anon" },
         expiresAtMs: { N: String(nowMs - 120_000 + replayTtlMs) },
+      },
+      // Visitor C had 1 priced success in a partial scan without its allowance row -> must NOT mask Visitor A's unpriced turn
+      {
+        pk: { S: `anon:req:${fullVisitorC}:priced-req` },
+        state: { S: "succeeded" },
+        model: { S: "gpt-anon" },
+        estimatedCostMicrousd: { N: "1500" },
+        createdAt: { S: new Date(nowMs - 60_000).toISOString() },
+        expiresAtMs: { N: String(nowMs - 60_000 + replayTtlMs) },
+      },
+      // Visitor D was denied pre-dispatch (rate limit / allowance) -> must NOT inflate inference requests/failures/visitors
+      {
+        pk: { S: `anon:req:${fullVisitorD}:denied-req` },
+        state: { S: "failed" },
+        failedBeforeDispatch: { BOOL: true },
+        createdAt: { S: new Date(nowMs - 30_000).toISOString() },
+        expiresAtMs: { N: String(nowMs - 30_000 + replayTtlMs) },
       },
     ];
 
@@ -366,14 +385,18 @@ describe("admin operations UX overhaul APIs", () => {
       replayTtlMs,
     });
 
-    expect(first.visitors).toBe(2);
-    expect(first.textRequests).toBe(2);
+    // Visitors A, B, C counted; D excluded as failedBeforeDispatch
+    expect(first.visitors).toBe(3);
+    expect(first.textRequests).toBe(3);
     expect(first.failures).toBe(1);
+    // A (expired allowance) + B (unpriced failure) = 2 unpriced; C is priced (1500)
     expect(first.unpriced).toBe(2);
-    expect(first.operations).toHaveLength(1);
-    expect(first.operations[0]!.id).not.toContain(fullVisitorB);
-    expect(first.operations[0]!.id).not.toContain(secretReqKey);
-    expect(first.operations[0]!.visitorHashPrefix).toBe("bbbbbbbb");
-    expect(first.operations[0]!.createdAt).toBe(second.operations[0]!.createdAt);
+    expect(first.estimatedMicrousd).toBe(1500);
+    expect(first.operations).toHaveLength(2);
+    const bOp = first.operations.find((op) => op.visitorHashPrefix === "bbbbbbbb")!;
+    const bOpSecond = second.operations.find((op) => op.visitorHashPrefix === "bbbbbbbb")!;
+    expect(bOp.id).not.toContain(fullVisitorB);
+    expect(bOp.id).not.toContain(secretReqKey);
+    expect(bOp.createdAt).toBe(bOpSecond.createdAt);
   });
 });

@@ -431,6 +431,7 @@ export function AgentRow({
 export function AgentsAdminPanel() {
   const [agents, setAgents] = useState<AdminAgent[]>([]);
   const [anonOverview, setAnonOverview] = useState<AdminAnonymousOverview | null>(null);
+  const [anonError, setAnonError] = useState(false);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [selectedAgent, setSelectedAgent] = useState<AdminAgent | null>(null);
@@ -454,11 +455,19 @@ export function AgentsAdminPanel() {
     const req = ++anonRequestRef.current;
     try {
       const overview = await getAdminAnonymousOverview();
-      if (req === anonRequestRef.current && overview && typeof overview === "object" && overview.last7d && overview.last24h) {
+      if (req !== anonRequestRef.current) return;
+      if (overview && typeof overview === "object" && overview.last7d && overview.last24h) {
         setAnonOverview(overview);
+        setAnonError(false);
+      } else {
+        setAnonOverview(null);
+        setAnonError(true);
       }
     } catch {
-      // Non-blocking secondary KPI card
+      if (req === anonRequestRef.current) {
+        setAnonOverview(null);
+        setAnonError(true);
+      }
     }
   }, []);
 
@@ -651,18 +660,18 @@ export function AgentsAdminPanel() {
           <AdminKpiCard
             label="Anon previews (7d)"
             value={
-              anonOverview?.source === "cloud_unavailable"
+              anonError || anonOverview?.source === "cloud_unavailable"
                 ? "Unavailable"
                 : (anonOverview?.last7d?.text_requests ?? "—")
             }
             sub={
-              anonOverview?.source === "cloud_unavailable"
-                ? "Cloud scan failed — open Inference"
+              anonError || anonOverview?.source === "cloud_unavailable"
+                ? "Could not refresh — open Inference"
                 : anonOverview?.last7d
-                  ? `${anonOverview.last7d.visitors.toLocaleString()} visitors · ${anonOverview.last24h?.text_requests ?? 0} in 24h`
+                  ? `${anonOverview.last7d.visitors.toLocaleString()} visitors · ${anonOverview.last24h?.text_requests ?? 0} in 24h${anonOverview.truncated ? " · sampled" : ""}`
                   : "Anonymous character creation"
             }
-            tone={anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
+            tone={anonError || anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
             href="/admin/inference#anonymous"
           />
         </AdminKpiStrip>
