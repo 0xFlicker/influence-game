@@ -1122,7 +1122,7 @@
   text-underline-offset: 4px;
 }
 
-/* Ideas Popover (Opens Upward with Zero Reflow and Bounded Scroll on Short Screens) */
+/* Ideas Popover (Opens Upward with Zero Reflow and Viewport-Bounded Scroll on Short Screens) */
 .ideasPopover {
   position: absolute;
   left: 0;
@@ -1132,10 +1132,10 @@
   display: flex;
   flex-direction: column;
   max-height: max(
-    140px,
+    0px,
     calc(
       100svh - var(--consent-banner-height, 0px) -
-        var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) - 24px
+        var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) - 16px
     )
   );
   padding: 14px;
@@ -1632,6 +1632,70 @@
   .stageCastLayer,
   .broadcastStage[data-bubble-below="true"] .stageCastLayer {
     inset: 76px 0 78px;
+  }
+}
+
+/* Return the AI bar to normal document flow whenever a landscape or cramped viewport cannot
+   simultaneously fit the minimum playable HUD and the sticky composer + consent banner (F-008, F-012). */
+.home[data-dock-flow="static"] {
+  padding-bottom: calc(16px + var(--consent-banner-height, 0px));
+}
+
+.home[data-dock-flow="static"] .aiDockBand {
+  position: relative;
+  bottom: auto;
+  margin-top: 0;
+}
+
+.home[data-dock-flow="static"] .broadcastStage {
+  --stage-dock-h: 0px;
+  --stage-bottom-overshoot: 0px;
+}
+
+.home[data-dock-flow="static"] .stageCastLayer {
+  bottom: 0;
+}
+
+.home[data-dock-flow="static"] .inner {
+  padding-bottom: 36px;
+}
+
+.home[data-dock-flow="static"] .ideasPopover {
+  position: relative;
+  bottom: auto;
+  margin-bottom: 10px;
+  max-height: none;
+}
+
+@media (max-height: 520px) {
+  .home {
+    padding-bottom: calc(16px + var(--consent-banner-height, 0px));
+  }
+
+  .aiDockBand {
+    position: relative;
+    bottom: auto;
+    margin-top: 0;
+  }
+
+  .broadcastStage {
+    --stage-dock-h: 0px;
+    --stage-bottom-overshoot: 0px;
+  }
+
+  .stageCastLayer {
+    bottom: 0;
+  }
+
+  .inner {
+    padding-bottom: 36px;
+  }
+
+  .ideasPopover {
+    position: relative;
+    bottom: auto;
+    margin-bottom: 10px;
+    max-height: none;
   }
 }
 

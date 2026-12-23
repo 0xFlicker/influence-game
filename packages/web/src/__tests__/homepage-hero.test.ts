@@ -92,8 +92,13 @@ describe("homepage broadcast revamp contract", () => {
     const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverRule).toContain("display: flex");
     expect(popoverRule).toContain("max-height:");
+    expect(popoverRule).not.toContain("max(\n    140px");
     expect(popoverRule).toContain("--consent-banner-height");
     expect(popoverRule).toContain("--ai-dock-height");
+
+    expect(homeCssSource).toContain('.home[data-dock-flow="static"] .aiDockBand');
+    expect(homeCssSource).toContain('.home[data-dock-flow="static"] .ideasPopover');
+    expect(homeCssSource).toContain("@media (max-height: 520px)");
 
     const popoverHeadRule = homeCssSource.match(/\.ideasPopoverHead\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverHeadRule).toContain("flex: none");

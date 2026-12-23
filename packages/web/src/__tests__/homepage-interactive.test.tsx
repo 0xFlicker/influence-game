@@ -893,16 +893,43 @@ describe("HomepageBroadcastStage", () => {
         let mockDockHeight = 128; // e.g., composer + saved draft pill + safe-area inset
         dockEl.getBoundingClientRect = () =>
           ({ left: 0, top: 716, width: 390, height: mockDockHeight, right: 390, bottom: 844, x: 0, y: 716, toJSON: () => ({}) }) as DOMRect;
+        const prevInnerWidth = window.innerWidth;
+        const prevInnerHeight = window.innerHeight;
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
         act(() => {
           dockObserverCb?.();
         });
         expect(mainEl.style.getPropertyValue("--ai-dock-height")).toBe("128px");
+        expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
 
-        mockDockHeight = 156; // multiline expansion
+        mockDockHeight = 156; // multiline expansion on tall mobile still fits sticky
         act(() => {
           dockObserverCb?.();
         });
         expect(mainEl.style.getPropertyValue("--ai-dock-height")).toBe("156px");
+        expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+        // F-008 & F-012: Landscape phone (844x390) with expanded 164px dock switches dock to static document flow
+        // so playback controls and Ideas popover are never obscured by a sticky composer or pushed above y=0.
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: 390 });
+        mockDockHeight = 164;
+        act(() => {
+          dockObserverCb?.();
+        });
+        expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+
+        // Expanding back to normal desktop height restores sticky docking
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+        act(() => {
+          dockObserverCb?.();
+        });
+        expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight });
         fullHome.unmount();
 
         // F-002: Square 1:1 avatar on a short 390x600 mobile viewport (and with open consent banner)

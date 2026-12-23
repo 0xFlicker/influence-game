@@ -79,6 +79,7 @@ export function HomepageAiBar({
   const dockRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const ideasDialogRef = useRef<HTMLDivElement>(null);
   const ideasTriggerRef = useRef<HTMLButtonElement>(null);
   const firstIdeaOptionRef = useRef<HTMLButtonElement>(null);
 
@@ -199,33 +200,78 @@ export function HomepageAiBar({
 
   // Publish the live sticky dock height (including optional draft pill, multiline composer growth,
   // error alert, and safe-area inset) onto the enclosing homepage container so the stage HUD keeps
-  // playback controls and the Ideas popover strictly clear of the dock.
+  // playback controls and the Ideas popover strictly clear of the dock. When the viewport is too
+  // short to hold both the minimum playable HUD and the expanded dock/consent banner, drop the dock
+  // back into normal document flow (data-dock-flow="static") so controls and Ideas stay reachable (F-008, F-012).
   useEffect(() => {
     const dockEl = dockRef.current;
     if (!dockEl) return;
     const host = (dockEl.closest("main") as HTMLElement | null) ?? dockEl.parentElement;
     if (!host) return;
 
-    const syncDockHeight = () => {
-      const measured = Math.ceil(dockEl.getBoundingClientRect().height);
+    const syncDockLayout = () => {
+      let measured = Math.ceil(dockEl.getBoundingClientRect().height);
+      const dialogEl = ideasDialogRef.current;
+      if (
+        dialogEl
+        && typeof window !== "undefined"
+        && typeof window.getComputedStyle === "function"
+        && window.getComputedStyle(dialogEl).position !== "absolute"
+      ) {
+        measured = Math.max(0, measured - Math.ceil(dialogEl.getBoundingClientRect().height));
+      }
       if (measured > 0) {
         host.style.setProperty("--ai-dock-height", `${measured}px`);
       }
+
+      if (typeof window !== "undefined" && window.innerHeight > 0 && measured > 0) {
+        const rootStyle =
+          typeof window.getComputedStyle === "function"
+            ? window.getComputedStyle(document.documentElement)
+            : null;
+        const consentRaw = rootStyle?.getPropertyValue("--consent-banner-height") ?? "0";
+        const consentHeight = Number.parseFloat(consentRaw) || 0;
+        const availAboveConsent = window.innerHeight - consentHeight;
+        const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
+        const minHudNeeded = isCompact ? 204 : 260;
+        const hudGap = isCompact ? 8 : 12;
+        const fitsSticky = availAboveConsent >= 69 + minHudNeeded + measured + hudGap;
+        if (fitsSticky) {
+          host.removeAttribute("data-dock-flow");
+        } else {
+          host.setAttribute("data-dock-flow", "static");
+        }
+      }
     };
 
-    syncDockHeight();
-    if (typeof ResizeObserver === "undefined") {
-      return () => {
-        host.style.removeProperty("--ai-dock-height");
-      };
+    syncDockLayout();
+    const onResize = () => syncDockLayout();
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", onResize);
     }
-    const observer = new ResizeObserver(syncDockHeight);
-    observer.observe(dockEl);
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncDockLayout) : null;
+    resizeObserver?.observe(dockEl);
+    const consentObserver =
+      typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+        ? new MutationObserver(syncDockLayout)
+        : null;
+    if (consentObserver && document.documentElement) {
+      consentObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["style"],
+      });
+    }
     return () => {
-      observer.disconnect();
+      if (typeof window !== "undefined") {
+        window.removeEventListener("resize", onResize);
+      }
+      resizeObserver?.disconnect();
+      consentObserver?.disconnect();
       host.style.removeProperty("--ai-dock-height");
+      host.removeAttribute("data-dock-flow");
     };
-  }, [existingDraft, idea, error, busy]);
+  }, [existingDraft, idea, error, busy, ideasOpen]);
 
   const proceedToCreator = useCallback(
     async (submittedText: string) => {
@@ -340,6 +386,7 @@ export function HomepageAiBar({
         <div className={styles.aiComposerWrap} ref={popoverRef}>
           {ideasOpen && !locked && (
             <div
+              ref={ideasDialogRef}
               role="dialog"
               aria-label="Character ideas"
               className={styles.ideasPopover}
