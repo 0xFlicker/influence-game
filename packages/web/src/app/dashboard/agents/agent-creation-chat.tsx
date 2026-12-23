@@ -882,7 +882,7 @@ export function AgentCreationChat({
                       key={section}
                       value={profile.gender}
                       onChange={onGenderChange}
-                      disabled={locked}
+                      disabled={locked || verifyingHuman}
                       updating={updatingFields.includes(section)}
                     />
                   ) : (
@@ -891,8 +891,8 @@ export function AgentCreationChat({
                       section={section}
                       label={labels[section]}
                       value={profile[section]}
-                      disabled={locked}
-                      aiDisabled={locked || ended}
+                      disabled={locked || verifyingHuman}
+                      aiDisabled={locked || verifyingHuman || ended}
                       selected={sections.includes(section)}
                       updating={updatingFields.includes(section)}
                       onRefine={() => selectSection(section)}

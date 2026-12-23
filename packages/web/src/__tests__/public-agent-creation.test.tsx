@@ -217,6 +217,10 @@ test("direct anonymous visit to /agents/create defers Turnstile until submit and
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
   expect(turnstileCallback).toBeNull();
   fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A ruthless archivist" } });
   expect(turnstileCallback).toBeNull();
@@ -321,6 +325,10 @@ test("ingredient-only direct submission with empty composer resumes once deferre
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
   expect(turnstileCallback).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
@@ -386,6 +394,57 @@ test("delayed anonymous usage response resolves queued submission for both valid
   });
   await waitFor(() => expect(signupCalls).toBe(1));
   expect(textarea2.disabled).toBe(false);
+});
+
+test("character revision and gender controls stay locked while deferred verification is pending on a restored draft (F-006)", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      turnstileCallback = opts.callback;
+      return "restored-draft-widget";
+    },
+    remove() {},
+  };
+
+  // First visit generates Mira Vale and persists the anonymous draft in sessionStorage
+  const firstView = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  fireEvent.input(firstView.getByLabelText("Message the character assistant"), {
+    target: { value: "A warm diplomat" },
+  });
+  fireEvent.click(firstView.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  await act(async () => {
+    turnstileCallback?.("raw-initial-token");
+  });
+  await waitFor(() => expect(firstView.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  await waitFor(() => expect(dom.sessionStorage.getItem(draftKey)).toBeTruthy());
+  firstView.unmount();
+
+  // Returning visit restores Mira Vale with an expired human session (GET /anonymous returns humanSessionValid: false)
+  turnstileCallback = null;
+  postBodies.length = 0;
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  const reviseName = await view.findByRole("button", { name: "Revise Name" });
+  fireEvent.click(reviseName);
+  fireEvent.click(view.getByRole("button", { name: "Change Name with AI" }));
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "Call her Vera instead" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect((view.getByRole("group", { name: "Gender" }) as HTMLFieldSetElement).disabled).toBe(true);
+  expect((view.getByRole("button", { name: "Revise Name" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((view.getByRole("button", { name: "Remove change Name" }) as HTMLButtonElement).disabled).toBe(true);
+
+  await act(async () => {
+    turnstileCallback?.("raw-revision-token");
+  });
+  await waitFor(() => expect(postBodies.some((body) => body.message === "Call her Vera instead")).toBe(true));
+  expect(postBodies.find((body) => body.message === "Call her Vera instead")).toMatchObject({
+    message: "Call her Vera instead",
+    sections: ["name"],
+    turnstileToken: "hhs1.inline-proof",
+  });
 });
 
 test("Act II visual pre-pass failure preserves selected traits and note, retries after auth, and never starts artwork on a stale brief if retry fails", async () => {

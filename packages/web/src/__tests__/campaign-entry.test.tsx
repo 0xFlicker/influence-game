@@ -432,6 +432,10 @@ test("CreationCta defers Turnstile until Enter submit, completes warm check for 
   );
 
   // Fresh viewers are not bothered with Turnstile before typing & submitting
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
   expect(capturedAction).toBe("");
   const textarea = view.getByLabelText("Who do you have in mind?");
   fireEvent.input(textarea, {

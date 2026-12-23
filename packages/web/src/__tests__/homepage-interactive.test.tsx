@@ -4408,6 +4408,9 @@ describe("HomepageAiBar", () => {
       );
 
       // Fresh viewers are never shown or bothered with Turnstile on load
+      await act(async () => {
+        await Promise.resolve();
+      });
       expect(renderCalls).toBe(0);
       expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
 
