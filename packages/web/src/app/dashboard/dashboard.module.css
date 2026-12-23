@@ -42,3 +42,8 @@
 .brainButton { min-width: 44px; padding: 10px 13px; border: 1px solid #8a765a; background: #17130de6; color: #e9d1aa; font-size: 14px; }
 .edit:hover, .brainButton:hover { border-color: #d6b579; background: #241d14; color: #f7efe2; }
 .brainBadge { display: inline-flex; min-width: 18px; height: 18px; align-items: center; justify-content: center; border-radius: 999px; background: #f2be5c; padding: 0 5px; font-size: 10px; font-weight: 700; line-height: 1; color: #16120c; font-variant-numeric: tabular-nums; }
+@media (max-width: 480px) {
+  .agent { grid-template-columns: auto minmax(0, 1fr); }
+  .agentActions { grid-column: 1 / -1; justify-content: flex-end; }
+  .skeletonAction { grid-column: 1 / -1; justify-self: end; }
+}
