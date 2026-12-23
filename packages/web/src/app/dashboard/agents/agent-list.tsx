@@ -157,8 +157,12 @@ export function AgentList({
                 type="button"
                 onClick={() => onEdit(agent)}
                 aria-label={"Edit " + agent.name}
+                title="Edit agent"
               >
-                Edit
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M12 20h9" />
+                  <path d="M16.5 3.5a2.12 2.12 0 1 1 3 3L7 19l-4 1 1-4Z" />
+                </svg>
               </button>
               <Link
                 className="action"
@@ -170,35 +174,47 @@ export function AgentList({
                     ? ` (${memoryBadges[agent.id]!.totalPending} pending)`
                     : "")
                 }
+                title="Agent Brain (Coaching & Memory)"
               >
-                <span aria-hidden="true">🧠</span> Brain
+                <span className={styles.cardBrainEmoji} aria-hidden="true">🧠</span>
                 {(memoryBadges[agent.id]?.totalPending ?? 0) > 0 && (
-                  <span className="ml-1 inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-400 px-1 py-0.5 text-[10px] font-bold leading-none text-black tabular-nums">
+                  <span className={styles.cardBrainBadge}>
                     {memoryBadges[agent.id]!.totalPending}
                   </span>
                 )}
               </Link>
               <Link
                 className="action"
-                href={"/dashboard/agents/" + agent.id}
+                href={"/dashboard/agents/" + encodeURIComponent(agent.id)}
                 aria-label={"Analyze " + agent.name}
+                title="Season Analysis"
               >
-                Analyze
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <circle cx="11" cy="11" r="7" />
+                  <path d="m20 20-3.5-3.5" />
+                </svg>
               </Link>
               {agent.profileHref && <HouseShareButton
                 href={agent.profileHref}
                 label={`Share ${agent.name} profile`}
                 title={`${agent.name} — The House`}
-                buttonText="Share"
                 className={styles.cardShare}
               />}
               <button
                 type="button"
                 onClick={() => onDelete(agent)}
                 aria-label={"Archive " + agent.name}
+                title="Archive agent"
                 disabled={archivePending}
+                className={styles.cardArchive}
               >
-                Archive
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+                  <path d="M3 6h18" />
+                  <path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2" />
+                  <path d="M19 6v14a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6" />
+                  <path d="M10 11v6" />
+                  <path d="M14 11v6" />
+                </svg>
               </button>
             </div>
           </article>
