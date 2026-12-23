@@ -207,21 +207,94 @@ test("campaign handoff with Turnstile proof immediately starts Act I generation,
   expect(view.getByText("Bring Mira Vale into The House")).toBeTruthy();
 });
 
-test("direct anonymous visit to /agents/create verifies inline via Turnstile before sending", async () => {
+test("direct anonymous visit to /agents/create starts Turnstile silently, shows thinking indicator on submit, swaps to checkbox if interactive, and sends once verified", async () => {
+  let renderCount = 0;
+  let capturedAction = "";
+  let capturedAppearance = "";
+  let capturedContainer: HTMLElement | null = null;
   let turnstileCallback: ((token: string) => void) | null = null;
+  let beforeInteractiveCallback: (() => void) | null = null;
+  let afterInteractiveCallback: (() => void) | null = null;
+  let errorCallback: (() => void) | null = null;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
-    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+    render(
+      el: HTMLElement,
+      opts: {
+        action: string;
+        appearance?: string;
+        callback: (token: string) => void;
+        "before-interactive-callback"?: () => void;
+        "after-interactive-callback"?: () => void;
+        "error-callback"?: () => void;
+      },
+    ) {
+      renderCount += 1;
+      capturedAction = opts.action;
+      capturedAppearance = opts.appearance ?? "";
+      capturedContainer = el;
       turnstileCallback = opts.callback;
-      return "inline-widget-1";
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+      afterInteractiveCallback = opts["after-interactive-callback"] ?? null;
+      errorCallback = opts["error-callback"] ?? null;
+      return `inline-widget-${renderCount}`;
     },
     remove() {},
   };
   const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  // Turnstile starts immediately in the background, visually hidden with no thinking indicator before submit
   await waitFor(() => expect(turnstileCallback).not.toBeNull());
-  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: "A ruthless archivist" } });
-  fireEvent.click(view.getByRole("button", { name: "Send" }));
-  // Queued until Turnstile completes
+  expect(capturedAction).toBe("house_anonymous_create");
+  expect(capturedAppearance).toBe("interaction-only");
+  expect(capturedContainer!.getAttribute("aria-hidden")).toBe("true");
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
+
+  // Drafting before pressing Send: a background Turnstile error + Try again must NEVER submit the unfinished draft (F-001)
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "Unfinished draft" } });
+  await act(async () => {
+    errorCallback?.();
+  });
+  fireEvent.click(await view.findByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(renderCount).toBe(2));
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
+
+  // Now submit explicitly -> shows thinking indicator above composer while silently verifying
+  fireEvent.input(textarea, { target: { value: "A ruthless archivist" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
+  expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
+
+  // If Turnstile needs a checkbox, the thinking animation is replaced in-place by the same mounted widget container
+  const widgetContainerBeforeInteractive = capturedContainer;
+  const renderCountBeforeInteractive = renderCount;
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
+  expect(capturedContainer).toBe(widgetContainerBeforeInteractive);
+  expect(capturedContainer!.getAttribute("aria-hidden")).toBeNull();
+  expect(renderCount).toBe(renderCountBeforeInteractive);
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+
+  // After completing interaction, checkbox hides and thinking indicator returns without recreating widget
+  await act(async () => {
+    afterInteractiveCallback?.();
+  });
+  expect(capturedContainer!.getAttribute("aria-hidden")).toBe("true");
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect(renderCount).toBe(renderCountBeforeInteractive);
+
+  // If Turnstile fails on an explicit submission, prompt is restored and Try again requeues it
+  await act(async () => {
+    errorCallback?.();
+  });
+  expect(textarea.value).toBe("A ruthless archivist");
+  fireEvent.click(await view.findByRole("button", { name: "Try again" }));
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+
   await act(async () => {
     turnstileCallback?.("raw-inline-token");
   });
@@ -238,6 +311,179 @@ test("direct anonymous visit to /agents/create verifies inline via Turnstile bef
   });
 });
 
+test("handoff from homepage without turnstileToken starts Turnstile immediately on /agents/create with single-row composer, thinking animation, and auto-sends once verified", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  let beforeInteractiveCallback: (() => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(
+      _el: HTMLElement,
+      opts: {
+        callback: (token: string) => void;
+        "before-interactive-callback"?: () => void;
+      },
+    ) {
+      turnstileCallback = opts.callback;
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+      return "handoff-widget-1";
+    },
+    remove() {},
+  };
+  writeCampaignIdea("home-handoff-test", {
+    text: "A velvet-tongued diplomat\nwho keeps receipts\nfor every alliance",
+    autoStart: true,
+  });
+  const view = mount("home-handoff-test", { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
+  // Composer stays compact single-row ("Generating…") during verification so multiline prompts never jump the glide target (F-003)
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(textarea.value).toBe("");
+  expect(textarea.style.height).toBe("");
+  expect(textarea.placeholder).toBe("Generating…");
+
+  // Interactive checkbox replaces thinking animation only if needed
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(view.queryByRole("status", { name: "Verifying…" })).toBeNull();
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+
+  await act(async () => {
+    turnstileCallback?.("raw-handoff-token");
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(postBodies[1]).toEqual({
+    message: "A velvet-tongued diplomat\nwho keeps receipts\nfor every alliance",
+    creationTraitIds: [],
+    turnstileToken: "hhs1.inline-proof",
+    stage: "soul",
+  });
+});
+
+test("delayed handoff closes open Character ideas popover so interactive Turnstile challenge stays visible (F-002)", async () => {
+  let resolveUsage!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && (!init?.method || init.method === "GET")) {
+      return new Promise<Response>((resolve) => {
+        resolveUsage = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  let beforeInteractiveCallback: (() => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(
+      _el: HTMLElement,
+      opts: {
+        "before-interactive-callback"?: () => void;
+      },
+    ) {
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+      return "delayed-handoff-widget";
+    },
+    remove() {},
+  };
+
+  writeCampaignIdea("delayed-ideas-handoff", {
+    text: "A patient saboteur",
+    autoStart: true,
+  });
+  const view = mount("delayed-ideas-handoff", { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(typeof resolveUsage).toBe("function"));
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
+  expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+
+  await act(async () => {
+    resolveUsage(Response.json({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false }));
+  });
+  await waitFor(() => expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull());
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+});
+
+test("repeated Turnstile load failures on explicit Send still unlock the composer without deadlocking (F-004)", async () => {
+  let renderAttempts = 0;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render() {
+      renderAttempts += 1;
+      throw new Error("Turnstile unavailable");
+    },
+    remove() {},
+  };
+
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(renderAttempts).toBe(1));
+  expect(await view.findByText("Verification could not load. Try again.")).toBeTruthy();
+
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "A resilient strategist" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+
+  // Second attempt fails again with unavailable -> composer must unlock with prompt intact
+  await waitFor(() => expect(renderAttempts).toBe(2));
+  await waitFor(() => expect(textarea.disabled).toBe(false));
+  expect(textarea.value).toBe("A resilient strategist");
+  expect(view.getByRole("button", { name: "Try again" })).toBeTruthy();
+});
+
+test("AnonymousHumanCheck invalidates timed-out attempts so late widget callbacks cannot erase timeout recovery UI (F-007)", async () => {
+  const { AnonymousHumanCheck } = await import("../components/anonymous-human-check");
+  let capturedCallback: ((token: string) => void) | null = null;
+  const removedIds: string[] = [];
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      capturedCallback = opts.callback;
+      return "stalled-widget-1";
+    },
+    remove(id: string) {
+      removedIds.push(id);
+    },
+  };
+
+  const proofs: string[] = [];
+  const view = render(
+    <RuntimeConfigProvider
+      initialConfig={{
+        TURNSTILE_SITE_KEY: "site-key-1",
+        PRIVY_APP_ID: "",
+        CLERK_PUBLISHABLE_KEY: "",
+        MANAGED_AUTH_MODE: "full",
+        API_URL: "",
+        WS_URL: "",
+        MCP_OAUTH_RESOURCE_URI: "",
+        ADMIN_ADDRESS: "",
+        EPHEMERAL: false,
+        EPHEMERAL_PR: "",
+      }}
+    >
+      <AnonymousHumanCheck
+        variant="creator"
+        pending
+        startupTimeoutMs={30}
+        onProofChange={(proof) => proofs.push(proof)}
+      />
+    </RuntimeConfigProvider>,
+  );
+
+  await waitFor(() => expect(capturedCallback).not.toBeNull());
+  expect(await view.findByText("Verification timed out. Try again.")).toBeTruthy();
+  expect(removedIds).toEqual(["stalled-widget-1"]);
+
+  // Late callback from the timed-out widget must be ignored and leave timeout recovery intact
+  await act(async () => {
+    capturedCallback?.("late-stale-token");
+  });
+  expect(view.getByText("Verification timed out. Try again.")).toBeTruthy();
+  expect(view.getByRole("button", { name: "Try again" })).toBeTruthy();
+  expect(proofs.filter(Boolean)).toEqual([]);
+});
+
 test("failed auto-start restores the typed idea in the composer and prompts a fresh human check on 403", async () => {
   let renderCount = 0;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
@@ -249,6 +495,9 @@ test("failed auto-start restores the typed idea in the composer and prompts a fr
   };
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
+    if (path.endsWith("/runtime-config")) {
+      return new Response("not found", { status: 404 });
+    }
     if (path.endsWith("/anonymous") && init?.method === "POST") {
       return Response.json(
         { error: "Complete a fresh human verification.", code: "human_verification_required" },
@@ -321,6 +570,9 @@ test("ingredient-only direct submission with empty composer resumes once inline 
   const ingredient = view.getAllByRole("button", { name: /^Add / })[0]!;
   await act(async () => fireEvent.click(ingredient));
   fireEvent.click(view.getByRole("button", { name: "Send" }));
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect((view.getByRole("button", { name: "Character ideas" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((view.getByRole("button", { name: /^Remove .* ingredient$/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
   await act(async () => {
     turnstileCallback?.("raw-ingredient-token");
@@ -330,6 +582,107 @@ test("ingredient-only direct submission with empty composer resumes once inline 
     "POST /api/agent-profiles/anonymous/warm",
     "POST /api/agent-profiles/anonymous",
   ]);
+});
+
+test("delayed anonymous usage response resolves queued submission for both valid human session and exhausted allowance (F-001)", async () => {
+  let resolveUsage!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && (!init?.method || init.method === "GET")) {
+      return new Promise<Response>((resolve) => {
+        resolveUsage = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render() {
+      return "delayed-usage-widget";
+    },
+    remove() {},
+  };
+
+  // Case 1: delayed GET /anonymous returns humanSessionValid=true -> resumes and sends immediately
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "A veiled strategist" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(textarea.disabled).toBe(true));
+
+  await act(async () => {
+    resolveUsage(Response.json({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: true }));
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  view.unmount();
+
+  // Case 2: delayed GET /anonymous returns used=true -> routes to signup and unlocks composer
+  const view2 = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  const textarea2 = view2.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea2, { target: { value: "A second strategist" } });
+  fireEvent.click(view2.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(textarea2.disabled).toBe(true));
+
+  await act(async () => {
+    resolveUsage(Response.json({ used: true, count: 3, limit: 3, remaining: 0, humanSessionValid: false }));
+  });
+  await waitFor(() => expect(signupCalls).toBe(1));
+  expect(textarea2.disabled).toBe(false);
+});
+
+test("character revision and gender controls stay locked while deferred verification is pending on a restored draft (F-006)", async () => {
+  let turnstileCallback: ((token: string) => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      turnstileCallback = opts.callback;
+      return "restored-draft-widget";
+    },
+    remove() {},
+  };
+
+  // First visit generates Mira Vale and persists the anonymous draft in sessionStorage
+  const firstView = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  fireEvent.input(firstView.getByLabelText("Message the character assistant"), {
+    target: { value: "A warm diplomat" },
+  });
+  fireEvent.click(firstView.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  await act(async () => {
+    turnstileCallback?.("raw-initial-token");
+  });
+  await waitFor(() => expect(firstView.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  await waitFor(() => expect(dom.sessionStorage.getItem(draftKey)).toBeTruthy());
+  firstView.unmount();
+
+  // Returning visit restores Mira Vale with an expired human session (GET /anonymous returns humanSessionValid: false)
+  turnstileCallback = null;
+  postBodies.length = 0;
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  const reviseName = await view.findByRole("button", { name: "Revise Name" });
+  fireEvent.click(reviseName);
+  fireEvent.click(view.getByRole("button", { name: "Change Name with AI" }));
+  const removeName = await view.findByRole("button", { name: "Remove change Name" });
+  expect((removeName as HTMLButtonElement).disabled).toBe(false);
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "Call her Vera instead" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+
+  await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect((view.getByRole("group", { name: "Gender" }) as HTMLFieldSetElement).disabled).toBe(true);
+  expect((view.getByRole("button", { name: "Revise Name" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((view.getByRole("button", { name: "Remove change Name" }) as HTMLButtonElement).disabled).toBe(true);
+
+  await act(async () => {
+    turnstileCallback?.("raw-revision-token");
+  });
+  await waitFor(() => expect(postBodies.some((body) => body.message === "Call her Vera instead")).toBe(true));
+  expect(postBodies.find((body) => body.message === "Call her Vera instead")).toMatchObject({
+    message: "Call her Vera instead",
+    sections: ["name"],
+    turnstileToken: "hhs1.inline-proof",
+  });
 });
 
 test("Act II visual pre-pass failure preserves selected traits and note, retries after auth, and never starts artwork on a stale brief if retry fails", async () => {

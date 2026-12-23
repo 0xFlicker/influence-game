@@ -4354,4 +4354,55 @@ describe("HomepageAiBar", () => {
     expect(pushedRoutes).toHaveLength(0);
     expect(sessionStorage.length).toBe(beforeStorageCount);
   });
+
+  test("never mounts Turnstile on the homepage and hands off the prompt directly to /agents/create with transition", async () => {
+    let renderCalls = 0;
+    const win = window as unknown as { turnstile?: unknown };
+    const previousTurnstile = win.turnstile;
+    win.turnstile = {
+      render() {
+        renderCalls += 1;
+        return `home-widget-${renderCalls}`;
+      },
+      remove() {},
+    };
+
+    try {
+      let transitionStarts = 0;
+      const view = render(
+        <RuntimeConfigProvider
+          initialConfig={{ ...BASE_RUNTIME_CONFIG, TURNSTILE_SITE_KEY: "site-key-1" }}
+        >
+          <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+            <HomepageAiBar onTransitionStart={() => { transitionStarts += 1; }} />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>,
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(renderCalls).toBe(0);
+      expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
+
+      const textarea = view.getByLabelText("Make your contestant") as HTMLTextAreaElement;
+      fireEvent.input(textarea, { target: { value: "A charming saboteur with a velvet ledger" } });
+      fireEvent.keyDown(textarea, { key: "Enter" });
+
+      await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+      expect(transitionStarts).toBe(1);
+      expect(renderCalls).toBe(0);
+      const ideaId = new URL(pushedRoutes[0]!, "https://thehouse.game").searchParams.get("idea")!;
+      expect(readCampaignIdea(ideaId)).toEqual({
+        text: "A charming saboteur with a velvet ledger",
+        autoStart: true,
+      });
+    } finally {
+      if (previousTurnstile === undefined) {
+        delete win.turnstile;
+      } else {
+        win.turnstile = previousTurnstile;
+      }
+    }
+  });
 });

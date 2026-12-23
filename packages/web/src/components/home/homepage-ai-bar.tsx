@@ -11,10 +11,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
-  AnonymousHumanCheck,
-  type AnonymousHumanCheckState,
-} from "@/components/anonymous-human-check";
-import {
   CHARACTER_SPARKS,
   pickRandomSparks,
   type CharacterSpark,
@@ -28,7 +24,6 @@ import {
 } from "@/components/campaigns/season-one-entry";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch } from "@/lib/api";
-import { useRuntimeConfig } from "@/lib/runtime-config";
 import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import styles from "./homepage.module.css";
 
@@ -60,13 +55,11 @@ export function HomepageAiBar({
   const authenticated = auth ? auth.authenticated : false;
   const hydratedAccount = auth?.account ?? null;
   const accountId = hydratedAccount?.id ?? auth?.tokenClaims?.userId ?? null;
-  const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
   const hydrated = useSyncExternalStore(
     subscribeHydration,
     isClientHydrated,
     isServerHydrated,
   );
-  const needsHumanCheck = authReady && !authenticated && Boolean(siteKey);
 
   const [idea, setIdea] = useState("");
   const [pendingIdea, setPendingIdea] = useState<string | null>(null);
@@ -74,9 +67,6 @@ export function HomepageAiBar({
   const [busy, setBusy] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [sparks, setSparks] = useState<readonly CharacterSpark[]>(INITIAL_SPARKS);
-  const [humanProof, setHumanProof] = useState("");
-  const [humanCheckState, setHumanCheckState] =
-    useState<AnonymousHumanCheckState>("idle");
   const [remoteDraft, setRemoteDraft] = useState<{
     ownerId: string;
     summary: ExistingCreationDraftSummary;
@@ -207,7 +197,7 @@ export function HomepageAiBar({
   const existingDraft = localDraft ?? ownerMatchedRemoteDraft;
 
   const proceedToCreator = useCallback(
-    async (submittedText: string, proof?: string) => {
+    async (submittedText: string) => {
       if (inFlight.current || !mountedRef.current) return;
       inFlight.current = true;
       if (textareaRef.current) {
@@ -241,7 +231,6 @@ export function HomepageAiBar({
           writeCampaignIdea(id, {
             text: submittedText,
             autoStart: true,
-            ...(proof ? { turnstileToken: proof } : {}),
           });
         } catch {
           throw new Error("Could not save idea. Allow browser storage and try again.");
@@ -267,26 +256,8 @@ export function HomepageAiBar({
   useEffect(() => {
     if (pendingIdea === null || inFlight.current) return;
     if (!authReady) return;
-    if (authenticated || !siteKey) {
-      void proceedToCreator(pendingIdea);
-      return;
-    }
-    if (humanProof) {
-      void proceedToCreator(pendingIdea, humanProof);
-      return;
-    }
-    if (humanCheckState === "error" || humanCheckState === "unavailable") {
-      setPendingIdea(null);
-    }
-  }, [
-    authReady,
-    authenticated,
-    humanCheckState,
-    humanProof,
-    pendingIdea,
-    proceedToCreator,
-    siteKey,
-  ]);
+    void proceedToCreator(pendingIdea);
+  }, [authReady, pendingIdea, proceedToCreator]);
 
   async function start() {
     if (inFlight.current || pendingIdea !== null) return;
@@ -302,28 +273,16 @@ export function HomepageAiBar({
       setPendingIdea(trimmed);
       return;
     }
-    if (!authenticated && siteKey) {
-      if (!humanProof) {
-        setPendingIdea(trimmed);
-        return;
-      }
-      await proceedToCreator(trimmed, humanProof);
-      return;
-    }
     await proceedToCreator(trimmed);
   }
 
-  const waitingForCheck = pendingIdea !== null && !busy;
-  const locked = busy || waitingForCheck;
+  const waitingForAuth = pendingIdea !== null && !busy;
+  const locked = busy || waitingForAuth;
   const submitLabel = busy
     ? "Opening creator…"
-    : waitingForCheck
-      ? "Verifying…"
+    : waitingForAuth
+      ? "Opening…"
       : "Create contestant";
-  const promptNotice =
-    waitingForCheck && humanCheckState !== "warming"
-      ? "Complete the quick human check."
-      : undefined;
 
   return (
     <div className={styles.aiDockBand}>
@@ -346,15 +305,6 @@ export function HomepageAiBar({
             </div>
           )}
         </div>
-
-        {needsHumanCheck && (
-          <AnonymousHumanCheck
-            variant="campaign"
-            promptNotice={promptNotice}
-            onProofChange={setHumanProof}
-            onStateChange={setHumanCheckState}
-          />
-        )}
 
         <div className={styles.aiComposerWrap} ref={popoverRef}>
           {ideasOpen && !locked && (

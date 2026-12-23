@@ -272,6 +272,7 @@ export function AgentCreationChat({
     useState<AnonymousHumanCheckState>("idle");
   const [humanCheckResetKey, setHumanCheckResetKey] = useState(0);
   const [pendingDirectSend, setPendingDirectSend] = useState<string | null>(null);
+  const [failedDirectSend, setFailedDirectSend] = useState<string | null>(null);
   const [forceInlineHumanCheck, setForceInlineHumanCheck] = useState(false);
 
   const autoSentIds = useRef<Set<string>>(new Set());
@@ -296,6 +297,7 @@ export function AgentCreationChat({
     ? "appearance"
     : "character";
   const hasIngredients = creationTraitIds.length > 0;
+  const verifyingHuman = pendingDirectSend !== null && !working;
   const autoSendStarting = Boolean(
     autoSendRequest &&
       !ended &&
@@ -305,7 +307,7 @@ export function AgentCreationChat({
         humanSessionValid ||
         Boolean(autoSendRequest.turnstileToken)),
   );
-  const composerBusy = working || autoSendStarting;
+  const composerBusy = working || autoSendStarting || verifyingHuman;
 
   const canDirectBringToLife =
     hasCharacter &&
@@ -529,7 +531,13 @@ export function AgentCreationChat({
       !humanSessionValid &&
       !effectiveTurnstileToken
     ) {
+      setIngredientsOpen(false);
+      if (inlineHumanState === "error" || inlineHumanState === "unavailable") {
+        setInlineHumanState("idle");
+        setHumanCheckResetKey((value) => value + 1);
+      }
       setForceInlineHumanCheck(true);
+      setFailedDirectSend(null);
       setPendingDirectSend(text);
       return;
     }
@@ -551,6 +559,8 @@ export function AgentCreationChat({
     let succeeded = false;
 
     setIngredientsOpen(false);
+    setForceInlineHumanCheck(false);
+    setFailedDirectSend(null);
     setSubmitted(submittedMessage);
     setInput("");
     setPendingDirectSend(null);
@@ -712,6 +722,13 @@ export function AgentCreationChat({
 
   useEffect(() => {
     if (pendingDirectSend === null || locked || ended || inFlight.current) return;
+    if (!anonymous || !siteKey || humanSessionValid || anonymousUsed) {
+      const queued = pendingDirectSend;
+      setPendingDirectSend(null);
+      setForceInlineHumanCheck(false);
+      void send(queued);
+      return;
+    }
     if (inlineHumanProof) {
       const queued = pendingDirectSend;
       setPendingDirectSend(null);
@@ -719,10 +736,25 @@ export function AgentCreationChat({
       return;
     }
     if (inlineHumanState === "error" || inlineHumanState === "unavailable") {
+      const queued = pendingDirectSend;
       setPendingDirectSend(null);
+      setFailedDirectSend(queued);
+      if (queued) {
+        setInput((current) => current || queued);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- send reads current render closures intentionally
-  }, [pendingDirectSend, inlineHumanProof, inlineHumanState, locked, ended]);
+  }, [
+    pendingDirectSend,
+    inlineHumanProof,
+    inlineHumanState,
+    locked,
+    ended,
+    anonymous,
+    anonymousUsed,
+    humanSessionValid,
+    siteKey,
+  ]);
 
   useEffect(() => {
     if (!autoSendRequest || locked || ended || inFlight.current) return;
@@ -745,7 +777,8 @@ export function AgentCreationChat({
       !autoSendRequest.turnstileToken &&
       !inlineHumanProof
     ) {
-      setInput(autoSendRequest.text);
+      setIngredientsOpen(false);
+      setFailedDirectSend(null);
       setForceInlineHumanCheck(true);
       setPendingDirectSend(autoSendRequest.text);
       return;
@@ -784,13 +817,16 @@ export function AgentCreationChat({
 
   const sendButtonDisabled =
     locked ||
+    verifyingHuman ||
     (!readyForDirectReveal && !input.trim() && !hasIngredients);
 
   const sendButtonLabel = working
     ? "Assistant working"
-    : readyForDirectReveal
-      ? `Bring ${characterName} to life`
-      : "Send";
+    : verifyingHuman
+      ? "Verifying…"
+      : readyForDirectReveal
+        ? `Bring ${characterName} to life`
+        : "Send";
 
   const microHint = (() => {
     if (ended) return "";
@@ -828,7 +864,7 @@ export function AgentCreationChat({
           {!hasCharacter ? (
             <div className="agent-creation-empty mx-auto flex h-full w-full max-w-3xl flex-col items-center justify-center py-4 text-center">
               <div
-                data-updating={working || undefined}
+                data-updating={working || verifyingHuman || undefined}
                 className="agent-creation-empty-mark flex size-36 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/60 shadow-[0_0_90px_rgba(211,164,80,0.16)] sm:size-48"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element -- the existing House brand asset */}
@@ -855,7 +891,7 @@ export function AgentCreationChat({
                       key={section}
                       value={profile.gender}
                       onChange={onGenderChange}
-                      disabled={locked}
+                      disabled={locked || verifyingHuman}
                       updating={updatingFields.includes(section)}
                     />
                   ) : (
@@ -864,8 +900,8 @@ export function AgentCreationChat({
                       section={section}
                       label={labels[section]}
                       value={profile[section]}
-                      disabled={locked}
-                      aiDisabled={locked || ended}
+                      disabled={locked || verifyingHuman}
+                      aiDisabled={locked || verifyingHuman || ended}
                       selected={sections.includes(section)}
                       updating={updatingFields.includes(section)}
                       onRefine={() => selectSection(section)}
@@ -933,6 +969,35 @@ export function AgentCreationChat({
           ref={composerDock}
           className="relative mx-auto w-full max-w-3xl"
         >
+          {/* Floating zero-reflow human verification anchored above the composer */}
+          {showInlineHumanCheck && (
+            <div
+              className={`absolute bottom-[calc(100%+8px)] left-0 right-0 z-30 ${
+                ingredientsOpen ? "invisible pointer-events-none" : ""
+              }`}
+            >
+              <AnonymousHumanCheck
+                variant="creator"
+                resetKey={humanCheckResetKey}
+                pending={verifyingHuman}
+                promptNotice={
+                  pendingDirectSend !== null && inlineHumanState !== "warming"
+                    ? "Complete the quick human check to send your message."
+                    : undefined
+                }
+                onProofChange={setInlineHumanProof}
+                onStateChange={setInlineHumanState}
+                onRetry={() => {
+                  if (failedDirectSend !== null) {
+                    const retryText = failedDirectSend;
+                    setFailedDirectSend(null);
+                    setPendingDirectSend(retryText);
+                  }
+                }}
+              />
+            </div>
+          )}
+
           {/* Floating zero-reflow ingredients popover anchored above the composer */}
           {!ended && ingredientsOpen && onCreationTraitIdsChange && (
             <div
@@ -942,14 +1007,17 @@ export function AgentCreationChat({
                   ? "Look & style ingredients"
                   : "Character ideas"
               }
-              className="agent-creation-popover absolute bottom-[calc(100%+8px)] left-0 right-0 z-30 rounded-2xl p-3"
+              className="agent-creation-popover absolute bottom-[calc(100%+8px)] left-0 right-0 z-40 rounded-2xl p-3"
             >
               <AgentCreationIngredients
                 key={ingredientMode}
                 mode={ingredientMode}
                 selected={submitted !== null ? [] : creationTraitIds}
-                onChange={onCreationTraitIdsChange}
-                disabled={locked}
+                onChange={(next) => {
+                  setFailedDirectSend(null);
+                  onCreationTraitIdsChange(next);
+                }}
+                disabled={locked || verifyingHuman}
                 showSelected={false}
                 onClose={() => setIngredientsOpen(false)}
               />
@@ -1029,7 +1097,7 @@ export function AgentCreationChat({
                   <button
                     key={`${section}-${selectionVersion}`}
                     type="button"
-                    disabled={locked}
+                    disabled={locked || verifyingHuman}
                     onClick={() =>
                       setSections((current) =>
                         current.filter((value) => value !== section),
@@ -1055,20 +1123,6 @@ export function AgentCreationChat({
             </button>
           )}
 
-          {showInlineHumanCheck && (
-            <AnonymousHumanCheck
-              variant="creator"
-              resetKey={humanCheckResetKey}
-              promptNotice={
-                pendingDirectSend !== null && inlineHumanState !== "warming"
-                  ? "Complete the quick human check to send your message."
-                  : undefined
-              }
-              onProofChange={setInlineHumanProof}
-              onStateChange={setInlineHumanState}
-            />
-          )}
-
           {!ended && (
             <div
               ref={composerShell}
@@ -1091,7 +1145,7 @@ export function AgentCreationChat({
                       <button
                         key={id}
                         type="button"
-                        disabled={locked}
+                        disabled={locked || verifyingHuman}
                         onClick={() =>
                           onCreationTraitIdsChange(
                             creationTraitIds.filter((value) => value !== id),
@@ -1112,7 +1166,7 @@ export function AgentCreationChat({
                 {onCreationTraitIdsChange && (
                   <button
                     type="button"
-                    disabled={locked}
+                    disabled={locked || verifyingHuman}
                     aria-expanded={ingredientsOpen}
                     aria-haspopup="dialog"
                     aria-label={
@@ -1142,8 +1196,8 @@ export function AgentCreationChat({
                 <textarea
                   id="agent-creation-message"
                   data-updating={composerBusy || undefined}
-                  disabled={composerBusy}
-                  aria-busy={composerBusy || undefined}
+                  disabled={composerBusy || verifyingHuman}
+                  aria-busy={composerBusy || verifyingHuman || undefined}
                   ref={composer}
                   aria-label="Message the character assistant"
                   placeholder={
@@ -1159,7 +1213,10 @@ export function AgentCreationChat({
                   }
                   value={composerBusy ? "" : input}
                   maxLength={1400}
-                  onInput={(event) => setInput(event.currentTarget.value)}
+                  onInput={(event) => {
+                    setFailedDirectSend(null);
+                    setInput(event.currentTarget.value);
+                  }}
                   onKeyDown={(event) => {
                     if (
                       event.key === "Enter" &&
@@ -1178,7 +1235,7 @@ export function AgentCreationChat({
                   type="button"
                   aria-label={sendButtonLabel}
                   title={sendButtonLabel}
-                  aria-busy={composerBusy}
+                  aria-busy={composerBusy || verifyingHuman}
                   data-ready-reveal={readyForDirectReveal || undefined}
                   disabled={sendButtonDisabled}
                   onClick={() => void send()}
@@ -1191,7 +1248,7 @@ export function AgentCreationChat({
                         : "bg-[#e1c698] text-[#1f170c] group-hover:bg-[#f0d9ad]"
                     }`}
                   >
-                    {composerBusy ? (
+                    {composerBusy || verifyingHuman ? (
                       <span
                         aria-hidden="true"
                         className="size-4 animate-spin rounded-full border-2 border-current/25 border-t-current motion-reduce:animate-none"
