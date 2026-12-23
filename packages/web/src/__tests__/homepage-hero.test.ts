@@ -67,4 +67,14 @@ describe("homepage broadcast revamp contract", () => {
     expect(dockRule).toContain("position: sticky");
     expect(dockRule).toContain("bottom: var(--consent-banner-height, 0px)");
   });
+
+  it("shows full-body characters down to their feet without bottom mask fade", () => {
+    const actorFrameRules = homeCssSource.match(/[^\n]*\.stageActorFrame\s*\{[^}]*\}/g) ?? [];
+    expect(actorFrameRules.length).toBeGreaterThan(0);
+    for (const rule of actorFrameRules) {
+      expect(rule).not.toContain("mask-image");
+    }
+    const actorImgRule = homeCssSource.match(/\.stageActorImg\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(actorImgRule).toContain("height: 100%");
+  });
 });

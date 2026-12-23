@@ -451,11 +451,11 @@ describe("HomepageBroadcastStage", () => {
       return { bubbleAnchor };
     };
 
-    // Independent expected headY calculator matching CSS active transform (scale 1.13, translateY -4, origin 20% of 568)
+    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 100% / center bottom of 568)
     const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
       const localHeadY = (rectY + rectH / 2) * renderedH;
-      const originY = 710 - actorH + 0.2 * actorH;
-      const screenY = originY + (localHeadY - 0.2 * actorH) * 1.13 - 4;
+      const originY = 710;
+      const screenY = originY + (localHeadY - actorH) * 1.06;
       return screenY - 86;
     };
 
@@ -505,7 +505,7 @@ describe("HomepageBroadcastStage", () => {
     Object.defineProperty(fallbackAvatar, "naturalWidth", { configurable: true, value: 600 });
     Object.defineProperty(fallbackAvatar, "naturalHeight", { configurable: true, value: 900 });
     fireEvent.load(fallbackAvatar);
-    const expectedAvatarY = expectedHeadY(630, 0.22, 0.44);
+    const expectedAvatarY = expectedHeadY(568, 0.22, 0.44);
     const avatarSlot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
     const avatarTail = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
     const avatarCaretCenterY = Number.parseFloat(avatarSlot.style.top) + 2 + Number.parseFloat(avatarTail.style.top) + 8;
@@ -619,13 +619,13 @@ describe("HomepageBroadcastStage", () => {
       const wideSlot = crampedAnchor.querySelector('[data-side="right"]') as HTMLElement;
       const wideTail = crampedAnchor.querySelector("[data-speech-tail]") as HTMLElement;
       const wideCaretCenterY = Number.parseFloat(wideSlot.style.top) + 2 + Number.parseFloat(wideTail.style.top) + 8;
-      // 800x1400 cutout in 280x(568*1.48) -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
+      // 800x1400 cutout in 280x568 -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
       const expectedWideY = expectedHeadY(490, 0.03, 0.14, 568);
       expect(Math.abs(wideCaretCenterY - expectedWideY)).toBeLessThan(2);
       viewCramped.unmount();
 
-      // 6. Centered narrow-avatar threshold (920x750, 856px anchor, 450x1000 avatar) straddles old 220px threshold
-      //    and must stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      // 6. Centered narrow-avatar threshold (860x750, 796px anchor, 450x1000 avatar) straddles 220px threshold
+      //    and must stay stably in below mode when actor height shrinks (F-033)
       const narrowAvatarCentered: PublicHomepageScenesSnapshot = {
         ...SAMPLE_SCENES,
         influence: [
@@ -643,11 +643,11 @@ describe("HomepageBroadcastStage", () => {
       const threshCast = viewThresh.container.querySelector("[data-cast-layer]") as HTMLDivElement;
       const threshAnchor = viewThresh.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
       const threshActor = viewThresh.container.querySelector('[data-active="true"]') as HTMLDivElement;
-      let threshActorH = 604; // 88% of 686
+      let threshActorH = 645; // 94% of 686
       threshCast.getBoundingClientRect = () =>
-        ({ left: 0, top: 64, width: 920, height: 686, right: 920, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 0, top: 64, width: 860, height: 686, right: 860, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
       threshAnchor.getBoundingClientRect = () =>
-        ({ left: 32, top: 86, width: 856, height: 500, right: 888, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 32, top: 86, width: 796, height: 500, right: 828, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
       Object.defineProperty(threshActor, "offsetWidth", { configurable: true, value: 360 });
       Object.defineProperty(threshActor, "offsetHeight", { configurable: true, get: () => threshActorH });
       const threshImg = viewThresh.getByAltText("Claudia") as HTMLImageElement;
@@ -663,8 +663,8 @@ describe("HomepageBroadcastStage", () => {
       expect(viewThresh.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
       viewThresh.unmount();
 
-      // 7. Off-center headRectangle cutout (730x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
-      //    must also stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      // 7. Off-center headRectangle cutout (660x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
+      //    must also stay stably in below mode when actor height shrinks (F-033)
       const offCenterFourCast: PublicHomepageScenesSnapshot = {
         ...SAMPLE_SCENES,
         influence: [
@@ -686,11 +686,11 @@ describe("HomepageBroadcastStage", () => {
       const offCast = viewOffCenter.container.querySelector("[data-cast-layer]") as HTMLDivElement;
       const offAnchor = viewOffCenter.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
       const offActor = viewOffCenter.container.querySelector('[data-active="true"]') as HTMLDivElement;
-      let offActorH = 454; // 88% of 516
+      let offActorH = 485; // 94% of 516
       offCast.getBoundingClientRect = () =>
-        ({ left: 0, top: 64, width: 730, height: 516, right: 730, bottom: 580, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 0, top: 64, width: 660, height: 516, right: 660, bottom: 580, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
       offAnchor.getBoundingClientRect = () =>
-        ({ left: 22, top: 86, width: 686, height: 416, right: 708, bottom: 502, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 22, top: 86, width: 616, height: 416, right: 638, bottom: 502, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
       Object.defineProperty(offActor, "offsetWidth", { configurable: true, value: 280 });
       Object.defineProperty(offActor, "offsetHeight", { configurable: true, get: () => offActorH });
       const offImg = viewOffCenter.getByAltText("Claudia") as HTMLImageElement;
