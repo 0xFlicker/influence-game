@@ -1265,6 +1265,14 @@
     filter 220ms ease-out;
 }
 
+.inner a,
+.inner button {
+  scroll-margin-bottom: calc(
+    var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) +
+      var(--consent-banner-height, 0px) + 20px
+  );
+}
+
 .games {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -1483,7 +1491,7 @@
 @media (max-width: 720px) {
   .broadcastStage {
     --stage-min-h: 340px;
-    --stage-min-hud-h: 228px;
+    --stage-min-hud-h: 292px;
     --stage-hud-pad-gap: 8px;
     height: clamp(var(--stage-min-h), var(--stage-avail-h), 840px);
   }
@@ -1658,6 +1666,11 @@
 
 .home[data-dock-flow="static"] .inner {
   padding-bottom: 36px;
+}
+
+.home[data-dock-flow="static"] .inner a,
+.home[data-dock-flow="static"] .inner button {
+  scroll-margin-bottom: calc(var(--consent-banner-height, 0px) + 20px);
 }
 
 .home[data-dock-flow="static"] .ideasPopover {

@@ -158,32 +158,38 @@ export function HomepageAiBar({
     }
   }, []);
 
-  // In static flow (short/landscape viewports), ensure a focused control inside the inline Ideas
-  // dialog isn't obscured by a fixed consent banner or scrolled above the viewport (F-016, F-017).
-  const ensureStaticElementVisible = useCallback((el: HTMLElement | null) => {
-    if (
-      !el
-      || dockFlowRef.current !== "static"
-      || typeof window === "undefined"
-      || window.innerHeight <= 0
-    ) {
-      return;
-    }
-    const rootStyle =
-      typeof window.getComputedStyle === "function"
-        ? window.getComputedStyle(document.documentElement)
-        : null;
-    const consentHeight =
-      Number.parseFloat(rootStyle?.getPropertyValue("--consent-banner-height") ?? "0") || 0;
-    const usableBottom = Math.max(0, window.innerHeight - consentHeight);
-    const rect = el.getBoundingClientRect();
-    if (rect.height > 0 && (rect.bottom > usableBottom || rect.top < 0)) {
-      const delta = rect.top < 0 ? rect.top - 12 : rect.bottom - usableBottom + 12;
-      if (typeof window.scrollTo === "function") {
-        window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + delta), behavior: "auto" });
+  // Ensure a focused control inside the homepage stays visible above any fixed bottom occlusion
+  // (the consent banner in static flow, or consent banner + sticky dock for below-the-fold links).
+  const ensureElementAboveBottomOcclusion = useCallback(
+    (el: HTMLElement | null, extraBottomOffset = 0) => {
+      if (!el || typeof window === "undefined" || window.innerHeight <= 0) {
+        return;
       }
-    }
-  }, []);
+      const rootStyle =
+        typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle(document.documentElement)
+          : null;
+      const consentHeight =
+        Number.parseFloat(rootStyle?.getPropertyValue("--consent-banner-height") ?? "0") || 0;
+      const usableBottom = Math.max(0, window.innerHeight - consentHeight - extraBottomOffset);
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0 && (rect.bottom > usableBottom || rect.top < 0)) {
+        const delta = rect.top < 0 ? rect.top - 12 : rect.bottom - usableBottom + 12;
+        if (typeof window.scrollTo === "function") {
+          window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + delta), behavior: "auto" });
+        }
+      }
+    },
+    [],
+  );
+
+  const ensureStaticElementVisible = useCallback(
+    (el: HTMLElement | null) => {
+      if (dockFlowRef.current !== "static") return;
+      ensureElementAboveBottomOcclusion(el, 0);
+    },
+    [ensureElementAboveBottomOcclusion],
+  );
 
   // Focus first spark when Ideas popover opens (onFocus handles static-flow visibility); close on outside click or Escape.
   useEffect(() => {
@@ -219,7 +225,11 @@ export function HomepageAiBar({
     }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-  }, [busy, idea]);
+    // Keep growing multiline input and its caret visible above a fixed consent banner in static flow (F-020).
+    if (typeof document !== "undefined" && document.activeElement === el) {
+      ensureStaticElementVisible(el);
+    }
+  }, [busy, ensureStaticElementVisible, idea]);
 
   const ownerMatchedRemoteDraft =
     authenticated && accountId && remoteDraft?.ownerId === accountId
@@ -238,6 +248,9 @@ export function HomepageAiBar({
     if (!dockEl) return;
     const host = (dockEl.closest("main") as HTMLElement | null) ?? dockEl.parentElement;
     if (!host) return;
+    const prevScrollPaddingBottom =
+      typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
+    let lastMeasuredDockHeight = 0;
 
     const syncDockLayout = () => {
       let measured = Math.ceil(dockEl.getBoundingClientRect().height);
@@ -251,6 +264,7 @@ export function HomepageAiBar({
         measured = Math.max(0, measured - Math.ceil(dialogEl.getBoundingClientRect().height));
       }
       if (measured > 0) {
+        lastMeasuredDockHeight = measured;
         host.style.setProperty("--ai-dock-height", `${measured}px`);
       }
 
@@ -263,10 +277,10 @@ export function HomepageAiBar({
         const consentHeight = Number.parseFloat(consentRaw) || 0;
         const availAboveConsent = window.innerHeight - consentHeight;
         const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
-        // Compact 228px matches CSS --stage-min-hud-h (76px top bar + 22px min chin + 28px thinking
-        // gap + 60px single-line cramped bubble + 6px pad + 36px footer) so square-avatar thinking
-        // bubbles never collide with the footer in sticky mode (F-019).
-        const minHudNeeded = isCompact ? 228 : 260;
+        // Compact 292px matches CSS --stage-min-hud-h (worst-case 96px top bar + 43px min square-avatar
+        // chin at 0.18 scale + 28px thinking gap + 64px cramped bubble + 6px pad + 52px stacked footer)
+        // so square-avatar thinking bubbles never collide with the footer at any sticky height (F-019).
+        const minHudNeeded = isCompact ? 292 : 260;
         const hudGap = isCompact ? 8 : 12;
         // Align with the CSS @media (max-height: 520px) static-flow breakpoint (F-014).
         const fitsSticky =
@@ -275,6 +289,10 @@ export function HomepageAiBar({
         const prevFlow = dockFlowRef.current;
         const nextFlow: "sticky" | "static" = fitsSticky ? "sticky" : "static";
         dockFlowRef.current = nextFlow;
+
+        if (typeof document !== "undefined") {
+          document.documentElement.style.scrollPaddingBottom = `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`;
+        }
 
         if (fitsSticky) {
           host.removeAttribute("data-dock-flow");
@@ -308,6 +326,15 @@ export function HomepageAiBar({
       }
     };
 
+    // Keep keyboard-focused below-the-fold links inside <main> clear of the sticky dock overlay (F-021).
+    const onHostFocusIn = (event: FocusEvent) => {
+      if (dockFlowRef.current !== "sticky" || lastMeasuredDockHeight <= 0) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || dockEl.contains(target)) return;
+      ensureElementAboveBottomOcclusion(target, lastMeasuredDockHeight);
+    };
+    host.addEventListener("focusin", onHostFocusIn);
+
     syncDockLayoutRef.current = syncDockLayout;
     syncDockLayout();
     const onResize = () => syncDockLayout();
@@ -330,15 +357,19 @@ export function HomepageAiBar({
     return () => {
       syncDockLayoutRef.current = () => {};
       dockFlowRef.current = null;
+      host.removeEventListener("focusin", onHostFocusIn);
       if (typeof window !== "undefined") {
         window.removeEventListener("resize", onResize);
+      }
+      if (typeof document !== "undefined") {
+        document.documentElement.style.scrollPaddingBottom = prevScrollPaddingBottom;
       }
       resizeObserver?.disconnect();
       consentObserver?.disconnect();
       host.style.removeProperty("--ai-dock-height");
       host.removeAttribute("data-dock-flow");
     };
-  }, []);
+  }, [ensureElementAboveBottomOcclusion]);
 
   // Re-measure when dock content changes without tearing down observers or resetting dockFlowRef (F-015).
   useEffect(() => {

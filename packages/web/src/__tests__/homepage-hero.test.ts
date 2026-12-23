@@ -98,6 +98,7 @@ describe("homepage broadcast revamp contract", () => {
 
     expect(homeCssSource).toContain('.home[data-dock-flow="static"] .aiDockBand');
     expect(homeCssSource).toContain('.home[data-dock-flow="static"] .ideasPopover');
+    expect(homeCssSource).toContain("scroll-margin-bottom:");
     expect(homeCssSource).toContain("@media (max-height: 520px)");
 
     const popoverHeadRule = homeCssSource.match(/\.ideasPopoverHead\s*\{[^}]*\}/)?.[0] ?? "";

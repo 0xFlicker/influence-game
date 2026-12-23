@@ -1051,17 +1051,56 @@ describe("HomepageBroadcastStage", () => {
             Element.prototype.getBoundingClientRect = prevGetBoundingClientRect;
           }
 
-          // F-019: Compact boundary (375x534 with 171px consent banner and 82px dock -> 363px available
-          // < 69 + 228 + 82 + 8 = 387px) switches to static flow so square-avatar thinking bubbles cannot hit footer.
+          // F-019: Compact boundaries (375x534 and 375x558 with 171px consent banner and 82px dock)
+          // switch to static flow (< 69 + 292 + 82 + 8 = 451px); sticky resumes once 292px HUD fits (>= 622px).
           document.documentElement.style.setProperty("--consent-banner-height", "171px");
           Object.defineProperty(window, "innerWidth", { configurable: true, value: 375 });
-          Object.defineProperty(window, "innerHeight", { configurable: true, value: 534 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 558 });
           mockDockHeight = 82;
           act(() => {
             window.dispatchEvent(new Event("resize"));
           });
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+
+          // F-020: Multiline growth of an already-focused textarea in static flow rechecks visibility
+          // and scrolls it back above the consent banner when its bottom grows behind the banner.
+          aiInput.focus();
+          const origGrowthRect = aiInput.getBoundingClientRect;
+          aiInput.getBoundingClientRect = () =>
+            ({ left: 16, top: 320, width: 320, height: 120, right: 336, bottom: 440, x: 16, y: 320, toJSON: () => ({}) }) as DOMRect;
+          try {
+            fireEvent.input(aiInput, { target: { value: "Line 1\nLine 2\nLine 3\nLine 4" } });
+            // usableBottom = 558 - 171 = 387; bottom = 440 -> delta = 440 - 387 + 12 = 65
+            expect(scrollCalls.length).toBe(8);
+            expect(scrollCalls[7]!.top).toBe(65);
+          } finally {
+            aiInput.getBoundingClientRect = origGrowthRect;
+          }
           document.documentElement.style.removeProperty("--consent-banner-height");
+
+          // F-021: In sticky mode, focusing a below-the-fold link obscured behind the sticky dock
+          // (e.g. Watch link in Games section at y=830..854 on 1440x900 with 82px dock -> usableBottom = 818)
+          // scrolls it cleanly above the sticky dock and publishes root scroll-padding-bottom.
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+          mockDockHeight = 82;
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+          expect(document.documentElement.style.scrollPaddingBottom).toBe("98px");
+          const gameLink = gamesSection.querySelector("a") as HTMLElement;
+          const origLinkRect = gameLink.getBoundingClientRect;
+          gameLink.getBoundingClientRect = () =>
+            ({ left: 40, top: 830, width: 80, height: 24, right: 120, bottom: 854, x: 40, y: 830, toJSON: () => ({}) }) as DOMRect;
+          try {
+            fireEvent.focusIn(gameLink);
+            expect(scrollCalls.length).toBe(9);
+            // bottom = 854, usableBottom = 900 - 82 = 818 -> delta = 854 - 818 + 12 = 48
+            expect(scrollCalls[8]!.top).toBe(48);
+          } finally {
+            gameLink.getBoundingClientRect = origLinkRect;
+          }
 
           // F-014: Resizing across the 520px CSS breakpoint (844x530 -> 844x510, no consent banner)
           // must also trigger static flow AND restore scroll for the focused textarea.
@@ -1081,9 +1120,9 @@ describe("HomepageBroadcastStage", () => {
             window.dispatchEvent(new Event("resize"));
           });
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
-          expect(scrollCalls.length).toBe(8);
+          expect(scrollCalls.length).toBe(10);
           // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
-          expect(scrollCalls[7]!.top).toBe(987);
+          expect(scrollCalls[9]!.top).toBe(987);
         } finally {
           window.scrollTo = prevScrollTo;
         }
