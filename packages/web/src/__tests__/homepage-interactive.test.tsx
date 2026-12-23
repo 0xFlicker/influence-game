@@ -1412,12 +1412,12 @@ describe("HomepageBroadcastStage", () => {
         const fpClearance = Number.parseFloat(fpAnchor.style.getPropertyValue("--below-head-clearance"));
         expect(fpClearance).toBe(Math.ceil(fpExpectedChin + 44));
 
-        // F-001: Initial beat and same-speaker thinking -> speaking stay immediate (no data-await-zoom),
-        // while switching to another bottom-planted speaker in the same scene sets data-await-zoom="true"
-        // so the bubble waits for the incoming actor's 240ms zoom-up from planted feet, then clears on speaking.
+        // F-001: Initial beat and settled same-speaker thinking -> speaking stay immediate (no data-await-zoom),
+        // while switching to another bottom-planted speaker holds data-await-zoom="true" across the full 240ms
+        // zoom-up (including rapid thinking -> speaking navigation within that window), then clears once settled.
         const initialSlot = fpAnchor.querySelector('[data-side="below"]') as HTMLElement;
         expect(initialSlot.getAttribute("data-await-zoom")).toBeNull();
-        clickStageSide(viewFeetPlanted.container, "right"); // Claudia thinking -> Claudia speaking
+        clickStageSide(viewFeetPlanted.container, "right"); // Claudia thinking -> Claudia speaking (settled)
         expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
         const fpSecondActor = viewFeetPlanted.container.querySelector('[data-active="false"]') as HTMLDivElement;
         Object.defineProperty(fpSecondActor, "offsetWidth", { configurable: true, value: 304 });
@@ -1426,11 +1426,88 @@ describe("HomepageBroadcastStage", () => {
         Object.defineProperty(fpSecondImg, "naturalWidth", { configurable: true, value: 1000 });
         Object.defineProperty(fpSecondImg, "naturalHeight", { configurable: true, value: 1500 });
         fireEvent.load(fpSecondImg);
-        clickStageSide(viewFeetPlanted.container, "right"); // Claudia speaking -> Milo thinking (speaker switch!)
-        expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
-        clickStageSide(viewFeetPlanted.container, "right"); // Milo thinking -> Milo speaking (same speaker)
-        expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        const queuedZoomTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+        const prevSetTimeout = window.setTimeout;
+        const prevClearTimeout = window.clearTimeout;
+        window.setTimeout = ((cb: TimerHandler, ms?: number) => {
+          const entry = { cb: typeof cb === "function" ? (cb as () => void) : () => {}, ms: Number(ms ?? 0), cleared: false };
+          queuedZoomTimers.push(entry);
+          return queuedZoomTimers.length as unknown as ReturnType<typeof window.setTimeout>;
+        }) as unknown as typeof window.setTimeout;
+        window.clearTimeout = ((id: number) => {
+          const entry = queuedZoomTimers[id - 1];
+          if (entry) entry.cleared = true;
+        }) as unknown as typeof window.clearTimeout;
+        try {
+          clickStageSide(viewFeetPlanted.container, "right"); // Claudia speaking -> Milo thinking (speaker switch!)
+          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          // Rapid navigation to Milo speaking BEFORE the 240ms zoom timer fires must KEEP data-await-zoom="true"
+          clickStageSide(viewFeetPlanted.container, "right");
+          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          // Once the 240ms zoom-up timer settles, data-await-zoom clears cleanly
+          const zoomTimer = queuedZoomTimers.find((entry) => entry.ms === 240 && !entry.cleared);
+          expect(zoomTimer).toBeTruthy();
+          act(() => {
+            zoomTimer!.cb();
+          });
+          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+          // Subsequent same-speaker transition after zoom settled stays immediate (no new 240ms hold)
+          clickStageSide(viewFeetPlanted.container, "left"); // Milo speaking -> Milo thinking (already settled)
+          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        } finally {
+          window.setTimeout = prevSetTimeout;
+          window.clearTimeout = prevClearTimeout;
+        }
         viewFeetPlanted.unmount();
+
+        // F-003: Opening speech-only beat on both centered (single-actor) and side-entering (two-actor) scenes
+        // renders immediate clearance with zero vertical entrance offset (data-enter="center" / "left" / "right").
+        for (const actors of [
+          [twoCutoutSnap.influence[0]!.actors[0]!],
+          twoCutoutSnap.influence[0]!.actors,
+        ]) {
+          const speechFirstSnap: PublicHomepageScenesSnapshot = {
+            ...twoCutoutSnap,
+            influence: [
+              {
+                ...twoCutoutSnap.influence[0]!,
+                actors,
+                beats: [
+                  {
+                    ...twoCutoutSnap.influence[0]!.beats[0]!,
+                    thinking: null,
+                    speech: "Opening line straight to speech.",
+                  },
+                ],
+              },
+            ],
+          };
+          const viewEntry = render(<HomepageBroadcastStage initialScenes={speechFirstSnap} />);
+          const entryStage = viewEntry.container.querySelector("section") as HTMLElement;
+          const entryCast = viewEntry.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+          const entryAnchor = viewEntry.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+          const entryActor = viewEntry.container.querySelector('[data-active="true"]') as HTMLDivElement;
+          entryStage.getBoundingClientRect = () =>
+            ({ left: 0, top: 69, width: 390, height: 693, right: 390, bottom: 762, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+          entryCast.getBoundingClientRect = () =>
+            ({ left: 0, top: 165, width: 390, height: 519, right: 390, bottom: 684, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+          entryAnchor.getBoundingClientRect = () =>
+            ({ left: 16, top: 165, width: 358, height: 470, right: 374, bottom: 635, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+          Object.defineProperty(entryActor, "offsetWidth", { configurable: true, value: 304 });
+          Object.defineProperty(entryActor, "offsetHeight", { configurable: true, value: 519 });
+          const entryImg = viewEntry.getByAltText("Claudia") as HTMLImageElement;
+          Object.defineProperty(entryImg, "naturalWidth", { configurable: true, value: 1000 });
+          Object.defineProperty(entryImg, "naturalHeight", { configurable: true, value: 1500 });
+          fireEvent.load(entryImg);
+          expect(entryStage.getAttribute("data-bubble-below")).toBe("true");
+          expect(entryActor.getAttribute("data-enter")).toBe(actors.length === 1 ? "center" : "left");
+          expect(entryActor.getAttribute("data-below-pin-top")).toBeNull();
+          const entrySlot = entryAnchor.querySelector('[data-side="below"]') as HTMLElement;
+          expect(entrySlot.getAttribute("data-await-zoom")).toBeNull();
+          const entryClearance = Number.parseFloat(entryAnchor.style.getPropertyValue("--below-head-clearance"));
+          expect(entryClearance).toBe(Math.ceil(fpExpectedChin + 20));
+          viewEntry.unmount();
+        }
 
         // F-002: Mixed full-body cutout + square-avatar cast switching speakers in BOTH directions must keep
         // data-below-pin-top scoped strictly to the active square-avatar speaker so the background full-body

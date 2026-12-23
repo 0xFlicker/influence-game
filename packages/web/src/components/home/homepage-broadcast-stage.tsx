@@ -2433,47 +2433,74 @@ export function HomepageBroadcastStage({
     && settledBackdropUrl !== backdropUrl
     && !isImageUrlReady(backdropUrl);
 
-  // Track in-scene speaker switches synchronously during render so below-head bubbles wait for
-  // an incoming bottom-planted speaker's 240ms zoom-up from planted feet before fading in (F-001),
-  // while initial paint and same-speaker thinking -> speaking transitions remain immediate.
+  // Track in-scene speaker switches synchronously during render so below-head bubbles stay hidden
+  // until the incoming bottom-planted speaker's 240ms zoom-up settles — even across rapid
+  // thinking -> speaking navigation within that 240ms window (F-001). Initial paint, scene
+  // changes, settled same-speaker transitions, top-pinned fallbacks, and reduced-motion stay immediate.
   const currentSceneId = activeScene?.id ?? null;
   const currentSpeakerId = activeBeat?.speakerId ?? null;
-  const currentBeatKey = activeBeat ? `${activeBeat.id}:${effectiveSubPhase}` : null;
-  const [speakerTransition, setSpeakerTransition] = useState<{
+  const [speakerZoom, setSpeakerZoom] = useState<{
     sceneId: string | null;
     speakerId: string | null;
-    beatKey: string | null;
-    switchedInScene: boolean;
+    awaitingZoom: boolean;
   }>({
     sceneId: currentSceneId,
     speakerId: currentSpeakerId,
-    beatKey: currentBeatKey,
-    switchedInScene: false,
+    awaitingZoom: false,
   });
   if (
-    speakerTransition.sceneId !== currentSceneId
-    || speakerTransition.speakerId !== currentSpeakerId
-    || speakerTransition.beatKey !== currentBeatKey
+    speakerZoom.sceneId !== currentSceneId
+    || speakerZoom.speakerId !== currentSpeakerId
   ) {
     const switchedInScene = Boolean(
-      currentSceneId
-      && speakerTransition.sceneId === currentSceneId
-      && speakerTransition.speakerId
+      !reducedMotion
+      && currentSceneId
+      && speakerZoom.sceneId === currentSceneId
+      && speakerZoom.speakerId
       && currentSpeakerId
-      && speakerTransition.speakerId !== currentSpeakerId,
+      && speakerZoom.speakerId !== currentSpeakerId,
     );
-    setSpeakerTransition({
+    setSpeakerZoom({
       sceneId: currentSceneId,
       speakerId: currentSpeakerId,
-      beatKey: currentBeatKey,
-      switchedInScene,
+      awaitingZoom: switchedInScene,
     });
   }
 
+  useEffect(() => {
+    if (!speakerZoom.awaitingZoom) return;
+    if (reducedMotion || bubbleSide !== "below" || belowLayout.pinTop) {
+      setSpeakerZoom((current) =>
+        current.awaitingZoom ? { ...current, awaitingZoom: false } : current,
+      );
+      return;
+    }
+    const targetSceneId = speakerZoom.sceneId;
+    const targetSpeakerId = speakerZoom.speakerId;
+    const timer = window.setTimeout(() => {
+      setSpeakerZoom((current) =>
+        current.awaitingZoom
+        && current.sceneId === targetSceneId
+        && current.speakerId === targetSpeakerId
+          ? { ...current, awaitingZoom: false }
+          : current,
+      );
+    }, 240);
+    return () => window.clearTimeout(timer);
+  }, [
+    belowLayout.pinTop,
+    bubbleSide,
+    reducedMotion,
+    speakerZoom.awaitingZoom,
+    speakerZoom.sceneId,
+    speakerZoom.speakerId,
+  ]);
+
   const awaitBelowSpeakerZoom =
-    bubbleSide === "below"
+    !reducedMotion
+    && bubbleSide === "below"
     && !belowLayout.pinTop
-    && speakerTransition.switchedInScene;
+    && speakerZoom.awaitingZoom;
 
   const renderHeadBubble = () => {
     if (!activeScene || !activeBeat) return null;

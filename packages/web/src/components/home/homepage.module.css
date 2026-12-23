@@ -370,6 +370,35 @@
   to { opacity: 1; transform: translate3d(0, 0, 0) scale(1); }
 }
 
+/* Below-head scene entrances keep feet on the floor and chin at its final Y on frame 0
+   so opening speech bubbles never overlap an entering speaker's face (F-003). */
+.broadcastStage[data-bubble-below="true"] .stageActor[data-enter="left"] .stageActorFrame {
+  animation: actorEnterBelowLeft 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.broadcastStage[data-bubble-below="true"] .stageActor[data-enter="right"] .stageActorFrame {
+  animation: actorEnterBelowRight 480ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.broadcastStage[data-bubble-below="true"] .stageActor[data-enter="center"] .stageActorFrame {
+  animation: actorEnterBelowCenter 420ms ease-out both;
+}
+
+@keyframes actorEnterBelowLeft {
+  from { opacity: 0; transform: translate3d(-36px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes actorEnterBelowRight {
+  from { opacity: 0; transform: translate3d(36px, 0, 0); }
+  to { opacity: 1; transform: translate3d(0, 0, 0); }
+}
+
+@keyframes actorEnterBelowCenter {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
 /* Full-body grounded framing: aligned to bottom so feet stay planted on the floor when scaling */
 .stageActorFrame {
   position: relative;
@@ -441,10 +470,12 @@
   margin: 0 auto;
 }
 
-/* Wait for an incoming bottom-planted speaker's 240ms zoom-up from planted feet before revealing
-   the below-head bubble so the rising chin never passes behind the bubble or tail (F-001). */
+/* Hold the below-head bubble hidden while an incoming bottom-planted speaker completes its 240ms
+   zoom-up from planted feet, then play bubblePopIn once the chin settles (F-001). */
 .headBubbleSlot[data-side="below"][data-await-zoom="true"] {
-  animation: bubblePopIn 240ms cubic-bezier(0.22, 1, 0.36, 1) 240ms both;
+  opacity: 0;
+  visibility: hidden;
+  animation: none;
 }
 
 .measuredThoughtDot {

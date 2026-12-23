@@ -95,7 +95,16 @@ describe("homepage broadcast revamp contract", () => {
 
     const belowAwaitZoomRule =
       homeCssSource.match(/\.headBubbleSlot\[data-side="below"\]\[data-await-zoom="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(belowAwaitZoomRule).toContain("240ms both");
+    expect(belowAwaitZoomRule).toContain("opacity: 0");
+    expect(belowAwaitZoomRule).toContain("visibility: hidden");
+
+    // Below-head scene entrances keep Y=0 and scale=1 so opening speech bubbles never overlap faces (F-003)
+    for (const keyframeName of ["actorEnterBelowLeft", "actorEnterBelowRight", "actorEnterBelowCenter"]) {
+      const kfBlock = homeCssSource.match(new RegExp(`@keyframes\\s+${keyframeName}\\s*\\{[\\s\\S]*?\\n\\}`))?.[0] ?? "";
+      expect(kfBlock.length).toBeGreaterThan(0);
+      expect(kfBlock).not.toContain("scale(");
+      expect(kfBlock).not.toMatch(/translate3d\([^,]+,\s*[1-9]/);
+    }
 
     const belowPinTopActiveRule =
       homeCssSource.match(
