@@ -527,14 +527,14 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
       const completedAt = now();
       await tx.insert(schema.visualMediaVersions).values({ id: job.id, jobId: job.id, gameId: job.gameId, sceneId, version: job.version,
         plan, imageArtifactId: result.imageArtifactId, annotatedArtifactId, localization: result.localization, shots: result.shots, verificationVersion: VISUAL_LOCALIZATION_VERSION, createdAt: completedAt });
-      let publishedAudience: "public" | "private" | null = null;
+      let publishedAudience: "public" | null = null;
       if (job.autoPublishVerified) {
-        const [gameRow] = await tx.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, job.gameId));
-        // Obey existing publication policy: Influence always publishes public; Werewolf publishes
-        // village scenes public and pack/hunt (non-village) scenes private.
-        publishedAudience = gameRow?.gameKind === "werewolf"
-          ? (plan.direction?.purpose === "werewolf-village" ? "public" : "private")
-          : "public";
+        // Publish all verified scenes with audience = "public" (live viewer + Studio playback),
+        // matching live Werewolf visual runtime (`werewolf-visual-runtime.ts`). Werewolf
+        // Mystery vs. Omniscient spoiler gating is enforced at read/bind time in
+        // `bindWerewolfScene`, whereas `audience = "private"` is reserved exclusively for
+        // unpublished Studio drafts that never render in replay or Studio sources.
+        publishedAudience = "public";
         const [lastPub] = await tx
           .select({ revision: schema.visualMediaPublications.revision })
           .from(schema.visualMediaPublications)
@@ -556,9 +556,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         status: "ready",
         step: publishedAudience === "public"
           ? "ready and auto-published"
-          : publishedAudience === "private"
-            ? "ready and auto-published (private)"
-            : "ready for review",
+          : "ready for review",
         finishedAt: completedAt,
         leaseUntil: null,
         owner: null,

@@ -589,7 +589,7 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     expect(mysteryPlan.audio.requested).toBe(true);
   });
 
-  test("visual/batch works via slug, honors opt-in autoPublishVerified (Influence public + Werewolf public/private policy), and releases credit hold 100% on pre-dispatch abort", async () => {
+  test("visual/batch works via slug, honors opt-in autoPublishVerified (Influence & Werewolf public publication with Mystery spoiler gating), and releases credit hold 100% on pre-dispatch abort", async () => {
     const game = await seedMultiSceneInfluenceGame("phase2-batch-visual");
     const sessionId = randomUUID();
     const inventory = await readReplayVisualProduction(db, game.gameId);
@@ -637,7 +637,8 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     const mediaState = await readVisualMedia(db, game.gameId);
     expect(mediaState.publications.find(p => p.sceneId === lobbyJob.sceneId)?.audience).toBe("public");
 
-    // 3. Werewolf autoPublishVerified obeys publication policy: village -> "public", hunt -> "private"
+    // 3. Werewolf autoPublishVerified publishes village AND pack/hunt scenes with audience="public"
+    // so Omniscient replay & Studio render them while bindWerewolfScene keeps Mystery spoiler-free.
     const wolfId = "phase2-wolf-autopub";
     await db.insert(schema.games).values({
       id: wolfId,
@@ -718,7 +719,82 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
 
     const wolfMedia = await readVisualMedia(db, wolfId);
     expect(wolfMedia.publications.find(p => p.sceneId === villageScene.id)?.audience).toBe("public");
-    expect(wolfMedia.publications.find(p => p.sceneId === huntScene.id)?.audience).toBe("private");
+    // Werewolf pack/hunt scenes must also auto-publish with audience="public" so Omniscient
+    // replay & Studio can render them while bindWerewolfScene keeps Mystery mode spoiler-free.
+    expect(wolfMedia.publications.find(p => p.sceneId === huntScene.id)?.audience).toBe("public");
+
+    const { publishedWerewolfScenes, bindWerewolfScene } = await import("../services/werewolf-presentation.js");
+    const { readGamesMediaProductionFlags } = await import("../services/production-upgrade.js");
+    const cutoff = new Date(Date.now() + 60_000).toISOString();
+    const publishedRows = await publishedWerewolfScenes(db, wolfId, cutoff);
+    const huntStaging = {
+      roomId: "lobby" as const,
+      purpose: "hunt" as const,
+      boundary: 2,
+      participantIds: wolfCast.map(m => m.id),
+    };
+    const omniscientBound = bindWerewolfScene(publishedRows, wolfId, "omniscient", 2, cutoff, huntStaging);
+    const mysteryBound = bindWerewolfScene(publishedRows, wolfId, "mystery", 2, cutoff, huntStaging);
+    expect(omniscientBound.scene?.id).toBe(huntScene.id);
+    expect(mysteryBound.scene).toBeNull();
+
+    // readGamesMediaProductionFlags marks Werewolf visuals ready when all scenes have audience="public",
+    // and NOT ready when a non-village scene only has a Studio-only audience="private" draft.
+    const visualWolfConfig = JSON.stringify({ visibility: "public", visualMode: true });
+    const flagsPublic = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsPublic.get(wolfId)?.visualsReady).toBe(true);
+    const privateOnlyPackPlan = {
+      ...planVisualScene({ roomId: "mingle-1", backgroundArtifactId: wolfArt, cast: wolfCast }),
+      direction: {
+        purpose: "werewolf-pack" as const,
+        revision: "1",
+        style: "Dark forest night",
+        roomName: "Wolf Pack",
+        roomDirection: "Private studio draft pack scene",
+      },
+    };
+    const privatePackScene = await prepareVisualScene(db, {
+      gameId: wolfId,
+      boundarySequence: 3,
+      afterDialogueSequence: 0,
+      plan: privateOnlyPackPlan,
+    });
+    const privatePackVersionId = randomUUID();
+    const privateNow = new Date().toISOString();
+    await db.insert(schema.visualMediaVersions).values({
+      id: privatePackVersionId,
+      jobId: null,
+      gameId: wolfId,
+      sceneId: privatePackScene.id,
+      version: 1,
+      plan: privateOnlyPackPlan,
+      imageArtifactId: wolfArt,
+      annotatedArtifactId: wolfArt,
+      localization: {
+        count: 1,
+        verifiedParticipantIds: ["w1"],
+        anchors: [{ playerId: "w1", label: 1, head: { x: 0.3, y: 0.1, width: 0.3, height: 0.2 }, confidence: "clear" }],
+      },
+      shots: null,
+      verificationVersion: "1",
+      createdAt: privateNow,
+    });
+    await db.insert(schema.visualMediaPublications).values({
+      id: randomUUID(),
+      gameId: wolfId,
+      audience: "private",
+      sceneId: privatePackScene.id,
+      versionId: privatePackVersionId,
+      revision: 1,
+      operatorId: producerUserId,
+      createdAt: privateNow,
+    });
+    const flagsWithPrivateDraft = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsWithPrivateDraft.get(wolfId)?.visualsReady).toBe(false);
 
     // 4. Pre-dispatch abort releases credit hold 100% with zero debit ledger entry
     const abortSessionId = randomUUID();

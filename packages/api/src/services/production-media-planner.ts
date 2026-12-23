@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { GameState, Phase, selectActiveJury } from "@influence/engine";
 import { MILLICREDITS_PER_CREDIT, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS } from "@influence/engine/credit-metering";
 import {
@@ -285,48 +285,15 @@ async function readSceneSummariesChunked(
       activeJob: { id: string; status: string; step: string; version: number } | null;
       attention: boolean;
       published: boolean;
-      privatePublishedVersion: number | null;
     }
   >();
   if (uniqueIds.length === 0) return combined;
 
   for (let offset = 0; offset < uniqueIds.length; offset += 50) {
     const chunk = uniqueIds.slice(offset, offset + 50);
-    const [chunkMap, privatePubs] = await Promise.all([
-      readVisualSceneSummaries(db, gameId, chunk),
-      db
-        .selectDistinctOn([schema.visualMediaPublications.sceneId], {
-          sceneId: schema.visualMediaPublications.sceneId,
-          version: schema.visualMediaVersions.version,
-        })
-        .from(schema.visualMediaPublications)
-        .innerJoin(
-          schema.visualMediaVersions,
-          and(
-            eq(schema.visualMediaVersions.id, schema.visualMediaPublications.versionId),
-            eq(schema.visualMediaVersions.gameId, gameId),
-            eq(schema.visualMediaVersions.sceneId, schema.visualMediaPublications.sceneId),
-          ),
-        )
-        .where(
-          and(
-            eq(schema.visualMediaPublications.gameId, gameId),
-            inArray(schema.visualMediaPublications.sceneId, chunk),
-            eq(schema.visualMediaPublications.audience, "private"),
-          ),
-        )
-        .orderBy(
-          asc(schema.visualMediaPublications.sceneId),
-          desc(schema.visualMediaPublications.revision),
-          desc(schema.visualMediaPublications.id),
-        ),
-    ]);
-    const privateByScene = new Map(privatePubs.map(row => [row.sceneId, row.version]));
+    const chunkMap = await readVisualSceneSummaries(db, gameId, chunk);
     for (const [sceneId, summary] of chunkMap.entries()) {
-      combined.set(sceneId, {
-        ...summary,
-        privatePublishedVersion: privateByScene.get(sceneId) ?? null,
-      });
+      combined.set(sceneId, summary);
     }
   }
   return combined;
@@ -342,7 +309,6 @@ function classifySceneStatus(
         activeJob: { id: string; status: string; step: string; version: number } | null;
         attention: boolean;
         published: boolean;
-        privatePublishedVersion: number | null;
       }
     | undefined,
   preparingSceneIds: ReadonlySet<string>,
@@ -352,17 +318,14 @@ function classifySceneStatus(
   if (!scene.sceneId) return "missing";
   if (summary?.attention) return "stale";
 
-  const isWerewolfPrivateScene =
-    gameKind === "werewolf" && "purpose" in scene && scene.purpose !== "village";
-  const effectivePublishedVersion = isWerewolfPrivateScene
-    ? (summary?.privatePublishedVersion ?? summary?.publishedVersion ?? null)
-    : (summary?.publishedVersion ?? null);
+  // Both replay viewers (`publishedWerewolfScenes`) and Studio sources only load
+  // `audience = "public"` publications; Werewolf Mystery vs. Omniscient gating happens
+  // in `bindWerewolfScene`. Never treat Studio-only `audience = "private"` drafts as ready.
+  const effectivePublishedVersion = summary?.publishedVersion ?? null;
   if (scene.originalFailed && effectivePublishedVersion === null) return "stale";
-  const isAvailable = isWerewolfPrivateScene
-    ? effectivePublishedVersion !== null
-    : gameKind === "werewolf"
-      ? Boolean(summary?.published)
-      : scene.available || Boolean(summary?.published) || effectivePublishedVersion !== null;
+  const isAvailable = gameKind === "werewolf"
+    ? Boolean(summary?.published)
+    : scene.available || Boolean(summary?.published) || effectivePublishedVersion !== null;
 
   if (!isAvailable && (summary?.latestVersion === null || summary?.latestVersion === undefined)) {
     return "missing";

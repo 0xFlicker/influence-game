@@ -651,15 +651,14 @@ export async function readGamesMediaProductionFlags(
   const markerKeys = uniqueIds.flatMap((id) => [visualTargetKey(id), fullAudioKey(id)]);
 
   const [sceneRows, repairRows, audioRows, markerRows, fetchedConfigs] = await Promise.all([
-    // Match classifySceneStatus: effective audience (private->public for Werewolf non-village,
-    // public otherwise), latest publication revision, latest visual_media_versions <= published
-    // version (so unpublished v2 marks the scene stale), and no active/unresolved-failed repairs.
+    // Match classifySceneStatus & publishedWerewolfScenes: all viewer-visible scenes
+    // (including Werewolf pack & hunt scenes gated by Omniscient mode) require an
+    // `audience = 'public'` publication with latestVersion <= publicPubVersion.
     db
       .select({
         gameId: schema.visualScenes.gameId,
         originalStatus: schema.visualScenes.status,
         gameKind: schema.games.gameKind,
-        isWerewolfPrivate: sql<boolean>`(${schema.games.gameKind} = 'werewolf' AND COALESCE("visual_scenes"."plan"->'direction'->>'purpose', 'werewolf-village') <> 'werewolf-village')`,
         publicPubVersion: sql<number | null>`(
           SELECT vmv.version
           FROM visual_media_publications vmp
@@ -667,16 +666,6 @@ export async function readGamesMediaProductionFlags(
           WHERE vmp.game_id = "visual_scenes"."game_id"
             AND vmp.scene_id = "visual_scenes"."id"
             AND vmp.audience = 'public'
-          ORDER BY vmp.revision DESC, vmp.id DESC
-          LIMIT 1
-        )`,
-        privatePubVersion: sql<number | null>`(
-          SELECT vmv.version
-          FROM visual_media_publications vmp
-          INNER JOIN visual_media_versions vmv ON vmv.id = vmp.version_id
-          WHERE vmp.game_id = "visual_scenes"."game_id"
-            AND vmp.scene_id = "visual_scenes"."id"
-            AND vmp.audience = 'private'
           ORDER BY vmp.revision DESC, vmp.id DESC
           LIMIT 1
         )`,
@@ -756,10 +745,7 @@ export async function readGamesMediaProductionFlags(
       row.latestJobStatus === "failed" || row.latestJobStatus === "needs_reconciliation";
     let sceneReady = false;
     if (!row.hasActiveJob && !attention) {
-      if (row.isWerewolfPrivate) {
-        const effPub = row.privatePubVersion ?? row.publicPubVersion;
-        sceneReady = effPub !== null && latestVersion <= effPub;
-      } else if (row.gameKind === "werewolf") {
+      if (row.gameKind === "werewolf") {
         sceneReady = row.publicPubVersion !== null && latestVersion <= row.publicPubVersion;
       } else {
         // Match classifySceneStatus for Influence: if no public publication exists yet,
