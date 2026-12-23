@@ -1545,8 +1545,9 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       return { gameId, jobId: agentMemoryCompactionJobId(owner.agentId, gameId) };
     }
 
-    // 1. Pre-dispatch cancellation on final attempt (attempt=3): zero provider calls,
-    //    re-queued cleanly with attempt restored to 2 (NOT permanently failed).
+    // 1. Pre-dispatch cancellation/drain AFTER preparation reads on final attempt (attempt=3):
+    //    entry check passes (so profile/evidence/notebook DB reads run), then admission closes
+    //    and signal aborts right before first provider call -> 0 provider calls, re-queued with attempt=2.
     const preAbortGame = await seedSimpleGame("preabort");
     await db
       .update(schema.agentMemoryCompactionJobs)
@@ -1555,8 +1556,8 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     const finalClaim = await claimAgentMemoryCompactionJob(db, { targetJobId: preAbortGame.jobId });
     expect(finalClaim?.attempt).toBe(3);
     let preAbortCalls = 0;
+    let canDispatchChecks = 0;
     const preAbortController = new AbortController();
-    preAbortController.abort();
     const preAbortOutcome = await runClaimedAgentMemoryCompactionJob(db, finalClaim!, {
       provider: {
         modelName: "test-preabort",
@@ -1566,8 +1567,14 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
         },
       },
       signal: preAbortController.signal,
+      canDispatch: () => {
+        canDispatchChecks += 1;
+        // 1st check (at entry) allows preparation reads to run; 2nd check (post-prep, pre-dispatch) closes admission.
+        return canDispatchChecks === 1;
+      },
     });
     expect(preAbortOutcome.status).toBe("skipped");
+    expect(canDispatchChecks).toBe(2);
     expect(preAbortCalls).toBe(0);
     const [afterPreAbort] = await db
       .select({
@@ -1578,6 +1585,40 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       .from(schema.agentMemoryCompactionJobs)
       .where(eq(schema.agentMemoryCompactionJobs.id, preAbortGame.jobId));
     expect(afterPreAbort).toEqual({ status: "queued", attempt: 2, leaseId: null });
+    // Also verify signal aborting during preparation (after entry check passes) refunds attempt=3 -> 2.
+    const finalClaim2 = await claimAgentMemoryCompactionJob(db, { targetJobId: preAbortGame.jobId });
+    expect(finalClaim2?.attempt).toBe(3);
+    let prepSignalChecks = 0;
+    const midPrepController = new AbortController();
+    const midPrepOutcome = await runClaimedAgentMemoryCompactionJob(db, finalClaim2!, {
+      provider: {
+        modelName: "test-preabort-signal",
+        async compact() {
+          preAbortCalls += 1;
+          return "{}";
+        },
+      },
+      signal: midPrepController.signal,
+      canDispatch: () => {
+        prepSignalChecks += 1;
+        if (prepSignalChecks === 1) {
+          // Abort right after entry check passes so preparation finishes with an aborted signal.
+          midPrepController.abort();
+        }
+        return true;
+      },
+    });
+    expect(midPrepOutcome.status).toBe("skipped");
+    expect(preAbortCalls).toBe(0);
+    const [afterMidPrepAbort] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        attempt: schema.agentMemoryCompactionJobs.attempt,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, preAbortGame.jobId));
+    expect(afterMidPrepAbort).toEqual({ status: "queued", attempt: 2, leaseId: null });
     // Clear preAbort job before worker tests below.
     await db
       .update(schema.agentMemoryCompactionJobs)

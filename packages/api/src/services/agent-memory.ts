@@ -2005,9 +2005,10 @@ export async function runClaimedAgentMemoryCompactionJob(
     provider: AgentMemoryCompactionProvider;
     now?: Date;
     signal?: AbortSignal;
+    canDispatch?: () => boolean;
   },
 ): Promise<{ status: "completed" | "skipped" | "retry_queued" | "failed" }> {
-  if (options.signal?.aborted) {
+  if (options.signal?.aborted || (options.canDispatch && !options.canDispatch())) {
     await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
     return { status: "skipped" };
   }
@@ -2106,9 +2107,9 @@ export async function runClaimedAgentMemoryCompactionJob(
   );
   const allowedOpponentKeys = new Set(opponentByKey.keys());
 
-  // Pre-dispatch cancellation check: if shutdown/drain fired during preparation reads
-  // before the first provider request, release the lease without consuming an attempt.
-  if (options.signal?.aborted) {
+  // Pre-dispatch cancellation/drain check: if shutdown or admission close happened during
+  // preparation reads before the first provider request, release the lease without consuming an attempt.
+  if (options.signal?.aborted || (options.canDispatch && !options.canDispatch())) {
     await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
     return { status: "skipped" };
   }
@@ -2504,11 +2505,12 @@ export function startAgentMemoryCompactionWorker(
         let heartbeatDone = false;
         let heartbeatInFlight: Promise<void> | null = null;
         const heartbeat = setInterval(() => {
-          if (heartbeatDone || heartbeatInFlight) return;
+          if (heartbeatDone) return;
           if (stopped || !canClaim()) {
             current.abort();
             return;
           }
+          if (heartbeatInFlight) return;
           const nowMs = Date.now();
           const nowIso = new Date(nowMs).toISOString();
           const nextLeaseUntil = new Date(nowMs + AGENT_MEMORY_LEASE_MS).toISOString();
@@ -2550,6 +2552,7 @@ export function startAgentMemoryCompactionWorker(
           outcome = await runClaimedAgentMemoryCompactionJob(db, job, {
             provider,
             signal: current.signal,
+            canDispatch: () => !stopped && canClaim(),
           });
         } finally {
           heartbeatDone = true;
