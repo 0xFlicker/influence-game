@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-libra
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Window as HappyDOMWindow } from "happy-dom";
 import { AgentsAdminPanel } from "../app/admin/agents-admin-panel";
-import { ModerationNavLink } from "../components/nav";
+import { computeModerationNavScope, ModerationNavLink } from "../components/nav";
 import { setApiBase, type AdminAgent } from "../lib/api";
 
 const originals = {
@@ -180,6 +180,13 @@ describe("ModerationNavLink pending badge", () => {
     await waitFor(() =>
       expect(mounted.container.querySelector("[data-moderation-pending-badge]")?.textContent).toBe("2"),
     );
+
+    // Same admin account & role losing review_moderation_escalations changes scope key
+    const withEsc = computeModerationNavScope("admin-1", ["admin"], ["review_agent_content", "review_moderation_escalations"]);
+    const withoutEsc = computeModerationNavScope("admin-1", ["admin"], ["review_agent_content"]);
+    expect(withEsc).not.toBe(withoutEsc);
+    expect(withEsc.endsWith(":esc")).toBe(true);
+    expect(withoutEsc.endsWith(":ord")).toBe(true);
   });
 });
 

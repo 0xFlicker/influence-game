@@ -98,7 +98,7 @@ export interface CloudRateLimitsTransport {
   completeAnonymousRequest(
     visitorHash: string,
     requestKey: string,
-    state: "succeeded" | "failed" | "uncertain",
+    state: "dispatched" | "succeeded" | "failed" | "uncertain",
     resultJson: string | undefined,
     ttlMs: number,
     nowMs: number,
@@ -574,7 +574,7 @@ export function createAwsSigV4RateLimitsTransport(
           Item: {
             pk: { S: pk },
             inputHash: { S: inputHash },
-            state: { S: "dispatched" },
+            state: { S: "admitting" },
             createdAt: { S: new Date(nowMs).toISOString() },
             expiresAtMs: { N: String(expiresAtMs) },
             ttl: { N: String(ttlEpochSeconds) },
@@ -742,8 +742,9 @@ export function createAwsSigV4RateLimitsTransport(
               if (lastActivityMs === null || maxTurn > lastActivityMs) lastActivityMs = maxTurn;
             }
           } else if (pk.startsWith("anon:req:")) {
-            // Exclude pre-dispatch admission denials (rate-limit / allowance exhaustion) from provider inference metrics.
-            if (item.failedBeforeDispatch?.BOOL === true) continue;
+            // Exclude pre-dispatch admission claims and admission denials from provider inference metrics.
+            const state = item.state?.S ?? "admitting";
+            if (state === "admitting" || item.failedBeforeDispatch?.BOOL === true) continue;
             const expMs = Number(item.expiresAtMs?.N ?? "0");
             if (Number.isFinite(expMs) && expMs > 0 && expMs <= nowMs) continue;
             const rawRest = pk.slice("anon:req:".length);
@@ -759,7 +760,6 @@ export function createAwsSigV4RateLimitsTransport(
             if (Number.isFinite(createdMs) && (lastActivityMs === null || createdMs > lastActivityMs)) {
               lastActivityMs = createdMs;
             }
-            const state = item.state?.S ?? "dispatched";
             const promptTokens = item.promptTokens?.N ? Number(item.promptTokens.N) : null;
             const completionTokens = item.completionTokens?.N ? Number(item.completionTokens.N) : null;
             const estimatedCostMicrousd = item.estimatedCostMicrousd?.N ? Number(item.estimatedCostMicrousd.N) : null;
@@ -1136,7 +1136,7 @@ export async function claimCloudAnonymousRequest(
 export async function completeCloudAnonymousRequest(
   visitorHash: string,
   requestKey: string,
-  state: "succeeded" | "failed" | "uncertain",
+  state: "dispatched" | "succeeded" | "failed" | "uncertain",
   resultJson: string | undefined,
   ttlMs: number,
   options: { nowMs?: number; env?: NodeJS.ProcessEnv; metadata?: CloudAnonymousRequestMetadata } = {},

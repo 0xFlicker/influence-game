@@ -180,6 +180,14 @@ export async function runAnonymousText<T>(
 
       let latestUsage: { promptTokens?: number; completionTokens?: number; estimatedCostMicrousd?: number | null } = {};
       const startedAtIso = new Date(nowMs).toISOString();
+      await completeCloudAnonymousRequest(
+        input.visitorHash,
+        input.requestKey,
+        "dispatched",
+        undefined,
+        ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+        { nowMs, metadata: { model: input.model, createdAt: startedAtIso } },
+      ).catch(() => {});
       const attempts = textProviderAttempts(2, async (usage) => {
         latestUsage = {
           promptTokens: usage.promptTokens,

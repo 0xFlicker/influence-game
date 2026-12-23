@@ -104,14 +104,26 @@ export function ModerationNavLink({
   return <ModerationNavLinkWithQuery onClick={onClick} enabled={enabled} principalScope={principalScope} />;
 }
 
+export function computeModerationNavScope(
+  principalId: string,
+  roles: readonly string[],
+  permissions: readonly string[],
+): string {
+  const canEscalateModeration =
+    (roles.includes("admin") || roles.includes("sysop")) &&
+    permissions.includes("review_moderation_escalations");
+  return `${principalId}:${[...roles].sort().join(",")}:${canEscalateModeration ? "esc" : "ord"}`;
+}
+
 export function Nav({ menu = false, createAgentHref = "/agents/create" }: { menu?: boolean; createAgentHref?: string }) {
   const [mobileOpen, setMobileOpen] = useState(false);
   const { ready, authenticated, account, tokenClaims, openSignIn, logout, loggingOut } = useAuth();
   const { isAdmin, roles = [], permissions = [], loading: permissionsLoading, hasPermission } = usePermissions();
-  const canEscalateModeration = permissions.includes("review_moderation_escalations")
-    || roles.includes("admin")
-    || roles.includes("sysop");
-  const moderationScope = `${account?.id ?? tokenClaims?.userId ?? "guest"}:${[...roles].sort().join(",")}:${canEscalateModeration ? "esc" : "ord"}`;
+  const moderationScope = computeModerationNavScope(
+    account?.id ?? tokenClaims?.userId ?? "guest",
+    roles,
+    permissions,
+  );
   const canAccessAdmin = isAdmin || hasPermission("manage_invites");
   const pathname = usePathname();
   const { suppressWebsiteAuthChrome, isMiniApp, contextUser } = useMiniApp();

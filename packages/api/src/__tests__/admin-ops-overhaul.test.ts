@@ -355,6 +355,13 @@ describe("admin operations UX overhaul APIs", () => {
         createdAt: { S: new Date(nowMs - 30_000).toISOString() },
         expiresAtMs: { N: String(nowMs - 30_000 + replayTtlMs) },
       },
+      // Visitor E is still in pre-dispatch admitting state (or denial update failed) -> must NOT inflate pending requests
+      {
+        pk: { S: `anon:req:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee:admitting-req` },
+        state: { S: "admitting" },
+        createdAt: { S: new Date(nowMs - 10_000).toISOString() },
+        expiresAtMs: { N: String(nowMs - 10_000 + replayTtlMs) },
+      },
     ];
 
     const transport = createAwsSigV4RateLimitsTransport(
