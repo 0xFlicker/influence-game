@@ -338,7 +338,7 @@ export function OwnerLearningEntryView({
   );
   const showSpinner = isStarting || startState.loadingEvidence;
   const decisionStatusDetail = isOpening
-    ? "Review created. Opening coaching workspace…"
+    ? "Opening coaching workspace…"
     : isStarting
       ? tierCreditCost > 0
         ? `Reserving ${tierCreditCost} House Credits and starting review…`
@@ -378,7 +378,6 @@ export function OwnerLearningEntryView({
             className="olm-decision-status"
             role="status"
             aria-live="polite"
-            aria-busy={showSpinner}
           >
             {decisionStatusDetail}
           </p>
@@ -484,7 +483,7 @@ export function OwnerLearningEntryView({
           )}
 
           {notice && <p className="olm-notice" role="status">{notice}</p>}
-          <div className="olm-button-row">
+          <div className="olm-button-row" aria-busy={showSpinner}>
             <button
               type="button"
               className="olm-button olm-button-primary"

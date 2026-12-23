@@ -229,8 +229,11 @@ describe("OwnerLearningEntryWorkspace start transition", () => {
     }) as typeof fetch;
   });
 
-  afterEach(() => {
-    cleanup();
+  afterEach(async () => {
+    await act(async () => {
+      cleanup();
+      await settle();
+    });
     domWindow.close();
     globalThis.fetch = originalFetch;
     setApiBase("");
@@ -240,18 +243,32 @@ describe("OwnerLearningEntryWorkspace start transition", () => {
     Object.defineProperty(globalThis, "localStorage", { configurable: true, value: originalLocalStorage });
   });
 
-  test("keeps controls locked and shows Opening review without flashing back after router.replace", async () => {
-    const navigation = await import("next/navigation");
+  async function withMockedNavigation(
+    fn: () => Promise<void>,
+    options: { replace?: (href: string) => void } = {},
+  ) {
+    const originalNavigation = { ...(await import("next/navigation")) };
     mock.module("next/navigation", () => ({
-      ...navigation,
+      ...originalNavigation,
       useSearchParams: () => new URLSearchParams("game=werewolf"),
       useRouter: () => ({
-        replace: (href: string) => routerReplaces.push(href),
+        replace: (href: string) => {
+          if (options.replace) options.replace(href);
+          else routerReplaces.push(href);
+        },
         push: (href: string) => routerPushes.push(href),
+        prefetch: () => {},
       }),
     }));
-
     try {
+      await fn();
+    } finally {
+      mock.module("next/navigation", () => originalNavigation);
+    }
+  }
+
+  test("keeps controls locked and shows Opening review without flashing back after router.replace", async () => {
+    await withMockedNavigation(async () => {
       const { OwnerLearningEntryWorkspace } = await import(
         "../app/dashboard/agents/[id]/review/owner-learning-workspace"
       );
@@ -286,7 +303,10 @@ describe("OwnerLearningEntryWorkspace start transition", () => {
       expect((startButton as HTMLButtonElement).disabled).toBe(true);
       expect((notNowButton as HTMLButtonElement).disabled).toBe(true);
       expect((flagshipRadio as HTMLButtonElement).disabled).toBe(true);
-      expect(mounted.container.textContent).toContain("Reserving 75 House Credits and starting review…");
+      const statusNode = mounted.container.querySelector(".olm-decision-status");
+      expect(statusNode?.textContent).toContain("Reserving 75 House Credits and starting review…");
+      expect(statusNode?.getAttribute("aria-busy")).toBeNull();
+      expect(mounted.container.querySelector(".olm-button-row")?.getAttribute("aria-busy")).toBe("true");
 
       // Clicking disabled Not now while starting does nothing
       fireEvent.click(notNowButton);
@@ -304,24 +324,13 @@ describe("OwnerLearningEntryWorkspace start transition", () => {
       expect(startButton.textContent).not.toContain("Start 2-game review");
       expect((startButton as HTMLButtonElement).disabled).toBe(true);
       expect((notNowButton as HTMLButtonElement).disabled).toBe(true);
-      expect(mounted.container.textContent).toContain("Review created. Opening coaching workspace…");
-    } finally {
-      mock.module("next/navigation", () => navigation);
-    }
+      expect(statusNode?.textContent).toBe("Opening coaching workspace…");
+      expect(statusNode?.getAttribute("aria-busy")).toBeNull();
+    });
   });
 
   test("re-enables controls cleanly if review start fails without an open review", async () => {
-    const navigation = await import("next/navigation");
-    mock.module("next/navigation", () => ({
-      ...navigation,
-      useSearchParams: () => new URLSearchParams("game=werewolf"),
-      useRouter: () => ({
-        replace: (href: string) => routerReplaces.push(href),
-        push: (href: string) => routerPushes.push(href),
-      }),
-    }));
-
-    try {
+    await withMockedNavigation(async () => {
       const { OwnerLearningEntryWorkspace } = await import(
         "../app/dashboard/agents/[id]/review/owner-learning-workspace"
       );
@@ -355,8 +364,115 @@ describe("OwnerLearningEntryWorkspace start transition", () => {
       expect(startButton.textContent).toContain("Start 2-game review (75 cr)");
       expect((startButton as HTMLButtonElement).disabled).toBe(false);
       expect((notNowButton as HTMLButtonElement).disabled).toBe(false);
-    } finally {
-      mock.module("next/navigation", () => navigation);
-    }
+    });
+  });
+
+  test("restores interactive controls when router.replace throws synchronously and no open review exists", async () => {
+    await withMockedNavigation(
+      async () => {
+        const { OwnerLearningEntryWorkspace } = await import(
+          "../app/dashboard/agents/[id]/review/owner-learning-workspace"
+        );
+
+        let mounted!: RenderResult;
+        await act(async () => {
+          mounted = render(<OwnerLearningEntryWorkspace agentId="agent-wolf" />);
+          await settle();
+        });
+
+        await act(async () => {
+          fireEvent.click(mounted.getByRole("radio", { name: /Flagship/ }));
+          await settle();
+        });
+
+        const startButton = mounted.getByRole("button", { name: /Start 2-game review \(75 cr\)/ });
+        const notNowButton = mounted.getByRole("button", { name: "Not now" });
+
+        await act(async () => {
+          fireEvent.click(startButton);
+          await settle();
+        });
+
+        await act(async () => {
+          startReviewDeferred!.resolve(jsonResponse({ status: "started", reviewId: "review-75" }));
+          await settle();
+        });
+
+        // Navigation threw synchronously and recovery found no open review -> controls unlock and notice renders.
+        expect(startButton.textContent).toContain("Start 2-game review (75 cr)");
+        expect((startButton as HTMLButtonElement).disabled).toBe(false);
+        expect((notNowButton as HTMLButtonElement).disabled).toBe(false);
+        expect(mounted.container.querySelector(".olm-notice")?.textContent).toContain(
+          "navigation failed",
+        );
+      },
+      {
+        replace: () => {
+          throw new Error("navigation failed");
+        },
+      },
+    );
+  });
+
+  test("uses neutral opening copy when resuming an existing open review for another agent", async () => {
+    const baseFetch = globalThis.fetch;
+    let eligibleCalls = 0;
+    globalThis.fetch = (async (request, init) => {
+      const url = String(request);
+      if (url.endsWith("/api/agent-learning/eligible-inputs")) {
+        eligibleCalls += 1;
+        const base = eligibleWerewolfFixture();
+        return jsonResponse(
+          eligibleCalls === 1
+            ? base
+            : {
+                ...base,
+                openReview: {
+                  id: "open-other-review",
+                  agentProfileId: "agent-other",
+                  gameKind: "influence",
+                  analysisStatus: "running",
+                  stage: "scanning_narratives",
+                  createdAt: "2026-12-23T01:00:00.000Z",
+                },
+              },
+        );
+      }
+      return baseFetch(request, init);
+    }) as typeof fetch;
+
+    await withMockedNavigation(async () => {
+      const { OwnerLearningEntryWorkspace } = await import(
+        "../app/dashboard/agents/[id]/review/owner-learning-workspace"
+      );
+
+      let mounted!: RenderResult;
+      await act(async () => {
+        mounted = render(<OwnerLearningEntryWorkspace agentId="agent-wolf" />);
+        await settle();
+      });
+
+      const startButton = mounted.getByRole("button", { name: /Start 2-game review/ });
+      const notNowButton = mounted.getByRole("button", { name: "Not now" });
+      await act(async () => {
+        fireEvent.click(startButton);
+        await settle();
+      });
+
+      await act(async () => {
+        startReviewDeferred!.resolve(
+          jsonResponse({ status: "existing_open_review", reviewId: "open-other-review" }),
+        );
+        await settle();
+      });
+
+      expect(routerReplaces).toEqual(["/dashboard/agents/agent-other/review/open-other-review"]);
+      expect(startButton.textContent).toContain("Opening review…");
+      expect((startButton as HTMLButtonElement).disabled).toBe(true);
+      expect((notNowButton as HTMLButtonElement).disabled).toBe(true);
+      expect(mounted.container.querySelector(".olm-decision-status")?.textContent).toBe(
+        "Opening coaching workspace…",
+      );
+    });
   });
 });

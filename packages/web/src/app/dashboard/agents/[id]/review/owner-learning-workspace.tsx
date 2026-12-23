@@ -124,9 +124,11 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     return () => { current = false; };
   }, [selectedProfileId]);
 
+  const hasEligible = eligible !== null;
+
   useEffect(() => {
     const requestId = ++preflightRequest.current;
-    if (!eligible || selectedGameIds.length === 0) {
+    if (!hasEligible || selectedGameIds.length === 0) {
       setPreflightPending(false);
       setPreflight(null);
       setPreflightFailed(false);
@@ -150,7 +152,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       .finally(() => {
         if (requestId === preflightRequest.current) setPreflightPending(false);
       });
-  }, [eligible, preflightNonce, selectedGameIds, selectedProfileId]);
+  }, [hasEligible, preflightNonce, selectedGameIds, selectedProfileId]);
 
   function changeGameKind(nextKind: "influence" | "werewolf") {
     if (!eligible || startPending) return;
@@ -256,9 +258,9 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         }
         // Keep the busy state locked while Next.js loads the review route so the entry
         // buttons ("Start", "Not now", etc.) never flash back to interactive before unmount.
+        router.replace(reviewPath(targetAgentId, result.reviewId));
         navigating = true;
         setStartPhase("opening");
-        router.replace(reviewPath(targetAgentId, result.reviewId));
         return;
       }
       if (result.preflight) setPreflight(result.preflight);
@@ -269,9 +271,9 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         const refreshed = await getOwnerLearningEligibleInputs();
         setEligible(refreshed);
         if (refreshed.openReview) {
+          router.replace(reviewPath(refreshed.openReview.agentProfileId, refreshed.openReview.id));
           navigating = true;
           setStartPhase("opening");
-          router.replace(reviewPath(refreshed.openReview.agentProfileId, refreshed.openReview.id));
           return;
         }
       } catch {
