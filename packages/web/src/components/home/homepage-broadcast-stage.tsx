@@ -721,7 +721,20 @@ export function HomepageBroadcastStage({
         cramped: false,
       };
     }
-    const cramped = measuredHead.anchorHeight < CRAMPED_BELOW_ANCHOR_MAX_HEIGHT;
+    const regularWorstTailGap = activeBeat?.thinking
+      ? BELOW_HEAD_THINKING_GAP
+      : BELOW_HEAD_SPEECH_GAP;
+    const regularMinClearance = Math.max(
+      0,
+      Math.ceil(
+        measuredHead.belowCastTopOffset
+          + measuredHead.belowChinFromCastTop * BELOW_ACTOR_MIN_SCALE
+          + regularWorstTailGap,
+      ),
+    );
+    const regularFits =
+      measuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+    const cramped = measuredHead.anchorHeight < CRAMPED_BELOW_ANCHOR_MAX_HEIGHT || !regularFits;
     const bottomPad = cramped ? 6 : 10;
     const minBubbleH = cramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_MIN_HEIGHT;
     const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;

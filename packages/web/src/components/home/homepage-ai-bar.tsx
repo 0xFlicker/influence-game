@@ -296,6 +296,16 @@ export function HomepageAiBar({
 
         if (fitsSticky) {
           host.removeAttribute("data-dock-flow");
+          // If viewport shrink, dock growth, or consent-banner change pushes the sticky dock over
+          // an already-focused non-dock control inside <main>, restore its visibility (F-021).
+          if (
+            typeof document !== "undefined"
+            && document.activeElement instanceof HTMLElement
+            && host.contains(document.activeElement)
+            && !dockEl.contains(document.activeElement)
+          ) {
+            ensureElementAboveBottomOcclusion(document.activeElement, measured);
+          }
         } else {
           host.setAttribute("data-dock-flow", "static");
           // Only restore scroll on an actual sticky -> static transition while a control inside

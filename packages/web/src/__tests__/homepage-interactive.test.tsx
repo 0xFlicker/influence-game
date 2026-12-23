@@ -1091,13 +1091,32 @@ describe("HomepageBroadcastStage", () => {
           expect(document.documentElement.style.scrollPaddingBottom).toBe("98px");
           const gameLink = gamesSection.querySelector("a") as HTMLElement;
           const origLinkRect = gameLink.getBoundingClientRect;
+          let linkBounds = { top: 830, bottom: 854 };
           gameLink.getBoundingClientRect = () =>
-            ({ left: 40, top: 830, width: 80, height: 24, right: 120, bottom: 854, x: 40, y: 830, toJSON: () => ({}) }) as DOMRect;
+            ({ left: 40, top: linkBounds.top, width: 80, height: linkBounds.bottom - linkBounds.top, right: 120, bottom: linkBounds.bottom, x: 40, y: linkBounds.top, toJSON: () => ({}) }) as DOMRect;
           try {
-            fireEvent.focusIn(gameLink);
+            gameLink.focus();
             expect(scrollCalls.length).toBe(9);
             // bottom = 854, usableBottom = 900 - 82 = 818 -> delta = 854 - 818 + 12 = 48
             expect(scrollCalls[8]!.top).toBe(48);
+
+            // Already-visible focused link causes ZERO scroll during a sticky-to-sticky resize
+            linkBounds = { top: 200, bottom: 224 };
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 860 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(9);
+
+            // Shrinking viewport while link remains focused (no new focusin) so sticky dock covers it
+            // (720 - 82 = 638 usableBottom, link at 660..684) rechecks and scrolls it clear (F-021)
+            linkBounds = { top: 660, bottom: 684 };
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 720 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(10);
+            expect(scrollCalls[9]!.top).toBe(684 - 638 + 12);
           } finally {
             gameLink.getBoundingClientRect = origLinkRect;
           }
@@ -1120,9 +1139,9 @@ describe("HomepageBroadcastStage", () => {
             window.dispatchEvent(new Event("resize"));
           });
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
-          expect(scrollCalls.length).toBe(10);
+          expect(scrollCalls.length).toBe(11);
           // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
-          expect(scrollCalls[9]!.top).toBe(987);
+          expect(scrollCalls[10]!.top).toBe(987);
         } finally {
           window.scrollTo = prevScrollTo;
         }
@@ -1202,6 +1221,38 @@ describe("HomepageBroadcastStage", () => {
         expect(speechBubbleTopY - 8).toBeGreaterThanOrEqual(scaledChinScreenY);
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
+
+        // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)
+        // cannot fit regular 0.28 min scale + 44px gap + 96px bubble, so it selects cramped styling directly
+        // and clears BOTH the scaled chin and the stacked mobile footer with room for at least a 64px bubble.
+        const viewSqBoundary = render(<HomepageBroadcastStage initialScenes={squareAvatarSnap} />);
+        const sqbStage = viewSqBoundary.container.querySelector("section") as HTMLElement;
+        const sqbCast = viewSqBoundary.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const sqbAnchor = viewSqBoundary.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const sqbActor = viewSqBoundary.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        sqbStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 375, height: 464, right: 375, bottom: 533, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        sqbCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 165, width: 375, height: 290, right: 375, bottom: 455, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+        sqbAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 158, width: 343, height: 155, right: 359, bottom: 313, x: 16, y: 158, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(sqbActor, "offsetWidth", { configurable: true, value: 290 });
+        Object.defineProperty(sqbActor, "offsetHeight", { configurable: true, value: 290 });
+        const sqbImg = viewSqBoundary.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(sqbImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(sqbImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(sqbImg);
+
+        expect(sqbStage.getAttribute("data-cramped-below")).toBe("true");
+        const sqbScale = Number.parseFloat(sqbCast.style.getPropertyValue("--below-actor-scale"));
+        const sqbChinY = 165 + (0.22 + 0.44) * 290 * sqbScale;
+        const sqbClearance = Number.parseFloat(sqbAnchor.style.getPropertyValue("--below-head-clearance"));
+        const sqbBubbleTopY = 158 + sqbClearance;
+        // Cramped upward thought dots are 25px tall; must stay strictly below scaled chin
+        expect(sqbBubbleTopY - 25).toBeGreaterThanOrEqual(sqbChinY);
+        // Remaining space above footer (y=313) accommodates at least a 64px single-line bubble + 6px pad
+        expect(313 - sqbBubbleTopY).toBeGreaterThanOrEqual(70);
+        viewSqBoundary.unmount();
 
         // F-007 & F-010: Cramped mobile viewport (anchorHeight = 110px) must reserve at least one full body line
         // (>= Math.ceil(13 * 1.4)) so ordinary short dialogue never splits character-by-character in either phase,
