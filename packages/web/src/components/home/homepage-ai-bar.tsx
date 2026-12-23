@@ -159,9 +159,33 @@ export function HomepageAiBar({
   }, []);
 
   // Focus first spark when Ideas popover opens; close on outside click or Escape.
+  // In static flow, also ensure the newly focused first option isn't obscured by a fixed consent banner (F-016).
   useEffect(() => {
     if (!ideasOpen) return;
-    firstIdeaOptionRef.current?.focus();
+    const firstOption = firstIdeaOptionRef.current;
+    firstOption?.focus();
+    if (
+      firstOption
+      && dockFlowRef.current === "static"
+      && typeof window !== "undefined"
+      && window.innerHeight > 0
+    ) {
+      const rootStyle =
+        typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle(document.documentElement)
+          : null;
+      const consentHeight =
+        Number.parseFloat(rootStyle?.getPropertyValue("--consent-banner-height") ?? "0") || 0;
+      const usableBottom = Math.max(0, window.innerHeight - consentHeight);
+      const optRect = firstOption.getBoundingClientRect();
+      if (optRect.height > 0 && (optRect.bottom > usableBottom || optRect.top < 0)) {
+        const delta =
+          optRect.top < 0 ? optRect.top - 12 : optRect.bottom - usableBottom + 12;
+        if (typeof window.scrollTo === "function") {
+          window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + delta), behavior: "auto" });
+        }
+      }
+    }
 
     const onPointerDown = (event: PointerEvent) => {
       const target = event.target as Node | null;

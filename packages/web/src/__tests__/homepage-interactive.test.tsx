@@ -961,14 +961,34 @@ describe("HomepageBroadcastStage", () => {
           // bottom = 1383 + 164 = 1547; usableBottom = 600 - 144 = 456 -> targetTop = 1547 - 456 + 12 = 1103
           expect(scrollCalls[0]!.top).toBe(1103);
 
-          // F-015: Opening Ideas while ALREADY in static flow must preserve data-dock-flow="static"
-          // and must NOT trigger a spurious scrollTo that pushes the newly focused first option offscreen.
+          // F-015: Opening Ideas while ALREADY in static flow with a visible first option must preserve
+          // data-dock-flow="static" and NOT trigger a spurious scrollTo.
           const ideasBtn = fullHome.getByRole("button", { name: "Ideas" });
           fireEvent.click(ideasBtn);
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
           expect(fullHome.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
           expect(scrollCalls.length).toBe(1);
           fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
+
+          // F-016: Opening inline Ideas in static flow when the first option lands behind the consent banner
+          // (e.g., 844x510 with 144px banner -> usableBottom = 366, option at 380..440) scrolls it into view.
+          const prevGetBoundingClientRect = Element.prototype.getBoundingClientRect;
+          Element.prototype.getBoundingClientRect = function patchedRect() {
+            if (this.tagName === "BUTTON" && this.hasAttribute("aria-pressed") && this.closest('[role="dialog"]')) {
+              return { left: 20, top: 380, width: 340, height: 60, right: 360, bottom: 440, x: 20, y: 380, toJSON: () => ({}) } as DOMRect;
+            }
+            return prevGetBoundingClientRect.call(this);
+          };
+          try {
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+            fireEvent.click(ideasBtn);
+            expect(scrollCalls.length).toBe(2);
+            // bottom = 440, usableBottom = 510 - 144 = 366 -> delta = 440 - 366 + 12 = 86
+            expect(scrollCalls[1]!.top).toBe(86);
+            fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
+          } finally {
+            Element.prototype.getBoundingClientRect = prevGetBoundingClientRect;
+          }
           document.documentElement.style.removeProperty("--consent-banner-height");
 
           // F-014: Resizing across the 520px CSS breakpoint (844x530 -> 844x510, no consent banner)
@@ -989,9 +1009,9 @@ describe("HomepageBroadcastStage", () => {
             window.dispatchEvent(new Event("resize"));
           });
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
-          expect(scrollCalls.length).toBe(2);
+          expect(scrollCalls.length).toBe(3);
           // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
-          expect(scrollCalls[1]!.top).toBe(987);
+          expect(scrollCalls[2]!.top).toBe(987);
         } finally {
           window.scrollTo = prevScrollTo;
         }
