@@ -871,7 +871,10 @@ export function AgentBrainSummaryCard({ agentId }: { agentId: string }) {
 
   const totalPending =
     (view?.pendingInfluenceCount ?? 0) + (view?.pendingWerewolfCount ?? 0);
-  const totalQuotes = view?.notebook.publicQuotes?.length ?? 0;
+  const totalQuotes = view?.notebook?.publicQuotes?.length ?? 0;
+  const totalPlaybookNotes =
+    (view?.notebook?.influencePlaybook?.length ?? 0)
+    + (view?.notebook?.werewolfPlaybook?.length ?? 0);
 
   return (
     <section
@@ -895,7 +898,7 @@ export function AgentBrainSummaryCard({ agentId }: { agentId: string }) {
             ? "Run private Coaching Reviews, triage post-game strategy lessons, and manage public cast notes."
             : !view.entitled
               ? "Run Coaching Reviews and preview Game Master Pass Strategy Memory & Public Cast Notes."
-              : `${view.notebook.influencePlaybook.length + view.notebook.werewolfPlaybook.length} strategy notes · ${totalQuotes} public cast note${totalQuotes === 1 ? "" : "s"} · Auto-apply ${view.memoryAutoApply ? "ON" : "OFF"}.`}
+              : `${totalPlaybookNotes} strategy notes · ${totalQuotes} public cast note${totalQuotes === 1 ? "" : "s"} · Auto-apply ${view.memoryAutoApply ? "ON" : "OFF"}.`}
         </p>
       </div>
       <Link

@@ -824,7 +824,7 @@ function formatReviewTierCostHint(
   if (!pricing || pricing.privileged) return null;
   if (creditCost > 0) return `${creditCost} cr`;
   if (pricing.hasGameMasterPass) {
-    return tier === "high_craft" ? "Pass · Unlimited" : "Unlimited";
+    return tier === "high_craft" ? "Pass included · Unlimited" : "Unlimited";
   }
   return "Included";
 }
