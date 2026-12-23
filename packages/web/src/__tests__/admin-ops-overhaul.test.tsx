@@ -16,6 +16,15 @@ const originals = {
   HTMLElement: globalThis.HTMLElement,
 };
 let dom: HappyDOMWindow | null = null;
+const activeClients: QueryClient[] = [];
+
+function createTestQueryClient() {
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  activeClients.push(client);
+  return client;
+}
 
 function setupDom(url = "http://localhost/admin/agents") {
   dom = new HappyDOMWindow({ url });
@@ -29,7 +38,13 @@ function setupDom(url = "http://localhost/admin/agents") {
 
 afterEach(async () => {
   await act(async () => {
+    for (const client of activeClients) {
+      await client.cancelQueries();
+      client.clear();
+    }
+    activeClients.length = 0;
     cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 0));
   });
   globalThis.fetch = originals.fetch;
   setApiBase("");
@@ -50,8 +65,10 @@ afterEach(async () => {
 describe("ModerationNavLink pending badge", () => {
   test("hides badge when pendingCount is 0", async () => {
     setupDom("http://localhost/admin/games");
-    globalThis.fetch = (async () =>
-      new Response(
+    let fetched = false;
+    globalThis.fetch = (async () => {
+      fetched = true;
+      return new Response(
         JSON.stringify({
           pendingCount: 0,
           ordinaryPendingCount: 0,
@@ -61,14 +78,16 @@ describe("ModerationNavLink pending badge", () => {
           asOf: "2026-12-23T00:00:00Z",
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
-      )) as unknown as typeof fetch;
+      );
+    }) as unknown as typeof fetch;
 
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createTestQueryClient();
     const mounted = render(
       <QueryClientProvider client={client}>
         <ModerationNavLink onClick={() => {}} enabled />
       </QueryClientProvider>,
     );
+    await waitFor(() => expect(fetched).toBe(true));
     await waitFor(() =>
       expect(mounted.getByRole("link", { name: "Moderation" })).not.toBeNull(),
     );
@@ -90,7 +109,7 @@ describe("ModerationNavLink pending badge", () => {
         { status: 200, headers: { "Content-Type": "application/json" } },
       )) as unknown as typeof fetch;
 
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createTestQueryClient();
     const mounted = render(
       <QueryClientProvider client={client}>
         <ModerationNavLink onClick={() => {}} enabled />
@@ -121,7 +140,7 @@ describe("ModerationNavLink pending badge", () => {
         { status: 200, headers: { "Content-Type": "application/json" } },
       )) as unknown as typeof fetch;
 
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createTestQueryClient();
     const mounted = render(
       <QueryClientProvider client={client}>
         <ModerationNavLink onClick={() => {}} enabled />
@@ -162,7 +181,7 @@ describe("ModerationNavLink pending badge", () => {
       });
     }) as unknown as typeof fetch;
 
-    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const client = createTestQueryClient();
     const mounted = render(
       <QueryClientProvider client={client}>
         <ModerationNavLink onClick={() => {}} enabled principalScope="admin-1:admin:esc" />
