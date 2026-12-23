@@ -1604,6 +1604,113 @@ describe("HomepageBroadcastStage", () => {
         }
         viewMixed.unmount();
 
+        // F-001 (desktop placement switch): 3-actor desktop viewport (730px) where outer speaker (left, 20%)
+        // fits a beside-head bubble, then switches to centered bottom-planted speaker (50%) requiring below placement.
+        // The outgoing speaker's stale beside placement must NOT prematurely clear the incoming 240ms zoom hold.
+        const prevDesktopMatchMedia = window.matchMedia;
+        window.matchMedia = ((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        })) as unknown as typeof window.matchMedia;
+        try {
+          const desktopThreeCastSnap: PublicHomepageScenesSnapshot = {
+            ...SAMPLE_SCENES,
+            influence: [
+              {
+                ...SAMPLE_SCENES.influence[0]!,
+                actors: [
+                  SAMPLE_SCENES.influence[0]!.actors[0]!, // p1 Claudia at 20% (beside fits on right)
+                  {
+                    playerId: "p2",
+                    name: "Milo",
+                    avatarUrl: "/avatars/milo-avatar.png",
+                    cutoutUrl: "/avatars/milo-cutout.png",
+                    personaKey: "milo",
+                  }, // p2 Milo at 50% (centered -> below placement)
+                  {
+                    playerId: "p3",
+                    name: "Iris",
+                    avatarUrl: "/avatars/iris-avatar.png",
+                    cutoutUrl: "/avatars/iris-cutout.png",
+                    personaKey: "iris",
+                  }, // p3 Iris at 80%
+                ],
+              },
+            ],
+          };
+          const viewDeskSwitch = render(<HomepageBroadcastStage initialScenes={desktopThreeCastSnap} />);
+          const dsStage = viewDeskSwitch.container.querySelector("section") as HTMLElement;
+          const dsCast = viewDeskSwitch.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+          const dsAnchor = viewDeskSwitch.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+          const dsActors = Array.from(dsCast.children) as HTMLDivElement[];
+          dsStage.getBoundingClientRect = () =>
+            ({ left: 0, top: 69, width: 730, height: 694, right: 730, bottom: 763, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+          dsCast.getBoundingClientRect = () => {
+            const isBelow = dsStage.getAttribute("data-bubble-below") === "true";
+            const top = isBelow ? 78 : 64;
+            const height = 694 - top - 80;
+            return { left: 0, top: 69 + top, width: 730, height, right: 730, bottom: 69 + top + height, x: 0, y: 69 + top, toJSON: () => ({}) } as DOMRect;
+          };
+          dsAnchor.getBoundingClientRect = () =>
+            ({ left: 24, top: 155, width: 682, height: 470, right: 706, bottom: 625, x: 24, y: 155, toJSON: () => ({}) }) as DOMRect;
+          for (const el of dsActors) {
+            Object.defineProperty(el, "offsetWidth", { configurable: true, value: 280 });
+            Object.defineProperty(el, "offsetHeight", {
+              configurable: true,
+              get: () => (dsStage.getAttribute("data-bubble-below") === "true" ? 536 : 517),
+            });
+          }
+          for (const name of ["Claudia", "Milo", "Iris"]) {
+            const img = viewDeskSwitch.getByAltText(name) as HTMLImageElement;
+            Object.defineProperty(img, "naturalWidth", { configurable: true, value: 1000 });
+            Object.defineProperty(img, "naturalHeight", { configurable: true, value: 1500 });
+            fireEvent.load(img);
+          }
+
+          // Beat 1: Outer speaker Claudia uses beside placement (right)
+          expect(dsStage.getAttribute("data-bubble-below")).toBeNull();
+          expect(dsAnchor.querySelector('[data-side="right"]')).toBeTruthy();
+
+          const dsTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
+          const origDsSetTimeout = window.setTimeout;
+          const origDsClearTimeout = window.clearTimeout;
+          window.setTimeout = ((cb: TimerHandler, ms?: number) => {
+            const entry = { cb: typeof cb === "function" ? (cb as () => void) : () => {}, ms: Number(ms ?? 0), cleared: false };
+            dsTimers.push(entry);
+            return dsTimers.length as unknown as ReturnType<typeof window.setTimeout>;
+          }) as unknown as typeof window.setTimeout;
+          window.clearTimeout = ((id: number) => {
+            const entry = dsTimers[id - 1];
+            if (entry) entry.cleared = true;
+          }) as unknown as typeof window.clearTimeout;
+          try {
+            clickStageSide(viewDeskSwitch.container, "right"); // Claudia speaking (still beside)
+            expect(dsStage.getAttribute("data-bubble-below")).toBeNull();
+            clickStageSide(viewDeskSwitch.container, "right"); // Milo thinking (centered -> below, bottom-planted!)
+            expect(dsStage.getAttribute("data-bubble-below")).toBe("true");
+            expect(dsActors[1]!.getAttribute("data-below-pin-top")).toBeNull();
+            expect((dsAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+            const activeZoomTimer = dsTimers.find((entry) => entry.ms === 240 && !entry.cleared);
+            expect(activeZoomTimer).toBeTruthy();
+            act(() => {
+              activeZoomTimer!.cb();
+            });
+            expect((dsAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+          } finally {
+            window.setTimeout = origDsSetTimeout;
+            window.clearTimeout = origDsClearTimeout;
+          }
+          viewDeskSwitch.unmount();
+        } finally {
+          window.matchMedia = prevDesktopMatchMedia;
+        }
+
         // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)
         // cannot fit regular 0.28 min scale + 44px gap + 96px bubble, so it selects cramped styling directly
         // and clears BOTH the scaled chin and the stacked mobile footer with room for at least a 64px bubble.

@@ -2477,7 +2477,10 @@ export function HomepageBroadcastStage({
 
   useEffect(() => {
     if (!speakerZoom.awaitingZoom) return;
-    if (reducedMotion || bubbleSide !== "below" || (activeMeasuredHead !== null && belowLayout.pinTop)) {
+    if (
+      reducedMotion
+      || (activeMeasuredHead !== null && (bubbleSide !== "below" || belowLayout.pinTop))
+    ) {
       setSpeakerZoom((current) =>
         current.awaitingZoom ? { ...current, awaitingZoom: false } : current,
       );
