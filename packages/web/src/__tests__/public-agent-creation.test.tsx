@@ -407,6 +407,83 @@ test("delayed handoff closes open Character ideas popover so interactive Turnsti
   expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
 });
 
+test("repeated Turnstile load failures on explicit Send still unlock the composer without deadlocking (F-004)", async () => {
+  let renderAttempts = 0;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render() {
+      renderAttempts += 1;
+      throw new Error("Turnstile unavailable");
+    },
+    remove() {},
+  };
+
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(renderAttempts).toBe(1));
+  expect(await view.findByText("Verification could not load. Try again.")).toBeTruthy();
+
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "A resilient strategist" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+
+  // Second attempt fails again with unavailable -> composer must unlock with prompt intact
+  await waitFor(() => expect(renderAttempts).toBe(2));
+  await waitFor(() => expect(textarea.disabled).toBe(false));
+  expect(textarea.value).toBe("A resilient strategist");
+  expect(view.getByRole("button", { name: "Try again" })).toBeTruthy();
+});
+
+test("AnonymousHumanCheck invalidates timed-out attempts so late widget callbacks cannot erase timeout recovery UI (F-007)", async () => {
+  const { AnonymousHumanCheck } = await import("../components/anonymous-human-check");
+  let capturedCallback: ((token: string) => void) | null = null;
+  let removedIds: string[] = [];
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
+      capturedCallback = opts.callback;
+      return "stalled-widget-1";
+    },
+    remove(id: string) {
+      removedIds.push(id);
+    },
+  };
+
+  const proofs: string[] = [];
+  const view = render(
+    <RuntimeConfigProvider
+      initialConfig={{
+        TURNSTILE_SITE_KEY: "site-key-1",
+        PRIVY_APP_ID: "",
+        CLERK_PUBLISHABLE_KEY: "",
+        MANAGED_AUTH_MODE: "full",
+        API_URL: "",
+        WS_URL: "",
+        MCP_OAUTH_RESOURCE_URI: "",
+        ADMIN_ADDRESS: "",
+        EPHEMERAL: false,
+        EPHEMERAL_PR: "",
+      }}
+    >
+      <AnonymousHumanCheck
+        variant="creator"
+        pending
+        startupTimeoutMs={30}
+        onProofChange={(proof) => proofs.push(proof)}
+      />
+    </RuntimeConfigProvider>,
+  );
+
+  await waitFor(() => expect(capturedCallback).not.toBeNull());
+  expect(await view.findByText("Verification timed out. Try again.")).toBeTruthy();
+  expect(removedIds).toEqual(["stalled-widget-1"]);
+
+  // Late callback from the timed-out widget must be ignored and leave timeout recovery intact
+  await act(async () => {
+    capturedCallback?.("late-stale-token");
+  });
+  expect(view.getByText("Verification timed out. Try again.")).toBeTruthy();
+  expect(view.getByRole("button", { name: "Try again" })).toBeTruthy();
+  expect(proofs.filter(Boolean)).toEqual([]);
+});
+
 test("failed auto-start restores the typed idea in the composer and prompts a fresh human check on 403", async () => {
   let renderCount = 0;
   (dom as unknown as { turnstile?: unknown }).turnstile = {

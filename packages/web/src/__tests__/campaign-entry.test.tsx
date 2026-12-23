@@ -537,6 +537,52 @@ test("loadTurnstileApi removes a failed script element so retries append a fresh
   expect(await secondAttempt).toBe(api);
 });
 
+test("loadTurnstileApi retires a stalled script after timeout so retries append a fresh script and ignore late events (F-006)", async () => {
+  type HappyNode = Parameters<typeof dom.document.head.appendChild>[0];
+  type HappyElement = ReturnType<typeof dom.document.createElement>;
+  const appended: HappyElement[] = [];
+  const origAppend = dom.document.head.appendChild.bind(dom.document.head);
+  dom.document.head.appendChild = ((node: HappyNode) => {
+    const el = node as HappyElement;
+    if (el.tagName === "SCRIPT") {
+      appended.push(el);
+      Object.defineProperty(el, "remove", {
+        configurable: true,
+        value: () => {
+          const idx = appended.indexOf(el);
+          if (idx >= 0) appended.splice(idx, 1);
+        },
+      });
+      return node;
+    }
+    return origAppend(node);
+  }) as typeof dom.document.head.appendChild;
+  const origQuery = dom.document.querySelector.bind(dom.document);
+  dom.document.querySelector = ((selector: string) =>
+    selector.includes("turnstile")
+      ? (appended.find((el) => el.tagName === "SCRIPT") ?? null)
+      : origQuery(selector)) as typeof dom.document.querySelector;
+
+  const { loadTurnstileApi } = await import("../lib/turnstile-loader");
+  const stalledAttempt = loadTurnstileApi({ timeoutMs: 25 });
+  expect(appended).toHaveLength(1);
+  const firstScript = appended[0]!;
+  await expect(stalledAttempt).rejects.toThrow("Timed out loading Cloudflare Turnstile.");
+  expect(appended).toHaveLength(0);
+
+  // Late load event on the retired script must be ignored
+  const api = { render: () => "w2", remove: () => {} };
+  firstScript.dispatchEvent(new dom.Event("load"));
+
+  const retryAttempt = loadTurnstileApi({ timeoutMs: 500 });
+  expect(appended).toHaveLength(1);
+  const secondScript = appended[0]!;
+  expect(secondScript).not.toBe(firstScript);
+  (dom as unknown as { turnstile?: typeof api }).turnstile = api;
+  secondScript.dispatchEvent(new dom.Event("load"));
+  expect(await retryAttempt).toBe(api);
+});
+
 test("CreationCta resolves remote drafts by listing actual creation scopes and preserves scope in the continuation link", async () => {
   const seasonId = "03d98fa2-51b7-452e-a05c-ffe4b908673d";
   const remoteScope = `create:daily_free:${seasonId}`;

@@ -19,6 +19,7 @@ export function AnonymousHumanCheck({
   resetKey = 0,
   promptNotice,
   pending = false,
+  startupTimeoutMs = TURNSTILE_STARTUP_TIMEOUT_MS,
   variant = "campaign",
   onProofChange,
   onStateChange,
@@ -27,6 +28,7 @@ export function AnonymousHumanCheck({
   resetKey?: number;
   promptNotice?: string;
   pending?: boolean;
+  startupTimeoutMs?: number;
   variant?: "campaign" | "creator";
   onProofChange: (proof: string) => void;
   onStateChange?: (state: AnonymousHumanCheckState) => void;
@@ -39,6 +41,8 @@ export function AnonymousHumanCheck({
   const [notice, setNotice] = useState("");
   const containerRef = useRef<HTMLDivElement>(null);
   const warmAbortRef = useRef<AbortController | null>(null);
+  const attemptRef = useRef(0);
+  const removeWidgetRef = useRef<(() => void) | undefined>(undefined);
   const onProofChangeRef = useRef(onProofChange);
   const onStateChangeRef = useRef(onStateChange);
 
@@ -52,43 +56,52 @@ export function AnonymousHumanCheck({
   }, [state]);
 
   // Bound non-interactive startup/verification waiting so a stalled script or widget never locks submission forever.
-  // Pauses automatically while the user is actively interacting with a checkbox.
+  // Pauses automatically while the user is actively interacting with a checkbox, and invalidates the timed-out attempt
+  // so late loader/widget callbacks cannot erase the timeout recovery UI.
   useEffect(() => {
     if (!siteKey || !pending || interactive || state !== "idle") return;
     const timer = setTimeout(() => {
+      attemptRef.current += 1;
       warmAbortRef.current?.abort();
       warmAbortRef.current = null;
+      removeWidgetRef.current?.();
+      removeWidgetRef.current = undefined;
       onProofChangeRef.current("");
       setState("error");
       setNotice("Verification timed out. Try again.");
-    }, TURNSTILE_STARTUP_TIMEOUT_MS);
+      onStateChangeRef.current?.("error");
+    }, startupTimeoutMs);
     return () => clearTimeout(timer);
-  }, [siteKey, pending, interactive, state, challenge, resetKey]);
+  }, [siteKey, pending, interactive, state, challenge, resetKey, startupTimeoutMs]);
 
   useEffect(() => {
     const container = containerRef.current;
     if (!siteKey || !container) return;
     let disposed = false;
-    let removeWidget: (() => void) | undefined;
+    const attemptId = ++attemptRef.current;
+    const isStale = () => disposed || attemptRef.current !== attemptId;
 
     const resetState = (nextState: AnonymousHumanCheckState, message: string) => {
-      if (disposed) return;
+      if (isStale()) return;
       warmAbortRef.current?.abort();
       warmAbortRef.current = null;
       onProofChangeRef.current("");
       setInteractive(false);
       setState(nextState);
       setNotice(message);
+      onStateChangeRef.current?.(nextState);
     };
 
+    // Reset synchronously for every new attempt (including resetKey retries) so parent state and startup timeouts always re-arm.
+    setInteractive(false);
+    setState("idle");
+    setNotice("");
+    onStateChangeRef.current?.("idle");
     onProofChangeRef.current("");
 
     void loadTurnstileApi()
       .then((widget) => {
-        if (disposed) return;
-        setInteractive(false);
-        setState("idle");
-        setNotice("");
+        if (isStale()) return;
         try {
           const id = widget.render(container, {
             sitekey: siteKey,
@@ -97,13 +110,13 @@ export function AnonymousHumanCheck({
             size: "flexible",
             theme: "dark",
             "before-interactive-callback": () => {
-              if (!disposed) setInteractive(true);
+              if (!isStale()) setInteractive(true);
             },
             "after-interactive-callback": () => {
-              if (!disposed) setInteractive(false);
+              if (!isStale()) setInteractive(false);
             },
             callback: (rawToken: string) => {
-              if (disposed) return;
+              if (isStale()) return;
               setInteractive(false);
               setNotice("");
               setState("warming");
@@ -115,13 +128,13 @@ export function AnonymousHumanCheck({
                 AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)]),
               )
                 .then((result) => {
-                  if (disposed || controller.signal.aborted) return;
+                  if (isStale() || controller.signal.aborted) return;
                   setState("ready");
                   setNotice("");
                   onProofChangeRef.current(result.anonymousProof);
                 })
                 .catch((error: unknown) => {
-                  if (disposed || controller.signal.aborted) return;
+                  if (isStale() || controller.signal.aborted) return;
                   onProofChangeRef.current("");
                   setState("error");
                   setNotice(
@@ -138,7 +151,9 @@ export function AnonymousHumanCheck({
             "error-callback": () =>
               resetState("error", "Verification failed. Try again."),
           });
-          if (id) removeWidget = () => widget.remove(id);
+          if (id) {
+            removeWidgetRef.current = () => widget.remove(id);
+          }
         } catch {
           resetState("unavailable", "Verification could not load. Try again.");
         }
@@ -149,9 +164,11 @@ export function AnonymousHumanCheck({
 
     return () => {
       disposed = true;
+      attemptRef.current += 1;
       warmAbortRef.current?.abort();
       warmAbortRef.current = null;
-      removeWidget?.();
+      removeWidgetRef.current?.();
+      removeWidgetRef.current = undefined;
     };
   }, [siteKey, challenge, resetKey]);
 
