@@ -181,6 +181,25 @@ export async function listQuotingAgentIdsForOpponents(
   return [...new Set(rows.map((r) => r.agentProfileId))];
 }
 
+/**
+ * Canonical lock order for all agent-memory transactions (F-015, F-021):
+ * 1. Lock `agent_profiles(id)` FOR KEY SHARE so every notebook/quote-index FK check
+ *    orders cleanly behind callers holding `FOR UPDATE` on `agent_profiles`
+ *    (coaching apply, profile edit, screening publication, settings update).
+ * 2. Acquire `pg_advisory_xact_lock('agent-memory', agentProfileId)`.
+ */
+async function acquireAgentMemoryLocks(
+  tx: WriteTx,
+  agentProfileId: string,
+): Promise<void> {
+  await tx.execute(
+    sql`SELECT id FROM agent_profiles WHERE id = ${agentProfileId} FOR KEY SHARE`,
+  );
+  await tx.execute(
+    sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${agentProfileId}))`,
+  );
+}
+
 async function lockAndSaveNotebookDocument(
   tx: WriteTx,
   input: {
@@ -192,9 +211,7 @@ async function lockAndSaveNotebookDocument(
     nowIso: string;
   },
 ): Promise<{ version: number; compactedGameCount: number }> {
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${input.agentProfileId}))`,
-  );
+  await acquireAgentMemoryLocks(tx, input.agentProfileId);
 
   const [existing] = await tx
     .select({
@@ -258,22 +275,36 @@ async function lockAndSaveNotebookDocument(
       .where(eq(schema.agentMemoryNotebooks.agentProfileId, input.agentProfileId));
   }
 
-  // Keep relational opponent reference index synchronized for public-snapshot invalidation (F-002).
-  await tx
-    .delete(schema.agentMemoryPublicQuoteOpponents)
+  // Keep relational opponent reference index synchronized via minimal diff so
+  // note-only mutations never churn unchanged quote-opponent rows or FK locks (F-002, F-021).
+  const existingOpponentRows = await tx
+    .select({ opponentProfileId: schema.agentMemoryPublicQuoteOpponents.opponentProfileId })
+    .from(schema.agentMemoryPublicQuoteOpponents)
     .where(eq(schema.agentMemoryPublicQuoteOpponents.agentProfileId, input.agentProfileId));
-  const quotedOpponentIds = [
-    ...new Set(
-      (normalized.publicQuotes ?? [])
-        .map((q) => q.opponentProfileId)
-        .filter((id): id is string => Boolean(id) && id !== input.agentProfileId),
-    ),
-  ];
-  if (quotedOpponentIds.length > 0) {
+  const existingOpponentSet = new Set(existingOpponentRows.map((r) => r.opponentProfileId));
+  const desiredOpponentSet = new Set(
+    (normalized.publicQuotes ?? [])
+      .map((q) => q.opponentProfileId)
+      .filter((id): id is string => Boolean(id) && id !== input.agentProfileId),
+  );
+  const removedOpponents = [...existingOpponentSet].filter((id) => !desiredOpponentSet.has(id));
+  const addedOpponents = [...desiredOpponentSet].filter((id) => !existingOpponentSet.has(id));
+
+  if (removedOpponents.length > 0) {
+    await tx
+      .delete(schema.agentMemoryPublicQuoteOpponents)
+      .where(
+        and(
+          eq(schema.agentMemoryPublicQuoteOpponents.agentProfileId, input.agentProfileId),
+          inArray(schema.agentMemoryPublicQuoteOpponents.opponentProfileId, removedOpponents),
+        ),
+      );
+  }
+  if (addedOpponents.length > 0) {
     await tx
       .insert(schema.agentMemoryPublicQuoteOpponents)
       .values(
-        quotedOpponentIds.map((opponentProfileId) => ({
+        addedOpponents.map((opponentProfileId) => ({
           agentProfileId: input.agentProfileId,
           opponentProfileId,
         })),
@@ -485,9 +516,7 @@ export async function updateAgentMemorySettings(
       });
 
     if (turningOffPublicImpressions || disablingAutoApply) {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-      );
+      await acquireAgentMemoryLocks(tx, profile.id);
       const { row, document } = await loadNotebookDocumentForProfile(tx, profile.id);
       const shouldWipeQuotes = turningOffPublicImpressions && Boolean(row) && (document.publicQuotes?.length ?? 0) > 0;
       // Atomically materialize/advance the notebook's version and v2_write_seq when disabling
@@ -554,9 +583,7 @@ export async function decideAgentMemoryNote(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
+    await acquireAgentMemoryLocks(tx, profile.id);
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
     const approvedList = input.gameKind === "werewolf"
       ? document.werewolfPlaybook
@@ -642,9 +669,7 @@ export async function editAgentMemoryNote(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
+    await acquireAgentMemoryLocks(tx, profile.id);
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
     const approvedList = input.gameKind === "werewolf"
       ? document.werewolfPlaybook
@@ -712,9 +737,7 @@ export async function deleteAgentPublicQuote(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
+    await acquireAgentMemoryLocks(tx, profile.id);
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
     const nextQuotes = (document.publicQuotes ?? []).filter(
       (q) => q.id !== input.quoteId,
@@ -791,9 +814,7 @@ export async function updateAgentMemoryPlaybook(
   }
 
   await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
+    await acquireAgentMemoryLocks(tx, profile.id);
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
     const nextApproved: AgentMemoryPlaybookNote[] = cleanedNotes.map((note, idx) => ({
       id: `manual:${input.gameKind}:${idx + 1}:${randomUUID().slice(0, 8)}`,
@@ -842,9 +863,7 @@ export async function forgetAgentMemoryOpponent(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
+    await acquireAgentMemoryLocks(tx, profile.id);
     const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
     const updated: AgentMemoryNotebookDocument = {
       ...document,
@@ -884,9 +903,7 @@ export async function clearAgentMemoryNotebook(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
-    await tx.execute(
-      sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
-    );
+    await acquireAgentMemoryLocks(tx, profile.id);
     if (input.gameKind) {
       const { document } = await loadNotebookDocumentForProfile(tx, profile.id);
       await lockAndSaveNotebookDocument(tx, {
@@ -989,9 +1006,7 @@ export async function clearAgentMemoryNotesByIdsInTransaction(
   if (input.noteIds.length === 0) return 0;
   const removeSet = new Set(input.noteIds);
 
-  await tx.execute(
-    sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${input.agentProfileId}))`,
-  );
+  await acquireAgentMemoryLocks(tx, input.agentProfileId);
   const { row, document } = await loadNotebookDocumentForProfile(tx, input.agentProfileId);
   if (!row) return 0;
 
@@ -2230,9 +2245,7 @@ export async function runClaimedAgentMemoryCompactionJob(
     }
 
     const commitOutcome = await db.transaction(async (tx) => {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${job.agentProfileId}))`,
-      );
+      await acquireAgentMemoryLocks(tx, job.agentProfileId);
       const commitNowIso = options.now ? nowIso : new Date().toISOString();
 
       const [activeJob] = await tx

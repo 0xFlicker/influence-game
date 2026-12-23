@@ -570,6 +570,9 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       notes: ["Approved note that will stay unchanged.", "Approved note that owner will edit mid-review."],
     });
     const pendingGameId = randomUUID();
+    const quotedRival = await seedUserAndAgent("review-quoted-rival", false);
+    const fixtureSeatId = randomUUID();
+    const rivalSeatId = randomUUID();
     await db.insert(schema.games).values({
       id: pendingGameId,
       slug: `pending-src-${pendingGameId.slice(0, 6)}`,
@@ -581,13 +584,32 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       endedAt: now.toISOString(),
       config: JSON.stringify({ visibility: "public" }),
     });
-    await db.insert(schema.gamePlayers).values({
-      id: randomUUID(),
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: fixtureSeatId,
+        gameId: pendingGameId,
+        userId: fixture.ownerUserId,
+        agentProfileId: fixture.agentProfileId,
+        persona: JSON.stringify({ name: "FixtureAgent" }),
+        agentConfig: "{}",
+      },
+      {
+        id: rivalSeatId,
+        gameId: pendingGameId,
+        userId: quotedRival.userId,
+        agentProfileId: quotedRival.agentId,
+        persona: JSON.stringify({ name: "QuotedRival" }),
+        agentConfig: "{}",
+      },
+    ]);
+    await db.insert(schema.transcripts).values({
       gameId: pendingGameId,
-      userId: fixture.ownerUserId,
-      agentProfileId: fixture.agentProfileId,
-      persona: JSON.stringify({ name: "FixtureAgent" }),
-      agentConfig: "{}",
+      round: 1,
+      phase: "DISCUSSION",
+      fromPlayerId: rivalSeatId,
+      scope: "public",
+      text: "Public table rivalry statement for F-021 quote seeding.",
+      timestamp: Date.now(),
     });
     const [pendingJobId] = await db.transaction((tx) =>
       enqueueAgentMemoryCompactionsInTransaction(tx, { gameId: pendingGameId, gameKind: "influence" }),
@@ -596,12 +618,37 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     await runClaimedAgentMemoryCompactionJob(db, pendingClaim!, {
       provider: {
         modelName: "gpt-6.1-terra",
-        async compact() {
+        async compact(input) {
+          if (input.schemaName === "agent_memory_pass1") {
+            return JSON.stringify({
+              outcomeSummary: "Completed test game.",
+              gameTakeaway: "Pending tactical lesson.",
+              suggestedLessons: ["Pending lesson included in review."],
+            });
+          }
+          if (input.schemaName === "agent_memory_public_impact") {
+            return JSON.stringify({
+              opponentImpactScores: [
+                {
+                  opponentKey: `profile:${quotedRival.agentId}`,
+                  impactScore: 9,
+                  stance: "hindered",
+                  reason: "Publicly challenged my coalition.",
+                },
+              ],
+            });
+          }
           return JSON.stringify({
-            outcomeSummary: "Completed test game.",
-            gameTakeaway: "Pending tactical lesson.",
-            suggestedLessons: ["Pending lesson included in review."],
+            quotes: [
+              {
+                opponentKey: `profile:${quotedRival.agentId}`,
+                quote: "Kept the pressure on across the floor.",
+              },
+            ],
           });
+        },
+        async moderateQuote() {
+          return true;
         },
       },
     });
@@ -751,23 +798,36 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     expect(readyRow?.resolution).toBeNull();
     expect(readyRow?.proposalFingerprint).toBeTruthy();
 
-    // Now owner edits one of the included notes AFTER the review became ready (F-005)
-    await editAgentMemoryNote(db, {
+    // First edit one of the included notes AFTER the review became ready (F-005), minting a new ID
+    const afterFirstEdit = await editAgentMemoryNote(db, {
       agentProfileId: fixture.agentProfileId,
       actorUserId: fixture.ownerUserId,
       gameKind: "influence",
       noteId: noteToEdit.id,
-      note: "OWNER_EDITED_TEXT_MUST_SURVIVE_APPLY",
+      note: "OWNER_EDITED_TEXT_INITIAL",
     });
+    const editedNote = afterFirstEdit.notebook.influencePlaybook.find(
+      (n) => n.note === "OWNER_EDITED_TEXT_INITIAL",
+    )!;
+    expect(editedNote).toBeDefined();
+    expect(afterFirstEdit.notebook.publicQuotes).toHaveLength(1);
 
-    // F-015: Run concurrent settings update (turning off public impressions + toggling auto-apply)
-    // alongside real coaching review application on the same profile — must complete without deadlock!
-    const [settingsOutcome, applied] = await Promise.all([
+    // F-015 & F-021: Run concurrent settings update, note mutation (while an existing public quote
+    // referencing a rival agent is present in agent_memory_public_quote_opponents), AND coaching
+    // review application on the exact same profile — must serialize cleanly with zero deadlocks!
+    const [settingsOutcome, editOutcome, applied] = await Promise.all([
       updateAgentMemorySettings(db, {
         agentProfileId: fixture.agentProfileId,
         actorUserId: fixture.ownerUserId,
         memoryAutoApply: true,
         publicImpressionsEnabled: false,
+      }),
+      editAgentMemoryNote(db, {
+        agentProfileId: fixture.agentProfileId,
+        actorUserId: fixture.ownerUserId,
+        gameKind: "influence",
+        noteId: editedNote.id,
+        note: "OWNER_EDITED_TEXT_MUST_SURVIVE_APPLY",
       }),
       applyAcceptedTestReview(db, {
         ownerUserId: fixture.ownerUserId,
@@ -777,6 +837,7 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     ]);
     expect(settingsOutcome.memoryAutoApply).toBe(true);
     expect(settingsOutcome.publicImpressionsEnabled).toBe(false);
+    expect(editOutcome.agentProfileId).toBe(fixture.agentProfileId);
     expect(applied.receipt.publication).toBe("published");
 
     // Verify unchanged approved note + included pending note were CLEARED, while owner-edited note SURVIVED!
@@ -788,6 +849,7 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       "OWNER_EDITED_TEXT_MUST_SURVIVE_APPLY",
     ]);
     expect(afterApply.notebook.pendingInfluencePlaybook).toHaveLength(0);
+    expect(afterApply.notebook.publicQuotes).toHaveLength(0);
     expect(await listOwnerPendingMemoryBadges(db, fixture.ownerUserId)).toEqual({});
   });
 
@@ -1351,6 +1413,10 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       .where(eq(schema.agentProfiles.id, noNotebookLegacyAgent.agentId));
 
     for (const target of [freshAgent, noNotebookLegacyAgent]) {
+      const beforeDisable = await readAgentMemoryNotebook(db, {
+        agentProfileId: target.agentId,
+        viewerUserId: target.userId,
+      });
       const app = createAgentMemoryRoutes(db);
       const patchRes = await app.request(`/api/agent-profiles/${target.agentId}/memory/settings`, {
         method: "PATCH",
@@ -1370,6 +1436,12 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
         .from(schema.agentProfiles)
         .where(eq(schema.agentProfiles.id, target.agentId));
       expect(profileAfterDisable).toEqual({ memoryEnabled: false, memoryAutoApply: false });
+
+      const afterDisable = await readAgentMemoryNotebook(db, {
+        agentProfileId: target.agentId,
+        viewerUserId: target.userId,
+      });
+      expect(afterDisable.version).toBeGreaterThan(beforeDisable.version);
 
       // Simulated resumed legacy v1 write omitting v2_write_seq is rejected by trigger 0224
       await expectLegacyWriterRejected(async () => {
