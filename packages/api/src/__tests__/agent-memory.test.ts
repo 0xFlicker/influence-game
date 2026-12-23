@@ -1481,84 +1481,132 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     );
   });
 
-  test("startAgentMemoryCompactionWorker respects canClaim, drains queued jobs, backs off on transient failure, and stops cleanly", async () => {
+  test("startAgentMemoryCompactionWorker respects canClaim, backs off on transient failure, drains consecutive jobs immediately, and enforces pre-dispatch/in-flight/lease-loss cancellation", async () => {
     const owner = await seedUserAndAgent("worker-loop", true);
     const rival = await seedUserAndAgent("worker-rival", false);
 
-    const gameId = randomUUID();
-    const ownerSeatId = randomUUID();
-    const rivalSeatId = randomUUID();
-    const completedAt = new Date().toISOString();
-    await db.insert(schema.games).values({
-      id: gameId,
-      slug: `mem-worker-${gameId.slice(0, 8)}`,
-      gameKind: "influence",
-      trackType: "free",
-      status: "completed",
-      minPlayers: 2,
-      maxPlayers: 2,
-      endedAt: completedAt,
-      config: JSON.stringify({ visibility: "public" }),
-    });
-    await db.insert(schema.gamePlayers).values([
-      {
-        id: ownerSeatId,
-        gameId,
-        userId: owner.userId,
-        agentProfileId: owner.agentId,
-        persona: JSON.stringify({ name: "WorkerAgent" }),
-        agentConfig: "{}",
-      },
-      {
-        id: rivalSeatId,
-        gameId,
-        userId: rival.userId,
-        agentProfileId: rival.agentId,
-        persona: JSON.stringify({ name: "RivalWorker" }),
-        agentConfig: "{}",
-      },
-    ]);
-    await db.insert(schema.gameResults).values({
-      id: randomUUID(),
-      gameId,
-      winnerId: ownerSeatId,
-      roundsPlayed: 3,
-      tokenUsage: "{}",
-      finishedAt: completedAt,
-    });
-    await db.insert(schema.transcripts).values({
-      gameId,
-      round: 1,
-      phase: Phase.LOBBY,
-      scope: "public",
-      fromPlayerId: ownerSeatId,
-      text: "Let us coordinate the vote cleanly.",
-      timestamp: Date.now(),
-    });
-
-    const jobId = agentMemoryCompactionJobId(owner.agentId, gameId);
-    await db.transaction(async (tx) => {
-      await enqueueAgentMemoryCompactionsInTransaction(tx, {
-        gameId,
+    async function seedSimpleGame(label: string) {
+      const gameId = randomUUID();
+      const ownerSeatId = randomUUID();
+      const rivalSeatId = randomUUID();
+      const completedAt = new Date().toISOString();
+      await db.insert(schema.games).values({
+        id: gameId,
+        slug: `mem-${label}-${gameId.slice(0, 8)}`,
         gameKind: "influence",
+        trackType: "free",
+        status: "completed",
+        minPlayers: 2,
+        maxPlayers: 2,
+        endedAt: completedAt,
+        config: JSON.stringify({ visibility: "public" }),
       });
+      await db.insert(schema.gamePlayers).values([
+        {
+          id: ownerSeatId,
+          gameId,
+          userId: owner.userId,
+          agentProfileId: owner.agentId,
+          persona: JSON.stringify({ name: "WorkerAgent" }),
+          agentConfig: "{}",
+        },
+        {
+          id: rivalSeatId,
+          gameId,
+          userId: rival.userId,
+          agentProfileId: rival.agentId,
+          persona: JSON.stringify({ name: "RivalWorker" }),
+          agentConfig: "{}",
+        },
+      ]);
+      await db.insert(schema.gameResults).values({
+        id: randomUUID(),
+        gameId,
+        winnerId: ownerSeatId,
+        roundsPlayed: 3,
+        tokenUsage: "{}",
+        finishedAt: completedAt,
+      });
+      await db.insert(schema.transcripts).values({
+        gameId,
+        round: 1,
+        phase: Phase.LOBBY,
+        scope: "public",
+        fromPlayerId: ownerSeatId,
+        text: `Let us coordinate the vote cleanly in ${label}.`,
+        timestamp: Date.now(),
+      });
+      await db.transaction(async (tx) => {
+        await enqueueAgentMemoryCompactionsInTransaction(tx, {
+          gameId,
+          gameKind: "influence",
+        });
+      });
+      return { gameId, jobId: agentMemoryCompactionJobId(owner.agentId, gameId) };
+    }
+
+    // 1. Pre-dispatch cancellation on final attempt (attempt=3): zero provider calls,
+    //    re-queued cleanly with attempt restored to 2 (NOT permanently failed).
+    const preAbortGame = await seedSimpleGame("preabort");
+    await db
+      .update(schema.agentMemoryCompactionJobs)
+      .set({ attempt: 2 })
+      .where(eq(schema.agentMemoryCompactionJobs.id, preAbortGame.jobId));
+    const finalClaim = await claimAgentMemoryCompactionJob(db, { targetJobId: preAbortGame.jobId });
+    expect(finalClaim?.attempt).toBe(3);
+    let preAbortCalls = 0;
+    const preAbortController = new AbortController();
+    preAbortController.abort();
+    const preAbortOutcome = await runClaimedAgentMemoryCompactionJob(db, finalClaim!, {
+      provider: {
+        modelName: "test-preabort",
+        async compact() {
+          preAbortCalls += 1;
+          return "{}";
+        },
+      },
+      signal: preAbortController.signal,
     });
+    expect(preAbortOutcome.status).toBe("skipped");
+    expect(preAbortCalls).toBe(0);
+    const [afterPreAbort] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        attempt: schema.agentMemoryCompactionJobs.attempt,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, preAbortGame.jobId));
+    expect(afterPreAbort).toEqual({ status: "queued", attempt: 2, leaseId: null });
+    // Clear preAbort job before worker tests below.
+    await db
+      .update(schema.agentMemoryCompactionJobs)
+      .set({ status: "skipped", completedAt: new Date().toISOString() })
+      .where(eq(schema.agentMemoryCompactionJobs.id, preAbortGame.jobId));
+
+    // 2. Deterministic backoff on transient failure + immediate drain of consecutive ready jobs
+    //    (using a long pollIntervalMs=60_000 + explicit trigger() so timing proves both invariants!).
+    const gameA = await seedSimpleGame("drain-a");
+    // Ensure distinct createdAt ordering so gameA claims before gameB.
+    await new Promise((r) => setTimeout(r, 15));
+    const gameB = await seedSimpleGame("drain-b");
 
     let allowClaim = false;
-    let compactAttempts = 0;
+    let pass1Calls = 0;
     const provider: AgentMemoryCompactionProvider = {
       modelName: "test-worker-model",
       async compact(input) {
-        compactAttempts += 1;
-        // First attempt throws a transient error so we verify the loop yields instead of tight-looping.
-        if (compactAttempts === 1) {
-          throw new Error("transient_503");
-        }
         if (input.schemaName === "agent_memory_pass1") {
+          pass1Calls += 1;
+          if (pass1Calls === 1) throw new Error("transient_503");
           return JSON.stringify({
             outcomeSummary: "Won 1st place in a 2-player Influence match.",
             gameTakeaway: "Early vote coordination carried cleanly to the finale.",
-            suggestedLessons: ["Anchor round-1 alliances before the first elimination."],
+            suggestedLessons: [
+              pass1Calls === 2
+                ? "Lesson from game A."
+                : "Lesson from game B.",
+            ],
           });
         }
         if (input.schemaName === "agent_memory_public_impact") {
@@ -1588,48 +1636,218 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     };
 
     const worker = startAgentMemoryCompactionWorker(db, provider, () => allowClaim, {
-      pollIntervalMs: 40,
+      pollIntervalMs: 60_000,
       heartbeatIntervalMs: 500,
     });
     try {
-      // While canClaim() is false, nothing is claimed.
-      await new Promise((r) => setTimeout(r, 90));
-      expect(compactAttempts).toBe(0);
-      const [stillQueued] = await db
-        .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
-        .from(schema.agentMemoryCompactionJobs)
-        .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
-      expect(stillQueued).toEqual({ status: "queued", attempt: 0 });
+      // canClaim=false -> nothing claimed even when triggered explicitly
+      worker.trigger();
+      await new Promise((r) => setTimeout(r, 40));
+      expect(pass1Calls).toBe(0);
 
-      // Enable claiming: first tick fails transiently (attempt=1, retry_queued) and yields;
-      // subsequent poll tick retries and completes (attempt=2, completed).
+      // Tick 1: gameA fails transiently (attempt=1) and MUST yield (NOT tight-loop or claim gameB!)
       allowClaim = true;
-      const deadline = Date.now() + 5_000;
-      let finalStatus = "queued";
-      let finalAttempt = 0;
-      while (Date.now() < deadline) {
-        const [row] = await db
+      worker.trigger();
+      const waitForCondition = async (fn: () => Promise<boolean>, timeoutMs = 3_000) => {
+        const deadline = Date.now() + timeoutMs;
+        while (Date.now() < deadline) {
+          if (await fn()) return;
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        throw new Error("Timed out waiting for worker condition");
+      };
+      await waitForCondition(async () => {
+        const [a] = await db
           .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
           .from(schema.agentMemoryCompactionJobs)
-          .where(eq(schema.agentMemoryCompactionJobs.id, jobId));
-        finalStatus = row?.status ?? "missing";
-        finalAttempt = row?.attempt ?? 0;
-        if (finalStatus === "completed") break;
-        await new Promise((r) => setTimeout(r, 30));
-      }
+          .where(eq(schema.agentMemoryCompactionJobs.id, gameA.jobId));
+        return a?.status === "queued" && a?.attempt === 1;
+      });
+      await new Promise((r) => setTimeout(r, 60));
+      expect(pass1Calls).toBe(1);
+      const [bStillQueued] = await db
+        .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
+        .from(schema.agentMemoryCompactionJobs)
+        .where(eq(schema.agentMemoryCompactionJobs.id, gameB.jobId));
+      expect(bStillQueued).toEqual({ status: "queued", attempt: 0 });
 
-      expect(finalStatus).toBe("completed");
-      expect(finalAttempt).toBe(2);
+      // Tick 2: gameA succeeds (attempt=2) AND immediately drains gameB WITHOUT another poll!
+      worker.trigger();
+      await waitForCondition(async () => {
+        const [a] = await db
+          .select({ status: schema.agentMemoryCompactionJobs.status })
+          .from(schema.agentMemoryCompactionJobs)
+          .where(eq(schema.agentMemoryCompactionJobs.id, gameA.jobId));
+        const [b] = await db
+          .select({ status: schema.agentMemoryCompactionJobs.status })
+          .from(schema.agentMemoryCompactionJobs)
+          .where(eq(schema.agentMemoryCompactionJobs.id, gameB.jobId));
+        return a?.status === "completed" && b?.status === "completed";
+      });
+      expect(pass1Calls).toBe(3);
       const notebook = await readAgentMemoryNotebook(db, {
         agentProfileId: owner.agentId,
         viewerUserId: owner.userId,
       });
-      expect((notebook.notebook.pendingInfluencePlaybook ?? []).map((n) => n.note)).toContain(
-        "Anchor round-1 alliances before the first elimination.",
-      );
-      expect(notebook.notebook.publicQuotes).toHaveLength(1);
+      expect((notebook.notebook.pendingInfluencePlaybook ?? []).map((n) => n.note)).toEqual([
+        "Lesson from game B.",
+        "Lesson from game A.",
+      ]);
     } finally {
       await worker.stop();
     }
+
+    // 3. In-flight stop() cancellation aborts provider signal, re-queues with bounded attempt=1,
+    //    and prevents subsequent claims after stop().
+    const stopGame = await seedSimpleGame("inflight-stop");
+    let stopSignalAborted = false;
+    let enteredStopProvider!: () => void;
+    const stopProviderEntered = new Promise<void>((resolve) => {
+      enteredStopProvider = resolve;
+    });
+    const stopWorker = startAgentMemoryCompactionWorker(
+      db,
+      {
+        modelName: "test-stop-model",
+        async compact(_input, callOptions) {
+          enteredStopProvider();
+          return new Promise<string>((_resolve, reject) => {
+            callOptions?.signal?.addEventListener(
+              "abort",
+              () => {
+                stopSignalAborted = true;
+                reject(new Error("aborted_by_stop"));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+      () => true,
+      { pollIntervalMs: 60_000, heartbeatIntervalMs: 500 },
+    );
+    await stopProviderEntered;
+    await stopWorker.stop();
+    expect(stopSignalAborted).toBe(true);
+    const [afterStop] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        attempt: schema.agentMemoryCompactionJobs.attempt,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, stopGame.jobId));
+    expect(afterStop).toEqual({ status: "queued", attempt: 1, leaseId: null });
+    // Triggering after stop() must not re-claim.
+    stopWorker.trigger();
+    await new Promise((r) => setTimeout(r, 30));
+    const [afterPostStopTrigger] = await db
+      .select({ status: schema.agentMemoryCompactionJobs.status, attempt: schema.agentMemoryCompactionJobs.attempt })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, stopGame.jobId));
+    expect(afterPostStopTrigger).toEqual({ status: "queued", attempt: 1 });
+
+    // 4. Lease replacement detection via heartbeat aborts stale worker and preserves replacement lease.
+    let leaseLostAborted = false;
+    let enteredLeaseProvider!: () => void;
+    const leaseProviderEntered = new Promise<void>((resolve) => {
+      enteredLeaseProvider = resolve;
+    });
+    const leaseWorker = startAgentMemoryCompactionWorker(
+      db,
+      {
+        modelName: "test-lease-model",
+        async compact(_input, callOptions) {
+          enteredLeaseProvider();
+          return new Promise<string>((_resolve, reject) => {
+            callOptions?.signal?.addEventListener(
+              "abort",
+              () => {
+                leaseLostAborted = true;
+                reject(new Error("aborted_by_lease_loss"));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+      () => true,
+      { pollIntervalMs: 60_000, heartbeatIntervalMs: 25 },
+    );
+    let replacementLeaseId = "";
+    try {
+      await leaseProviderEntered;
+      replacementLeaseId = randomUUID();
+      await db
+        .update(schema.agentMemoryCompactionJobs)
+        .set({ leaseId: replacementLeaseId })
+        .where(eq(schema.agentMemoryCompactionJobs.id, stopGame.jobId));
+      const deadline = Date.now() + 2_000;
+      while (!leaseLostAborted && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(leaseLostAborted).toBe(true);
+    } finally {
+      await leaseWorker.stop();
+    }
+    // Stale worker did NOT overwrite the replacement owner's leaseId or status!
+    const [afterLeaseLoss] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, stopGame.jobId));
+    expect(afterLeaseLoss).toEqual({ status: "processing", leaseId: replacementLeaseId });
+
+    // 5. canClaim() turning false mid-flight triggers heartbeat abort and re-queues cleanly.
+    const drainGame = await seedSimpleGame("drain-abort");
+    let drainAllowClaim = true;
+    let drainAborted = false;
+    let enteredDrainProvider!: () => void;
+    const drainProviderEntered = new Promise<void>((resolve) => {
+      enteredDrainProvider = resolve;
+    });
+    const drainWorker = startAgentMemoryCompactionWorker(
+      db,
+      {
+        modelName: "test-drain-model",
+        async compact(_input, callOptions) {
+          enteredDrainProvider();
+          return new Promise<string>((_resolve, reject) => {
+            callOptions?.signal?.addEventListener(
+              "abort",
+              () => {
+                drainAborted = true;
+                reject(new Error("aborted_by_drain"));
+              },
+              { once: true },
+            );
+          });
+        },
+      },
+      () => drainAllowClaim,
+      { pollIntervalMs: 60_000, heartbeatIntervalMs: 25 },
+    );
+    try {
+      await drainProviderEntered;
+      drainAllowClaim = false;
+      const deadline = Date.now() + 2_000;
+      while (!drainAborted && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
+      expect(drainAborted).toBe(true);
+    } finally {
+      await drainWorker.stop();
+    }
+    const [afterDrain] = await db
+      .select({
+        status: schema.agentMemoryCompactionJobs.status,
+        attempt: schema.agentMemoryCompactionJobs.attempt,
+        leaseId: schema.agentMemoryCompactionJobs.leaseId,
+      })
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.id, drainGame.jobId));
+    expect(afterDrain).toEqual({ status: "queued", attempt: 1, leaseId: null });
   });
 });

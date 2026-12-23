@@ -1976,6 +1976,28 @@ function buildPass2QuotePrompts(input: {
   return { systemPrompt, userPrompt };
 }
 
+async function releaseAgentMemoryCompactionLeaseWithoutAttempt(
+  db: DrizzleDB,
+  job: Pick<ClaimedAgentMemoryCompactionJob, "id" | "attempt" | "leaseId">,
+): Promise<void> {
+  await db
+    .update(schema.agentMemoryCompactionJobs)
+    .set({
+      status: "queued",
+      attempt: Math.max(0, job.attempt - 1),
+      leaseId: null,
+      leaseUntil: null,
+      updatedAt: new Date().toISOString(),
+    })
+    .where(
+      and(
+        eq(schema.agentMemoryCompactionJobs.id, job.id),
+        eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
+        eq(schema.agentMemoryCompactionJobs.status, "processing"),
+      ),
+    );
+}
+
 export async function runClaimedAgentMemoryCompactionJob(
   db: DrizzleDB,
   job: ClaimedAgentMemoryCompactionJob,
@@ -1985,6 +2007,10 @@ export async function runClaimedAgentMemoryCompactionJob(
     signal?: AbortSignal;
   },
 ): Promise<{ status: "completed" | "skipped" | "retry_queued" | "failed" }> {
+  if (options.signal?.aborted) {
+    await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
+    return { status: "skipped" };
+  }
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
 
@@ -2079,6 +2105,13 @@ export async function runClaimedAgentMemoryCompactionJob(
     evidence.opponentRoster.map((o) => [o.opponentKey, o]),
   );
   const allowedOpponentKeys = new Set(opponentByKey.keys());
+
+  // Pre-dispatch cancellation check: if shutdown/drain fired during preparation reads
+  // before the first provider request, release the lease without consuming an attempt.
+  if (options.signal?.aborted) {
+    await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
+    return { status: "skipped" };
+  }
 
   try {
     // --- Pass 1: Strictly private strategy lesson suggestions (zero flow into public quotes) ---
@@ -2462,46 +2495,53 @@ export function startAgentMemoryCompactionWorker(
         if (!job) return;
         if (stopped || !canClaim()) {
           // Pre-dispatch abort: release the lease without consuming an attempt.
-          await db
-            .update(schema.agentMemoryCompactionJobs)
-            .set({
-              status: "queued",
-              attempt: Math.max(0, job.attempt - 1),
-              leaseId: null,
-              leaseUntil: null,
-              updatedAt: new Date().toISOString(),
-            })
-            .where(
-              and(
-                eq(schema.agentMemoryCompactionJobs.id, job.id),
-                eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
-              ),
-            );
+          await releaseAgentMemoryCompactionLeaseWithoutAttempt(db, job);
           return;
         }
 
         const current = new AbortController();
         controller = current;
+        let heartbeatDone = false;
+        let heartbeatInFlight: Promise<void> | null = null;
         const heartbeat = setInterval(() => {
+          if (heartbeatDone || heartbeatInFlight) return;
           if (stopped || !canClaim()) {
             current.abort();
             return;
           }
-          const nextLeaseUntil = new Date(Date.now() + AGENT_MEMORY_LEASE_MS).toISOString();
-          void db
+          const nowMs = Date.now();
+          const nowIso = new Date(nowMs).toISOString();
+          const nextLeaseUntil = new Date(nowMs + AGENT_MEMORY_LEASE_MS).toISOString();
+          heartbeatInFlight = db
             .update(schema.agentMemoryCompactionJobs)
-            .set({ leaseUntil: nextLeaseUntil, updatedAt: new Date().toISOString() })
+            .set({ leaseUntil: nextLeaseUntil, updatedAt: nowIso })
             .where(
               and(
                 eq(schema.agentMemoryCompactionJobs.id, job.id),
                 eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
+                eq(schema.agentMemoryCompactionJobs.status, "processing"),
+                sql`${schema.agentMemoryCompactionJobs.leaseUntil} > ${nowIso}::timestamptz`,
               ),
             )
             .returning({ id: schema.agentMemoryCompactionJobs.id })
             .then((rows) => {
               if (!rows.length) current.abort();
             })
-            .catch(() => current.abort());
+            .catch((error) => {
+              console.error(
+                "[worker-error]",
+                operationalError(
+                  "agent-memory-compaction-worker",
+                  "compaction_heartbeat_failed",
+                  "Failed to renew agent memory compaction lease.",
+                  error,
+                ),
+              );
+              current.abort();
+            })
+            .finally(() => {
+              heartbeatInFlight = null;
+            });
         }, heartbeatIntervalMs);
         heartbeat.unref();
 
@@ -2512,7 +2552,9 @@ export function startAgentMemoryCompactionWorker(
             signal: current.signal,
           });
         } finally {
+          heartbeatDone = true;
           clearInterval(heartbeat);
+          await heartbeatInFlight;
           if (controller === current) controller = null;
         }
 
@@ -2542,6 +2584,7 @@ export function startAgentMemoryCompactionWorker(
   tick();
 
   return {
+    trigger: tick,
     async stop() {
       stopped = true;
       clearInterval(timer);
