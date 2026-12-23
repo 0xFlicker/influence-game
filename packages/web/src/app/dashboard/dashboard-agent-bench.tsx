@@ -70,16 +70,16 @@ export function DashboardAgentBench({
             </p>
           )}
         </div>
-        <div className="flex shrink-0 items-center gap-2">
+        <div className={styles.agentActions}>
           <Link
-            className="inline-flex items-center gap-1 rounded-lg border border-white/12 bg-white/[0.04] px-2.5 py-1.5 text-xs font-medium text-text-secondary transition-colors hover:border-amber-300/40 hover:bg-amber-300/10 hover:text-amber-100"
+            className={styles.brainButton}
             href={`/dashboard/agents/${encodeURIComponent(agent.id)}/review`}
             aria-label={`Open ${agent.name} Brain${(memoryBadges[agent.id]?.totalPending ?? 0) > 0 ? ` (${memoryBadges[agent.id]!.totalPending} pending suggestions)` : ""}`}
             title="Open Agent Brain (Coaching & Memory)"
           >
             <span aria-hidden="true">🧠</span>
             {(memoryBadges[agent.id]?.totalPending ?? 0) > 0 && (
-              <span className="inline-flex min-w-[16px] items-center justify-center rounded-full bg-amber-400 px-1 py-0.5 text-[10px] font-bold leading-none text-black tabular-nums">
+              <span className={styles.brainBadge}>
                 {memoryBadges[agent.id]!.totalPending}
               </span>
             )}

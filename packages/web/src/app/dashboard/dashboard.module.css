@@ -37,3 +37,8 @@
 .skeletonAction { display: block; width: 56px; height: 44px; border-radius: 3px; background: #221d18; border: 1px solid #3c3328; }
 .skeletonKind { display: block; width: 130px; height: 12px; border-radius: 4px; background: #27211a; }
 .skeletonHistoryTitle { display: block; width: min(260px, 82%); height: 20px; margin: 8px 0 7px; border-radius: 4px; background: #2d261f; }
+.agentActions { display: inline-flex; align-items: stretch; gap: 10px; flex-shrink: 0; }
+.edit, .brainButton { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; line-height: 1; transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
+.brainButton { min-width: 44px; padding: 10px 13px; border: 1px solid #8a765a; background: #17130de6; color: #e9d1aa; font-size: 14px; }
+.edit:hover, .brainButton:hover { border-color: #d6b579; background: #241d14; color: #f7efe2; }
+.brainBadge { display: inline-flex; min-width: 18px; height: 18px; align-items: center; justify-content: center; border-radius: 999px; background: #f2be5c; padding: 0 5px; font-size: 10px; font-weight: 700; line-height: 1; color: #16120c; font-variant-numeric: tabular-nums; }
