@@ -236,10 +236,32 @@ export function HomepageAiBar({
         const minHudNeeded = isCompact ? 204 : 260;
         const hudGap = isCompact ? 8 : 12;
         const fitsSticky = availAboveConsent >= 69 + minHudNeeded + measured + hudGap;
+        const wasStatic = host.getAttribute("data-dock-flow") === "static";
         if (fitsSticky) {
           host.removeAttribute("data-dock-flow");
         } else {
           host.setAttribute("data-dock-flow", "static");
+          // If a sticky -> static transition moves an actively focused dock control outside the
+          // usable viewport (e.g., pasting multiline text on 844x600 with a consent banner),
+          // keep the focused composer visible above the consent banner without scrolling when focus is elsewhere (F-013).
+          if (
+            !wasStatic
+            && typeof document !== "undefined"
+            && document.activeElement
+            && dockEl.contains(document.activeElement)
+          ) {
+            const dockRect = dockEl.getBoundingClientRect();
+            const usableBottom = Math.max(0, availAboveConsent);
+            if (dockRect.bottom > usableBottom || dockRect.top < 0) {
+              const targetTop = Math.max(
+                0,
+                (window.scrollY || 0) + dockRect.bottom - usableBottom + 12,
+              );
+              if (typeof window.scrollTo === "function") {
+                window.scrollTo({ top: targetTop, behavior: "auto" });
+              }
+            }
+          }
         }
       }
     };

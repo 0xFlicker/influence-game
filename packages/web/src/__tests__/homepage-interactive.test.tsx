@@ -912,21 +912,58 @@ describe("HomepageBroadcastStage", () => {
 
         // F-008 & F-012: Landscape phone (844x390) with expanded 164px dock switches dock to static document flow
         // so playback controls and Ideas popover are never obscured by a sticky composer or pushed above y=0.
-        Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
-        Object.defineProperty(window, "innerHeight", { configurable: true, value: 390 });
-        mockDockHeight = 164;
-        act(() => {
-          dockObserverCb?.();
-        });
-        expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+        // F-013: Only scroll the dock into view when a control inside the dock holds keyboard focus.
+        const scrollCalls: Array<{ top: number; behavior?: string }> = [];
+        const prevScrollTo = window.scrollTo;
+        window.scrollTo = ((arg: ScrollToOptions | number) => {
+          if (typeof arg === "object" && arg !== null) {
+            scrollCalls.push({ top: arg.top ?? 0, behavior: arg.behavior });
+          }
+        }) as unknown as typeof window.scrollTo;
+        try {
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 390 });
+          mockDockHeight = 164;
+          let mockDockTop = 1383;
+          dockEl.getBoundingClientRect = () =>
+            ({ left: 0, top: mockDockTop, width: 844, height: mockDockHeight, right: 844, bottom: mockDockTop + mockDockHeight, x: 0, y: mockDockTop, toJSON: () => ({}) }) as DOMRect;
+          // Unfocused transition must NOT scroll the page
+          (document.activeElement as HTMLElement | null)?.blur?.();
+          act(() => {
+            dockObserverCb?.();
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(scrollCalls.length).toBe(0);
 
-        // Expanding back to normal desktop height restores sticky docking
-        Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
-        Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
-        act(() => {
-          dockObserverCb?.();
-        });
-        expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+          // Expanding back to normal desktop height restores sticky docking
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+          mockDockHeight = 82;
+          mockDockTop = 818;
+          act(() => {
+            dockObserverCb?.();
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+          // Focused transition at 844x600 with 144px consent banner (usableBottom = 456) scrolls the offscreen
+          // composer back into view above the consent banner (F-013)
+          document.documentElement.style.setProperty("--consent-banner-height", "144px");
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
+          mockDockHeight = 164;
+          mockDockTop = 1383;
+          aiInput.focus();
+          act(() => {
+            dockObserverCb?.();
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(scrollCalls.length).toBe(1);
+          // bottom = 1383 + 164 = 1547; usableBottom = 600 - 144 = 456 -> targetTop = 1547 - 456 + 12 = 1103
+          expect(scrollCalls[0]!.top).toBe(1103);
+          document.documentElement.style.removeProperty("--consent-banner-height");
+        } finally {
+          window.scrollTo = prevScrollTo;
+        }
 
         Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth });
         Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight });
