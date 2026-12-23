@@ -86,7 +86,7 @@ describe("homepage broadcast revamp contract", () => {
 
     const belowActorRule =
       homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\s*\{[^}]*\}/)?.[0] ?? "";
-    expect(belowActorRule).toContain("transform-origin: center bottom");
+    expect(belowActorRule).toContain("transform-origin: center center");
     expect(belowActorRule).toContain("translate3d(-50%, 0, 0)");
 
     const belowActiveZoomRule =
@@ -145,17 +145,20 @@ describe("homepage broadcast revamp contract", () => {
     expect(ideasGridRule).toContain("min-height: 0");
   });
 
-  it("shows full-body characters down to their feet planted at the bottom without mask fade", () => {
+  it("shows full-body characters down to their feet with center-origin zoom and no mask fade", () => {
     const actorFrameRules = homeCssSource.match(/[^\n]*\.stageActorFrame\s*\{[^}]*\}/g) ?? [];
     expect(actorFrameRules.length).toBeGreaterThan(0);
     for (const rule of actorFrameRules) {
       expect(rule).not.toContain("mask-image");
     }
+    const stageActorRule = homeCssSource.match(/^\.stageActor\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(stageActorRule).toContain("transform-origin: center center");
+
     const actorImgRule = homeCssSource.match(/^\.stageActorImg\s*\{[^}]*\}/m)?.[0] ?? "";
     expect(actorImgRule).toContain("height: 100%");
-    expect(actorImgRule).toContain("object-position: center bottom");
+    expect(actorImgRule).toContain("object-position: center center");
 
     const actorDriftRule = homeCssSource.match(/^\.stageActorDrift\s*\{[^}]*\}/m)?.[0] ?? "";
-    expect(actorDriftRule).toContain("transform-origin: center bottom");
+    expect(actorDriftRule).toContain("transform-origin: center center");
   });
 });

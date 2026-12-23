@@ -451,12 +451,12 @@ describe("HomepageBroadcastStage", () => {
       return { bubbleAnchor };
     };
 
-    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 100% / center bottom of 568, object-position: center bottom)
+    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 50% / center center of castLayer, object-position: center center)
     const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
-      const imgTop = actorH - renderedH;
+      const imgTop = (actorH - renderedH) / 2;
       const localHeadY = imgTop + (rectY + rectH / 2) * renderedH;
-      const originY = 710;
-      const screenY = originY + (localHeadY - actorH) * 1.06;
+      const originY = 64 + 646 / 2;
+      const screenY = originY + (localHeadY - actorH * 0.5) * 1.06;
       return screenY - 86;
     };
 
@@ -1407,7 +1407,7 @@ describe("HomepageBroadcastStage", () => {
         expect(fpStage.getAttribute("data-bubble-below")).toBe("true");
         expect(fpActor.getAttribute("data-below-pin-top")).toBeNull();
         expect(Number.parseFloat(fpCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
-        const fpImgTop = 519 - 304 / (1000 / 1500); // 63
+        const fpImgTop = (519 - 304 / (1000 / 1500)) / 2; // 31.5
         const fpExpectedChin = fpImgTop + (0.03 + 0.14) * (304 / (1000 / 1500));
         const fpClearance = Number.parseFloat(fpAnchor.style.getPropertyValue("--below-head-clearance"));
         expect(fpClearance).toBe(Math.ceil(fpExpectedChin + 44));
@@ -1444,9 +1444,20 @@ describe("HomepageBroadcastStage", () => {
           // Rapid navigation to Milo speaking BEFORE the 240ms zoom timer fires must KEEP data-await-zoom="true"
           clickStageSide(viewFeetPlanted.container, "right");
           expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
-          // Once the 240ms zoom-up timer settles, data-await-zoom clears cleanly
+          // F-005: Repeated ResizeObserver measurements during an active hold must NOT cancel/restart the 240ms timer
           const zoomTimer = queuedZoomTimers.find((entry) => entry.ms === 240 && !entry.cleared);
           expect(zoomTimer).toBeTruthy();
+          const zoomTimerCountBeforeResize = queuedZoomTimers.filter((entry) => entry.ms === 240).length;
+          fpAnchor.getBoundingClientRect = () =>
+            ({ left: 16, top: 165, width: 358, height: 460, right: 374, bottom: 625, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+          act(() => {
+            for (const entry of stageObservers) {
+              if (entry.observed.has(fpAnchor)) entry.cb();
+            }
+          });
+          expect(zoomTimer!.cleared).toBe(false);
+          expect(queuedZoomTimers.filter((entry) => entry.ms === 240).length).toBe(zoomTimerCountBeforeResize);
+          // Once the original 240ms zoom-up timer settles, data-await-zoom clears cleanly
           act(() => {
             zoomTimer!.cb();
           });

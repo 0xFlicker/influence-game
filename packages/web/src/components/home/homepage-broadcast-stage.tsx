@@ -79,7 +79,7 @@ const ACTIVE_ACTOR_SCALE = 1.06;
 const BELOW_ACTOR_SCALE = 1.0;
 const BELOW_ACTOR_MIN_SCALE = 0.28;
 const ACTIVE_ACTOR_TRANSLATE_Y = 0;
-const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 1.0;
+const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.5;
 const ACTOR_IMG_HEIGHT_RATIO = 1.0;
 const DESKTOP_CAST_TOP_INSET = 64;
 const DESKTOP_CAST_BOTTOM_INSET = 80;
@@ -184,7 +184,7 @@ interface MeasuredHeadAnchor {
   /** Unscaled cast coordinates used to position bubbles cleanly below faces without feedback loops. */
   belowCastTopOffset: number;
   belowChinFromCastTop: number;
-  belowChinFromCastTopBottomPlanted: number;
+  belowChinFromCastTopCentered: number;
   belowActorCenterOffset: number;
   belowLocalHeadOffsetX: number;
   anchorWidth: number;
@@ -726,8 +726,8 @@ export function HomepageBroadcastStage({
       : null;
 
   // Compute below-head framing & clearance.
-  // Keep full-body feet planted on the floor (transform-origin: center bottom, object-position: center bottom)
-  // whenever an unscaled bottom-planted speaker leaves enough clearance below the chin; only fall back to
+  // Keep full-body actors centered (transform-origin: center center, object-position: center center)
+  // whenever an unscaled centered speaker leaves enough clearance below the chin; only fall back to
   // top-pinned portrait scaling (data-below-pin-top="true") for square avatars or ultra-cramped viewports.
   const belowLayout = useMemo(() => {
     if (!activeMeasuredHead) {
@@ -748,13 +748,13 @@ export function HomepageBroadcastStage({
       ? CRAMPED_BELOW_THINKING_GAP
       : CRAMPED_BELOW_SPEECH_GAP;
 
-    const unscaledBottomPlantedRegularClearance =
+    const unscaledCenteredRegularClearance =
       activeMeasuredHead.belowCastTopOffset
-      + activeMeasuredHead.belowChinFromCastTopBottomPlanted
+      + activeMeasuredHead.belowChinFromCastTopCentered
       + regularWorstTailGap;
-    const bottomPlantedFitsRegular =
+    const centeredFitsRegular =
       activeMeasuredHead.anchorHeight >= CRAMPED_BELOW_ANCHOR_MAX_HEIGHT
-      && activeMeasuredHead.anchorHeight - unscaledBottomPlantedRegularClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+      && activeMeasuredHead.anchorHeight - unscaledCenteredRegularClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
 
     const regularMinClearance = Math.max(
       0,
@@ -768,22 +768,22 @@ export function HomepageBroadcastStage({
       activeMeasuredHead.anchorHeight >= CRAMPED_BELOW_ANCHOR_MAX_HEIGHT
       && activeMeasuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
 
-    const unscaledBottomPlantedCrampedClearance =
+    const unscaledCenteredCrampedClearance =
       activeMeasuredHead.belowCastTopOffset
-      + activeMeasuredHead.belowChinFromCastTopBottomPlanted
+      + activeMeasuredHead.belowChinFromCastTopCentered
       + crampedWorstTailGap;
-    const bottomPlantedFitsCramped =
+    const centeredFitsCramped =
       !regularFitsTopPinned
-      && activeMeasuredHead.anchorHeight - unscaledBottomPlantedCrampedClearance - 6 >= CRAMPED_BELOW_BUBBLE_MIN_HEIGHT;
+      && activeMeasuredHead.anchorHeight - unscaledCenteredCrampedClearance - 6 >= CRAMPED_BELOW_BUBBLE_MIN_HEIGHT;
 
-    if (bottomPlantedFitsRegular || bottomPlantedFitsCramped) {
-      const cramped = !bottomPlantedFitsRegular;
+    if (centeredFitsRegular || centeredFitsCramped) {
+      const cramped = !centeredFitsRegular;
       const bottomPad = cramped ? 6 : 10;
       const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
       const speechGap = cramped ? CRAMPED_BELOW_SPEECH_GAP : BELOW_HEAD_SPEECH_GAP;
       const currentTailGap = isThinkingSubPhase ? thinkingGap : speechGap;
       const belowHeadBottomY =
-        activeMeasuredHead.belowCastTopOffset + activeMeasuredHead.belowChinFromCastTopBottomPlanted;
+        activeMeasuredHead.belowCastTopOffset + activeMeasuredHead.belowChinFromCastTopCentered;
       const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
       const belowHeadX =
         activeMeasuredHead.belowActorCenterOffset + activeMeasuredHead.belowLocalHeadOffsetX * BELOW_ACTOR_SCALE;
@@ -2253,7 +2253,7 @@ export function HomepageBroadcastStage({
       const renderedW = Math.min(boxW, boxH * aspect);
       const renderedH = renderedW / aspect;
       const imgLeft = (boxW - renderedW) / 2;
-      const imgTopBottomPlanted = boxH - renderedH;
+      const imgTopCentered = (boxH - renderedH) / 2;
 
       const head = isDisplayingCutout
         ? (activeActor.headRectangle ?? DEFAULT_CUTOUT_HEAD)
@@ -2261,9 +2261,9 @@ export function HomepageBroadcastStage({
 
       const actorCenterX = castRect.left + (spotX / 100) * castRect.width;
       const localHeadOffsetX = imgLeft + (head.x + head.width / 2) * renderedW - boxW / 2;
-      // Match object-position: center bottom + transform-origin: center bottom so feet stay planted
-      const localHeadY = imgTopBottomPlanted + (head.y + head.height / 2) * renderedH;
-      const originY = castRect.bottom - actorH + ACTIVE_ACTOR_ORIGIN_Y_RATIO * actorH;
+      // Match object-position: center center + transform-origin: center center (vertically centered in castLayer)
+      const localHeadY = imgTopCentered + (head.y + head.height / 2) * renderedH;
+      const originY = castRect.top + castRect.height * ACTIVE_ACTOR_ORIGIN_Y_RATIO;
 
       const headScreenX = actorCenterX + localHeadOffsetX * ACTIVE_ACTOR_SCALE;
       const headScreenY =
@@ -2296,11 +2296,11 @@ export function HomepageBroadcastStage({
         Math.min(165, stableDesktopRenderedW * 0.44),
       );
 
-      // Record both bottom-planted and top-pinned cast coordinates so belowLayout keeps full-body
-      // feet planted at the bottom whenever possible and falls back to top-pinned scaling only when needed.
+      // Record both centered and top-pinned cast coordinates so belowLayout keeps full-body
+      // actors centered whenever possible and falls back to top-pinned scaling only when needed.
       const belowCastTopOffset = castRect.top - anchorRect.top;
       const belowChinFromCastTop = (head.y + head.height) * renderedH;
-      const belowChinFromCastTopBottomPlanted = imgTopBottomPlanted + belowChinFromCastTop;
+      const belowChinFromCastTopCentered = imgTopCentered + belowChinFromCastTop;
       const belowActorCenterOffset = actorCenterX - anchorRect.left;
 
       const next: MeasuredHeadAnchor = {
@@ -2312,7 +2312,7 @@ export function HomepageBroadcastStage({
         besideHeadRadius,
         belowCastTopOffset,
         belowChinFromCastTop,
-        belowChinFromCastTopBottomPlanted,
+        belowChinFromCastTopCentered,
         belowActorCenterOffset,
         belowLocalHeadOffsetX: localHeadOffsetX,
         anchorWidth: anchorRect.width,
@@ -2328,7 +2328,7 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
         && Math.abs(prev.belowCastTopOffset - next.belowCastTopOffset) < 0.5
         && Math.abs(prev.belowChinFromCastTop - next.belowChinFromCastTop) < 0.5
-        && Math.abs(prev.belowChinFromCastTopBottomPlanted - next.belowChinFromCastTopBottomPlanted) < 0.5
+        && Math.abs(prev.belowChinFromCastTopCentered - next.belowChinFromCastTopCentered) < 0.5
         && Math.abs(prev.belowActorCenterOffset - next.belowActorCenterOffset) < 0.5
         && Math.abs(prev.belowLocalHeadOffsetX - next.belowLocalHeadOffsetX) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
@@ -2475,12 +2475,15 @@ export function HomepageBroadcastStage({
     });
   }
 
+  // Depend only on the derived dismissal boolean so ResizeObserver measurements during an active
+  // zoom hold do not cancel and restart the 240ms timer (F-005).
+  const shouldDismissSpeakerZoom =
+    reducedMotion
+    || (activeMeasuredHead !== null && (bubbleSide !== "below" || belowLayout.pinTop));
+
   useEffect(() => {
     if (!speakerZoom.awaitingZoom) return;
-    if (
-      reducedMotion
-      || (activeMeasuredHead !== null && (bubbleSide !== "below" || belowLayout.pinTop))
-    ) {
+    if (shouldDismissSpeakerZoom) {
       setSpeakerZoom((current) =>
         current.awaitingZoom ? { ...current, awaitingZoom: false } : current,
       );
@@ -2499,10 +2502,7 @@ export function HomepageBroadcastStage({
     }, 240);
     return () => window.clearTimeout(timer);
   }, [
-    activeMeasuredHead,
-    belowLayout.pinTop,
-    bubbleSide,
-    reducedMotion,
+    shouldDismissSpeakerZoom,
     speakerZoom.awaitingZoom,
     speakerZoom.sceneId,
     speakerZoom.speakerId,
