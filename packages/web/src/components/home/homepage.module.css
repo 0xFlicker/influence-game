@@ -214,7 +214,7 @@
 
 /* Pin cast heads to the upper portrait zone when speech/thought bubbles stack below their heads */
 .broadcastStage[data-bubble-below="true"] .stageCastLayer {
-  inset: 78px 0 78px;
+  inset: 78px 0 80px;
 }
 
 .broadcastStage[data-bubble-below="true"] .stageActor {
@@ -222,11 +222,11 @@
   bottom: 0;
   height: auto;
   transform-origin: center top;
-  transform: translate3d(-50%, 10px, 0) scale(0.84);
+  transform: translate3d(-50%, 10px, 0) scale(calc(var(--below-actor-scale, 1) * 0.84));
 }
 
 .broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"] {
-  transform: translate3d(-50%, 0, 0) scale(1);
+  transform: translate3d(-50%, 0, 0) scale(var(--below-actor-scale, 1));
 }
 
 .broadcastStage[data-bubble-below="true"] .stageBubbleAnchor {
@@ -567,7 +567,8 @@
   height: 100%;
   max-width: 1280px;
   margin: 0 auto;
-  padding: 26px clamp(20px, 3vw, 40px) 98px;
+  padding: 26px clamp(20px, 3vw, 40px)
+    calc(var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) + 12px);
   display: flex;
   flex-direction: column;
   pointer-events: none;
@@ -864,7 +865,7 @@
   position: sticky;
   bottom: var(--consent-banner-height, 0px);
   z-index: 30;
-  margin-top: -86px;
+  margin-top: calc(-1 * var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))));
   padding: 10px clamp(16px, 3vw, 40px) calc(14px + env(safe-area-inset-bottom, 0px));
   pointer-events: none;
   background: linear-gradient(
@@ -1066,13 +1067,22 @@
   text-underline-offset: 4px;
 }
 
-/* Ideas Popover (Opens Upward with Zero Reflow) */
+/* Ideas Popover (Opens Upward with Zero Reflow and Bounded Scroll on Short Screens) */
 .ideasPopover {
   position: absolute;
   left: 0;
   right: 0;
   bottom: calc(100% + 10px);
   z-index: 40;
+  display: flex;
+  flex-direction: column;
+  max-height: max(
+    140px,
+    calc(
+      100svh - var(--consent-banner-height, 0px) -
+        var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) - 24px
+    )
+  );
   padding: 14px;
   border-radius: 16px;
   border: 1px solid rgba(222, 194, 148, 0.34);
@@ -1082,6 +1092,7 @@
 }
 
 .ideasPopoverHead {
+  flex: none;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1145,6 +1156,9 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 8px;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .ideaOption {
@@ -1188,7 +1202,8 @@
 .inner {
   max-width: 1280px;
   margin: 0 auto;
-  padding: 28px clamp(20px, 3vw, 40px) 128px;
+  padding: 28px clamp(20px, 3vw, 40px)
+    calc(var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) + 42px);
   transition:
     opacity 220ms cubic-bezier(0.22, 1, 0.36, 1),
     transform 240ms cubic-bezier(0.22, 1, 0.36, 1),
@@ -1416,7 +1431,8 @@
   }
 
   .stageHud {
-    padding: 14px 16px 90px;
+    padding: 14px 16px
+      calc(var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) + 8px);
   }
 
   .stageTopBar {

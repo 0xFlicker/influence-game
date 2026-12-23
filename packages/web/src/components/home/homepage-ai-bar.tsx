@@ -76,6 +76,7 @@ export function HomepageAiBar({
   const mountedRef = useRef(true);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
   const shellRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const ideasTriggerRef = useRef<HTMLButtonElement>(null);
@@ -196,6 +197,36 @@ export function HomepageAiBar({
       : null;
   const existingDraft = localDraft ?? ownerMatchedRemoteDraft;
 
+  // Publish the live sticky dock height (including optional draft pill, multiline composer growth,
+  // error alert, and safe-area inset) onto the enclosing homepage container so the stage HUD keeps
+  // playback controls and the Ideas popover strictly clear of the dock.
+  useEffect(() => {
+    const dockEl = dockRef.current;
+    if (!dockEl) return;
+    const host = (dockEl.closest("main") as HTMLElement | null) ?? dockEl.parentElement;
+    if (!host) return;
+
+    const syncDockHeight = () => {
+      const measured = Math.ceil(dockEl.getBoundingClientRect().height);
+      if (measured > 0) {
+        host.style.setProperty("--ai-dock-height", `${measured}px`);
+      }
+    };
+
+    syncDockHeight();
+    if (typeof ResizeObserver === "undefined") {
+      return () => {
+        host.style.removeProperty("--ai-dock-height");
+      };
+    }
+    const observer = new ResizeObserver(syncDockHeight);
+    observer.observe(dockEl);
+    return () => {
+      observer.disconnect();
+      host.style.removeProperty("--ai-dock-height");
+    };
+  }, [existingDraft, idea, error, busy]);
+
   const proceedToCreator = useCallback(
     async (submittedText: string) => {
       if (inFlight.current || !mountedRef.current) return;
@@ -285,7 +316,7 @@ export function HomepageAiBar({
       : "Create contestant";
 
   return (
-    <div className={styles.aiDockBand}>
+    <div ref={dockRef} className={styles.aiDockBand}>
       <form
         className={styles.aiDockForm}
         onSubmit={(event) => {
