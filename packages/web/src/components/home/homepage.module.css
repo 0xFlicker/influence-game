@@ -258,28 +258,15 @@
     filter 500ms ease;
 }
 
-/* Fallback scoped strictly to the individual active actor (square avatar or ultra-cramped portrait)
-   so background full-body cast members ALWAYS keep centered 2.5D depth framing (F-002). */
+/* Fallback scoped strictly to the individual active actor (square avatar or ultra-cramped portrait).
+   Keeps transform-origin and object-position centered (using --below-actor-translate-y + --below-actor-scale)
+   so outgoing actors interpolate continuously back into the background with zero 1-frame jump (F-002, F-006). */
 .broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] {
-  transform-origin: center top;
-  transform: translate3d(-50%, 0, 0) scale(var(--below-actor-scale, 1));
+  transform: translate3d(-50%, var(--below-actor-translate-y, 0px), 0) scale(var(--below-actor-scale, 1));
   /* Keep top-pinned cramped portrait scale in lockstep with immediate bubble clearance updates (no transient chin overlap) */
   transition:
     opacity 460ms ease,
     filter 500ms ease;
-}
-
-.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorDrift,
-.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorFrame {
-  transform-origin: center top;
-}
-
-.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorFrame {
-  align-items: flex-start;
-}
-
-.broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"][data-below-pin-top="true"] .stageActorImg {
-  object-position: center top;
 }
 
 .broadcastStage[data-bubble-below="true"] .stageBubbleAnchor {

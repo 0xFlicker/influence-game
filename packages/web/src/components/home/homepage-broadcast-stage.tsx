@@ -185,6 +185,8 @@ interface MeasuredHeadAnchor {
   belowCastTopOffset: number;
   belowChinFromCastTop: number;
   belowChinFromCastTopCentered: number;
+  belowBoxHeight: number;
+  belowRenderedHeight: number;
   belowActorCenterOffset: number;
   belowLocalHeadOffsetX: number;
   anchorWidth: number;
@@ -733,6 +735,7 @@ export function HomepageBroadcastStage({
     if (!activeMeasuredHead) {
       return {
         actorScale: BELOW_ACTOR_SCALE,
+        actorTranslateY: 0,
         pinTop: false,
         belowHeadX: null as number | null,
         belowHeadBottomY: null as number | null,
@@ -790,6 +793,7 @@ export function HomepageBroadcastStage({
       const belowAvailableHeight = Math.floor(activeMeasuredHead.anchorHeight - belowHeadClearance - bottomPad);
       return {
         actorScale: BELOW_ACTOR_SCALE,
+        actorTranslateY: 0,
         pinTop: false,
         belowHeadX,
         belowHeadBottomY,
@@ -824,6 +828,11 @@ export function HomepageBroadcastStage({
       );
     }
 
+    // Keep transform-origin and object-position centered by translating the scaled image's top edge
+    // flush with castTop (-(boxH/2 - renderedH*scale/2)), so receding back to background interpolates
+    // smoothly with zero 1-frame origin jump (F-006).
+    const actorTranslateY =
+      (activeMeasuredHead.belowRenderedHeight * actorScale - activeMeasuredHead.belowBoxHeight) / 2;
     const belowHeadBottomY =
       activeMeasuredHead.belowCastTopOffset + activeMeasuredHead.belowChinFromCastTop * actorScale;
     const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
@@ -832,6 +841,7 @@ export function HomepageBroadcastStage({
     const belowAvailableHeight = Math.floor(activeMeasuredHead.anchorHeight - belowHeadClearance - bottomPad);
     return {
       actorScale,
+      actorTranslateY,
       pinTop: true,
       belowHeadX,
       belowHeadBottomY,
@@ -2313,6 +2323,8 @@ export function HomepageBroadcastStage({
         belowCastTopOffset,
         belowChinFromCastTop,
         belowChinFromCastTopCentered,
+        belowBoxHeight: boxH,
+        belowRenderedHeight: renderedH,
         belowActorCenterOffset,
         belowLocalHeadOffsetX: localHeadOffsetX,
         anchorWidth: anchorRect.width,
@@ -2329,6 +2341,8 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.belowCastTopOffset - next.belowCastTopOffset) < 0.5
         && Math.abs(prev.belowChinFromCastTop - next.belowChinFromCastTop) < 0.5
         && Math.abs(prev.belowChinFromCastTopCentered - next.belowChinFromCastTopCentered) < 0.5
+        && Math.abs(prev.belowBoxHeight - next.belowBoxHeight) < 0.5
+        && Math.abs(prev.belowRenderedHeight - next.belowRenderedHeight) < 0.5
         && Math.abs(prev.belowActorCenterOffset - next.belowActorCenterOffset) < 0.5
         && Math.abs(prev.belowLocalHeadOffsetX - next.belowLocalHeadOffsetX) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
@@ -2442,7 +2456,7 @@ export function HomepageBroadcastStage({
     && !isImageUrlReady(backdropUrl);
 
   // Track in-scene speaker switches synchronously during render so below-head bubbles stay hidden
-  // until the incoming bottom-planted speaker's 240ms zoom-up settles — even across rapid
+  // until the incoming centered speaker's 240ms zoom-in settles — even across rapid
   // thinking -> speaking navigation within that 240ms window (F-001). Initial paint, scene
   // changes, settled same-speaker transitions, top-pinned fallbacks, and reduced-motion stay immediate.
   const currentSceneId = activeScene?.id ?? null;
@@ -2711,7 +2725,10 @@ export function HomepageBroadcastStage({
           data-cast-layer
           style={
             bubbleSide === "below"
-              ? { ["--below-actor-scale" as string]: String(Number(belowLayout.actorScale.toFixed(4))) }
+              ? {
+                  ["--below-actor-scale" as string]: String(Number(belowLayout.actorScale.toFixed(4))),
+                  ["--below-actor-translate-y" as string]: `${Number(belowLayout.actorTranslateY.toFixed(2))}px`,
+                }
               : undefined
           }
         >

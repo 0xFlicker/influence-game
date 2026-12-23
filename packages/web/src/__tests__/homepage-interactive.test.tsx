@@ -1334,6 +1334,8 @@ describe("HomepageBroadcastStage", () => {
         expect(sqActor.getAttribute("data-below-pin-top")).toBe("true");
         expect(sqStage.getAttribute("data-below-pin-top")).toBeNull();
         expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+        // F-006: Centered origin + translateY = (renderedH * scale - boxH) / 2 = (304 * 1 - 357) / 2 = -26.5px
+        expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-translate-y"))).toBeCloseTo(-26.5, 2);
 
         // Simulate dock growth shrinking anchorHeight from 326 -> 290 while thinking stays active (F-002):
         // --below-actor-scale and --below-head-clearance update together on the same tick.
@@ -1347,6 +1349,9 @@ describe("HomepageBroadcastStage", () => {
         const scaleThinking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"));
         expect(scaleThinking).toBeGreaterThan(0.28);
         expect(scaleThinking).toBeLessThan(1);
+        const translateYThinking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-translate-y"));
+        // Verify centered origin + translateY places image top flush at cast top (0) and chin at scaledChinScreenY (F-006)
+        expect(translateYThinking).toBeCloseTo((304 * scaleThinking - 357) / 2, 1);
         const scaledChinScreenY = 96 + (0.22 + 0.44) * 304 * scaleThinking;
         const thinkingClearance = Number.parseFloat(sqAnchor.style.getPropertyValue("--below-head-clearance"));
         const thinkingBubbleTopY = 128 + thinkingClearance;
@@ -1365,9 +1370,9 @@ describe("HomepageBroadcastStage", () => {
         expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
         viewSq.unmount();
 
-        // Full-body cutouts on mobile (390x844, including 2:3 wider cutout where imgTop > 0) stay bottom-planted
-        // (no data-below-pin-top) so feet remain glued to the floor when zooming up/down from background,
-        // and bubble clearance accounts for imgTop so the bubble sits cleanly below the bottom-planted chin.
+        // Full-body cutouts on mobile (390x844, including 2:3 wider cutout where imgTop > 0) stay center-framed
+        // (no data-below-pin-top) for symmetric 2.5D depth zoom, and bubble clearance accounts for centered imgTop
+        // so the bubble sits cleanly below the speaker's chin.
         const twoCutoutSnap: PublicHomepageScenesSnapshot = {
           ...SAMPLE_SCENES,
           influence: [
@@ -1386,46 +1391,47 @@ describe("HomepageBroadcastStage", () => {
             },
           ],
         };
-        const viewFeetPlanted = render(<HomepageBroadcastStage initialScenes={twoCutoutSnap} />);
-        const fpStage = viewFeetPlanted.container.querySelector("section") as HTMLElement;
-        const fpCast = viewFeetPlanted.container.querySelector("[data-cast-layer]") as HTMLDivElement;
-        const fpAnchor = viewFeetPlanted.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
-        const fpActor = viewFeetPlanted.container.querySelector('[data-active="true"]') as HTMLDivElement;
-        fpStage.getBoundingClientRect = () =>
+        const viewCenteredZoom = render(<HomepageBroadcastStage initialScenes={twoCutoutSnap} />);
+        const czStage = viewCenteredZoom.container.querySelector("section") as HTMLElement;
+        const czCast = viewCenteredZoom.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const czAnchor = viewCenteredZoom.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const czActor = viewCenteredZoom.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        czStage.getBoundingClientRect = () =>
           ({ left: 0, top: 69, width: 390, height: 693, right: 390, bottom: 762, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
-        fpCast.getBoundingClientRect = () =>
+        czCast.getBoundingClientRect = () =>
           ({ left: 0, top: 165, width: 390, height: 519, right: 390, bottom: 684, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
-        fpAnchor.getBoundingClientRect = () =>
+        czAnchor.getBoundingClientRect = () =>
           ({ left: 16, top: 165, width: 358, height: 470, right: 374, bottom: 635, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
-        Object.defineProperty(fpActor, "offsetWidth", { configurable: true, value: 304 });
-        Object.defineProperty(fpActor, "offsetHeight", { configurable: true, value: 519 });
-        const fpImg = viewFeetPlanted.getByAltText("Claudia") as HTMLImageElement;
-        // 2:3 full-body cutout -> rendered 304x456 inside 304x519 -> imgTop = 63px
-        Object.defineProperty(fpImg, "naturalWidth", { configurable: true, value: 1000 });
-        Object.defineProperty(fpImg, "naturalHeight", { configurable: true, value: 1500 });
-        fireEvent.load(fpImg);
-        expect(fpStage.getAttribute("data-bubble-below")).toBe("true");
-        expect(fpActor.getAttribute("data-below-pin-top")).toBeNull();
-        expect(Number.parseFloat(fpCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
-        const fpImgTop = (519 - 304 / (1000 / 1500)) / 2; // 31.5
-        const fpExpectedChin = fpImgTop + (0.03 + 0.14) * (304 / (1000 / 1500));
-        const fpClearance = Number.parseFloat(fpAnchor.style.getPropertyValue("--below-head-clearance"));
-        expect(fpClearance).toBe(Math.ceil(fpExpectedChin + 44));
+        Object.defineProperty(czActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(czActor, "offsetHeight", { configurable: true, value: 519 });
+        const czImg = viewCenteredZoom.getByAltText("Claudia") as HTMLImageElement;
+        // 2:3 full-body cutout -> rendered 304x456 inside 304x519 -> centered imgTop = 31.5px
+        Object.defineProperty(czImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(czImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(czImg);
+        expect(czStage.getAttribute("data-bubble-below")).toBe("true");
+        expect(czActor.getAttribute("data-below-pin-top")).toBeNull();
+        expect(Number.parseFloat(czCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+        expect(Number.parseFloat(czCast.style.getPropertyValue("--below-actor-translate-y"))).toBe(0);
+        const czImgTop = (519 - 304 / (1000 / 1500)) / 2; // 31.5
+        const czExpectedChin = czImgTop + (0.03 + 0.14) * (304 / (1000 / 1500));
+        const czClearance = Number.parseFloat(czAnchor.style.getPropertyValue("--below-head-clearance"));
+        expect(czClearance).toBe(Math.ceil(czExpectedChin + 44));
 
-        // F-001: Initial beat and settled same-speaker thinking -> speaking stay immediate (no data-await-zoom),
-        // while switching to another bottom-planted speaker holds data-await-zoom="true" across the full 240ms
-        // zoom-up (including rapid thinking -> speaking navigation within that window), then clears once settled.
-        const initialSlot = fpAnchor.querySelector('[data-side="below"]') as HTMLElement;
+        // F-001, F-005, F-007: Initial beat and settled same-speaker thinking -> speaking stay immediate (no data-await-zoom),
+        // while switching to another centered speaker holds data-await-zoom="true" on the ORIGINAL 240ms timer across both
+        // rapid thinking -> speaking navigation and ResizeObserver updates, then clears once settled.
+        const initialSlot = czAnchor.querySelector('[data-side="below"]') as HTMLElement;
         expect(initialSlot.getAttribute("data-await-zoom")).toBeNull();
-        clickStageSide(viewFeetPlanted.container, "right"); // Claudia thinking -> Claudia speaking (settled)
-        expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
-        const fpSecondActor = viewFeetPlanted.container.querySelector('[data-active="false"]') as HTMLDivElement;
-        Object.defineProperty(fpSecondActor, "offsetWidth", { configurable: true, value: 304 });
-        Object.defineProperty(fpSecondActor, "offsetHeight", { configurable: true, value: 519 });
-        const fpSecondImg = viewFeetPlanted.getByAltText("Milo") as HTMLImageElement;
-        Object.defineProperty(fpSecondImg, "naturalWidth", { configurable: true, value: 1000 });
-        Object.defineProperty(fpSecondImg, "naturalHeight", { configurable: true, value: 1500 });
-        fireEvent.load(fpSecondImg);
+        clickStageSide(viewCenteredZoom.container, "right"); // Claudia thinking -> Claudia speaking (settled)
+        expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+        const czSecondActor = viewCenteredZoom.container.querySelector('[data-active="false"]') as HTMLDivElement;
+        Object.defineProperty(czSecondActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(czSecondActor, "offsetHeight", { configurable: true, value: 519 });
+        const czSecondImg = viewCenteredZoom.getByAltText("Milo") as HTMLImageElement;
+        Object.defineProperty(czSecondImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(czSecondImg, "naturalHeight", { configurable: true, value: 1500 });
+        fireEvent.load(czSecondImg);
         const queuedZoomTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
         const prevSetTimeout = window.setTimeout;
         const prevClearTimeout = window.clearTimeout;
@@ -1439,37 +1445,45 @@ describe("HomepageBroadcastStage", () => {
           if (entry) entry.cleared = true;
         }) as unknown as typeof window.clearTimeout;
         try {
-          clickStageSide(viewFeetPlanted.container, "right"); // Claudia speaking -> Milo thinking (speaker switch!)
-          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
-          // Rapid navigation to Milo speaking BEFORE the 240ms zoom timer fires must KEEP data-await-zoom="true"
-          clickStageSide(viewFeetPlanted.container, "right");
-          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
-          // F-005: Repeated ResizeObserver measurements during an active hold must NOT cancel/restart the 240ms timer
+          clickStageSide(viewCenteredZoom.container, "right"); // Claudia speaking -> Milo thinking (speaker switch!)
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          // Capture the ORIGINAL 240ms zoom timer immediately after the speaker switch (F-007)
           const zoomTimer = queuedZoomTimers.find((entry) => entry.ms === 240 && !entry.cleared);
           expect(zoomTimer).toBeTruthy();
-          const zoomTimerCountBeforeResize = queuedZoomTimers.filter((entry) => entry.ms === 240).length;
-          fpAnchor.getBoundingClientRect = () =>
+          const zoomTimerCountAfterSwitch = queuedZoomTimers.filter((entry) => entry.ms === 240).length;
+          // Rapid navigation to Milo speaking BEFORE the 240ms timer fires must preserve the SAME timer
+          clickStageSide(viewCenteredZoom.container, "right");
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBe("true");
+          expect(zoomTimer!.cleared).toBe(false);
+          expect(queuedZoomTimers.filter((entry) => entry.ms === 240).length).toBe(zoomTimerCountAfterSwitch);
+          // F-005: Repeated ResizeObserver measurements during an active hold must NOT cancel/restart the 240ms timer
+          czAnchor.getBoundingClientRect = () =>
             ({ left: 16, top: 165, width: 358, height: 460, right: 374, bottom: 625, x: 16, y: 165, toJSON: () => ({}) }) as DOMRect;
+          let matchedAnchorObserver = false;
           act(() => {
             for (const entry of stageObservers) {
-              if (entry.observed.has(fpAnchor)) entry.cb();
+              if (entry.observed.has(czAnchor)) {
+                matchedAnchorObserver = true;
+                entry.cb();
+              }
             }
           });
+          expect(matchedAnchorObserver).toBe(true);
           expect(zoomTimer!.cleared).toBe(false);
-          expect(queuedZoomTimers.filter((entry) => entry.ms === 240).length).toBe(zoomTimerCountBeforeResize);
-          // Once the original 240ms zoom-up timer settles, data-await-zoom clears cleanly
+          expect(queuedZoomTimers.filter((entry) => entry.ms === 240).length).toBe(zoomTimerCountAfterSwitch);
+          // Once the original 240ms zoom-in timer settles, data-await-zoom clears cleanly
           act(() => {
             zoomTimer!.cb();
           });
-          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
           // Subsequent same-speaker transition after zoom settled stays immediate (no new 240ms hold)
-          clickStageSide(viewFeetPlanted.container, "left"); // Milo speaking -> Milo thinking (already settled)
-          expect((fpAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
+          clickStageSide(viewCenteredZoom.container, "left"); // Milo speaking -> Milo thinking (already settled)
+          expect((czAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
         } finally {
           window.setTimeout = prevSetTimeout;
           window.clearTimeout = prevClearTimeout;
         }
-        viewFeetPlanted.unmount();
+        viewCenteredZoom.unmount();
 
         // F-003: Opening speech-only beat on both centered (single-actor) and side-entering (two-actor) scenes
         // renders immediate clearance with zero vertical entrance offset (data-enter="center" / "left" / "right").
@@ -1516,13 +1530,13 @@ describe("HomepageBroadcastStage", () => {
           const entrySlot = entryAnchor.querySelector('[data-side="below"]') as HTMLElement;
           expect(entrySlot.getAttribute("data-await-zoom")).toBeNull();
           const entryClearance = Number.parseFloat(entryAnchor.style.getPropertyValue("--below-head-clearance"));
-          expect(entryClearance).toBe(Math.ceil(fpExpectedChin + 20));
+          expect(entryClearance).toBe(Math.ceil(czExpectedChin + 20));
           viewEntry.unmount();
         }
 
-        // F-002: Mixed full-body cutout + square-avatar cast switching speakers in BOTH directions must keep
-        // data-below-pin-top scoped strictly to the active square-avatar speaker so the background full-body
-        // actor never loses its bottom-planted floor alignment.
+        // F-002 & F-006: Mixed full-body cutout + square-avatar cast switching speakers in BOTH directions must keep
+        // data-below-pin-top scoped strictly to the active square-avatar speaker so background full-body actors
+        // retain centered 2.5D depth framing and outgoing pinned actors interpolate smoothly from centered origin.
         const mixedCastSnap: PublicHomepageScenesSnapshot = {
           ...SAMPLE_SCENES,
           influence: [
@@ -1574,7 +1588,7 @@ describe("HomepageBroadcastStage", () => {
         expect(mixedSquareActor.getAttribute("data-below-pin-top")).toBeNull();
 
         // Advance to Beat 2: Square-avatar Milo becomes active -> ONLY Milo gets data-below-pin-top="true",
-        // while background full-body Claudia stays bottom-planted (data-below-pin-top === null).
+        // while background full-body Claudia stays center-framed (data-below-pin-top === null).
         clickStageSide(viewMixed.container, "right"); // Claudia speaking
         clickStageSide(viewMixed.container, "right"); // Milo thinking
         expect(mixedSquareActor.getAttribute("data-active")).toBe("true");
@@ -1583,7 +1597,7 @@ describe("HomepageBroadcastStage", () => {
         expect(mixedFullBodyActor.getAttribute("data-below-pin-top")).toBeNull();
         expect((mixedAnchor.querySelector('[data-side="below"]') as HTMLElement).getAttribute("data-await-zoom")).toBeNull();
 
-        // Reverse back from top-pinned square Milo to bottom-planted full-body Claudia (F-001 + F-002):
+        // Reverse back from top-pinned square Milo to centered full-body Claudia (F-001 + F-002):
         // Milo's outgoing top-pin measurement must NOT prematurely clear Claudia's 240ms zoom hold!
         const mixedTimers: Array<{ cb: () => void; ms: number; cleared: boolean }> = [];
         const origMixedSetTimeout = window.setTimeout;
@@ -1616,7 +1630,7 @@ describe("HomepageBroadcastStage", () => {
         viewMixed.unmount();
 
         // F-001 (desktop placement switch): 3-actor desktop viewport (730px) where outer speaker (left, 20%)
-        // fits a beside-head bubble, then switches to centered bottom-planted speaker (50%) requiring below placement.
+        // fits a beside-head bubble, then switches to centered full-body speaker (50%) requiring below placement.
         // The outgoing speaker's stale beside placement must NOT prematurely clear the incoming 240ms zoom hold.
         const prevDesktopMatchMedia = window.matchMedia;
         window.matchMedia = ((query: string) => ({

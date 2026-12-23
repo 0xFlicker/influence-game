@@ -118,12 +118,15 @@ describe("homepage broadcast revamp contract", () => {
       homeCssSource.match(
         /\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\[data-below-pin-top="true"\]\s*\{[^}]*\}/,
       )?.[0] ?? "";
-    expect(belowPinTopActiveRule).toContain("transform-origin: center top");
+    expect(belowPinTopActiveRule).toContain("--below-actor-translate-y");
+    expect(belowPinTopActiveRule).toContain("--below-actor-scale");
+    expect(belowPinTopActiveRule).not.toContain("transform-origin: center top");
     expect(belowPinTopActiveRule).toContain("transition:");
     expect(belowPinTopActiveRule).not.toContain("transform 640ms");
     expect(belowPinTopActiveRule).not.toContain("transform 240ms");
-    // Ensure top-pinning is never applied stage-wide onto background cast members (F-002)
+    // Ensure top-pinning is never applied stage-wide onto background cast members and never flips image origin (F-002, F-006)
     expect(homeCssSource).not.toContain('.broadcastStage[data-bubble-below="true"][data-below-pin-top="true"]');
+    expect(homeCssSource).not.toContain("object-position: center top");
 
     const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverRule).toContain("display: flex");
