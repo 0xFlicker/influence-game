@@ -1051,6 +1051,48 @@ describe("HomepageBroadcastStage", () => {
             Element.prototype.getBoundingClientRect = prevGetBoundingClientRect;
           }
 
+          // F-022: Reverse-tabbing focus out of the Ideas popover onto a link outside the composer
+          // (no-draft Connect MCP link) closes Ideas without stealing focus from the destination.
+          fireEvent.click(ideasBtn);
+          expect(fullHome.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+          const mcpLink = fullHome.getByRole("link", { name: "Connect MCP" });
+          act(() => {
+            mcpLink.focus();
+          });
+          expect(fullHome.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
+          expect(document.activeElement).toBe(mcpLink);
+
+          // F-022 with saved draft: focusing the Continue draft link closes Ideas without stealing focus.
+          window.sessionStorage.setItem(
+            "influence:agent-editor:4:anonymous:create",
+            JSON.stringify({
+              version: 4,
+              savedAt: "2026-12-23T00:00:00.000Z",
+              current: { name: "Nova", personality: "Sharp tactician" },
+            }),
+          );
+          try {
+            const draftHome = render(
+              <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+                <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+                  <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
+                </InfluenceAuthContext.Provider>
+              </RuntimeConfigProvider>,
+            );
+            const draftIdeasBtn = draftHome.container.querySelector('button[aria-label="Ideas"]') as HTMLElement;
+            fireEvent.click(draftIdeasBtn);
+            expect(draftHome.container.querySelector('[role="dialog"][aria-label="Character ideas"]')).toBeTruthy();
+            const draftLink = draftHome.container.querySelector("[data-home-draft-pill] a") as HTMLElement;
+            act(() => {
+              draftLink.focus();
+            });
+            expect(draftHome.container.querySelector('[role="dialog"][aria-label="Character ideas"]')).toBeNull();
+            expect(document.activeElement).toBe(draftLink);
+            draftHome.unmount();
+          } finally {
+            window.sessionStorage.removeItem("influence:agent-editor:4:anonymous:create");
+          }
+
           // F-019: Compact boundaries (375x534 and 375x558 with 171px consent banner and 82px dock)
           // switch to static flow (< 69 + 292 + 82 + 8 = 451px); sticky resumes once 292px HUD fits (>= 622px).
           document.documentElement.style.setProperty("--consent-banner-height", "171px");

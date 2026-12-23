@@ -208,11 +208,19 @@ export function HomepageAiBar({
         closeIdeas(true);
       }
     };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (target && popoverRef.current && !popoverRef.current.contains(target)) {
+        closeIdeas(false);
+      }
+    };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("focusin", onFocusIn);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("focusin", onFocusIn);
     };
   }, [closeIdeas, ideasOpen]);
 
