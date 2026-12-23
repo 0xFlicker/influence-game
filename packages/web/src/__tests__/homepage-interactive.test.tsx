@@ -863,7 +863,7 @@ describe("HomepageBroadcastStage", () => {
         }
         observe(el: Element) {
           this.entry.observed.add(el);
-          if (el.querySelector("#home-character-idea")) {
+          if (!dockObserverCb && el.querySelector("#home-character-idea")) {
             dockObserverCb = this.entry.cb;
           }
         }
@@ -1237,12 +1237,45 @@ describe("HomepageBroadcastStage", () => {
               expect(scrollCalls.length).toBe(14);
               expect(scrollCalls[13]!.top).toBe(626 - 510 + 12);
 
-              // Unchanged dimensions (721x510) do not trigger incidental scrolling on ordinary re-sync
-              watchBounds = { top: 200, bottom: 236 };
+              // Unchanged dimensions (721x510) keep Watch outside the viewport and still do NOT trigger
+              // incidental scrolling on ordinary re-sync (proves viewport-gated restoration, F-028)
               act(() => {
                 dockObserverCb?.();
               });
               expect(scrollCalls.length).toBe(14);
+
+              // F-026: Intermediate tablet width (750x530 with 100px consent and 86px dock -> 263px HUD
+              // < 300px stacked-footer threshold) stays in static flow so thinking bubbles never hit footer.
+              document.documentElement.style.setProperty("--consent-banner-height", "100px");
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 750 });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: 530 });
+              mockDockHeight = 86;
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+
+              // F-027: Dock growth forcing sticky -> static without viewport changes still scrolls
+              // a focused non-dock control back above the consent banner.
+              document.documentElement.style.setProperty("--consent-banner-height", "96px");
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 750 });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
+              mockDockHeight = 82;
+              watchBounds = { top: 200, bottom: 236 };
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+              const callsBeforeDockGrowth = scrollCalls.length;
+              mockDockHeight = 160;
+              watchBounds = { top: 530, bottom: 566 };
+              act(() => {
+                dockObserverCb?.();
+              });
+              expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+              expect(scrollCalls.length).toBe(callsBeforeDockGrowth + 1);
+              expect(scrollCalls[callsBeforeDockGrowth]!.top).toBe(566 - (600 - 96) + 12);
+              document.documentElement.style.removeProperty("--consent-banner-height");
             } finally {
               watchLink.getBoundingClientRect = origWatchRect;
             }

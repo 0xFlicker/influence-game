@@ -293,10 +293,10 @@ export function HomepageAiBar({
         prevUsableBottom = usableBottom;
         prevViewportWidth = window.innerWidth;
         const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
-        // Compact 292px matches CSS --stage-min-hud-h (worst-case 96px top bar + 43px min square-avatar
-        // chin at 0.18 scale + 28px thinking gap + 64px cramped bubble + 6px pad + 52px stacked footer)
-        // so square-avatar thinking bubbles never collide with the footer at any sticky height (F-019).
-        const minHudNeeded = isCompact ? 292 : 260;
+        const isStackedFooter = window.innerWidth > 0 && window.innerWidth <= 900;
+        // <= 900px reserves 300px (matching CSS --stage-min-hud-h across both <= 720px and 721-900px
+        // stacked-footer ranges) so worst-case square-avatar thinking bubbles clear the footer (F-019, F-026).
+        const minHudNeeded = isStackedFooter ? 300 : 260;
         const hudGap = isCompact ? 8 : 12;
         // Align with the CSS @media (max-height: 520px) static-flow breakpoint (F-014).
         const fitsSticky =
@@ -347,7 +347,7 @@ export function HomepageAiBar({
               }
             }
           } else if (
-            viewportReflowed
+            (prevFlow === "sticky" || viewportReflowed)
             && typeof document !== "undefined"
             && document.activeElement instanceof HTMLElement
             && host.contains(document.activeElement)

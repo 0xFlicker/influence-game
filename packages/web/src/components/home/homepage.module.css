@@ -1473,6 +1473,10 @@
    --------------------------------------------------------------------------- */
 
 @media (max-width: 900px) {
+  .broadcastStage {
+    --stage-min-hud-h: 300px;
+  }
+
   .stageFooterBar {
     align-items: flex-start;
     flex-direction: column;
@@ -1491,7 +1495,7 @@
 @media (max-width: 720px) {
   .broadcastStage {
     --stage-min-h: 340px;
-    --stage-min-hud-h: 292px;
+    --stage-min-hud-h: 300px;
     --stage-hud-pad-gap: 8px;
     height: clamp(var(--stage-min-h), var(--stage-avail-h), 840px);
   }
