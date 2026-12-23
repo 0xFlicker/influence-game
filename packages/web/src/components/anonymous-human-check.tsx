@@ -36,9 +36,24 @@ export function AnonymousHumanCheck({
 }) {
   const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
   const [challenge, setChallenge] = useState(0);
-  const [state, setState] = useState<AnonymousHumanCheckState>("idle");
-  const [interactive, setInteractive] = useState(false);
-  const [notice, setNotice] = useState("");
+  const attemptKey = `${siteKey ?? ""}:${resetKey}:${challenge}`;
+  const [attemptState, setAttemptState] = useState<{
+    key: string;
+    state: AnonymousHumanCheckState;
+    interactive: boolean;
+    notice: string;
+  }>({
+    key: attemptKey,
+    state: "idle",
+    interactive: false,
+    notice: "",
+  });
+  const state: AnonymousHumanCheckState =
+    attemptState.key === attemptKey ? attemptState.state : "idle";
+  const interactive =
+    attemptState.key === attemptKey ? attemptState.interactive : false;
+  const notice = attemptState.key === attemptKey ? attemptState.notice : "";
+
   const containerRef = useRef<HTMLDivElement>(null);
   const warmAbortRef = useRef<AbortController | null>(null);
   const attemptRef = useRef(0);
@@ -67,12 +82,16 @@ export function AnonymousHumanCheck({
       removeWidgetRef.current?.();
       removeWidgetRef.current = undefined;
       onProofChangeRef.current("");
-      setState("error");
-      setNotice("Verification timed out. Try again.");
+      setAttemptState({
+        key: attemptKey,
+        state: "error",
+        interactive: false,
+        notice: "Verification timed out. Try again.",
+      });
       onStateChangeRef.current?.("error");
     }, startupTimeoutMs);
     return () => clearTimeout(timer);
-  }, [siteKey, pending, interactive, state, challenge, resetKey, startupTimeoutMs]);
+  }, [attemptKey, siteKey, pending, interactive, state, startupTimeoutMs]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -86,16 +105,15 @@ export function AnonymousHumanCheck({
       warmAbortRef.current?.abort();
       warmAbortRef.current = null;
       onProofChangeRef.current("");
-      setInteractive(false);
-      setState(nextState);
-      setNotice(message);
+      setAttemptState({
+        key: attemptKey,
+        state: nextState,
+        interactive: false,
+        notice: message,
+      });
       onStateChangeRef.current?.(nextState);
     };
 
-    // Reset synchronously for every new attempt (including resetKey retries) so parent state and startup timeouts always re-arm.
-    setInteractive(false);
-    setState("idle");
-    setNotice("");
     onStateChangeRef.current?.("idle");
     onProofChangeRef.current("");
 
@@ -110,16 +128,31 @@ export function AnonymousHumanCheck({
             size: "flexible",
             theme: "dark",
             "before-interactive-callback": () => {
-              if (!isStale()) setInteractive(true);
+              if (!isStale()) {
+                setAttemptState((current) =>
+                  current.key === attemptKey
+                    ? { ...current, interactive: true }
+                    : { key: attemptKey, state: "idle", interactive: true, notice: "" },
+                );
+              }
             },
             "after-interactive-callback": () => {
-              if (!isStale()) setInteractive(false);
+              if (!isStale()) {
+                setAttemptState((current) =>
+                  current.key === attemptKey
+                    ? { ...current, interactive: false }
+                    : { key: attemptKey, state: "idle", interactive: false, notice: "" },
+                );
+              }
             },
             callback: (rawToken: string) => {
               if (isStale()) return;
-              setInteractive(false);
-              setNotice("");
-              setState("warming");
+              setAttemptState({
+                key: attemptKey,
+                state: "warming",
+                interactive: false,
+                notice: "",
+              });
               warmAbortRef.current?.abort();
               const controller = new AbortController();
               warmAbortRef.current = controller;
@@ -129,19 +162,26 @@ export function AnonymousHumanCheck({
               )
                 .then((result) => {
                   if (isStale() || controller.signal.aborted) return;
-                  setState("ready");
-                  setNotice("");
+                  setAttemptState({
+                    key: attemptKey,
+                    state: "ready",
+                    interactive: false,
+                    notice: "",
+                  });
                   onProofChangeRef.current(result.anonymousProof);
                 })
                 .catch((error: unknown) => {
                   if (isStale() || controller.signal.aborted) return;
                   onProofChangeRef.current("");
-                  setState("error");
-                  setNotice(
-                    error instanceof Error && error.message
-                      ? error.message
-                      : "Human verification could not finish. Try again.",
-                  );
+                  setAttemptState({
+                    key: attemptKey,
+                    state: "error",
+                    interactive: false,
+                    notice:
+                      error instanceof Error && error.message
+                        ? error.message
+                        : "Human verification could not finish. Try again.",
+                  });
                 });
             },
             "expired-callback": () =>
@@ -170,7 +210,7 @@ export function AnonymousHumanCheck({
       removeWidgetRef.current?.();
       removeWidgetRef.current = undefined;
     };
-  }, [siteKey, challenge, resetKey]);
+  }, [attemptKey, siteKey]);
 
   if (!siteKey) return null;
 
@@ -234,8 +274,6 @@ export function AnonymousHumanCheck({
                 type="button"
                 className="underline underline-offset-4 text-amber-100"
                 onClick={() => {
-                  setState("idle");
-                  setNotice("");
                   onStateChangeRef.current?.("idle");
                   setChallenge((value) => value + 1);
                   onRetry?.();

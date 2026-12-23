@@ -570,14 +570,18 @@ test("loadTurnstileApi retires a stalled script after timeout so retries append 
   await expect(stalledAttempt).rejects.toThrow("Timed out loading Cloudflare Turnstile.");
   expect(appended).toHaveLength(0);
 
-  // Late load event on the retired script must be ignored
-  const api = { render: () => "w2", remove: () => {} };
-  firstScript.dispatchEvent(new dom.Event("load"));
-
   const retryAttempt = loadTurnstileApi({ timeoutMs: 500 });
   expect(appended).toHaveLength(1);
   const secondScript = appended[0]!;
   expect(secondScript).not.toBe(firstScript);
+
+  // Late load event on the retired script must not interfere with the active retry promise
+  const api = { render: () => "w2", remove: () => {} };
+  firstScript.dispatchEvent(new dom.Event("load"));
+  const concurrentCaller = loadTurnstileApi({ timeoutMs: 500 });
+  expect(concurrentCaller).toBe(retryAttempt);
+  expect(appended).toHaveLength(1);
+
   (dom as unknown as { turnstile?: typeof api }).turnstile = api;
   secondScript.dispatchEvent(new dom.Event("load"));
   expect(await retryAttempt).toBe(api);

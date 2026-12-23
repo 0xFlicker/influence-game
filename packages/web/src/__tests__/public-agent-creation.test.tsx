@@ -435,7 +435,7 @@ test("repeated Turnstile load failures on explicit Send still unlock the compose
 test("AnonymousHumanCheck invalidates timed-out attempts so late widget callbacks cannot erase timeout recovery UI (F-007)", async () => {
   const { AnonymousHumanCheck } = await import("../components/anonymous-human-check");
   let capturedCallback: ((token: string) => void) | null = null;
-  let removedIds: string[] = [];
+  const removedIds: string[] = [];
   (dom as unknown as { turnstile?: unknown }).turnstile = {
     render(_el: HTMLElement, opts: { callback: (token: string) => void }) {
       capturedCallback = opts.callback;
