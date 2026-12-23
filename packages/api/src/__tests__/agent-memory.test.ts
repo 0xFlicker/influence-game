@@ -1326,6 +1326,10 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
     // F-018: Untouched legacy v1 rows (v2_write_seq = 0) remain writable during migration-first rollout
     // before v2 compute takes over so in-flight v1 compaction jobs do not exhaust retries.
     const freshAgent = await seedUserAndAgent("legacy-rollout", true);
+    await db
+      .update(schema.agentProfiles)
+      .set({ memoryEnabled: true })
+      .where(eq(schema.agentProfiles.id, freshAgent.agentId));
     await db.execute(sql`
       INSERT INTO agent_memory_notebooks (agent_profile_id, owner_user_id, version, compacted_game_count)
       VALUES (${freshAgent.agentId}, ${freshAgent.userId}, 1, 1)
@@ -1335,6 +1339,54 @@ describe("Agent Brain: Cross-Game Memory v2, Public Cast Quotes & Unlimited Revi
       SET version = version + 1, updated_at = NOW()
       WHERE agent_profile_id = ${freshAgent.agentId}
     `);
+
+    // F-020: Once an owner disables memoryAutoApply via the v2 API during a mixed-version rollout
+    // (both on an untouched v2_write_seq=0 notebook AND on an agent with no notebook row yet),
+    // legacy v1 compactors are fenced by memoryEnabled=false, version advance, AND trigger 0224
+    // so no statusless legacy lesson can slip into gameplay prompts!
+    const noNotebookLegacyAgent = await seedUserAndAgent("legacy-no-row", true);
+    await db
+      .update(schema.agentProfiles)
+      .set({ memoryEnabled: true })
+      .where(eq(schema.agentProfiles.id, noNotebookLegacyAgent.agentId));
+
+    for (const target of [freshAgent, noNotebookLegacyAgent]) {
+      const app = createAgentMemoryRoutes(db);
+      const patchRes = await app.request(`/api/agent-profiles/${target.agentId}/memory/settings`, {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${target.token}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ memoryAutoApply: false }),
+      });
+      expect(patchRes.status).toBe(200);
+
+      const [profileAfterDisable] = await db
+        .select({
+          memoryEnabled: schema.agentProfiles.memoryEnabled,
+          memoryAutoApply: schema.agentProfiles.memoryAutoApply,
+        })
+        .from(schema.agentProfiles)
+        .where(eq(schema.agentProfiles.id, target.agentId));
+      expect(profileAfterDisable).toEqual({ memoryEnabled: false, memoryAutoApply: false });
+
+      // Simulated resumed legacy v1 write omitting v2_write_seq is rejected by trigger 0224
+      await expectLegacyWriterRejected(async () => {
+        await db.execute(sql`
+          UPDATE agent_memory_notebooks
+          SET version = version + 1, updated_at = NOW()
+          WHERE agent_profile_id = ${target.agentId}
+        `);
+      });
+
+      // Zero unapproved lessons reach gameplay prompt injection
+      const frozenAfter = await buildFrozenCrossGameMemoryBySeat(db, {
+        gameKind: "influence",
+        seats: [{ id: "seat-check", agentProfileId: target.agentId }],
+      });
+      expect(frozenAfter.get("seat-check")).toBeUndefined();
+    }
 
     // F-017: Deleting a game referenced by last_compacted_game_id succeeds via ON DELETE SET NULL
     // without tripping the writer fence, preserving the notebook with lastCompactedGameId = null!

@@ -448,6 +448,7 @@ export async function updateAgentMemorySettings(
   }
 
   const turningOffPublicImpressions = input.publicImpressionsEnabled === false;
+  const disablingAutoApply = input.memoryAutoApply === false;
   const nowIso = new Date().toISOString();
 
   // Canonical lock order (F-015): ALWAYS lock `agent_profiles` row BEFORE acquiring
@@ -459,10 +460,16 @@ export async function updateAgentMemorySettings(
     const patch: {
       updatedAt: string;
       memoryAutoApply?: boolean;
+      memoryEnabled?: boolean;
       publicImpressionsEnabled?: boolean;
     } = { updatedAt: nowIso };
     if (input.memoryAutoApply !== undefined) {
       patch.memoryAutoApply = input.memoryAutoApply;
+      // Fence in-flight legacy v1 compactors (which gate on memoryEnabled) when an owner
+      // disables auto-apply during a mixed-version rollout (F-020).
+      if (disablingAutoApply) {
+        patch.memoryEnabled = false;
+      }
     }
     if (input.publicImpressionsEnabled !== undefined) {
       patch.publicImpressionsEnabled = input.publicImpressionsEnabled;
@@ -477,19 +484,21 @@ export async function updateAgentMemorySettings(
         publicImpressionsEnabled: schema.agentProfiles.publicImpressionsEnabled,
       });
 
-    if (turningOffPublicImpressions) {
+    if (turningOffPublicImpressions || disablingAutoApply) {
       await tx.execute(
         sql`SELECT pg_advisory_xact_lock(hashtext('agent-memory'), hashtext(${profile.id}))`,
       );
       const { row, document } = await loadNotebookDocumentForProfile(tx, profile.id);
-      if (row && (document.publicQuotes?.length ?? 0) > 0) {
+      const shouldWipeQuotes = turningOffPublicImpressions && Boolean(row) && (document.publicQuotes?.length ?? 0) > 0;
+      // Atomically materialize/advance the notebook's version and v2_write_seq when disabling
+      // auto-apply so any in-flight legacy v1 compactor fails both revision check and trigger 0224 (F-020).
+      if (shouldWipeQuotes || disablingAutoApply) {
         await lockAndSaveNotebookDocument(tx, {
           agentProfileId: profile.id,
           ownerUserId: profile.userId,
-          document: {
-            ...document,
-            publicQuotes: [],
-          },
+          document: shouldWipeQuotes
+            ? { ...document, publicQuotes: [] }
+            : document,
           nowIso,
         });
       }
