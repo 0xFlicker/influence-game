@@ -279,3 +279,58 @@ test("image model override applies to regenerate, continue, and harmonize reques
   await waitFor(() => expect(writes).toHaveLength(3));
   expect(writes[2]).toMatchObject({ action: "continue", sourceJobId: "job-2", imageModel: "google:gemini-3-pro-image" });
 });
+
+test("mixed historical private and public publications keep public version active and guard on highest revision", async () => {
+  const writes: Array<Record<string, unknown>> = [];
+  respond(async (url, init) => {
+    if (init?.method === "POST") {
+      writes.push(JSON.parse(String(init.body)) as Record<string, unknown>);
+      return Response.json({ accepted: true, code: "published", message: "Published", publicationId: "pub-new" });
+    }
+    return Response.json({ imageUrl: "data:image/png;base64,fixture" });
+  });
+  const makeVersion = (id: string, number: number): MediaRecords["versions"][number] => ({
+    id,
+    sceneId: "scene",
+    version: number,
+    imageArtifactId: `${id}-img`,
+    annotatedArtifactId: `${id}-ann`,
+    verificationVersion: "test",
+    localization: { count: 1, anchors: [] },
+  });
+  const media: MediaRecords = {
+    jobs: [],
+    requests: [],
+    versions: [makeVersion("v3", 3), makeVersion("v2", 2), makeVersion("v1", 1)],
+    publications: [
+      { id: "pub-3", sceneId: "scene", versionId: "v3", revision: 3, audience: "private", operatorId: "op", createdAt: "2026-09-03T00:00:00.000Z" },
+      { id: "pub-2", sceneId: "scene", versionId: "v2", revision: 2, audience: "public", operatorId: "op", createdAt: "2026-09-02T00:00:00.000Z" },
+      { id: "pub-1", sceneId: "scene", versionId: "v1", revision: 1, audience: "public", operatorId: "op", createdAt: "2026-09-01T00:00:00.000Z" },
+    ],
+  };
+
+  const mounted = render(<SceneRepairPanel {...props(media)} requirePublication showQuickPublish />);
+  // Active viewer version stays v2 (latest public) while revision guard uses rev 3 (highest across all audiences).
+  expect(mounted.getByText(/Viewer version: v2 · Publication 3/)).not.toBeNull();
+  // Quick-publish offers unpublished v3 and submits expectedPublication=3 + audience="public".
+  fireEvent.click(mounted.getByText("Publish v3"));
+  await waitFor(() => expect(writes).toHaveLength(1));
+  expect(writes[0]).toMatchObject({ action: "publish", versionId: "v3", expectedPublication: 3, audience: "public" });
+
+  // Re-render fresh instance to inspect Versions and review: v3 (only historically private) offers "Publish for viewers",
+  // while v1 (previously public) offers "Restore for viewers", both using expectedPublication=3 + audience="public".
+  mounted.unmount();
+  const mounted2 = render(<SceneRepairPanel {...props(media)} requirePublication />);
+  fireEvent.click(mounted2.getByText("Versions and review"));
+  expect(mounted2.getByText("Publish for viewers")).not.toBeNull();
+  fireEvent.click(mounted2.getByText("Publish for viewers"));
+  await waitFor(() => expect(writes).toHaveLength(2));
+  expect(writes[1]).toMatchObject({ action: "publish", versionId: "v3", expectedPublication: 3, audience: "public" });
+
+  mounted2.unmount();
+  const mounted3 = render(<SceneRepairPanel {...props(media)} requirePublication versionId="v1" />);
+  expect(mounted3.getByText("Restore for viewers")).not.toBeNull();
+  fireEvent.click(mounted3.getByText("Restore for viewers"));
+  await waitFor(() => expect(writes).toHaveLength(3));
+  expect(writes[2]).toMatchObject({ action: "publish", versionId: "v1", expectedPublication: 3, audience: "public" });
+});

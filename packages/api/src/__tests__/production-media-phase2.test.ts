@@ -670,8 +670,22 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     ]);
     expect(flagsPrivateOnly.get(wolfId)?.visualsReady).toBe(false);
 
+    // Historical private row stays valid under read_production_scene output contract (audience="private", revision=1).
+    const readWithHistoricalPrivate = await executeProductionMedia(db, producerUserId, "read_production_scene", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+    });
+    expect(readWithHistoricalPrivate.structuredContent).toMatchObject({
+      status: "ok",
+      expectedPublication: 1,
+      publications: [{ versionId: v1!.id, revision: 1, audience: "private" }],
+    });
+
     // State B: MCP Mystery caller cannot see or publish the pack scene (spoiler safety preserved),
-    // while MCP Omniscient caller CAN promote the existing verified private v1 to audience="public".
+    // while MCP Omniscient caller CAN promote the existing verified private v1 to public
+    // (omitting optional publicationAudience defaults to "public", and retrying with explicit "public"
+    // and the same requestId is idempotent with a single new publication row).
     const mysteryMcpRes = await executeProductionMedia(db, producerUserId, "publish_production_image", {
       gameIdOrSlug: fixture.werewolf.slug,
       audience: "mystery",
@@ -691,13 +705,29 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
       versionId: v1!.id,
       expectedVersion: 1,
       expectedPublication: 1,
-      publicationAudience: "public",
       requestId: "mcp-omniscient-pack-promote",
     });
     expect(omniscientMcpRes.structuredContent).toMatchObject({
       status: "ok",
       receipt: { accepted: true, code: "published" },
     });
+    const omniscientMcpRetry = await executeProductionMedia(db, producerUserId, "publish_production_image", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+      versionId: v1!.id,
+      expectedVersion: 1,
+      expectedPublication: 1,
+      publicationAudience: "public",
+      requestId: "mcp-omniscient-pack-promote",
+    });
+    expect(omniscientMcpRetry.structuredContent).toEqual(omniscientMcpRes.structuredContent);
+    const pubsAfterPromote = await db
+      .select()
+      .from(schema.visualMediaPublications)
+      .where(eq(schema.visualMediaPublications.sceneId, packSceneId));
+    expect(pubsAfterPromote).toHaveLength(2);
+    expect(pubsAfterPromote.filter(p => p.audience === "public")).toHaveLength(1);
 
     const planPublic = await planStudioMedia(db, wolfId, {
       momentIds: allMomentIds,

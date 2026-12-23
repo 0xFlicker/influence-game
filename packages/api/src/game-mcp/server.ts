@@ -1831,7 +1831,7 @@ function productionGameMcpTools(
     tool({
       name: "publish_production_image",
       title: "Publish a verified Studio scene image",
-      description: "Publish an inspected verified scene version to the explicit audience. Use read_production_scene for the exact version ID and revision guards. Reuse the request ID after an ambiguous response.",
+      description: "Publish an inspected verified scene version to public playback (Werewolf Mystery playback automatically excludes pack and hunt scenes). The audience argument selects scene inventory; use read_production_scene for the exact version ID and revision guards, and reuse the request ID after an ambiguous response.",
       inputSchema: productionMediaInputs.publish_production_image,
       outputSchema: productionMediaOutputs.publish_production_image,
       scopes: productionMediaScopes,
