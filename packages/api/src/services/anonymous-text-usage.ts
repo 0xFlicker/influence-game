@@ -180,14 +180,31 @@ export async function runAnonymousText<T>(
 
       let latestUsage: { promptTokens?: number; completionTokens?: number; estimatedCostMicrousd?: number | null } = {};
       const startedAtIso = new Date(nowMs).toISOString();
-      await completeCloudAnonymousRequest(
-        input.visitorHash,
-        input.requestKey,
-        "dispatched",
-        undefined,
-        ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-        { nowMs, metadata: { model: input.model, createdAt: startedAtIso } },
-      ).catch(() => {});
+      try {
+        await completeCloudAnonymousRequest(
+          input.visitorHash,
+          input.requestKey,
+          "dispatched",
+          undefined,
+          ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+          { nowMs, metadata: { model: input.model, createdAt: startedAtIso } },
+        );
+      } catch {
+        await decrementCloudAnonymousVisitorCount(input.visitorHash, { nowMs }).catch(() => {});
+        await completeCloudAnonymousRequest(
+          input.visitorHash,
+          input.requestKey,
+          "failed",
+          undefined,
+          ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+          { nowMs, metadata: { failedBeforeDispatch: true, createdAt: startedAtIso } },
+        ).catch(() => {});
+        throw new GenerationAdmissionError(
+          "admission_unavailable",
+          "The free House preview is temporarily unavailable. Try again shortly.",
+          503,
+        );
+      }
       const attempts = textProviderAttempts(2, async (usage) => {
         latestUsage = {
           promptTokens: usage.promptTokens,

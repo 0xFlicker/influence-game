@@ -13,6 +13,7 @@ import {
   setCloudRateLimitsTransportForTests,
   type CloudRateLimitsTransport,
 } from "../lib/aws-dynamodb-rate-limits.js";
+import { runAnonymousText } from "../services/anonymous-text-usage.js";
 import { setupTestDB } from "./test-utils.js";
 import { storeFields } from "../services/payload-storage.js";
 
@@ -405,5 +406,47 @@ describe("admin operations UX overhaul APIs", () => {
     expect(bOp.id).not.toContain(fullVisitorB);
     expect(bOp.id).not.toContain(secretReqKey);
     expect(bOp.createdAt).toBe(bOpSecond.createdAt);
+  });
+
+  test("runAnonymousText fails closed and releases allowance when cloud dispatch-state write fails", async () => {
+    let decremented = false;
+    let providerInvoked = false;
+    const mockTransport: Partial<CloudRateLimitsTransport> = {
+      async claimAnonymousRequest() {
+        return { status: "claimed" };
+      },
+      async consumeFixedWindow() {
+        return { allowed: true };
+      },
+      async incrementAnonymousVisitorCount() {
+        return { allowed: true, count: 1 };
+      },
+      async decrementAnonymousVisitorCount() {
+        decremented = true;
+      },
+      async completeAnonymousRequest(_visitorHash, _requestKey, state) {
+        if (state === "dispatched") throw new Error("DynamoDB write throttled");
+      },
+    };
+    setCloudRateLimitsTransportForTests(mockTransport as CloudRateLimitsTransport);
+
+    await expect(
+      runAnonymousText(
+        db,
+        {
+          visitorHash: "visitor-dispatch-fail",
+          requestKey: "req-dispatch-fail",
+          model: "gpt-anon",
+          payload: { message: "hello" },
+        },
+        async () => {
+          providerInvoked = true;
+          return { ok: true };
+        },
+      ),
+    ).rejects.toThrow("The free House preview is temporarily unavailable");
+
+    expect(providerInvoked).toBe(false);
+    expect(decremented).toBe(true);
   });
 });
