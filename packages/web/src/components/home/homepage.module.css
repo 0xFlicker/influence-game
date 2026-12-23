@@ -1483,7 +1483,7 @@
 @media (max-width: 720px) {
   .broadcastStage {
     --stage-min-h: 340px;
-    --stage-min-hud-h: 204px;
+    --stage-min-hud-h: 228px;
     --stage-hud-pad-gap: 8px;
     height: clamp(var(--stage-min-h), var(--stage-avail-h), 840px);
   }

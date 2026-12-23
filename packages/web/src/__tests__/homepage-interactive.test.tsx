@@ -1018,10 +1018,49 @@ describe("HomepageBroadcastStage", () => {
             expect(scrollCalls[3]!.top).toBe(200 - 40 - 12);
             Object.defineProperty(window, "scrollY", { configurable: true, value: prevScrollY });
 
+            // F-018: Forward Tab out of the Ideas dialog onto composer controls (trigger, textarea, submit)
+            // obscured behind the consent banner also scrolls each focused control into view.
+            const submitBtn = fullHome.getByRole("button", { name: "Create contestant" });
+            const origTriggerRect = ideasBtn.getBoundingClientRect;
+            const origInputRect = aiInput.getBoundingClientRect;
+            const origSubmitRect = submitBtn.getBoundingClientRect;
+            ideasBtn.getBoundingClientRect = () =>
+              ({ left: 16, top: 389, width: 80, height: 38, right: 96, bottom: 427, x: 16, y: 389, toJSON: () => ({}) }) as DOMRect;
+            aiInput.getBoundingClientRect = () =>
+              ({ left: 106, top: 389, width: 500, height: 38, right: 606, bottom: 427, x: 106, y: 389, toJSON: () => ({}) }) as DOMRect;
+            submitBtn.getBoundingClientRect = () =>
+              ({ left: 616, top: 389, width: 38, height: 38, right: 654, bottom: 427, x: 616, y: 389, toJSON: () => ({}) }) as DOMRect;
+            try {
+              fireEvent.focus(ideasBtn);
+              expect(scrollCalls.length).toBe(5);
+              expect(scrollCalls[4]!.top).toBe(427 - 366 + 12);
+              fireEvent.focus(aiInput);
+              expect(scrollCalls.length).toBe(6);
+              expect(scrollCalls[5]!.top).toBe(427 - 366 + 12);
+              fireEvent.focus(submitBtn);
+              expect(scrollCalls.length).toBe(7);
+              expect(scrollCalls[6]!.top).toBe(427 - 366 + 12);
+            } finally {
+              ideasBtn.getBoundingClientRect = origTriggerRect;
+              aiInput.getBoundingClientRect = origInputRect;
+              submitBtn.getBoundingClientRect = origSubmitRect;
+            }
+
             fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
           } finally {
             Element.prototype.getBoundingClientRect = prevGetBoundingClientRect;
           }
+
+          // F-019: Compact boundary (375x534 with 171px consent banner and 82px dock -> 363px available
+          // < 69 + 228 + 82 + 8 = 387px) switches to static flow so square-avatar thinking bubbles cannot hit footer.
+          document.documentElement.style.setProperty("--consent-banner-height", "171px");
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 375 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 534 });
+          mockDockHeight = 82;
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
           document.documentElement.style.removeProperty("--consent-banner-height");
 
           // F-014: Resizing across the 520px CSS breakpoint (844x530 -> 844x510, no consent banner)
@@ -1042,9 +1081,9 @@ describe("HomepageBroadcastStage", () => {
             window.dispatchEvent(new Event("resize"));
           });
           expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
-          expect(scrollCalls.length).toBe(5);
+          expect(scrollCalls.length).toBe(8);
           // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
-          expect(scrollCalls[4]!.top).toBe(987);
+          expect(scrollCalls[7]!.top).toBe(987);
         } finally {
           window.scrollTo = prevScrollTo;
         }

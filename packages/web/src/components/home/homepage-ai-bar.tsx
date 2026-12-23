@@ -263,7 +263,10 @@ export function HomepageAiBar({
         const consentHeight = Number.parseFloat(consentRaw) || 0;
         const availAboveConsent = window.innerHeight - consentHeight;
         const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
-        const minHudNeeded = isCompact ? 204 : 260;
+        // Compact 228px matches CSS --stage-min-hud-h (76px top bar + 22px min chin + 28px thinking
+        // gap + 60px single-line cramped bubble + 6px pad + 36px footer) so square-avatar thinking
+        // bubbles never collide with the footer in sticky mode (F-019).
+        const minHudNeeded = isCompact ? 228 : 260;
         const hudGap = isCompact ? 8 : 12;
         // Align with the CSS @media (max-height: 520px) static-flow breakpoint (F-014).
         const fitsSticky =
@@ -431,7 +434,15 @@ export function HomepageAiBar({
       : "Create contestant";
 
   return (
-    <div ref={dockRef} className={styles.aiDockBand}>
+    <div
+      ref={dockRef}
+      className={styles.aiDockBand}
+      onFocus={(event) => {
+        if (event.target instanceof HTMLElement) {
+          ensureStaticElementVisible(event.target);
+        }
+      }}
+    >
       <form
         className={styles.aiDockForm}
         onSubmit={(event) => {
@@ -459,11 +470,6 @@ export function HomepageAiBar({
               role="dialog"
               aria-label="Character ideas"
               className={styles.ideasPopover}
-              onFocus={(event) => {
-                if (event.target instanceof HTMLElement) {
-                  ensureStaticElementVisible(event.target);
-                }
-              }}
             >
               <div className={styles.ideasPopoverHead}>
                 <span>Ideas</span>
