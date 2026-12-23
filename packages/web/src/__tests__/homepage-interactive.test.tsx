@@ -1210,6 +1210,42 @@ describe("HomepageBroadcastStage", () => {
             expect(scrollCalls.length).toBe(13);
             expect(scrollCalls[12]!.top).toBe(427 - 316 + 12);
             document.documentElement.style.removeProperty("--consent-banner-height");
+
+            // F-025: Width-only responsive reflow in static flow (720x510 -> 721x510, no consent banner)
+            // pushing a focused playback control below the viewport scrolls it back into view, while
+            // unchanged dimensions cause zero incidental scrolling.
+            const watchLink = fullHome.container.querySelector("section a") as HTMLElement;
+            const origWatchRect = watchLink.getBoundingClientRect;
+            let watchBounds = { top: 430, bottom: 466 };
+            watchLink.getBoundingClientRect = () =>
+              ({ left: 260, top: watchBounds.top, width: 90, height: 36, right: 350, bottom: watchBounds.bottom, x: 260, y: watchBounds.top, toJSON: () => ({}) }) as DOMRect;
+            try {
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 720 });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              watchLink.focus();
+              expect(scrollCalls.length).toBe(13);
+
+              // Crossing 720 -> 721 widens to desktop 580px min stage height, pushing Watch to 590..626
+              watchBounds = { top: 590, bottom: 626 };
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 721 });
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              expect(scrollCalls.length).toBe(14);
+              expect(scrollCalls[13]!.top).toBe(626 - 510 + 12);
+
+              // Unchanged dimensions (721x510) do not trigger incidental scrolling on ordinary re-sync
+              watchBounds = { top: 200, bottom: 236 };
+              act(() => {
+                dockObserverCb?.();
+              });
+              expect(scrollCalls.length).toBe(14);
+            } finally {
+              watchLink.getBoundingClientRect = origWatchRect;
+            }
           } finally {
             aiInput.getBoundingClientRect = origStaticInputRect;
           }

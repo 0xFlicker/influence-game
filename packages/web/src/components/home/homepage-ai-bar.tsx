@@ -260,6 +260,7 @@ export function HomepageAiBar({
       typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
     let lastMeasuredDockHeight = 0;
     let prevUsableBottom: number | null = null;
+    let prevViewportWidth: number | null = null;
 
     const syncDockLayout = () => {
       let measured = Math.ceil(dockEl.getBoundingClientRect().height);
@@ -286,9 +287,11 @@ export function HomepageAiBar({
         const consentHeight = Number.parseFloat(consentRaw) || 0;
         const availAboveConsent = window.innerHeight - consentHeight;
         const usableBottom = Math.max(0, availAboveConsent);
-        const usableHeightShrank =
-          prevUsableBottom !== null && usableBottom < prevUsableBottom;
+        const viewportReflowed =
+          (prevUsableBottom !== null && usableBottom < prevUsableBottom)
+          || (prevViewportWidth !== null && window.innerWidth !== prevViewportWidth);
         prevUsableBottom = usableBottom;
+        prevViewportWidth = window.innerWidth;
         const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
         // Compact 292px matches CSS --stage-min-hud-h (worst-case 96px top bar + 43px min square-avatar
         // chin at 0.18 scale + 28px thinking gap + 64px cramped bubble + 6px pad + 52px stacked footer)
@@ -344,7 +347,7 @@ export function HomepageAiBar({
               }
             }
           } else if (
-            usableHeightShrank
+            viewportReflowed
             && typeof document !== "undefined"
             && document.activeElement instanceof HTMLElement
             && host.contains(document.activeElement)
