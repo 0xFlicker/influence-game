@@ -719,6 +719,13 @@ export function AgentCreationChat({
 
   useEffect(() => {
     if (pendingDirectSend === null || locked || ended || inFlight.current) return;
+    if (!anonymous || !siteKey || humanSessionValid || anonymousUsed) {
+      const queued = pendingDirectSend;
+      setPendingDirectSend(null);
+      setForceInlineHumanCheck(false);
+      void send(queued);
+      return;
+    }
     if (inlineHumanProof) {
       const queued = pendingDirectSend;
       setPendingDirectSend(null);
@@ -729,7 +736,17 @@ export function AgentCreationChat({
       setPendingDirectSend(null);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- send reads current render closures intentionally
-  }, [pendingDirectSend, inlineHumanProof, inlineHumanState, locked, ended]);
+  }, [
+    pendingDirectSend,
+    inlineHumanProof,
+    inlineHumanState,
+    locked,
+    ended,
+    anonymous,
+    anonymousUsed,
+    humanSessionValid,
+    siteKey,
+  ]);
 
   useEffect(() => {
     if (!autoSendRequest || locked || ended || inFlight.current) return;
@@ -1061,7 +1078,7 @@ export function AgentCreationChat({
                   <button
                     key={`${section}-${selectionVersion}`}
                     type="button"
-                    disabled={locked}
+                    disabled={locked || verifyingHuman}
                     onClick={() =>
                       setSections((current) =>
                         current.filter((value) => value !== section),
@@ -1109,7 +1126,7 @@ export function AgentCreationChat({
                       <button
                         key={id}
                         type="button"
-                        disabled={locked}
+                        disabled={locked || verifyingHuman}
                         onClick={() =>
                           onCreationTraitIdsChange(
                             creationTraitIds.filter((value) => value !== id),
@@ -1130,7 +1147,7 @@ export function AgentCreationChat({
                 {onCreationTraitIdsChange && (
                   <button
                     type="button"
-                    disabled={locked}
+                    disabled={locked || verifyingHuman}
                     aria-expanded={ingredientsOpen}
                     aria-haspopup="dialog"
                     aria-label={
@@ -1138,7 +1155,15 @@ export function AgentCreationChat({
                         ? "Look & style"
                         : "Character ideas"
                     }
-                    onClick={() => setIngredientsOpen((open) => !open)}
+                    onClick={() => {
+                      setIngredientsOpen((open) => {
+                        const next = !open;
+                        if (next && pendingDirectSend === null) {
+                          setForceInlineHumanCheck(false);
+                        }
+                        return next;
+                      });
+                    }}
                     className={`agent-composer-trigger inline-flex shrink-0 items-center gap-1.5 rounded-xl border px-2.5 py-1.5 text-xs font-medium transition-colors disabled:opacity-40 ${
                       ingredientsOpen || hasIngredients
                         ? "border-amber-200/45 bg-amber-200/15 text-amber-100"

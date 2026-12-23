@@ -445,7 +445,15 @@ export function HomepageAiBar({
               aria-label="Ideas"
               data-active={ideasOpen || undefined}
               disabled={locked}
-              onClick={() => setIdeasOpen((open) => !open)}
+              onClick={() => {
+                setIdeasOpen((open) => {
+                  const next = !open;
+                  if (next && pendingIdea === null) {
+                    setHumanCheckRequested(false);
+                  }
+                  return next;
+                });
+              }}
             >
               <span aria-hidden="true">✦</span>
               <span>Ideas</span>

@@ -328,6 +328,8 @@ test("ingredient-only direct submission with empty composer resumes once deferre
   expect(turnstileCallback).toBeNull();
   fireEvent.click(view.getByRole("button", { name: "Send" }));
   await waitFor(() => expect(turnstileCallback).not.toBeNull());
+  expect((view.getByRole("button", { name: "Character ideas" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((view.getByRole("button", { name: /^Remove .* ingredient$/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(paths.filter(path => path.endsWith("/anonymous") && path.startsWith("POST"))).toEqual([]);
   await act(async () => {
     turnstileCallback?.("raw-ingredient-token");
@@ -337,6 +339,53 @@ test("ingredient-only direct submission with empty composer resumes once deferre
     "POST /api/agent-profiles/anonymous/warm",
     "POST /api/agent-profiles/anonymous",
   ]);
+});
+
+test("delayed anonymous usage response resolves queued submission for both valid human session and exhausted allowance (F-001)", async () => {
+  let resolveUsage!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && (!init?.method || init.method === "GET")) {
+      return new Promise<Response>((resolve) => {
+        resolveUsage = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render() {
+      return "delayed-usage-widget";
+    },
+    remove() {},
+  };
+
+  // Case 1: delayed GET /anonymous returns humanSessionValid=true -> resumes and sends immediately
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea, { target: { value: "A veiled strategist" } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(textarea.disabled).toBe(true));
+
+  await act(async () => {
+    resolveUsage(Response.json({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: true }));
+  });
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  view.unmount();
+
+  // Case 2: delayed GET /anonymous returns used=true -> routes to signup and unlocks composer
+  const view2 = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  const textarea2 = view2.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  fireEvent.input(textarea2, { target: { value: "A second strategist" } });
+  fireEvent.click(view2.getByRole("button", { name: "Send" }));
+  await waitFor(() => expect(textarea2.disabled).toBe(true));
+
+  await act(async () => {
+    resolveUsage(Response.json({ used: true, count: 3, limit: 3, remaining: 0, humanSessionValid: false }));
+  });
+  await waitFor(() => expect(signupCalls).toBe(1));
+  expect(textarea2.disabled).toBe(false);
 });
 
 test("Act II visual pre-pass failure preserves selected traits and note, retries after auth, and never starts artwork on a stale brief if retry fails", async () => {

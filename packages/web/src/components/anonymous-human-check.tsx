@@ -172,6 +172,7 @@ export function AnonymousHumanCheck({
               onClick={() => {
                 setState("idle");
                 setNotice("");
+                onStateChangeRef.current?.("idle");
                 setChallenge((value) => value + 1);
                 onRetry?.();
               }}

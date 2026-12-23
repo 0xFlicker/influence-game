@@ -445,6 +445,7 @@ test("CreationCta defers Turnstile until Enter submit, completes warm check for 
   fireEvent.keyDown(textarea, { key: "Enter" });
   await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
   expect(capturedAppearance).toBe("interaction-only");
+  expect((textarea as HTMLTextAreaElement).disabled).toBe(true);
   expect(view.queryByText(/Complete the quick human check/i)).toBeNull();
   expect(pushedRoutes).toEqual([]);
 

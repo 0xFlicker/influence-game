@@ -443,7 +443,15 @@ export function CreationCta({
               aria-label="Character ideas"
               data-active={ideasOpen || undefined}
               disabled={busy || waitingForCheck}
-              onClick={() => setIdeasOpen((open) => !open)}
+              onClick={() => {
+                setIdeasOpen((open) => {
+                  const next = !open;
+                  if (next && !pendingSubmit) {
+                    setHumanCheckRequested(false);
+                  }
+                  return next;
+                });
+              }}
             >
               <span aria-hidden="true">✦</span>
               <span>Ideas</span>
@@ -519,6 +527,7 @@ export function CreationCta({
 
   return (
     <form
+      className={s.dockForm}
       onSubmit={(event) => {
         event.preventDefault();
         void start();
@@ -542,7 +551,21 @@ export function CreationCta({
         </div>
       )}
       {composer && (
-        <>
+        <div className={s.dockComposerWrap}>
+          {showHumanCheck && (
+            <div className={s.humanCheckPopover}>
+              <AnonymousHumanCheck
+                variant="campaign"
+                resetKey={humanCheckResetKey}
+                promptNotice={promptNotice}
+                onProofChange={setHumanProof}
+                onStateChange={setHumanCheckState}
+                onRetry={() => {
+                  if (idea.trim()) setPendingSubmit(true);
+                }}
+              />
+            </div>
+          )}
           <label htmlFor="character-idea">
             {existingDraft ? "Or start someone new" : "Who do you have in mind?"}
           </label>
@@ -550,6 +573,7 @@ export function CreationCta({
             ref={textareaRef}
             id="character-idea"
             maxLength={1200}
+            disabled={busy || waitingForCheck}
             value={idea}
             onChange={(event) => setIdea(event.target.value)}
             onInput={(event) => setIdea(event.currentTarget.value)}
@@ -572,30 +596,19 @@ export function CreationCta({
                 type="button"
                 className={s.seed}
                 aria-pressed={idea === spark.prompt}
+                disabled={busy || waitingForCheck}
                 onClick={() => {
+                  if (busy || waitingForCheck) return;
                   setIdea(spark.prompt);
                   setError("");
+                  setHumanCheckRequested(false);
                 }}
               >
                 {spark.label}
               </button>
             ))}
           </div>
-          {showHumanCheck && (
-            <div className="mb-3.5 mt-3">
-              <AnonymousHumanCheck
-                variant="campaign"
-                resetKey={humanCheckResetKey}
-                promptNotice={promptNotice}
-                onProofChange={setHumanProof}
-                onStateChange={setHumanCheckState}
-                onRetry={() => {
-                  if (idea.trim()) setPendingSubmit(true);
-                }}
-              />
-            </div>
-          )}
-        </>
+        </div>
       )}
       <button
         className={s.primary}
