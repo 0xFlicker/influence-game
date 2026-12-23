@@ -36,9 +36,8 @@ export function HomepageHero({
 }) {
   return (
     <main className={styles.home}>
-      <HomepageHeroInteractive initialScenes={initialScenes} />
-
-      <div className={styles.inner}>
+      <HomepageHeroInteractive initialScenes={initialScenes}>
+        <div className={styles.inner}>
         <section className={styles.games} aria-label="Games at The House">
           <article className={styles.game} data-game="influence">
             <Image
@@ -125,6 +124,7 @@ export function HomepageHero({
           </Link>
         </p>
       </div>
+      </HomepageHeroInteractive>
     </main>
   );
 }

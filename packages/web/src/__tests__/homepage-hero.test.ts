@@ -61,4 +61,61 @@ describe("homepage broadcast revamp contract", () => {
     expect(speechRule).not.toContain("overflow: hidden");
     expect(homeCssSource).not.toMatch(/\.thoughtBubbleText,\s*\.speechBubbleQuote p\s*\{[^}]*-webkit-line-clamp/);
   });
+
+  it("docks the AI assistant bar to the bottom of the viewport with consent-banner awareness, live dock-height HUD clearance, and scrollable bounded Ideas popover", () => {
+    const dockRule = homeCssSource.match(/\.aiDockBand\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(dockRule).toContain("position: sticky");
+    expect(dockRule).toContain("bottom: var(--consent-banner-height, 0px)");
+    expect(dockRule).toContain("--ai-dock-height");
+
+    const stageRule = homeCssSource.match(/\.broadcastStage\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(stageRule).toContain("--stage-min-hud-h");
+    expect(stageRule).toContain("--stage-max-overshoot");
+    expect(stageRule).toContain("--stage-bottom-overshoot: min(");
+    expect(stageRule).toContain("--ai-dock-height");
+    expect(stageRule).toContain("safe-area-inset-bottom");
+
+    const hudPaddingRules = (homeCssSource.match(/\.stageHud\s*\{[^}]*\}/g) ?? []).filter(
+      (rule) => /\bpadding\s*:|\bpadding-bottom\s*:/.test(rule),
+    );
+    expect(hudPaddingRules.length).toBeGreaterThanOrEqual(2);
+    for (const rule of hudPaddingRules) {
+      expect(rule).toContain("--stage-dock-h");
+      expect(rule).toContain("--stage-bottom-overshoot");
+    }
+
+    const belowActiveActorRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowActiveActorRule).toContain("transition:");
+    expect(belowActiveActorRule).not.toContain("transform 640ms");
+
+    const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(popoverRule).toContain("display: flex");
+    expect(popoverRule).toContain("max-height:");
+    expect(popoverRule).not.toContain("max(\n    140px");
+    expect(popoverRule).toContain("--consent-banner-height");
+    expect(popoverRule).toContain("--ai-dock-height");
+
+    expect(homeCssSource).toContain('.home[data-dock-flow="static"] .aiDockBand');
+    expect(homeCssSource).toContain('.home[data-dock-flow="static"] .ideasPopover');
+    expect(homeCssSource).toContain("scroll-margin-bottom:");
+    expect(homeCssSource).toContain("@media (max-height: 520px)");
+
+    const popoverHeadRule = homeCssSource.match(/\.ideasPopoverHead\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(popoverHeadRule).toContain("flex: none");
+
+    const ideasGridRule = homeCssSource.match(/\.ideasGrid\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(ideasGridRule).toContain("overflow-y: auto");
+    expect(ideasGridRule).toContain("min-height: 0");
+  });
+
+  it("shows full-body characters down to their feet without bottom mask fade", () => {
+    const actorFrameRules = homeCssSource.match(/[^\n]*\.stageActorFrame\s*\{[^}]*\}/g) ?? [];
+    expect(actorFrameRules.length).toBeGreaterThan(0);
+    for (const rule of actorFrameRules) {
+      expect(rule).not.toContain("mask-image");
+    }
+    const actorImgRule = homeCssSource.match(/\.stageActorImg\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(actorImgRule).toContain("height: 100%");
+  });
 });

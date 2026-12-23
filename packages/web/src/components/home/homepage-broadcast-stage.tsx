@@ -75,15 +75,28 @@ const useIsomorphicLayoutEffect = typeof window !== "undefined" ? useLayoutEffec
 // Mirrors composed-room.tsx default head box and active foreground CSS framing in homepage.module.css.
 const DEFAULT_CUTOUT_HEAD: HomepageHeadRectangle = { x: 0.39, y: 0.03, width: 0.22, height: 0.14 };
 const DEFAULT_AVATAR_HEAD: HomepageHeadRectangle = { x: 0.18, y: 0.22, width: 0.64, height: 0.44 };
-const ACTIVE_ACTOR_SCALE = 1.13;
-const ACTIVE_ACTOR_TRANSLATE_Y = -4;
-const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 0.2;
-const ACTOR_IMG_HEIGHT_RATIO = 1.48;
+const ACTIVE_ACTOR_SCALE = 1.06;
+const BELOW_ACTOR_SCALE = 1.0;
+const BELOW_ACTOR_MIN_SCALE = 0.28;
+const ACTIVE_ACTOR_TRANSLATE_Y = 0;
+const ACTIVE_ACTOR_ORIGIN_Y_RATIO = 1.0;
+const ACTOR_IMG_HEIGHT_RATIO = 1.0;
+const DESKTOP_CAST_TOP_INSET = 64;
+const DESKTOP_CAST_BOTTOM_INSET = 80;
 const MIN_BESIDE_BUBBLE_WIDTH = 220;
 const DESKTOP_BUBBLE_MAX_WIDTH = 580;
-const DESKTOP_TOP_BUBBLE_MAX_WIDTH = 720;
+const DESKTOP_BELOW_BUBBLE_MAX_WIDTH = 720;
 const MOBILE_BUBBLE_MAX_HEIGHT = 220;
 const BUBBLE_MIN_HEIGHT = 180;
+const BELOW_BUBBLE_MIN_HEIGHT = 96;
+const BELOW_BUBBLE_FLOOR_HEIGHT = 72;
+const CRAMPED_BELOW_ANCHOR_MAX_HEIGHT = 145;
+const CRAMPED_BELOW_BUBBLE_MIN_HEIGHT = 64;
+const CRAMPED_BELOW_THINKING_GAP = 28;
+const CRAMPED_BELOW_SPEECH_GAP = 12;
+const BELOW_HEAD_MIN_CLEARANCE = 88;
+const BELOW_HEAD_SPEECH_GAP = 20;
+const BELOW_HEAD_THINKING_GAP = 44;
 
 function seekTimeForPageFraction(fraction: number, duration: number): number {
   if (fraction <= 0) return 0;
@@ -164,9 +177,14 @@ interface MeasuredHeadAnchor {
   headX: number;
   headY: number;
   headRadius: number;
-  /** Stable head center X and radius computed at the 88% beside-layout height so top-vs-beside placement never oscillates. */
+  /** Stable head center X and radius computed at the invariant desktop beside-layout height so below-vs-beside placement never oscillates. */
   besideHeadX: number;
   besideHeadRadius: number;
+  /** Unscaled top-pinned cast coordinates used to scale portraits and position bubbles cleanly below faces without feedback loops. */
+  belowCastTopOffset: number;
+  belowChinFromCastTop: number;
+  belowActorCenterOffset: number;
+  belowLocalHeadOffsetX: number;
   anchorWidth: number;
   anchorHeight: number;
 }
@@ -541,6 +559,7 @@ export function HomepageBroadcastStage({
   const pendingAudioPageSeekRef = useRef<{ key: string; fraction: number } | null>(null);
   const pointerStartRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const suppressNextClickRef = useRef(false);
+  const stageRef = useRef<HTMLElement | null>(null);
   const castLayerRef = useRef<HTMLDivElement | null>(null);
   const bubbleAnchorRef = useRef<HTMLDivElement | null>(null);
   const activeActorElRef = useRef<HTMLDivElement | null>(null);
@@ -679,40 +698,136 @@ export function HomepageBroadcastStage({
     const availableRoom = side === "right" ? roomRight : roomLeft;
     const width = Math.min(DESKTOP_BUBBLE_MAX_WIDTH, Math.max(MIN_BESIDE_BUBBLE_WIDTH, Math.floor(availableRoom)));
     const left = side === "right" ? rightStart : leftEnd - width;
-    const maxHeight = Math.max(BUBBLE_MIN_HEIGHT, Math.floor(measuredHead.anchorHeight - 16));
+    const verticalInset = measuredHead.anchorHeight < BUBBLE_MIN_HEIGHT ? 8 : 16;
+    const availableHeight = Math.floor(measuredHead.anchorHeight - verticalInset);
+    const maxHeight =
+      availableHeight < BUBBLE_MIN_HEIGHT
+        ? Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, availableHeight)
+        : availableHeight;
     return { side, left, width, maxHeight };
   }, [activeBeat?.thinking, compactViewport, effectiveSubPhase, measuredHead]);
 
+  // Compute below-head portrait scale & clearance from unscaled top-pinned geometry.
+  // Scaling uses the beat's widest tail gap (thinking when present) so the speaker holds one
+  // steady scale across thinking -> speaking while never allowing bubbles or tails to cover faces.
+  const belowLayout = useMemo(() => {
+    if (!measuredHead) {
+      return {
+        actorScale: BELOW_ACTOR_SCALE,
+        belowHeadX: null as number | null,
+        belowHeadBottomY: null as number | null,
+        belowHeadClearance: BELOW_HEAD_MIN_CLEARANCE,
+        belowAvailableHeight: null as number | null,
+        cramped: false,
+      };
+    }
+    const regularWorstTailGap = activeBeat?.thinking
+      ? BELOW_HEAD_THINKING_GAP
+      : BELOW_HEAD_SPEECH_GAP;
+    const regularMinClearance = Math.max(
+      0,
+      Math.ceil(
+        measuredHead.belowCastTopOffset
+          + measuredHead.belowChinFromCastTop * BELOW_ACTOR_MIN_SCALE
+          + regularWorstTailGap,
+      ),
+    );
+    const regularFits =
+      measuredHead.anchorHeight - regularMinClearance - 10 >= BELOW_BUBBLE_MIN_HEIGHT;
+    const cramped = measuredHead.anchorHeight < CRAMPED_BELOW_ANCHOR_MAX_HEIGHT || !regularFits;
+    const bottomPad = cramped ? 6 : 10;
+    const minBubbleH = cramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_MIN_HEIGHT;
+    const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
+    const speechGap = cramped ? CRAMPED_BELOW_SPEECH_GAP : BELOW_HEAD_SPEECH_GAP;
+    const maxHeadSpace = Math.max(
+      cramped ? 24 : 48,
+      Math.floor(measuredHead.anchorHeight - minBubbleH - bottomPad),
+    );
+    const beatWorstTailGap = activeBeat?.thinking ? thinkingGap : speechGap;
+    const currentTailGap = isThinkingSubPhase ? thinkingGap : speechGap;
+    const unscaledWorstClearance =
+      measuredHead.belowCastTopOffset + measuredHead.belowChinFromCastTop + beatWorstTailGap;
+
+    let actorScale = BELOW_ACTOR_SCALE;
+    if (unscaledWorstClearance > maxHeadSpace && measuredHead.belowChinFromCastTop > 0) {
+      const availableChinFromCastTop =
+        maxHeadSpace - beatWorstTailGap - measuredHead.belowCastTopOffset;
+      actorScale = clamp(
+        availableChinFromCastTop / measuredHead.belowChinFromCastTop,
+        cramped ? 0.18 : BELOW_ACTOR_MIN_SCALE,
+        BELOW_ACTOR_SCALE,
+      );
+    }
+
+    const belowHeadBottomY =
+      measuredHead.belowCastTopOffset + measuredHead.belowChinFromCastTop * actorScale;
+    const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
+    const belowHeadX =
+      measuredHead.belowActorCenterOffset + measuredHead.belowLocalHeadOffsetX * actorScale;
+    const belowAvailableHeight = Math.floor(measuredHead.anchorHeight - belowHeadClearance - bottomPad);
+    return {
+      actorScale,
+      belowHeadX,
+      belowHeadBottomY,
+      belowHeadClearance,
+      belowAvailableHeight,
+      cramped,
+    };
+  }, [activeBeat?.thinking, isThinkingSubPhase, measuredHead]);
+
   const bubbleBudget = useMemo(() => {
     const isDense = activeFullText.length > DENSE_EXCERPT_CHARS;
+    const isCrampedBelow = !desktopBubbleGeometry && belowLayout.cramped;
+    const isCrampedBeside = Boolean(
+      desktopBubbleGeometry && measuredHead && measuredHead.anchorHeight < BUBBLE_MIN_HEIGHT,
+    );
+    const isCramped = isCrampedBelow || isCrampedBeside;
     const fontSize = compactViewport
       ? (isDense ? 12.25 : 13)
       : (isDense ? 13.5 : (isThinkingSubPhase ? 14.5 : 15));
     const lineHeight = compactViewport
       ? (isDense ? 1.36 : 1.4)
       : (isDense ? 1.4 : 1.44);
-    const paddingX = compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18);
-    const paddingY = compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14);
+    const paddingX = isCramped ? 14 : (compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18));
+    const paddingY = isCramped ? 8 : (compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14));
     const width = desktopBubbleGeometry
       ? desktopBubbleGeometry.width
       : !compactViewport
-        ? Math.min(DESKTOP_TOP_BUBBLE_MAX_WIDTH, Math.max(260, Math.floor(measuredHead?.anchorWidth ?? 640)))
+        ? Math.min(DESKTOP_BELOW_BUBBLE_MAX_WIDTH, Math.max(260, Math.floor(measuredHead?.anchorWidth ?? 640)))
         : Math.max(240, Math.floor(measuredHead?.anchorWidth ?? 358));
-    const maxHeight = desktopBubbleGeometry
-      ? desktopBubbleGeometry.maxHeight
-      : !compactViewport
-        ? Math.max(BUBBLE_MIN_HEIGHT, Math.floor((measuredHead?.anchorHeight ?? 380) * 0.58))
-        : MOBILE_BUBBLE_MAX_HEIGHT;
+    const belowHeadClearance = belowLayout.belowHeadClearance;
+    const belowAvailableHeight = belowLayout.belowAvailableHeight;
+    const belowCap = compactViewport ? MOBILE_BUBBLE_MAX_HEIGHT : 260;
     const contentWidth = Math.max(120, width - paddingX * 2 - 4);
     const speakerLabel = activeBeat?.speakerName ?? "";
     const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
-    const headerFontSize = isThinkingSubPhase ? 13.5 : 14;
+    const headerFontSize = isCramped ? 12 : (isThinkingSubPhase ? 13.5 : 14);
     const headerFontWeight = isThinkingSubPhase ? "500" : "600";
+    const headerMarginBottom = isCramped ? 3 : 6;
     // Reserve ~44px for the optional inline "88/88" page indicator + gap when estimating wrapped header height.
     const estimatedHeaderHeight =
-      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + 6;
+      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + headerMarginBottom;
     const chromeHeight = paddingY * 2 + 4 + estimatedHeaderHeight;
-    const maxTextHeight = Math.max(60, maxHeight - chromeHeight);
+    // Always reserve at least one full body line (+1px rounding margin) so paginateSpeech never splits
+    // ordinary short dialogue character-by-character on cramped viewports (F-007, F-008).
+    const singleLineTextHeight = Math.ceil(fontSize * lineHeight) + 1;
+    const minTextFloor = isCramped ? singleLineTextHeight : Math.max(36, singleLineTextHeight);
+    const crampedMinHeight = Math.max(CRAMPED_BELOW_BUBBLE_MIN_HEIGHT, chromeHeight + singleLineTextHeight);
+    const belowFloor = isCrampedBelow ? crampedMinHeight : BELOW_BUBBLE_FLOOR_HEIGHT;
+    const maxHeight = desktopBubbleGeometry
+      ? isCrampedBeside
+        ? Math.max(crampedMinHeight, desktopBubbleGeometry.maxHeight)
+        : desktopBubbleGeometry.maxHeight
+      : belowAvailableHeight !== null
+        ? clamp(
+            belowAvailableHeight,
+            Math.min(BELOW_BUBBLE_MIN_HEIGHT, Math.max(belowFloor, belowAvailableHeight)),
+            belowCap,
+          )
+        : !compactViewport
+          ? Math.max(BUBBLE_MIN_HEIGHT, 220)
+          : MOBILE_BUBBLE_MAX_HEIGHT;
+    const maxTextHeight = Math.max(minTextFloor, maxHeight - chromeHeight);
     return {
       fontSize,
       lineHeight,
@@ -721,18 +836,25 @@ export function HomepageBroadcastStage({
       headerText,
       headerFontSize,
       headerFontWeight,
+      headerMarginBottom,
       chromeHeight,
       maxHeight,
       maxTextHeight,
+      minTextFloor,
+      belowHeadClearance,
+      isCramped,
+      isCrampedBelow,
     };
   }, [
     activeBeat?.speakerName,
     activeFullText.length,
+    belowLayout.belowAvailableHeight,
+    belowLayout.belowHeadClearance,
+    belowLayout.cramped,
     compactViewport,
     desktopBubbleGeometry,
     isThinkingSubPhase,
-    measuredHead?.anchorHeight,
-    measuredHead?.anchorWidth,
+    measuredHead,
   ]);
 
   const estimatedPagination = useMemo(() => {
@@ -851,9 +973,12 @@ export function HomepageBroadcastStage({
         const singleHeaderHeight = headerProbe.getBoundingClientRect().height;
         const singleChromeHeight =
           singleHeaderHeight > 0
-            ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(singleHeaderHeight) + 6
+            ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(singleHeaderHeight) + bubbleBudget.headerMarginBottom
             : bubbleBudget.chromeHeight;
-        const singleMaxTextHeight = Math.max(60, bubbleBudget.maxHeight - singleChromeHeight);
+        const singleMaxTextHeight = Math.max(
+          bubbleBudget.minTextFloor,
+          bubbleBudget.maxHeight - singleChromeHeight,
+        );
 
         let chromeHeight = singleChromeHeight;
         let pages: string[];
@@ -864,9 +989,12 @@ export function HomepageBroadcastStage({
           const multiHeaderHeight = headerProbe.getBoundingClientRect().height;
           chromeHeight =
             multiHeaderHeight > 0
-              ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(multiHeaderHeight) + 6
+              ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(multiHeaderHeight) + bubbleBudget.headerMarginBottom
               : singleChromeHeight;
-          const multiMaxTextHeight = Math.max(60, bubbleBudget.maxHeight - chromeHeight);
+          const multiMaxTextHeight = Math.max(
+            bubbleBudget.minTextFloor,
+            bubbleBudget.maxHeight - chromeHeight,
+          );
           pages = paginateSpeech(activeFullText, (candidate) => measureBody(candidate) <= multiMaxTextHeight);
         }
 
@@ -2089,8 +2217,14 @@ export function HomepageBroadcastStage({
         Math.min(165, renderedW * 0.44),
       );
 
-      // Compute beside-vs-top clearance from stable 88% desktop height so 66% <-> 88% CSS changes cannot oscillate (F-033).
-      const stableDesktopBoxH = castRect.height * 0.88 * ACTOR_IMG_HEIGHT_RATIO;
+      // Compute beside-vs-below clearance from the invariant stage height minus desktop beside cast
+      // insets (64px top / 80px bottom) so toggling data-bubble-below cannot alter cast height and oscillate (F-001, F-033).
+      const stageRect = stageRef.current?.getBoundingClientRect() ?? null;
+      const stableDesktopCastH =
+        stageRect && stageRect.height > 0
+          ? Math.max(0, stageRect.height - DESKTOP_CAST_TOP_INSET - DESKTOP_CAST_BOTTOM_INSET)
+          : castRect.height;
+      const stableDesktopBoxH = stableDesktopCastH * 0.94 * ACTOR_IMG_HEIGHT_RATIO;
       const stableDesktopRenderedW = Math.min(boxW, stableDesktopBoxH * aspect);
       const stableDesktopImgLeft = (boxW - stableDesktopRenderedW) / 2;
       const stableDesktopLocalHeadOffsetX =
@@ -2102,12 +2236,21 @@ export function HomepageBroadcastStage({
         Math.min(165, stableDesktopRenderedW * 0.44),
       );
 
+      // Record unscaled top-pinned cast coordinates so belowLayout can size & clear the face cleanly.
+      const belowCastTopOffset = castRect.top - anchorRect.top;
+      const belowChinFromCastTop = (head.y + head.height) * renderedH;
+      const belowActorCenterOffset = actorCenterX - anchorRect.left;
+
       const next: MeasuredHeadAnchor = {
         headX: headScreenX - anchorRect.left,
         headY: headScreenY - anchorRect.top,
         headRadius,
         besideHeadX,
         besideHeadRadius,
+        belowCastTopOffset,
+        belowChinFromCastTop,
+        belowActorCenterOffset,
+        belowLocalHeadOffsetX: localHeadOffsetX,
         anchorWidth: anchorRect.width,
         anchorHeight: anchorRect.height,
       };
@@ -2118,6 +2261,10 @@ export function HomepageBroadcastStage({
         && Math.abs(prev.headRadius - next.headRadius) < 0.5
         && Math.abs(prev.besideHeadX - next.besideHeadX) < 0.5
         && Math.abs(prev.besideHeadRadius - next.besideHeadRadius) < 0.5
+        && Math.abs(prev.belowCastTopOffset - next.belowCastTopOffset) < 0.5
+        && Math.abs(prev.belowChinFromCastTop - next.belowChinFromCastTop) < 0.5
+        && Math.abs(prev.belowActorCenterOffset - next.belowActorCenterOffset) < 0.5
+        && Math.abs(prev.belowLocalHeadOffsetX - next.belowLocalHeadOffsetX) < 0.5
         && Math.abs(prev.anchorWidth - next.anchorWidth) < 0.5
         && Math.abs(prev.anchorHeight - next.anchorHeight) < 0.5
           ? prev
@@ -2128,6 +2275,7 @@ export function HomepageBroadcastStage({
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
+    if (stageRef.current) observer.observe(stageRef.current);
     if (castLayerRef.current) observer.observe(castLayerRef.current);
     if (bubbleAnchorRef.current) observer.observe(bubbleAnchorRef.current);
     if (activeActorElRef.current) observer.observe(activeActorElRef.current);
@@ -2139,9 +2287,13 @@ export function HomepageBroadcastStage({
   const desktopBubbleBox = useMemo(() => {
     if (!desktopBubbleGeometry || !measuredHead) return null;
     const { side, left, width } = desktopBubbleGeometry;
-    const bubbleHeight = Math.max(96, effectiveBubbleHeight);
-    const maxTop = Math.max(8, measuredHead.anchorHeight - bubbleHeight - 8);
-    const top = clamp(measuredHead.headY - 56, 8, maxTop);
+    const bubbleHeight = Math.max(
+      bubbleBudget.isCramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : 96,
+      effectiveBubbleHeight,
+    );
+    const verticalEdge = bubbleBudget.isCramped ? 4 : 8;
+    const maxTop = Math.max(verticalEdge, measuredHead.anchorHeight - bubbleHeight - verticalEdge);
+    const top = clamp(measuredHead.headY - 56, verticalEdge, maxTop);
     // HouseSpeechFrame uses a 2px border + 16px diamond caret (center at top + 2 + tailTop + 8 = top + tailTop + 10).
     const maxTailTop = Math.max(20, Math.min(bubbleHeight - 36, 280));
     const tailTop = clamp(measuredHead.headY - top - 10, 20, maxTailTop);
@@ -2160,25 +2312,45 @@ export function HomepageBroadcastStage({
           )
         : [];
     return { side, left, top, width, tailTop, thoughtCircles };
-  }, [desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
+  }, [bubbleBudget.isCramped, desktopBubbleGeometry, effectiveBubbleHeight, effectiveSubPhase, measuredHead]);
 
-  const bubbleSide: "left" | "right" | "top" = compactViewport
-    ? "top"
+  const bubbleSide: "left" | "right" | "below" = compactViewport
+    ? "below"
     : measuredHead
-      ? (desktopBubbleBox?.side ?? "top")
+      ? (desktopBubbleBox?.side ?? "below")
       : spotX <= 54
         ? "right"
         : "left";
 
-  const mobileTailLeft = measuredHead
-    ? `${clamp(Math.round(measuredHead.headX), 26, Math.max(26, Math.round(measuredHead.anchorWidth) - 42))}px`
-    : `clamp(26px, ${spotX}%, calc(100% - 42px))`;
+  // Convert the anchor-relative head X into the centered below-bubble's local coordinate system
+  // (max-width: 720px, centered via margin: 0 auto) so both upward thought dots and the speech
+  // frame caret (2px border + 16px rotated square -> center at left + 10) align directly below the chin (F-005).
+  const belowSlotWidth = measuredHead
+    ? Math.min(DESKTOP_BELOW_BUBBLE_MAX_WIDTH, measuredHead.anchorWidth)
+    : null;
+  const belowSlotOffsetX =
+    measuredHead && belowSlotWidth !== null
+      ? Math.max(0, (measuredHead.anchorWidth - belowSlotWidth) / 2)
+      : 0;
+  const belowTailCenterX =
+    belowLayout.belowHeadX !== null && belowSlotWidth !== null
+      ? clamp(
+          Math.round(belowLayout.belowHeadX - belowSlotOffsetX),
+          28,
+          Math.max(28, Math.round(belowSlotWidth) - 28),
+        )
+      : null;
+
+  const belowCaretLeft =
+    belowTailCenterX !== null
+      ? `${Math.max(18, belowTailCenterX - 10)}px`
+      : `clamp(24px, calc(${spotX}% - 10px), calc(100% - 40px))`;
 
   const speechTail =
-    bubbleSide === "top"
+    bubbleSide === "below"
       ? {
-          side: "bottom" as const,
-          style: { left: mobileTailLeft },
+          side: "top" as const,
+          style: { left: belowCaretLeft },
         }
       : bubbleSide === "right"
         ? { side: "left" as const, style: { top: desktopBubbleBox?.tailTop ?? 36 } }
@@ -2218,7 +2390,10 @@ export function HomepageBroadcastStage({
           ["--spot-x" as string]: `${spotX}%`,
         }
       : {
-          ["--spot-x" as string]: measuredHead && bubbleSide === "top" ? mobileTailLeft : `${spotX}%`,
+          ["--spot-x" as string]:
+            bubbleSide === "below" && belowTailCenterX !== null
+              ? `${belowTailCenterX}px`
+              : `${spotX}%`,
         };
 
     return (
@@ -2281,7 +2456,11 @@ export function HomepageBroadcastStage({
               style={{
                 position: "relative",
                 width: "100%",
-                padding: compactViewport ? "12px 16px" : "14px 18px",
+                padding: bubbleBudget.isCramped
+                  ? "8px 14px"
+                  : compactViewport
+                    ? "12px 16px"
+                    : "14px 18px",
                 zIndex: 10,
               }}
             >
@@ -2311,10 +2490,13 @@ export function HomepageBroadcastStage({
 
   return (
     <section
+      ref={stageRef}
       className={styles.broadcastStage}
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
-      data-bubble-top={bubbleSide === "top" ? "true" : undefined}
+      data-bubble-below={bubbleSide === "below" ? "true" : undefined}
+      data-cramped-below={bubbleBudget.isCrampedBelow ? "true" : undefined}
+      data-cramped-bubble={bubbleBudget.isCramped ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
       data-transitioning={transitioning || undefined}
       data-scene-loading={showLoadingHint ? "true" : undefined}
@@ -2381,9 +2563,18 @@ export function HomepageBroadcastStage({
         />
       )}
 
-      {/* Layer 2: 2.5D Sliding & Scaling Waist-Up Cast */}
+      {/* Layer 2: 2.5D Sliding & Scaling Full-Body Cast */}
       {activeScene && activeScene.actors.length > 0 && (
-        <div ref={castLayerRef} className={styles.stageCastLayer} data-cast-layer>
+        <div
+          ref={castLayerRef}
+          className={styles.stageCastLayer}
+          data-cast-layer
+          style={
+            bubbleSide === "below"
+              ? { ["--below-actor-scale" as string]: String(Number(belowLayout.actorScale.toFixed(4))) }
+              : undefined
+          }
+        >
           {activeScene.actors.map((actor, idx) => {
             const isActive = activeBeat ? actor.playerId === activeBeat.speakerId : idx === 0;
             return (
@@ -2442,7 +2633,16 @@ export function HomepageBroadcastStage({
           </div>
         </div>
 
-        <div ref={bubbleAnchorRef} className={styles.stageBubbleAnchor} data-bubble-anchor>
+        <div
+          ref={bubbleAnchorRef}
+          className={styles.stageBubbleAnchor}
+          data-bubble-anchor
+          style={
+            bubbleSide === "below"
+              ? { ["--below-head-clearance" as string]: `${bubbleBudget.belowHeadClearance}px` }
+              : undefined
+          }
+        >
           {renderHeadBubble()}
         </div>
 

@@ -451,11 +451,11 @@ describe("HomepageBroadcastStage", () => {
       return { bubbleAnchor };
     };
 
-    // Independent expected headY calculator matching CSS active transform (scale 1.13, translateY -4, origin 20% of 568)
+    // Independent expected headY calculator matching CSS active transform (scale 1.06, translateY 0, origin 100% / center bottom of 568)
     const expectedHeadY = (renderedH: number, rectY: number, rectH: number, actorH = 568) => {
       const localHeadY = (rectY + rectH / 2) * renderedH;
-      const originY = 710 - actorH + 0.2 * actorH;
-      const screenY = originY + (localHeadY - 0.2 * actorH) * 1.13 - 4;
+      const originY = 710;
+      const screenY = originY + (localHeadY - actorH) * 1.06;
       return screenY - 86;
     };
 
@@ -505,7 +505,7 @@ describe("HomepageBroadcastStage", () => {
     Object.defineProperty(fallbackAvatar, "naturalWidth", { configurable: true, value: 600 });
     Object.defineProperty(fallbackAvatar, "naturalHeight", { configurable: true, value: 900 });
     fireEvent.load(fallbackAvatar);
-    const expectedAvatarY = expectedHeadY(630, 0.22, 0.44);
+    const expectedAvatarY = expectedHeadY(568, 0.22, 0.44);
     const avatarSlot = anchorLow.querySelector('[data-side="right"]') as HTMLElement;
     const avatarTail = anchorLow.querySelector("[data-speech-tail]") as HTMLElement;
     const avatarCaretCenterY = Number.parseFloat(avatarSlot.style.top) + 2 + Number.parseFloat(avatarTail.style.top) + 8;
@@ -603,29 +603,31 @@ describe("HomepageBroadcastStage", () => {
       Object.defineProperty(crampedImg, "naturalWidth", { configurable: true, value: 800 });
       Object.defineProperty(crampedImg, "naturalHeight", { configurable: true, value: 1400 });
       fireEvent.load(crampedImg);
-      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(viewCramped.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
 
-      // Stepping from thinking to speaking keeps top placement stable (no 66% -> 88% actor jump, F-028)
+      // Stepping from thinking to speaking keeps below-head placement stable (no below <-> beside actor jump, F-028)
       clickStageSide(viewCramped.container, "right");
-      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
-      expect(crampedAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+      expect(viewCramped.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
+      expect(crampedAnchor.querySelector('[data-side="below"]')).toBeTruthy();
 
-      // Resizing cast layer to wide (1280px) exits top mode; dispatching an actor-only resize event updates caret to 88% headY (F-033)
+      // Resizing cast layer to wide (1280px) exits below-head mode; dispatching an actor-only resize event updates caret to 88% headY (F-033)
       width = 1280;
       dispatchResizeFor(crampedCast);
-      expect(viewCramped.container.querySelector('section[data-bubble-top="true"]')).toBeNull();
+      expect(viewCramped.container.querySelector('section[data-bubble-below="true"]')).toBeNull();
       actorHeight = 568;
       dispatchResizeFor(crampedActor);
       const wideSlot = crampedAnchor.querySelector('[data-side="right"]') as HTMLElement;
       const wideTail = crampedAnchor.querySelector("[data-speech-tail]") as HTMLElement;
       const wideCaretCenterY = Number.parseFloat(wideSlot.style.top) + 2 + Number.parseFloat(wideTail.style.top) + 8;
-      // 800x1400 cutout in 280x(568*1.48) -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
+      // 800x1400 cutout in 280x568 -> renderedH = 280 / (800/1400) = 490, DEFAULT_CUTOUT_HEAD y=0.03, h=0.14
       const expectedWideY = expectedHeadY(490, 0.03, 0.14, 568);
       expect(Math.abs(wideCaretCenterY - expectedWideY)).toBeLessThan(2);
       viewCramped.unmount();
 
-      // 6. Centered narrow-avatar threshold (920x750, 856px anchor, 450x1000 avatar) straddles old 220px threshold
-      //    and must stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      // 6. Centered narrow-avatar threshold (860x830, 796px anchor, 450x1000 avatar) straddles 220px threshold:
+      //    - Changing cast bounds (64/80 -> 78/80) on below-mode toggle must NOT oscillate (F-001, F-033)
+      //    - Centered 720px below-bubble (slotOffsetX = 38px) must align BOTH thinking dots and speech caret
+      //      directly under the speaker's head after accounting for slotOffsetX and 2px frame border (F-005)
       const narrowAvatarCentered: PublicHomepageScenesSnapshot = {
         ...SAMPLE_SCENES,
         influence: [
@@ -640,31 +642,122 @@ describe("HomepageBroadcastStage", () => {
         ],
       };
       const viewThresh = render(<HomepageBroadcastStage initialScenes={narrowAvatarCentered} />);
+      const threshStage = viewThresh.container.querySelector("section") as HTMLElement;
       const threshCast = viewThresh.container.querySelector("[data-cast-layer]") as HTMLDivElement;
       const threshAnchor = viewThresh.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
       const threshActor = viewThresh.container.querySelector('[data-active="true"]') as HTMLDivElement;
-      let threshActorH = 604; // 88% of 686
-      threshCast.getBoundingClientRect = () =>
-        ({ left: 0, top: 64, width: 920, height: 686, right: 920, bottom: 750, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      threshStage.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 860, height: 830, right: 860, bottom: 830, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      // Reflect real CSS cast inset shift when data-bubble-below toggles (64/80 -> 78/80)
+      threshCast.getBoundingClientRect = () => {
+        const isBelow = threshStage.getAttribute("data-bubble-below") === "true";
+        const top = isBelow ? 78 : 64;
+        const height = 830 - top - 80;
+        return { left: 0, top, width: 860, height, right: 860, bottom: top + height, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      };
       threshAnchor.getBoundingClientRect = () =>
-        ({ left: 32, top: 86, width: 856, height: 500, right: 888, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 32, top: 86, width: 796, height: 500, right: 828, bottom: 586, x: 32, y: 86, toJSON: () => ({}) }) as DOMRect;
       Object.defineProperty(threshActor, "offsetWidth", { configurable: true, value: 360 });
-      Object.defineProperty(threshActor, "offsetHeight", { configurable: true, get: () => threshActorH });
+      Object.defineProperty(threshActor, "offsetHeight", {
+        configurable: true,
+        get: () => (threshStage.getAttribute("data-bubble-below") === "true" ? 672 : 645),
+      });
       const threshImg = viewThresh.getByAltText("Claudia") as HTMLImageElement;
       Object.defineProperty(threshImg, "naturalWidth", { configurable: true, value: 450 });
       Object.defineProperty(threshImg, "naturalHeight", { configurable: true, value: 1000 });
       fireEvent.load(threshImg);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(threshStage.getAttribute("data-bubble-below")).toBe("true");
 
-      threshActorH = 453; // 66% of 686
+      // Dispatch cast + actor ResizeObserver callbacks after inset shift: must remain stably in below mode
+      dispatchResizeFor(threshCast);
       dispatchResizeFor(threshActor);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
-      dispatchResizeFor(threshActor);
-      expect(viewThresh.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(threshStage.getAttribute("data-bubble-below")).toBe("true");
+      dispatchResizeFor(threshCast);
+      expect(threshStage.getAttribute("data-bubble-below")).toBe("true");
+
+      // F-005: anchorWidth = 796, centered below slot max-width = 720 -> slotOffsetX = (796 - 720) / 2 = 38px.
+      // Centered actor is at x = 860 * 0.5 = 430 -> anchor-relative headX = 430 - 32 = 398 -> local headX = 398 - 38 = 360px.
+      const expectedSlotOffsetX = (796 - 720) / 2;
+      const expectedAnchorHeadX = 860 * 0.5 - 32;
+      const threshSlotThinking = threshAnchor.querySelector('[data-side="below"]') as HTMLElement;
+      const thoughtSpotX = Number.parseFloat(threshSlotThinking.style.getPropertyValue("--spot-x"));
+      expect(Math.abs(expectedSlotOffsetX + thoughtSpotX - expectedAnchorHeadX)).toBeLessThan(1.5);
+
+      // Step to speaking: HouseSpeechFrame caret center is slotOffsetX + 2 (border) + left + 8 (half 16px caret)
+      clickStageSide(viewThresh.container, "right");
+      const threshSpeechTail = threshAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      const caretCenterInAnchor =
+        expectedSlotOffsetX + 2 + Number.parseFloat(threshSpeechTail.style.left) + 8;
+      expect(Math.abs(caretCenterInAnchor - expectedAnchorHeadX)).toBeLessThan(1.5);
       viewThresh.unmount();
 
-      // 7. Off-center headRectangle cutout (730x580, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
-      //    must also stay stably in top mode when actor height shrinks 88% -> 66% (F-033)
+      // 6b. Exact F-001 / F-006 threshold scenario: 748x763 viewport -> 694px stage (after 69px header),
+      //     centered thinking speaker, 1:2 cutout with head width 0.28 and uncapped rendered width (< 280px).
+      //     Under the old cast-dependent calculation, toggling 64/80 (castH=550) -> 78/80 (castH=536) crossed 220px
+      //     (219.67px < 220 < 220.68px). The stage-invariant calculation must stay stably in below mode.
+      const f001Snap: PublicHomepageScenesSnapshot = {
+        ...SAMPLE_SCENES,
+        influence: [
+          {
+            ...SAMPLE_SCENES.influence[0]!,
+            actors: [
+              SAMPLE_SCENES.influence[0]!.actors[1]!,
+              {
+                ...SAMPLE_SCENES.influence[0]!.actors[0]!,
+                headRectangle: { x: 0.36, y: 0.04, width: 0.28, height: 0.14 },
+              },
+              { playerId: "p3", name: "Iris", avatarUrl: "/avatars/iris.png", cutoutUrl: "/avatars/iris.png", personaKey: "iris" },
+            ],
+          },
+        ],
+      };
+      const viewF001 = render(<HomepageBroadcastStage initialScenes={f001Snap} />);
+      const f001Stage = viewF001.container.querySelector("section") as HTMLElement;
+      const f001Cast = viewF001.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+      const f001Anchor = viewF001.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+      const f001Actor = viewF001.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      const f001StageH = 694; // 763px viewport minus 69px header
+      const f001AnchorLeft = 22.44;
+      const f001AnchorW = 748 - f001AnchorLeft * 2;
+      // Independently confirm the fixture straddles 220px under the old cast-dependent math (F-006)
+      const oldBesideRoom =
+        f001AnchorW - ((748 * 0.5 - f001AnchorLeft) + 0.28 * ((f001StageH - 64 - 80) * 0.94 * 0.5) * 1.06 * 0.52 + 80) - 12;
+      const oldBelowRoom =
+        f001AnchorW - ((748 * 0.5 - f001AnchorLeft) + 0.28 * ((f001StageH - 78 - 80) * 0.94 * 0.5) * 1.06 * 0.52 + 80) - 12;
+      expect(oldBesideRoom).toBeLessThan(220);
+      expect(oldBelowRoom).toBeGreaterThanOrEqual(220);
+
+      f001Stage.getBoundingClientRect = () =>
+        ({ left: 0, top: 69, width: 748, height: f001StageH, right: 748, bottom: 763, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+      f001Cast.getBoundingClientRect = () => {
+        const isBelow = f001Stage.getAttribute("data-bubble-below") === "true";
+        const top = isBelow ? 78 : 64;
+        const height = f001StageH - top - 80;
+        return { left: 0, top: 69 + top, width: 748, height, right: 748, bottom: 69 + top + height, x: 0, y: 69 + top, toJSON: () => ({}) } as DOMRect;
+      };
+      f001Anchor.getBoundingClientRect = () =>
+        ({ left: f001AnchorLeft, top: 155, width: f001AnchorW, height: 440, right: 748 - f001AnchorLeft, bottom: 595, x: f001AnchorLeft, y: 155, toJSON: () => ({}) }) as DOMRect;
+      Object.defineProperty(f001Actor, "offsetWidth", { configurable: true, value: 280 });
+      Object.defineProperty(f001Actor, "offsetHeight", {
+        configurable: true,
+        get: () => (f001Stage.getAttribute("data-bubble-below") === "true" ? f001StageH - 78 - 80 : Math.round((f001StageH - 64 - 80) * 0.94)),
+      });
+      const f001Img = viewF001.getByAltText("Claudia") as HTMLImageElement;
+      Object.defineProperty(f001Img, "naturalWidth", { configurable: true, value: 500 });
+      Object.defineProperty(f001Img, "naturalHeight", { configurable: true, value: 1000 });
+      fireEvent.load(f001Img);
+      expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
+      // Assert after EVERY individual callback so paired callbacks cannot hide below <-> beside oscillation (F-006)
+      for (let i = 0; i < 4; i++) {
+        dispatchResizeFor(f001Cast);
+        expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
+        dispatchResizeFor(f001Actor);
+        expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
+      }
+      viewF001.unmount();
+
+      // 7. Off-center headRectangle cutout (660x660 stage, slot 40%, 400x1000 cutout, x=0.52, width=0.32)
+      //    must also stay stably in below mode when cast insets & actor height change (F-033)
       const offCenterFourCast: PublicHomepageScenesSnapshot = {
         ...SAMPLE_SCENES,
         influence: [
@@ -683,33 +776,42 @@ describe("HomepageBroadcastStage", () => {
         ],
       };
       const viewOffCenter = render(<HomepageBroadcastStage initialScenes={offCenterFourCast} />);
+      const offStage = viewOffCenter.container.querySelector("section") as HTMLElement;
       const offCast = viewOffCenter.container.querySelector("[data-cast-layer]") as HTMLDivElement;
       const offAnchor = viewOffCenter.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
       const offActor = viewOffCenter.container.querySelector('[data-active="true"]') as HTMLDivElement;
-      let offActorH = 454; // 88% of 516
-      offCast.getBoundingClientRect = () =>
-        ({ left: 0, top: 64, width: 730, height: 516, right: 730, bottom: 580, x: 0, y: 64, toJSON: () => ({}) }) as DOMRect;
+      offStage.getBoundingClientRect = () =>
+        ({ left: 0, top: 0, width: 660, height: 660, right: 660, bottom: 660, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+      offCast.getBoundingClientRect = () => {
+        const isBelow = offStage.getAttribute("data-bubble-below") === "true";
+        const top = isBelow ? 78 : 64;
+        const height = 660 - top - 80;
+        return { left: 0, top, width: 660, height, right: 660, bottom: top + height, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+      };
       offAnchor.getBoundingClientRect = () =>
-        ({ left: 22, top: 86, width: 686, height: 416, right: 708, bottom: 502, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 22, top: 86, width: 616, height: 416, right: 638, bottom: 502, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
       Object.defineProperty(offActor, "offsetWidth", { configurable: true, value: 280 });
-      Object.defineProperty(offActor, "offsetHeight", { configurable: true, get: () => offActorH });
+      Object.defineProperty(offActor, "offsetHeight", {
+        configurable: true,
+        get: () => (offStage.getAttribute("data-bubble-below") === "true" ? 502 : 485),
+      });
       const offImg = viewOffCenter.getByAltText("Claudia") as HTMLImageElement;
       Object.defineProperty(offImg, "naturalWidth", { configurable: true, value: 400 });
       Object.defineProperty(offImg, "naturalHeight", { configurable: true, value: 1000 });
       fireEvent.load(offImg);
-      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(offStage.getAttribute("data-bubble-below")).toBe("true");
 
-      offActorH = 341; // 66% of 516
+      dispatchResizeFor(offCast);
       dispatchResizeFor(offActor);
-      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
-      dispatchResizeFor(offActor);
-      expect(viewOffCenter.container.querySelector('section[data-bubble-top="true"]')).toBeTruthy();
+      expect(offStage.getAttribute("data-bubble-below")).toBe("true");
+      dispatchResizeFor(offCast);
+      expect(offStage.getAttribute("data-bubble-below")).toBe("true");
     } finally {
       globalThis.ResizeObserver = prevResizeObserver;
     }
   });
 
-  test("renders mobile head bubble in normal flow below the top bar with downward caret/dots (F-023)", () => {
+  test("renders mobile head bubble below top-pinned heads with upward caret/dots and head clearance (F-023)", () => {
     const prevMatchMedia = window.matchMedia;
     window.matchMedia = ((query: string) => ({
       matches: query.includes("max-width: 720px"),
@@ -724,19 +826,689 @@ describe("HomepageBroadcastStage", () => {
 
     try {
       const view = render(<HomepageBroadcastStage initialScenes={SAMPLE_SCENES} />);
-      const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]")!;
+      expect(view.container.querySelector('section[data-bubble-below="true"]')).toBeTruthy();
+      const bubbleAnchor = view.container.querySelector("[data-bubble-anchor]") as HTMLElement;
       expect(bubbleAnchor).toBeTruthy();
+      expect(bubbleAnchor.style.getPropertyValue("--below-head-clearance")).toMatch(/^\d+px$/);
       const thinkingEl = bubbleAnchor.querySelector("[data-in-scene-thinking]");
       expect(thinkingEl).toBeTruthy();
-      expect(bubbleAnchor.querySelector('[data-side="top"]')).toBeTruthy();
+      expect(bubbleAnchor.querySelector('[data-side="below"]')).toBeTruthy();
       // Top bar precedes bubble anchor in DOM order inside the HUD flex column
       const topBar = view.getByRole("heading", { level: 1 }).closest("div")!;
       expect(Boolean(topBar.compareDocumentPosition(bubbleAnchor) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
 
-      // Step to speaking sub-phase: bottom-pointing speech caret also renders inside bubbleAnchor
+      // Step to speaking sub-phase: upward-pointing speech caret renders on the top edge of the bubble
       clickStageSide(view.container, "right");
       expect(bubbleAnchor.querySelector("[data-speech-bubble]")).toBeTruthy();
-      expect(bubbleAnchor.querySelector("[data-speech-tail]")).toBeTruthy();
+      const tailEl = bubbleAnchor.querySelector("[data-speech-tail]") as HTMLElement;
+      expect(tailEl).toBeTruthy();
+      expect(tailEl.style.top).toBe("-8px");
+      expect(tailEl.style.borderTopWidth).toBe("2px");
+      expect(tailEl.style.borderLeftWidth).toBe("2px");
+      view.unmount();
+
+      // Verify HomepageHero mounts the sticky AI bar as the trailing child of <main> (after below-the-fold sections)
+      // and publishes its measured height onto --ai-dock-height so playback controls clear saved drafts & safe area (F-003)
+      const prevResizeObserver = globalThis.ResizeObserver;
+      let dockObserverCb: (() => void) | null = null;
+      const stageObservers: Array<{ observed: Set<Element>; cb: () => void }> = [];
+      globalThis.ResizeObserver = class MockDockResizeObserver {
+        private entry: { observed: Set<Element>; cb: () => void };
+        constructor(cb: ResizeObserverCallback) {
+          this.entry = {
+            observed: new Set(),
+            cb: () => cb([], this as unknown as ResizeObserver),
+          };
+          stageObservers.push(this.entry);
+        }
+        observe(el: Element) {
+          this.entry.observed.add(el);
+          if (!dockObserverCb && el.querySelector("#home-character-idea")) {
+            dockObserverCb = this.entry.cb;
+          }
+        }
+        unobserve(el: Element) {
+          this.entry.observed.delete(el);
+        }
+        disconnect() {
+          this.entry.observed.clear();
+        }
+      } as unknown as typeof ResizeObserver;
+
+      try {
+        const fullHome = render(
+          <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+            <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+              <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>,
+        );
+        const mainEl = fullHome.container.querySelector("main")!;
+        const gamesSection = fullHome.getByLabelText("Games at The House");
+        const aiInput = fullHome.getByLabelText("Make your contestant");
+        expect(Boolean(gamesSection.compareDocumentPosition(aiInput) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
+        expect(mainEl.lastElementChild?.contains(aiInput)).toBe(true);
+
+        const dockEl = mainEl.lastElementChild as HTMLElement;
+        let mockDockHeight = 128; // e.g., composer + saved draft pill + safe-area inset
+        dockEl.getBoundingClientRect = () =>
+          ({ left: 0, top: 716, width: 390, height: mockDockHeight, right: 390, bottom: 844, x: 0, y: 716, toJSON: () => ({}) }) as DOMRect;
+        const prevInnerWidth = window.innerWidth;
+        const prevInnerHeight = window.innerHeight;
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: 390 });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: 844 });
+        act(() => {
+          dockObserverCb?.();
+        });
+        expect(mainEl.style.getPropertyValue("--ai-dock-height")).toBe("128px");
+        expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+        mockDockHeight = 156; // multiline expansion on tall mobile still fits sticky
+        act(() => {
+          dockObserverCb?.();
+        });
+        expect(mainEl.style.getPropertyValue("--ai-dock-height")).toBe("156px");
+        expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+        // F-008 & F-012: Landscape phone (844x390) with expanded 164px dock switches dock to static document flow
+        // so playback controls and Ideas popover are never obscured by a sticky composer or pushed above y=0.
+        // F-013: Only scroll the dock into view when a control inside the dock holds keyboard focus.
+        const scrollCalls: Array<{ top: number; behavior?: string }> = [];
+        const prevScrollTo = window.scrollTo;
+        window.scrollTo = ((arg: ScrollToOptions | number) => {
+          if (typeof arg === "object" && arg !== null) {
+            scrollCalls.push({ top: arg.top ?? 0, behavior: arg.behavior });
+          }
+        }) as unknown as typeof window.scrollTo;
+        try {
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 390 });
+          mockDockHeight = 164;
+          let mockDockTop = 1383;
+          dockEl.getBoundingClientRect = () =>
+            ({ left: 0, top: mockDockTop, width: 844, height: mockDockHeight, right: 844, bottom: mockDockTop + mockDockHeight, x: 0, y: mockDockTop, toJSON: () => ({}) }) as DOMRect;
+          // Unfocused transition must NOT scroll the page
+          (document.activeElement as HTMLElement | null)?.blur?.();
+          act(() => {
+            dockObserverCb?.();
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(scrollCalls.length).toBe(0);
+
+          // Expanding back to normal desktop height restores sticky docking
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+          mockDockHeight = 82;
+          mockDockTop = 818;
+          act(() => {
+            dockObserverCb?.();
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+          // Focused transition at 844x600 with 144px consent banner (usableBottom = 456) scrolls the offscreen
+          // composer back into view above the consent banner (F-013)
+          document.documentElement.style.setProperty("--consent-banner-height", "144px");
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
+          mockDockHeight = 164;
+          mockDockTop = 1383;
+          aiInput.focus();
+          act(() => {
+            dockObserverCb?.();
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(scrollCalls.length).toBe(1);
+          // bottom = 1383 + 164 = 1547; usableBottom = 600 - 144 = 456 -> targetTop = 1547 - 456 + 12 = 1103
+          expect(scrollCalls[0]!.top).toBe(1103);
+
+          // F-015: Opening Ideas while ALREADY in static flow with a visible first option must preserve
+          // data-dock-flow="static" and NOT trigger a spurious scrollTo.
+          const ideasBtn = fullHome.getByRole("button", { name: "Ideas" });
+          fireEvent.click(ideasBtn);
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(fullHome.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+          expect(scrollCalls.length).toBe(1);
+          fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
+
+          // F-016 & F-017: Opening inline Ideas AND tabbing across rows in static flow must scroll
+          // obscured options cleanly above the consent banner (and back down if Shift+Tab hits an above-viewport option),
+          // while leaving already-visible options un-scrolled.
+          const prevGetBoundingClientRect = Element.prototype.getBoundingClientRect;
+          let optionRectsByIndex: Record<number, { top: number; bottom: number }> = {
+            0: { top: 380, bottom: 440 },
+            1: { top: 100, bottom: 160 },
+            4: { top: 438, bottom: 510 },
+          };
+          Element.prototype.getBoundingClientRect = function patchedRect() {
+            if (this.tagName === "BUTTON" && this.hasAttribute("aria-pressed") && this.closest('[role="dialog"]')) {
+              const all = Array.from(this.closest('[role="dialog"]')!.querySelectorAll('button[aria-pressed]'));
+              const idx = all.indexOf(this);
+              const bounds = optionRectsByIndex[idx];
+              if (bounds) {
+                return { left: 20, top: bounds.top, width: 340, height: bounds.bottom - bounds.top, right: 360, bottom: bounds.bottom, x: 20, y: bounds.top, toJSON: () => ({}) } as DOMRect;
+              }
+            }
+            return prevGetBoundingClientRect.call(this);
+          };
+          try {
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            fireEvent.click(ideasBtn);
+            expect(scrollCalls.length).toBe(2);
+            // First option at 380..440 vs usableBottom = 510 - 144 = 366 -> delta = 440 - 366 + 12 = 86
+            expect(scrollCalls[1]!.top).toBe(86);
+
+            const optionBtns = Array.from(
+              fullHome.getByRole("dialog", { name: "Character ideas" }).querySelectorAll("button[aria-pressed]"),
+            ) as HTMLElement[];
+            // Focusing already-visible option #1 (100..160) must NOT scroll
+            fireEvent.focus(optionBtns[1]!);
+            expect(scrollCalls.length).toBe(2);
+
+            // Tabbing to row-3 option #4 obscured behind consent banner (438..510) scrolls it into view
+            fireEvent.focus(optionBtns[4]!);
+            expect(scrollCalls.length).toBe(3);
+            expect(scrollCalls[2]!.top).toBe(510 - 366 + 12);
+
+            // Shift+Tabbing back to an above-viewport option (-40..20) scrolls upward cleanly
+            optionRectsByIndex = { ...optionRectsByIndex, 0: { top: -40, bottom: 20 } };
+            const prevScrollY = window.scrollY;
+            Object.defineProperty(window, "scrollY", { configurable: true, value: 200 });
+            fireEvent.focus(optionBtns[0]!);
+            expect(scrollCalls.length).toBe(4);
+            expect(scrollCalls[3]!.top).toBe(200 - 40 - 12);
+            Object.defineProperty(window, "scrollY", { configurable: true, value: prevScrollY });
+
+            // F-018: Forward Tab out of the Ideas dialog onto composer controls (trigger, textarea, submit)
+            // obscured behind the consent banner also scrolls each focused control into view.
+            const submitBtn = fullHome.getByRole("button", { name: "Create contestant" });
+            const origTriggerRect = ideasBtn.getBoundingClientRect;
+            const origInputRect = aiInput.getBoundingClientRect;
+            const origSubmitRect = submitBtn.getBoundingClientRect;
+            ideasBtn.getBoundingClientRect = () =>
+              ({ left: 16, top: 389, width: 80, height: 38, right: 96, bottom: 427, x: 16, y: 389, toJSON: () => ({}) }) as DOMRect;
+            aiInput.getBoundingClientRect = () =>
+              ({ left: 106, top: 389, width: 500, height: 38, right: 606, bottom: 427, x: 106, y: 389, toJSON: () => ({}) }) as DOMRect;
+            submitBtn.getBoundingClientRect = () =>
+              ({ left: 616, top: 389, width: 38, height: 38, right: 654, bottom: 427, x: 616, y: 389, toJSON: () => ({}) }) as DOMRect;
+            try {
+              fireEvent.focus(ideasBtn);
+              expect(scrollCalls.length).toBe(5);
+              expect(scrollCalls[4]!.top).toBe(427 - 366 + 12);
+              fireEvent.focus(aiInput);
+              expect(scrollCalls.length).toBe(6);
+              expect(scrollCalls[5]!.top).toBe(427 - 366 + 12);
+              fireEvent.focus(submitBtn);
+              expect(scrollCalls.length).toBe(7);
+              expect(scrollCalls[6]!.top).toBe(427 - 366 + 12);
+            } finally {
+              ideasBtn.getBoundingClientRect = origTriggerRect;
+              aiInput.getBoundingClientRect = origInputRect;
+              submitBtn.getBoundingClientRect = origSubmitRect;
+            }
+
+            fireEvent.click(fullHome.getByRole("button", { name: "Close ideas" }));
+          } finally {
+            Element.prototype.getBoundingClientRect = prevGetBoundingClientRect;
+          }
+
+          // F-022: Reverse-tabbing focus out of the Ideas popover onto a link outside the composer
+          // (no-draft Connect MCP link) closes Ideas without stealing focus from the destination.
+          fireEvent.click(ideasBtn);
+          expect(fullHome.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+          const mcpLink = fullHome.getByRole("link", { name: "Connect MCP" });
+          act(() => {
+            mcpLink.focus();
+          });
+          expect(fullHome.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
+          expect(document.activeElement).toBe(mcpLink);
+
+          // F-022 with saved draft: focusing the Continue draft link closes Ideas without stealing focus.
+          window.sessionStorage.setItem(
+            "influence:agent-editor:4:anonymous:create",
+            JSON.stringify({
+              version: 4,
+              savedAt: "2026-12-23T00:00:00.000Z",
+              current: { name: "Nova", personality: "Sharp tactician" },
+            }),
+          );
+          try {
+            const draftHome = render(
+              <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+                <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+                  <HomepageHero initialScenes={SAMPLE_SCENES} recentUpdates={[]} />
+                </InfluenceAuthContext.Provider>
+              </RuntimeConfigProvider>,
+            );
+            const draftIdeasBtn = draftHome.container.querySelector('button[aria-label="Ideas"]') as HTMLElement;
+            fireEvent.click(draftIdeasBtn);
+            expect(draftHome.container.querySelector('[role="dialog"][aria-label="Character ideas"]')).toBeTruthy();
+            const draftLink = draftHome.container.querySelector("[data-home-draft-pill] a") as HTMLElement;
+            act(() => {
+              draftLink.focus();
+            });
+            expect(draftHome.container.querySelector('[role="dialog"][aria-label="Character ideas"]')).toBeNull();
+            expect(document.activeElement).toBe(draftLink);
+            draftHome.unmount();
+          } finally {
+            window.sessionStorage.removeItem("influence:agent-editor:4:anonymous:create");
+          }
+
+          // F-019: Compact boundaries (375x534 and 375x558 with 171px consent banner and 82px dock)
+          // switch to static flow (< 69 + 292 + 82 + 8 = 451px); sticky resumes once 292px HUD fits (>= 622px).
+          document.documentElement.style.setProperty("--consent-banner-height", "171px");
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 375 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 558 });
+          mockDockHeight = 82;
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+
+          // F-020: Multiline growth of an already-focused textarea in static flow rechecks visibility
+          // and scrolls it back above the consent banner when its bottom grows behind the banner.
+          aiInput.focus();
+          const origGrowthRect = aiInput.getBoundingClientRect;
+          aiInput.getBoundingClientRect = () =>
+            ({ left: 16, top: 320, width: 320, height: 120, right: 336, bottom: 440, x: 16, y: 320, toJSON: () => ({}) }) as DOMRect;
+          try {
+            fireEvent.input(aiInput, { target: { value: "Line 1\nLine 2\nLine 3\nLine 4" } });
+            // usableBottom = 558 - 171 = 387; bottom = 440 -> delta = 440 - 387 + 12 = 65
+            expect(scrollCalls.length).toBe(8);
+            expect(scrollCalls[7]!.top).toBe(65);
+          } finally {
+            aiInput.getBoundingClientRect = origGrowthRect;
+          }
+          document.documentElement.style.removeProperty("--consent-banner-height");
+
+          // F-021: In sticky mode, focusing a below-the-fold link obscured behind the sticky dock
+          // (e.g. Watch link in Games section at y=830..854 on 1440x900 with 82px dock -> usableBottom = 818)
+          // scrolls it cleanly above the sticky dock and publishes root scroll-padding-bottom.
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+          mockDockHeight = 82;
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+          expect(document.documentElement.style.scrollPaddingBottom).toBe("98px");
+          const gameLink = gamesSection.querySelector("a") as HTMLElement;
+          const origLinkRect = gameLink.getBoundingClientRect;
+          let linkBounds = { top: 830, bottom: 854 };
+          gameLink.getBoundingClientRect = () =>
+            ({ left: 40, top: linkBounds.top, width: 80, height: linkBounds.bottom - linkBounds.top, right: 120, bottom: linkBounds.bottom, x: 40, y: linkBounds.top, toJSON: () => ({}) }) as DOMRect;
+          try {
+            gameLink.focus();
+            expect(scrollCalls.length).toBe(9);
+            // bottom = 854, usableBottom = 900 - 82 = 818 -> delta = 854 - 818 + 12 = 48
+            expect(scrollCalls[8]!.top).toBe(48);
+
+            // Already-visible focused link causes ZERO scroll during a sticky-to-sticky resize
+            linkBounds = { top: 200, bottom: 224 };
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 860 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(9);
+
+            // Shrinking viewport while link remains focused (no new focusin) so sticky dock covers it
+            // (720 - 82 = 638 usableBottom, link at 660..684) rechecks and scrolls it clear (F-021)
+            linkBounds = { top: 660, bottom: 684 };
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 720 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(10);
+            expect(scrollCalls[9]!.top).toBe(684 - 638 + 12);
+          } finally {
+            gameLink.getBoundingClientRect = origLinkRect;
+          }
+
+          // F-014: Resizing across the 520px CSS breakpoint (844x530 -> 844x510, no consent banner)
+          // must also trigger static flow AND restore scroll for the focused textarea.
+          Object.defineProperty(window, "innerWidth", { configurable: true, value: 844 });
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 530 });
+          mockDockHeight = 82;
+          mockDockTop = 448;
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+
+          Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+          mockDockTop = 1403;
+          aiInput.focus();
+          act(() => {
+            window.dispatchEvent(new Event("resize"));
+          });
+          expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+          expect(scrollCalls.length).toBe(11);
+          // bottom = 1403 + 82 = 1485; usableBottom = 510 -> targetTop = 1485 - 510 + 12 = 987
+          expect(scrollCalls[10]!.top).toBe(987);
+
+          // F-024: While ALREADY in static flow (510px), a consent banner appearing (144px -> usableBottom = 366)
+          // or viewport shrinking obscures the focused textarea (ending at 427px) and must restore its visibility.
+          const origStaticInputRect = aiInput.getBoundingClientRect;
+          aiInput.getBoundingClientRect = () =>
+            ({ left: 106, top: 389, width: 500, height: 38, right: 606, bottom: 427, x: 106, y: 389, toJSON: () => ({}) }) as DOMRect;
+          try {
+            document.documentElement.style.setProperty("--consent-banner-height", "144px");
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(12);
+            // bottom = 427, usableBottom = 510 - 144 = 366 -> delta = 427 - 366 + 12 = 73
+            expect(scrollCalls[11]!.top).toBe(73);
+
+            // Further viewport shrink (510 -> 460 -> usableBottom = 316) also rechecks the focused textarea
+            Object.defineProperty(window, "innerHeight", { configurable: true, value: 460 });
+            act(() => {
+              window.dispatchEvent(new Event("resize"));
+            });
+            expect(scrollCalls.length).toBe(13);
+            expect(scrollCalls[12]!.top).toBe(427 - 316 + 12);
+            document.documentElement.style.removeProperty("--consent-banner-height");
+
+            // F-025: Width-only responsive reflow in static flow (720x510 -> 721x510, no consent banner)
+            // pushing a focused playback control below the viewport scrolls it back into view, while
+            // unchanged dimensions cause zero incidental scrolling.
+            const watchLink = fullHome.container.querySelector("section a") as HTMLElement;
+            const origWatchRect = watchLink.getBoundingClientRect;
+            let watchBounds = { top: 430, bottom: 466 };
+            watchLink.getBoundingClientRect = () =>
+              ({ left: 260, top: watchBounds.top, width: 90, height: 36, right: 350, bottom: watchBounds.bottom, x: 260, y: watchBounds.top, toJSON: () => ({}) }) as DOMRect;
+            try {
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 720 });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: 510 });
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              watchLink.focus();
+              expect(scrollCalls.length).toBe(13);
+
+              // Crossing 720 -> 721 widens to desktop 580px min stage height, pushing Watch to 590..626
+              watchBounds = { top: 590, bottom: 626 };
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 721 });
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              expect(scrollCalls.length).toBe(14);
+              expect(scrollCalls[13]!.top).toBe(626 - 510 + 12);
+
+              // Unchanged dimensions (721x510) keep Watch outside the viewport and still do NOT trigger
+              // incidental scrolling on ordinary re-sync (proves viewport-gated restoration, F-028)
+              act(() => {
+                dockObserverCb?.();
+              });
+              expect(scrollCalls.length).toBe(14);
+
+              // F-026: Intermediate tablet width (750x530 with 100px consent and 86px dock -> 263px HUD
+              // < 300px stacked-footer threshold) stays in static flow so thinking bubbles never hit footer.
+              document.documentElement.style.setProperty("--consent-banner-height", "100px");
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 750 });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: 530 });
+              mockDockHeight = 86;
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+
+              // F-027: Dock growth forcing sticky -> static without viewport changes still scrolls
+              // a focused non-dock control back above the consent banner.
+              document.documentElement.style.setProperty("--consent-banner-height", "96px");
+              Object.defineProperty(window, "innerWidth", { configurable: true, value: 750 });
+              Object.defineProperty(window, "innerHeight", { configurable: true, value: 600 });
+              mockDockHeight = 82;
+              watchBounds = { top: 200, bottom: 236 };
+              act(() => {
+                window.dispatchEvent(new Event("resize"));
+              });
+              expect(mainEl.getAttribute("data-dock-flow")).toBeNull();
+              const callsBeforeDockGrowth = scrollCalls.length;
+              mockDockHeight = 160;
+              watchBounds = { top: 530, bottom: 566 };
+              act(() => {
+                dockObserverCb?.();
+              });
+              expect(mainEl.getAttribute("data-dock-flow")).toBe("static");
+              expect(scrollCalls.length).toBe(callsBeforeDockGrowth + 1);
+              expect(scrollCalls[callsBeforeDockGrowth]!.top).toBe(566 - (600 - 96) + 12);
+              document.documentElement.style.removeProperty("--consent-banner-height");
+            } finally {
+              watchLink.getBoundingClientRect = origWatchRect;
+            }
+          } finally {
+            aiInput.getBoundingClientRect = origStaticInputRect;
+          }
+        } finally {
+          window.scrollTo = prevScrollTo;
+        }
+
+        Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth });
+        Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight });
+        fullHome.unmount();
+
+        // F-002: Square 1:1 avatar on a short 390x600 mobile viewport (and with open consent banner)
+        // scales down via --below-actor-scale so neither the bubble nor upward thought dots/speech caret
+        // ever cover the speaker's face, while staying strictly above the footer.
+        const squareAvatarSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              actors: [
+                {
+                  playerId: "p1",
+                  name: "Claudia",
+                  avatarUrl: "/avatars/square.png",
+                  cutoutUrl: null,
+                  personaKey: "claudia",
+                  headRectangle: null,
+                },
+                SAMPLE_SCENES.influence[0]!.actors[1]!,
+              ],
+            },
+          ],
+        };
+        const viewSq = render(<HomepageBroadcastStage initialScenes={squareAvatarSnap} />);
+        const sqStage = viewSq.container.querySelector("section") as HTMLElement;
+        const sqCast = viewSq.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const sqAnchor = viewSq.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const sqActor = viewSq.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        let sqAnchorHeight = 326; // Start before dock growth (scale = 1)
+        sqStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 0, width: 390, height: 531, right: 390, bottom: 531, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+        sqCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 96, width: 390, height: 357, right: 390, bottom: 453, x: 0, y: 96, toJSON: () => ({}) }) as DOMRect;
+        sqAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 128, width: 358, height: sqAnchorHeight, right: 374, bottom: 128 + sqAnchorHeight, x: 16, y: 128, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(sqActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(sqActor, "offsetHeight", { configurable: true, value: 357 });
+        const sqImg = viewSq.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(sqImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(sqImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(sqImg);
+        expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+
+        // Simulate dock growth shrinking anchorHeight from 326 -> 290 while thinking stays active (F-002):
+        // --below-actor-scale and --below-head-clearance update together on the same tick.
+        sqAnchorHeight = 290;
+        act(() => {
+          for (const entry of stageObservers) {
+            if (entry.observed.has(sqAnchor)) entry.cb();
+          }
+        });
+
+        const scaleThinking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"));
+        expect(scaleThinking).toBeGreaterThan(0.28);
+        expect(scaleThinking).toBeLessThan(1);
+        const scaledChinScreenY = 96 + (0.22 + 0.44) * 304 * scaleThinking;
+        const thinkingClearance = Number.parseFloat(sqAnchor.style.getPropertyValue("--below-head-clearance"));
+        const thinkingBubbleTopY = 128 + thinkingClearance;
+        // Upward thought dots span 37px above the bubble border; their top must stay strictly below the chin
+        expect(thinkingBubbleTopY - 37).toBeGreaterThanOrEqual(scaledChinScreenY);
+        // Remaining anchor height stays >= 96px + 10px bottom breathing room (strictly above footer at 418)
+        expect(418 - thinkingBubbleTopY).toBeGreaterThanOrEqual(106);
+
+        // Stepping to speaking holds the exact same portrait scale and keeps the 8px speech caret below the chin
+        clickStageSide(viewSq.container, "right");
+        const scaleSpeaking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"));
+        expect(scaleSpeaking).toBeCloseTo(scaleThinking, 3);
+        const speechClearance = Number.parseFloat(sqAnchor.style.getPropertyValue("--below-head-clearance"));
+        const speechBubbleTopY = 128 + speechClearance;
+        expect(speechBubbleTopY - 8).toBeGreaterThanOrEqual(scaledChinScreenY);
+        expect(418 - speechBubbleTopY).toBeGreaterThanOrEqual(106);
+        viewSq.unmount();
+
+        // F-019: Square 1:1 avatar at 375x704 sticky boundary (155px anchor > 145px cutoff, 290px portrait)
+        // cannot fit regular 0.28 min scale + 44px gap + 96px bubble, so it selects cramped styling directly
+        // and clears BOTH the scaled chin and the stacked mobile footer with room for at least a 64px bubble.
+        const viewSqBoundary = render(<HomepageBroadcastStage initialScenes={squareAvatarSnap} />);
+        const sqbStage = viewSqBoundary.container.querySelector("section") as HTMLElement;
+        const sqbCast = viewSqBoundary.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const sqbAnchor = viewSqBoundary.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const sqbActor = viewSqBoundary.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        sqbStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 375, height: 464, right: 375, bottom: 533, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        sqbCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 165, width: 375, height: 290, right: 375, bottom: 455, x: 0, y: 165, toJSON: () => ({}) }) as DOMRect;
+        sqbAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 158, width: 343, height: 155, right: 359, bottom: 313, x: 16, y: 158, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(sqbActor, "offsetWidth", { configurable: true, value: 290 });
+        Object.defineProperty(sqbActor, "offsetHeight", { configurable: true, value: 290 });
+        const sqbImg = viewSqBoundary.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(sqbImg, "naturalWidth", { configurable: true, value: 1000 });
+        Object.defineProperty(sqbImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(sqbImg);
+
+        expect(sqbStage.getAttribute("data-cramped-below")).toBe("true");
+        const sqbScale = Number.parseFloat(sqbCast.style.getPropertyValue("--below-actor-scale"));
+        const sqbChinY = 165 + (0.22 + 0.44) * 290 * sqbScale;
+        const sqbClearance = Number.parseFloat(sqbAnchor.style.getPropertyValue("--below-head-clearance"));
+        const sqbBubbleTopY = 158 + sqbClearance;
+        // Cramped upward thought dots are 25px tall; must stay strictly below scaled chin
+        expect(sqbBubbleTopY - 25).toBeGreaterThanOrEqual(sqbChinY);
+        // Remaining space above footer (y=313) accommodates at least a 64px single-line bubble + 6px pad
+        expect(313 - sqbBubbleTopY).toBeGreaterThanOrEqual(70);
+        viewSqBoundary.unmount();
+
+        // F-007 & F-010: Cramped mobile viewport (anchorHeight = 110px) must reserve at least one full body line
+        // (>= Math.ceil(13 * 1.4)) so ordinary short dialogue never splits character-by-character in either phase,
+        // and verify distinct thinking -> speaking transition explicitly.
+        const shortCrampedSnap: PublicHomepageScenesSnapshot = {
+          ...SAMPLE_SCENES,
+          influence: [
+            {
+              ...SAMPLE_SCENES.influence[0]!,
+              beats: [
+                {
+                  ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                  thinking: "I trust Nova.",
+                  speech: "Count me in.",
+                },
+              ],
+            },
+          ],
+        };
+        const viewCrampedShort = render(<HomepageBroadcastStage initialScenes={shortCrampedSnap} />);
+        const csStage = viewCrampedShort.container.querySelector("section") as HTMLElement;
+        const csCast = viewCrampedShort.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+        const csAnchor = viewCrampedShort.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+        const csActor = viewCrampedShort.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        csStage.getBoundingClientRect = () =>
+          ({ left: 0, top: 69, width: 390, height: 363, right: 390, bottom: 432, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+        csCast.getBoundingClientRect = () =>
+          ({ left: 0, top: 145, width: 390, height: 209, right: 390, bottom: 354, x: 0, y: 145, toJSON: () => ({}) }) as DOMRect;
+        csAnchor.getBoundingClientRect = () =>
+          ({ left: 16, top: 145, width: 358, height: 110, right: 374, bottom: 255, x: 16, y: 145, toJSON: () => ({}) }) as DOMRect;
+        Object.defineProperty(csActor, "offsetWidth", { configurable: true, value: 304 });
+        Object.defineProperty(csActor, "offsetHeight", { configurable: true, value: 209 });
+        const csImg = viewCrampedShort.getByAltText("Claudia") as HTMLImageElement;
+        Object.defineProperty(csImg, "naturalWidth", { configurable: true, value: 560 });
+        Object.defineProperty(csImg, "naturalHeight", { configurable: true, value: 1000 });
+        fireEvent.load(csImg);
+
+        expect(csStage.getAttribute("data-cramped-below")).toBe("true");
+        expect(csStage.getAttribute("data-subphase")).toBe("thinking");
+        expect(viewCrampedShort.getByText("I trust Nova.")).toBeTruthy();
+        expect(viewCrampedShort.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
+
+        clickStageSide(viewCrampedShort.container, "right");
+        expect(csStage.getAttribute("data-subphase")).toBe("speaking");
+        expect(viewCrampedShort.getByText("Count me in.")).toBeTruthy();
+        expect(viewCrampedShort.container.querySelector("[data-bubble-page-indicator]")).toBeNull();
+        viewCrampedShort.unmount();
+
+        // F-008: Landscape phone (844x390, desktop breakpoint) with short 115px anchor height must bound
+        // beside-head pagination by available anchor height instead of forcing 180px behind the footer.
+        const prevLandscapeMatchMedia = window.matchMedia;
+        window.matchMedia = ((query: string) => ({
+          matches: false,
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        })) as unknown as typeof window.matchMedia;
+        try {
+          const longLandscapeText =
+            "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+            + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
+          const landscapeSnap: PublicHomepageScenesSnapshot = {
+            ...SAMPLE_SCENES,
+            influence: [
+              {
+                ...SAMPLE_SCENES.influence[0]!,
+                beats: [
+                  {
+                    ...SAMPLE_SCENES.influence[0]!.beats[0]!,
+                    thinking: longLandscapeText,
+                    speech: longLandscapeText,
+                  },
+                ],
+              },
+            ],
+          };
+          const viewLand = render(<HomepageBroadcastStage initialScenes={landscapeSnap} />);
+          const landStage = viewLand.container.querySelector("section") as HTMLElement;
+          const landCast = viewLand.container.querySelector("[data-cast-layer]") as HTMLDivElement;
+          const landAnchor = viewLand.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
+          const landActor = viewLand.container.querySelector('[data-active="true"]') as HTMLDivElement;
+          landStage.getBoundingClientRect = () =>
+            ({ left: 0, top: 69, width: 844, height: 580, right: 844, bottom: 649, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
+          landCast.getBoundingClientRect = () =>
+            ({ left: 0, top: 133, width: 844, height: 436, right: 844, bottom: 569, x: 0, y: 133, toJSON: () => ({}) }) as DOMRect;
+          landAnchor.getBoundingClientRect = () =>
+            ({ left: 25, top: 140, width: 794, height: 115, right: 819, bottom: 255, x: 25, y: 140, toJSON: () => ({}) }) as DOMRect;
+          Object.defineProperty(landActor, "offsetWidth", { configurable: true, value: 287 });
+          Object.defineProperty(landActor, "offsetHeight", { configurable: true, value: 410 });
+          const landImg = viewLand.getByAltText("Claudia") as HTMLImageElement;
+          Object.defineProperty(landImg, "naturalWidth", { configurable: true, value: 560 });
+          Object.defineProperty(landImg, "naturalHeight", { configurable: true, value: 1000 });
+          fireEvent.load(landImg);
+
+          expect(landStage.getAttribute("data-bubble-below")).toBeNull();
+          expect(landStage.getAttribute("data-cramped-bubble")).toBe("true");
+          // Must paginate inside the ~107px available height rather than rendering 180px+ behind the footer
+          const landPageIndicator = viewLand.container.querySelector("[data-bubble-page-indicator]");
+          expect(landPageIndicator?.textContent).toMatch(/^1\/[2-9]\d*$/);
+          const landSlot = landAnchor.querySelector('[data-side="right"]') as HTMLElement;
+          const landSlotTop = Number.parseFloat(landSlot.style.top);
+          expect(landSlotTop).toBe(4);
+          // Even at an expanded-composer / consent-banner 88px anchor (guaranteed >= 144px in CSS via --stage-min-hud-h),
+          // the clamped top + cramped bubble floor (64px) remains strictly within the anchor above the footer.
+          expect(landSlotTop + 64).toBeLessThanOrEqual(115);
+          viewLand.unmount();
+        } finally {
+          window.matchMedia = prevLandscapeMatchMedia;
+        }
+      } finally {
+        globalThis.ResizeObserver = prevResizeObserver;
+      }
     } finally {
       window.matchMedia = prevMatchMedia;
     }
