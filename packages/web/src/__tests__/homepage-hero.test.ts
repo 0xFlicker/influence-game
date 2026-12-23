@@ -68,12 +68,20 @@ describe("homepage broadcast revamp contract", () => {
     expect(dockRule).toContain("bottom: var(--consent-banner-height, 0px)");
     expect(dockRule).toContain("--ai-dock-height");
 
-    const hudRules = homeCssSource.match(/\.stageHud\s*\{[^}]*\}/g) ?? [];
-    expect(hudRules.length).toBeGreaterThanOrEqual(2);
-    for (const rule of hudRules) {
+    const hudPaddingRules = (homeCssSource.match(/\.stageHud\s*\{[^}]*\}/g) ?? []).filter(
+      (rule) => /\bpadding\s*:|\bpadding-bottom\s*:/.test(rule),
+    );
+    expect(hudPaddingRules.length).toBeGreaterThanOrEqual(2);
+    for (const rule of hudPaddingRules) {
       expect(rule).toContain("--ai-dock-height");
+      expect(rule).toContain("--stage-bottom-overshoot");
       expect(rule).toContain("safe-area-inset-bottom");
     }
+
+    const belowActiveActorRule =
+      homeCssSource.match(/\.broadcastStage\[data-bubble-below="true"\]\s+\.stageActor\[data-active="true"\]\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(belowActiveActorRule).toContain("transition:");
+    expect(belowActiveActorRule).not.toContain("transform 640ms");
 
     const popoverRule = homeCssSource.match(/\.ideasPopover\s*\{[^}]*\}/)?.[0] ?? "";
     expect(popoverRule).toContain("display: flex");

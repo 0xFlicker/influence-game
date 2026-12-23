@@ -90,6 +90,10 @@ const MOBILE_BUBBLE_MAX_HEIGHT = 220;
 const BUBBLE_MIN_HEIGHT = 180;
 const BELOW_BUBBLE_MIN_HEIGHT = 96;
 const BELOW_BUBBLE_FLOOR_HEIGHT = 72;
+const CRAMPED_BELOW_ANCHOR_MAX_HEIGHT = 145;
+const CRAMPED_BELOW_BUBBLE_MIN_HEIGHT = 56;
+const CRAMPED_BELOW_THINKING_GAP = 28;
+const CRAMPED_BELOW_SPEECH_GAP = 12;
 const BELOW_HEAD_MIN_CLEARANCE = 88;
 const BELOW_HEAD_SPEECH_GAP = 20;
 const BELOW_HEAD_THINKING_GAP = 44;
@@ -709,18 +713,20 @@ export function HomepageBroadcastStage({
         belowHeadBottomY: null as number | null,
         belowHeadClearance: BELOW_HEAD_MIN_CLEARANCE,
         belowAvailableHeight: null as number | null,
+        cramped: false,
       };
     }
+    const cramped = measuredHead.anchorHeight < CRAMPED_BELOW_ANCHOR_MAX_HEIGHT;
+    const bottomPad = cramped ? 6 : 10;
+    const minBubbleH = cramped ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_MIN_HEIGHT;
+    const thinkingGap = cramped ? CRAMPED_BELOW_THINKING_GAP : BELOW_HEAD_THINKING_GAP;
+    const speechGap = cramped ? CRAMPED_BELOW_SPEECH_GAP : BELOW_HEAD_SPEECH_GAP;
     const maxHeadSpace = Math.max(
-      48,
-      Math.floor(measuredHead.anchorHeight - BELOW_BUBBLE_MIN_HEIGHT - 10),
+      cramped ? 24 : 48,
+      Math.floor(measuredHead.anchorHeight - minBubbleH - bottomPad),
     );
-    const beatWorstTailGap = activeBeat?.thinking
-      ? BELOW_HEAD_THINKING_GAP
-      : BELOW_HEAD_SPEECH_GAP;
-    const currentTailGap = isThinkingSubPhase
-      ? BELOW_HEAD_THINKING_GAP
-      : BELOW_HEAD_SPEECH_GAP;
+    const beatWorstTailGap = activeBeat?.thinking ? thinkingGap : speechGap;
+    const currentTailGap = isThinkingSubPhase ? thinkingGap : speechGap;
     const unscaledWorstClearance =
       measuredHead.belowCastTopOffset + measuredHead.belowChinFromCastTop + beatWorstTailGap;
 
@@ -730,7 +736,7 @@ export function HomepageBroadcastStage({
         maxHeadSpace - beatWorstTailGap - measuredHead.belowCastTopOffset;
       actorScale = clamp(
         availableChinFromCastTop / measuredHead.belowChinFromCastTop,
-        BELOW_ACTOR_MIN_SCALE,
+        cramped ? 0.18 : BELOW_ACTOR_MIN_SCALE,
         BELOW_ACTOR_SCALE,
       );
     }
@@ -740,26 +746,28 @@ export function HomepageBroadcastStage({
     const belowHeadClearance = Math.max(0, Math.ceil(belowHeadBottomY + currentTailGap));
     const belowHeadX =
       measuredHead.belowActorCenterOffset + measuredHead.belowLocalHeadOffsetX * actorScale;
-    const belowAvailableHeight = Math.floor(measuredHead.anchorHeight - belowHeadClearance - 10);
+    const belowAvailableHeight = Math.floor(measuredHead.anchorHeight - belowHeadClearance - bottomPad);
     return {
       actorScale,
       belowHeadX,
       belowHeadBottomY,
       belowHeadClearance,
       belowAvailableHeight,
+      cramped,
     };
   }, [activeBeat?.thinking, isThinkingSubPhase, measuredHead]);
 
   const bubbleBudget = useMemo(() => {
     const isDense = activeFullText.length > DENSE_EXCERPT_CHARS;
+    const isCrampedBelow = !desktopBubbleGeometry && belowLayout.cramped;
     const fontSize = compactViewport
       ? (isDense ? 12.25 : 13)
       : (isDense ? 13.5 : (isThinkingSubPhase ? 14.5 : 15));
     const lineHeight = compactViewport
       ? (isDense ? 1.36 : 1.4)
       : (isDense ? 1.4 : 1.44);
-    const paddingX = compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18);
-    const paddingY = compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14);
+    const paddingX = isCrampedBelow ? 14 : (compactViewport ? 16 : (isThinkingSubPhase ? 20 : 18));
+    const paddingY = isCrampedBelow ? 8 : (compactViewport ? 12 : (isThinkingSubPhase ? 15 : 14));
     const width = desktopBubbleGeometry
       ? desktopBubbleGeometry.width
       : !compactViewport
@@ -768,12 +776,13 @@ export function HomepageBroadcastStage({
     const belowHeadClearance = belowLayout.belowHeadClearance;
     const belowAvailableHeight = belowLayout.belowAvailableHeight;
     const belowCap = compactViewport ? MOBILE_BUBBLE_MAX_HEIGHT : 260;
+    const belowFloor = isCrampedBelow ? CRAMPED_BELOW_BUBBLE_MIN_HEIGHT : BELOW_BUBBLE_FLOOR_HEIGHT;
     const maxHeight = desktopBubbleGeometry
       ? desktopBubbleGeometry.maxHeight
       : belowAvailableHeight !== null
         ? clamp(
             belowAvailableHeight,
-            Math.min(BELOW_BUBBLE_MIN_HEIGHT, Math.max(BELOW_BUBBLE_FLOOR_HEIGHT, belowAvailableHeight)),
+            Math.min(BELOW_BUBBLE_MIN_HEIGHT, Math.max(belowFloor, belowAvailableHeight)),
             belowCap,
           )
         : !compactViewport
@@ -782,13 +791,15 @@ export function HomepageBroadcastStage({
     const contentWidth = Math.max(120, width - paddingX * 2 - 4);
     const speakerLabel = activeBeat?.speakerName ?? "";
     const headerText = isThinkingSubPhase ? `••• ${speakerLabel} thinks` : speakerLabel;
-    const headerFontSize = isThinkingSubPhase ? 13.5 : 14;
+    const headerFontSize = isCrampedBelow ? 12 : (isThinkingSubPhase ? 13.5 : 14);
     const headerFontWeight = isThinkingSubPhase ? "500" : "600";
+    const headerMarginBottom = isCrampedBelow ? 3 : 6;
     // Reserve ~44px for the optional inline "88/88" page indicator + gap when estimating wrapped header height.
     const estimatedHeaderHeight =
-      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + 6;
+      estimateWrappedHeight(headerText, Math.max(80, contentWidth - 44), headerFontSize, 1.3) + headerMarginBottom;
     const chromeHeight = paddingY * 2 + 4 + estimatedHeaderHeight;
-    const maxTextHeight = Math.max(36, maxHeight - chromeHeight);
+    const minTextFloor = isCrampedBelow ? 18 : 36;
+    const maxTextHeight = Math.max(minTextFloor, maxHeight - chromeHeight);
     return {
       fontSize,
       lineHeight,
@@ -797,16 +808,20 @@ export function HomepageBroadcastStage({
       headerText,
       headerFontSize,
       headerFontWeight,
+      headerMarginBottom,
       chromeHeight,
       maxHeight,
       maxTextHeight,
+      minTextFloor,
       belowHeadClearance,
+      isCrampedBelow,
     };
   }, [
     activeBeat?.speakerName,
     activeFullText.length,
     belowLayout.belowAvailableHeight,
     belowLayout.belowHeadClearance,
+    belowLayout.cramped,
     compactViewport,
     desktopBubbleGeometry,
     isThinkingSubPhase,
@@ -929,9 +944,12 @@ export function HomepageBroadcastStage({
         const singleHeaderHeight = headerProbe.getBoundingClientRect().height;
         const singleChromeHeight =
           singleHeaderHeight > 0
-            ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(singleHeaderHeight) + 6
+            ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(singleHeaderHeight) + bubbleBudget.headerMarginBottom
             : bubbleBudget.chromeHeight;
-        const singleMaxTextHeight = Math.max(36, bubbleBudget.maxHeight - singleChromeHeight);
+        const singleMaxTextHeight = Math.max(
+          bubbleBudget.minTextFloor,
+          bubbleBudget.maxHeight - singleChromeHeight,
+        );
 
         let chromeHeight = singleChromeHeight;
         let pages: string[];
@@ -942,9 +960,12 @@ export function HomepageBroadcastStage({
           const multiHeaderHeight = headerProbe.getBoundingClientRect().height;
           chromeHeight =
             multiHeaderHeight > 0
-              ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(multiHeaderHeight) + 6
+              ? bubbleBudget.paddingY * 2 + 4 + Math.ceil(multiHeaderHeight) + bubbleBudget.headerMarginBottom
               : singleChromeHeight;
-          const multiMaxTextHeight = Math.max(36, bubbleBudget.maxHeight - chromeHeight);
+          const multiMaxTextHeight = Math.max(
+            bubbleBudget.minTextFloor,
+            bubbleBudget.maxHeight - chromeHeight,
+          );
           pages = paginateSpeech(activeFullText, (candidate) => measureBody(candidate) <= multiMaxTextHeight);
         }
 
@@ -2402,7 +2423,11 @@ export function HomepageBroadcastStage({
               style={{
                 position: "relative",
                 width: "100%",
-                padding: compactViewport ? "12px 16px" : "14px 18px",
+                padding: bubbleBudget.isCrampedBelow
+                  ? "8px 14px"
+                  : compactViewport
+                    ? "12px 16px"
+                    : "14px 18px",
                 zIndex: 10,
               }}
             >
@@ -2437,6 +2462,7 @@ export function HomepageBroadcastStage({
       data-game={kind}
       data-subphase={activeScene && activeBeat ? effectiveSubPhase : undefined}
       data-bubble-below={bubbleSide === "below" ? "true" : undefined}
+      data-cramped-below={bubbleBudget.isCrampedBelow ? "true" : undefined}
       data-navigable={hasMultipleSteps && activeScene ? "true" : undefined}
       data-transitioning={transitioning || undefined}
       data-scene-loading={showLoadingHint ? "true" : undefined}

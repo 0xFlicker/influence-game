@@ -30,9 +30,12 @@
 .broadcastStage {
   --stage-accent-rgb: 222 194 148;
   --stage-mood-rgb: 139 92 246;
+  --stage-avail-h: calc(100svh - 69px - var(--consent-banner-height, 0px));
+  --stage-min-h: 580px;
+  --stage-bottom-overshoot: max(0px, calc(var(--stage-min-h) - var(--stage-avail-h)));
   position: relative;
   isolation: isolate;
-  height: clamp(580px, calc(100svh - 69px - var(--consent-banner-height, 0px)), 820px);
+  height: clamp(var(--stage-min-h), var(--stage-avail-h), 820px);
   overflow: hidden;
   background: #09070d;
   transition:
@@ -227,6 +230,10 @@
 
 .broadcastStage[data-bubble-below="true"] .stageActor[data-active="true"] {
   transform: translate3d(-50%, 0, 0) scale(var(--below-actor-scale, 1));
+  /* Keep active below-mode portrait scale in lockstep with immediate bubble clearance updates (no transient chin overlap) */
+  transition:
+    opacity 460ms ease,
+    filter 500ms ease;
 }
 
 .broadcastStage[data-bubble-below="true"] .stageBubbleAnchor {
@@ -460,6 +467,41 @@
 .thoughtTailDots[data-side="below"] .thoughtDotMd { width: 9px; height: 9px; }
 .thoughtTailDots[data-side="below"] .thoughtDotLg { width: 13px; height: 13px; }
 
+.broadcastStage[data-cramped-below="true"] .stageBubbleAnchor {
+  padding-bottom: 6px;
+}
+
+.broadcastStage[data-cramped-below="true"] .thoughtTailDots[data-side="below"] {
+  bottom: calc(100% + 2px);
+  gap: 2px;
+}
+
+.broadcastStage[data-cramped-below="true"] .thoughtTailDots[data-side="below"] .thoughtDotSm {
+  width: 4px;
+  height: 4px;
+}
+
+.broadcastStage[data-cramped-below="true"] .thoughtTailDots[data-side="below"] .thoughtDotMd {
+  width: 6px;
+  height: 6px;
+}
+
+.broadcastStage[data-cramped-below="true"] .thoughtTailDots[data-side="below"] .thoughtDotLg {
+  width: 9px;
+  height: 9px;
+}
+
+.broadcastStage[data-cramped-below="true"] .thoughtBubble {
+  padding: 8px 14px;
+  border-radius: 1.25rem;
+}
+
+.broadcastStage[data-cramped-below="true"] .thoughtBubbleHeader,
+.broadcastStage[data-cramped-below="true"] .speechBubbleHeader {
+  margin-bottom: 3px;
+  font-size: 12px;
+}
+
 .thoughtDotSm,
 .thoughtDotMd,
 .thoughtDotLg {
@@ -568,7 +610,10 @@
   max-width: 1280px;
   margin: 0 auto;
   padding: 26px clamp(20px, 3vw, 40px)
-    calc(var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) + 12px);
+    calc(
+      var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) +
+        var(--stage-bottom-overshoot, 0px) + 12px
+    );
   display: flex;
   flex-direction: column;
   pointer-events: none;
@@ -635,6 +680,8 @@
 }
 
 .stageFooterBar {
+  position: relative;
+  z-index: 14;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
@@ -1427,12 +1474,16 @@
 
 @media (max-width: 720px) {
   .broadcastStage {
-    height: clamp(410px, calc(100svh - 69px - var(--consent-banner-height, 0px)), 840px);
+    --stage-min-h: 340px;
+    height: clamp(var(--stage-min-h), var(--stage-avail-h), 840px);
   }
 
   .stageHud {
     padding: 14px 16px
-      calc(var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) + 8px);
+      calc(
+        var(--ai-dock-height, calc(86px + env(safe-area-inset-bottom, 0px))) +
+          var(--stage-bottom-overshoot, 0px) + 8px
+      );
   }
 
   .stageTopBar {
@@ -1549,6 +1600,31 @@
   .game,
   .gameCopy {
     min-height: 190px;
+  }
+}
+
+@media (max-width: 720px) and (max-height: 660px) {
+  .stageHud {
+    padding-top: 8px;
+  }
+
+  .stageTopBar {
+    gap: 4px 10px;
+  }
+
+  .stageHeadline {
+    font-size: 20px;
+  }
+
+  .kindTab {
+    min-height: 26px;
+    padding: 2px 12px;
+    font-size: 12px;
+  }
+
+  .stageCastLayer,
+  .broadcastStage[data-bubble-below="true"] .stageCastLayer {
+    inset: 76px 0 78px;
   }
 }
 

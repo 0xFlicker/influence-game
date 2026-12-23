@@ -691,8 +691,10 @@ describe("HomepageBroadcastStage", () => {
       expect(Math.abs(caretCenterInAnchor - expectedAnchorHeadX)).toBeLessThan(1.5);
       viewThresh.unmount();
 
-      // 6b. Exact F-001 threshold scenario: 748x763 stage, centered thinking speaker, 1:2 cutout with head width 0.28.
-      //     Cast inset change (64/80 -> 78/80) previously flipped horizontal room across 220px every observer tick.
+      // 6b. Exact F-001 / F-006 threshold scenario: 748x763 viewport -> 694px stage (after 69px header),
+      //     centered thinking speaker, 1:2 cutout with head width 0.28 and uncapped rendered width (< 280px).
+      //     Under the old cast-dependent calculation, toggling 64/80 (castH=550) -> 78/80 (castH=536) crossed 220px
+      //     (219.67px < 220 < 220.68px). The stage-invariant calculation must stay stably in below mode.
       const f001Snap: PublicHomepageScenesSnapshot = {
         ...SAMPLE_SCENES,
         influence: [
@@ -714,30 +716,41 @@ describe("HomepageBroadcastStage", () => {
       const f001Cast = viewF001.container.querySelector("[data-cast-layer]") as HTMLDivElement;
       const f001Anchor = viewF001.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
       const f001Actor = viewF001.container.querySelector('[data-active="true"]') as HTMLDivElement;
+      const f001StageH = 694; // 763px viewport minus 69px header
+      const f001AnchorLeft = 22.44;
+      const f001AnchorW = 748 - f001AnchorLeft * 2;
+      // Independently confirm the fixture straddles 220px under the old cast-dependent math (F-006)
+      const oldBesideRoom =
+        f001AnchorW - ((748 * 0.5 - f001AnchorLeft) + 0.28 * ((f001StageH - 64 - 80) * 0.94 * 0.5) * 1.06 * 0.52 + 80) - 12;
+      const oldBelowRoom =
+        f001AnchorW - ((748 * 0.5 - f001AnchorLeft) + 0.28 * ((f001StageH - 78 - 80) * 0.94 * 0.5) * 1.06 * 0.52 + 80) - 12;
+      expect(oldBesideRoom).toBeLessThan(220);
+      expect(oldBelowRoom).toBeGreaterThanOrEqual(220);
+
       f001Stage.getBoundingClientRect = () =>
-        ({ left: 0, top: 0, width: 748, height: 763, right: 748, bottom: 763, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
+        ({ left: 0, top: 69, width: 748, height: f001StageH, right: 748, bottom: 763, x: 0, y: 69, toJSON: () => ({}) }) as DOMRect;
       f001Cast.getBoundingClientRect = () => {
         const isBelow = f001Stage.getAttribute("data-bubble-below") === "true";
         const top = isBelow ? 78 : 64;
-        const height = 763 - top - 80;
-        return { left: 0, top, width: 748, height, right: 748, bottom: top + height, x: 0, y: top, toJSON: () => ({}) } as DOMRect;
+        const height = f001StageH - top - 80;
+        return { left: 0, top: 69 + top, width: 748, height, right: 748, bottom: 69 + top + height, x: 0, y: 69 + top, toJSON: () => ({}) } as DOMRect;
       };
       f001Anchor.getBoundingClientRect = () =>
-        ({ left: 22, top: 86, width: 704, height: 500, right: 726, bottom: 586, x: 22, y: 86, toJSON: () => ({}) }) as DOMRect;
+        ({ left: f001AnchorLeft, top: 155, width: f001AnchorW, height: 440, right: 748 - f001AnchorLeft, bottom: 595, x: f001AnchorLeft, y: 155, toJSON: () => ({}) }) as DOMRect;
       Object.defineProperty(f001Actor, "offsetWidth", { configurable: true, value: 280 });
       Object.defineProperty(f001Actor, "offsetHeight", {
         configurable: true,
-        get: () => (f001Stage.getAttribute("data-bubble-below") === "true" ? 605 : 582),
+        get: () => (f001Stage.getAttribute("data-bubble-below") === "true" ? f001StageH - 78 - 80 : Math.round((f001StageH - 64 - 80) * 0.94)),
       });
       const f001Img = viewF001.getByAltText("Claudia") as HTMLImageElement;
       Object.defineProperty(f001Img, "naturalWidth", { configurable: true, value: 500 });
       Object.defineProperty(f001Img, "naturalHeight", { configurable: true, value: 1000 });
       fireEvent.load(f001Img);
-      const latchedMode = f001Stage.getAttribute("data-bubble-below");
+      expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
       for (let i = 0; i < 4; i++) {
         dispatchResizeFor(f001Cast);
         dispatchResizeFor(f001Actor);
-        expect(f001Stage.getAttribute("data-bubble-below")).toBe(latchedMode);
+        expect(f001Stage.getAttribute("data-bubble-below")).toBe("true");
       }
       viewF001.unmount();
 
@@ -836,18 +849,28 @@ describe("HomepageBroadcastStage", () => {
       // and publishes its measured height onto --ai-dock-height so playback controls clear saved drafts & safe area (F-003)
       const prevResizeObserver = globalThis.ResizeObserver;
       let dockObserverCb: (() => void) | null = null;
+      const stageObservers: Array<{ observed: Set<Element>; cb: () => void }> = [];
       globalThis.ResizeObserver = class MockDockResizeObserver {
-        private cb: () => void;
+        private entry: { observed: Set<Element>; cb: () => void };
         constructor(cb: ResizeObserverCallback) {
-          this.cb = () => cb([], this as unknown as ResizeObserver);
+          this.entry = {
+            observed: new Set(),
+            cb: () => cb([], this as unknown as ResizeObserver),
+          };
+          stageObservers.push(this.entry);
         }
         observe(el: Element) {
+          this.entry.observed.add(el);
           if (el.querySelector("#home-character-idea")) {
-            dockObserverCb = this.cb;
+            dockObserverCb = this.entry.cb;
           }
         }
-        unobserve() {}
-        disconnect() {}
+        unobserve(el: Element) {
+          this.entry.observed.delete(el);
+        }
+        disconnect() {
+          this.entry.observed.clear();
+        }
       } as unknown as typeof ResizeObserver;
 
       try {
@@ -907,19 +930,29 @@ describe("HomepageBroadcastStage", () => {
         const sqCast = viewSq.container.querySelector("[data-cast-layer]") as HTMLDivElement;
         const sqAnchor = viewSq.container.querySelector("[data-bubble-anchor]") as HTMLDivElement;
         const sqActor = viewSq.container.querySelector('[data-active="true"]') as HTMLDivElement;
+        let sqAnchorHeight = 326; // Start before dock growth (scale = 1)
         sqStage.getBoundingClientRect = () =>
           ({ left: 0, top: 0, width: 390, height: 531, right: 390, bottom: 531, x: 0, y: 0, toJSON: () => ({}) }) as DOMRect;
         sqCast.getBoundingClientRect = () =>
           ({ left: 0, top: 96, width: 390, height: 357, right: 390, bottom: 453, x: 0, y: 96, toJSON: () => ({}) }) as DOMRect;
-        // Wrapped heading pushes anchor top to 128, footer + dock leave anchorHeight = 290
         sqAnchor.getBoundingClientRect = () =>
-          ({ left: 16, top: 128, width: 358, height: 290, right: 374, bottom: 418, x: 16, y: 128, toJSON: () => ({}) }) as DOMRect;
+          ({ left: 16, top: 128, width: 358, height: sqAnchorHeight, right: 374, bottom: 128 + sqAnchorHeight, x: 16, y: 128, toJSON: () => ({}) }) as DOMRect;
         Object.defineProperty(sqActor, "offsetWidth", { configurable: true, value: 304 });
         Object.defineProperty(sqActor, "offsetHeight", { configurable: true, value: 357 });
         const sqImg = viewSq.getByAltText("Claudia") as HTMLImageElement;
         Object.defineProperty(sqImg, "naturalWidth", { configurable: true, value: 1000 });
         Object.defineProperty(sqImg, "naturalHeight", { configurable: true, value: 1000 });
         fireEvent.load(sqImg);
+        expect(Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"))).toBe(1);
+
+        // Simulate dock growth shrinking anchorHeight from 326 -> 290 while thinking stays active (F-002):
+        // --below-actor-scale and --below-head-clearance update together on the same tick.
+        sqAnchorHeight = 290;
+        act(() => {
+          for (const entry of stageObservers) {
+            if (entry.observed.has(sqAnchor)) entry.cb();
+          }
+        });
 
         const scaleThinking = Number.parseFloat(sqCast.style.getPropertyValue("--below-actor-scale"));
         expect(scaleThinking).toBeGreaterThan(0.28);
