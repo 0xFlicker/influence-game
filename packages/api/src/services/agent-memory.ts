@@ -21,6 +21,12 @@ import {
   type AgentMemoryPlaybookNote,
   type AgentMemoryPublicQuote,
 } from "@influence/engine/agent-memory-contract";
+import {
+  DEFAULT_OPENAI_API_BASE_URL,
+  OPENAI_WIF_SENTINEL_API_KEY,
+  createOpenAIOidcFetch,
+  resolveOpenAIOidcConfig,
+} from "@influence/engine/aws-oidc-auth";
 import { housePortraitUrl } from "@influence/engine/house-character-art";
 import { operationalError } from "@influence/engine/operational-errors";
 import type { WerewolfEvent, WerewolfPlayer } from "@influence/engine/werewolf/types";
@@ -1376,18 +1382,29 @@ export interface AgentMemoryCompactionProvider {
 }
 
 export function createOpenAIAgentMemoryCompactionProvider(options: {
-  apiKey: string;
+  apiKey?: string;
   model?: string;
   maxRetries?: number;
   fetch?: typeof fetch;
-}): AgentMemoryCompactionProvider {
+} = {}): AgentMemoryCompactionProvider {
   const modelName = options.model ?? AGENT_MEMORY_COMPACTION_MODEL;
+  const explicitApiKey = options.apiKey?.trim() || "";
+  const oidcConfig = explicitApiKey ? null : resolveOpenAIOidcConfig();
+  const resolvedApiKey =
+    explicitApiKey
+    || (oidcConfig ? OPENAI_WIF_SENTINEL_API_KEY : process.env.OPENAI_API_KEY?.trim() ?? "");
+  if (!resolvedApiKey) {
+    throw new Error("OpenAI credentials are not configured");
+  }
+  const baseFetch = options.fetch ?? fetch;
+  const wireFetch = oidcConfig ? createOpenAIOidcFetch(oidcConfig, baseFetch) : options.fetch;
   // Default maxRetries to 0 so durable job retries and drain admission checks stay authoritative
   // instead of allowing hidden OpenAI SDK retries after drain admission closes.
   const client = new OpenAI({
-    apiKey: options.apiKey,
+    apiKey: resolvedApiKey,
+    ...(oidcConfig ? { baseURL: DEFAULT_OPENAI_API_BASE_URL } : {}),
     maxRetries: options.maxRetries ?? 0,
-    ...(options.fetch ? { fetch: options.fetch } : {}),
+    ...(wireFetch ? { fetch: wireFetch } : {}),
   });
 
   return {

@@ -569,16 +569,15 @@ async function finishBackgroundRuntimeStartup(
     ? startAgentScreeningWorker(db, createAgentScreeningProvider(), () => runtimeActivation.canClaimWork()) : null;
   if (gameExecutionWorker && !openAIAuthConfigured) console.warn("[agent-screening] OpenAI credentials missing; shadow work remains pending");
   // Local/non-SQS compaction poller on game-worker (AWS uses SQS -> async-job-runner with zero idle Aurora polling).
-  const openAIMemoryApiKey = process.env.OPENAI_API_KEY?.trim() || "";
   const agentMemoryCompactionWorker =
     gameExecutionWorker
     && !configuredAsyncJobsQueueUrl()
     && !localEvaluation
-    && Boolean(openAIMemoryApiKey)
+    && openAIAuthConfigured
     && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
       ? startAgentMemoryCompactionWorker(
           db,
-          createOpenAIAgentMemoryCompactionProvider({ apiKey: openAIMemoryApiKey }),
+          createOpenAIAgentMemoryCompactionProvider(),
           () => !isStopping() && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(),
         )
       : null;

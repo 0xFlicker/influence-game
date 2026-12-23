@@ -1538,8 +1538,7 @@ export async function executeAsyncJob(
     }
 
     case "agent_memory_compaction": {
-      const apiKey = process.env.OPENAI_API_KEY?.trim();
-      if (!apiKey) {
+      if (!isOpenAIAuthConfigured()) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
       }
       const claim = await claimAgentMemoryCompactionJob(db, {
@@ -1548,7 +1547,7 @@ export async function executeAsyncJob(
       if (!claim) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "idle" };
       }
-      const provider = createOpenAIAgentMemoryCompactionProvider({ apiKey });
+      const provider = createOpenAIAgentMemoryCompactionProvider();
       const outcome = await runClaimedAgentMemoryCompactionJob(db, claim, {
         provider,
         signal,
