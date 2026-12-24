@@ -267,6 +267,7 @@ export const users = pgTable("users", {
     .default(sql`now()::text`),
 }, (table) => [
   index("users_legacy_email_hash_idx").on(table.legacyEmailHash),
+  index("users_created_at_idx").on(table.createdAt),
   check("users_legacy_email_hash_check", sql`${table.legacyEmailHash} ~ '^[a-f0-9]{64}$'`),
   uniqueIndex("users_public_id_unique").on(table.publicId),
   uniqueIndex("users_provider_safety_id_unique").on(table.providerSafetyId),
@@ -800,6 +801,8 @@ export const agentProfiles = pgTable("agent_profiles", {
     .on(table.userId, table.creationRequestId)
     .where(sql`${table.creationRequestId} IS NOT NULL`),
   index("agent_profiles_current_revision_idx").on(table.currentRevisionId),
+  index("agent_profiles_created_at_idx").on(table.createdAt),
+  index("agent_profiles_updated_at_idx").on(table.updatedAt),
   check("agent_profiles_name_not_house_reserved", sql`
     lower(btrim(${table.name})) NOT IN (
       'atlas', 'vera', 'finn', 'mira', 'rex',
@@ -4426,7 +4429,11 @@ export const accountTextOperations = pgTable("account_text_operations", {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true, mode: "string" }),
 }, table => [
-  ...payloadChecks("account_text_operations", { result: [table.result, "json-gzip"] }),unique("account_text_operations_user_key").on(table.userId, table.requestKey)]);
+  ...payloadChecks("account_text_operations", { result: [table.result, "json-gzip"] }),
+  unique("account_text_operations_user_key").on(table.userId, table.requestKey),
+  index("account_text_operations_created_at_idx").on(table.createdAt),
+  index("account_text_operations_user_created_idx").on(table.userId, table.createdAt),
+]);
 
 export interface InferencePolicy {
  text: number; image: number; renewal: "none" | "monthly";
@@ -4474,7 +4481,10 @@ export const anonymousTextOperations = pgTable("anonymous_text_operations", {
   createdAt: timestamp("created_at", { withTimezone: true, mode: "string" }).notNull().defaultNow(),
   completedAt: timestamp("completed_at", { withTimezone: true, mode: "string" }),
 }, table => [
-  ...payloadChecks("anonymous_text_operations", { result: [table.result, "json-gzip"] }),unique("anonymous_text_operations_visitor_key").on(table.visitorHash, table.requestKey)]);
+  ...payloadChecks("anonymous_text_operations", { result: [table.result, "json-gzip"] }),
+  unique("anonymous_text_operations_visitor_key").on(table.visitorHash, table.requestKey),
+  index("anonymous_text_operations_created_at_idx").on(table.createdAt),
+]);
 
 // Editorial images are independent of gameplay visuals and canonical events.
 export const gameAssets = pgTable("game_assets", {

@@ -111,7 +111,14 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
         retiredAt: schema.authenticationCredentials.retiredAt,
       }).from(schema.authenticationCredentials)
         .where(eq(schema.authenticationCredentials.userId, user.id)),
-      db.select({ id: schema.agentProfiles.id, name: schema.agentProfiles.name, archivedAt: schema.agentProfiles.archivedAt })
+      db.select({
+        id: schema.agentProfiles.id,
+        name: schema.agentProfiles.name,
+        personaKey: schema.agentProfiles.personaKey,
+        gamesPlayed: schema.agentProfiles.gamesPlayed,
+        gamesWon: schema.agentProfiles.gamesWon,
+        archivedAt: schema.agentProfiles.archivedAt,
+      })
         .from(schema.agentProfiles).where(eq(schema.agentProfiles.userId, user.id)).orderBy(schema.agentProfiles.name),
       db.select({ id: schema.servicePrincipals.userId }).from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, user.id)),
       db.select({
@@ -142,6 +149,7 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       : null;
     const actorId = c.get("user").id;
     return c.json({
+      userId: user.id,
       publicId, name, handle: user.handle, createdAt: user.createdAt, deletedAt: user.deletedAt,
       bannedAt: user.bannedAt, banReason: user.banReason,
       roles, providers, identities: credentials, agents,

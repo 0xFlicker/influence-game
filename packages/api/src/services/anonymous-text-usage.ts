@@ -18,7 +18,7 @@ import { textProviderAttempts, type TextProviderAttempt } from "./text-provider-
 export const ANONYMOUS_FREE_TURN_LIMIT = 3;
 export const ANONYMOUS_ALLOWANCE_WINDOW_DAYS = 30;
 export const ANONYMOUS_ALLOWANCE_WINDOW_MS = ANONYMOUS_ALLOWANCE_WINDOW_DAYS * 24 * 60 * 60 * 1_000;
-const ANONYMOUS_REQUEST_REPLAY_TTL_MS = 15 * 60 * 1_000;
+export const ANONYMOUS_REQUEST_REPLAY_TTL_MS = 15 * 60 * 1_000;
 const ANONYMOUS_PREVIEW_RATE_WINDOW_MS = 60_000;
 export const ANONYMOUS_GLOBAL_PREVIEW_LIMIT = 25;
 export const ANONYMOUS_CAMPAIGN_PREVIEW_LIMIT = 60;
@@ -53,11 +53,11 @@ function parsePositiveIntEnv(raw: string | undefined, fallback: number): number 
   return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : fallback;
 }
 
-function resolveAnonymousGlobalLimit(): number {
+export function resolveAnonymousGlobalLimit(): number {
   return parsePositiveIntEnv(process.env.ANONYMOUS_PREVIEW_GLOBAL_LIMIT_PER_MIN, ANONYMOUS_GLOBAL_PREVIEW_LIMIT);
 }
 
-function resolveAnonymousCampaignLimit(): number {
+export function resolveAnonymousCampaignLimit(): number {
   return parsePositiveIntEnv(process.env.ANONYMOUS_PREVIEW_CAMPAIGN_LIMIT_PER_MIN, ANONYMOUS_CAMPAIGN_PREVIEW_LIMIT);
 }
 
@@ -151,7 +151,7 @@ export async function runAnonymousText<T>(
           "failed",
           undefined,
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          { nowMs, metadata: { failedBeforeDispatch: true, createdAt: new Date(nowMs).toISOString() } },
         ).catch(() => {});
         throw new AnonymousPoolBusyError(rateResult.retryAfterSeconds);
       }
@@ -169,7 +169,7 @@ export async function runAnonymousText<T>(
           "failed",
           undefined,
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          { nowMs, metadata: { failedBeforeDispatch: true, createdAt: new Date(nowMs).toISOString() } },
         ).catch(() => {});
         throw new GenerationAdmissionError(
           "anonymous_signup_required",
@@ -178,7 +178,40 @@ export async function runAnonymousText<T>(
         );
       }
 
-      const attempts = textProviderAttempts(2, async () => {});
+      let latestUsage: { promptTokens?: number; completionTokens?: number; estimatedCostMicrousd?: number | null } = {};
+      const startedAtIso = new Date(nowMs).toISOString();
+      try {
+        await completeCloudAnonymousRequest(
+          input.visitorHash,
+          input.requestKey,
+          "dispatched",
+          undefined,
+          ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+          { nowMs, metadata: { model: input.model, createdAt: startedAtIso } },
+        );
+      } catch {
+        await decrementCloudAnonymousVisitorCount(input.visitorHash, { nowMs }).catch(() => {});
+        await completeCloudAnonymousRequest(
+          input.visitorHash,
+          input.requestKey,
+          "failed",
+          undefined,
+          ANONYMOUS_REQUEST_REPLAY_TTL_MS,
+          { nowMs, metadata: { failedBeforeDispatch: true, createdAt: startedAtIso } },
+        ).catch(() => {});
+        throw new GenerationAdmissionError(
+          "admission_unavailable",
+          "The free House preview is temporarily unavailable. Try again shortly.",
+          503,
+        );
+      }
+      const attempts = textProviderAttempts(2, async (usage) => {
+        latestUsage = {
+          promptTokens: usage.promptTokens,
+          completionTokens: usage.completionTokens,
+          estimatedCostMicrousd: usage.estimatedCostMicrousd,
+        };
+      });
       try {
         const result = await run(attempts.attempt);
         await completeCloudAnonymousRequest(
@@ -187,7 +220,16 @@ export async function runAnonymousText<T>(
           "succeeded",
           JSON.stringify(result),
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          {
+            nowMs,
+            metadata: {
+              model: input.model,
+              promptTokens: latestUsage.promptTokens ?? null,
+              completionTokens: latestUsage.completionTokens ?? null,
+              estimatedCostMicrousd: latestUsage.estimatedCostMicrousd ?? null,
+              createdAt: startedAtIso,
+            },
+          },
         ).catch(() => {});
         return result;
       } catch (error) {
@@ -198,7 +240,16 @@ export async function runAnonymousText<T>(
           state,
           undefined,
           ANONYMOUS_REQUEST_REPLAY_TTL_MS,
-          { nowMs },
+          {
+            nowMs,
+            metadata: {
+              model: input.model,
+              promptTokens: latestUsage.promptTokens ?? null,
+              completionTokens: latestUsage.completionTokens ?? null,
+              estimatedCostMicrousd: latestUsage.estimatedCostMicrousd ?? null,
+              createdAt: startedAtIso,
+            },
+          },
         ).catch(() => {});
         if (state === "failed") {
           await decrementCloudAnonymousVisitorCount(input.visitorHash, { nowMs }).catch(() => {});

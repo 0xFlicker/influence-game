@@ -1541,6 +1541,13 @@
       "when": 1797662000000,
       "tag": "0219_studio_metering_and_media",
       "breakpoints": true
+    },
+    {
+      "idx": 220,
+      "version": "7",
+      "when": 1797663000000,
+      "tag": "0220_admin_ops_activity_indexes",
+      "breakpoints": true
     }
   ]
 }

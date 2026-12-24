@@ -4285,6 +4285,15 @@ export interface AdminAgent {
   gamesWon: number;
   ownerWallet: string | null;
   ownerDisplayName: string | null;
+  ownerPublicId?: string | null;
+  ownerHandle?: string | null;
+  ownerBannedAt?: string | null;
+  archivedAt?: string | null;
+  moderationRequired?: boolean;
+  moderationStatus?: "approved" | "pending" | "rejected" | "unscreened";
+  pendingModerationReviewId?: string | null;
+  lastGameAt?: string | null;
+  lastActivityAt?: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -4295,6 +4304,43 @@ export interface AdminAgent {
 
 export async function listAdminAgents(): Promise<AdminAgent[]> {
   return apiFetch("/api/admin/agents");
+}
+
+export interface AdminAnonymousWindowStats {
+  text_requests: number;
+  visitors: number;
+  failures: number;
+  pending: number;
+  unpriced: number;
+  estimated_microusd: number;
+  last_activity: string | null;
+}
+
+export interface AdminAnonymousOverview {
+  last24h: AdminAnonymousWindowStats;
+  last7d: AdminAnonymousWindowStats;
+  last30d: AdminAnonymousWindowStats;
+  source: "postgres" | "cloud_dynamodb" | "merged" | "cloud_unavailable";
+  truncated: boolean;
+  cloudError?: string | null;
+  asOf: string;
+}
+
+export async function getAdminAnonymousOverview(): Promise<AdminAnonymousOverview> {
+  return apiFetch("/api/admin/anonymous-overview");
+}
+
+export interface ModerationPendingCount {
+  pendingCount: number;
+  ordinaryPendingCount: number;
+  escalatedPendingCount: number;
+  flaggedPendingCount: number;
+  scope: "all_queues" | "ordinary";
+  asOf: string;
+}
+
+export async function getModerationPendingCount(): Promise<ModerationPendingCount> {
+  return apiFetch("/api/moderation/pending-count");
 }
 
 // ---------------------------------------------------------------------------
@@ -4332,6 +4378,18 @@ export interface AdminUser {
   roles: string[];
   permissions: string[];
   createdAt: string;
+  gamesPlayed?: number;
+  gamesWon?: number;
+  lastGameAt?: string | null;
+  isServiceAccount?: boolean;
+  isSynthetic?: boolean;
+  agentCount?: number;
+  activeAgentCount?: number;
+  inferenceRequests30d?: number;
+  inferenceSpendMicrousd30d?: number;
+  lastInferenceAt?: string | null;
+  inferencePaused?: boolean;
+  lastActivityAt?: string | null;
 }
 
 export type AdminDeploymentAdmissionPhase =

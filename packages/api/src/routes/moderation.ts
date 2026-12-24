@@ -3,7 +3,7 @@ import { Hono } from "hono";
 import sharp from "sharp";
 import { type DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
-import { ModerationError, bulkApproveLegacyModerationQueue, moderationAuthority, readModerationReceipt, listModerationRecovery, listModerationQueue, readModerationReview, readModerationEvidence } from "../services/moderation-intake.js";
+import { ModerationError, bulkApproveLegacyModerationQueue, moderationAuthority, readModerationReceipt, listModerationRecovery, listModerationQueue, readModerationReview, readModerationEvidence, readModerationPendingCount } from "../services/moderation-intake.js";
 
 function object(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) throw new ModerationError("invalid_input", "Invalid command fields.", 400);
@@ -41,6 +41,10 @@ export function createModerationRoutes(db: DrizzleDB) {
     if (error instanceof SyntaxError) return c.json({ error: "Invalid JSON", code: "invalid_input" }, 400);
     console.error("[moderation] Request failed", error);
     return c.json({ error: "Moderation request failed. Refresh before retrying.", code: "moderation_failed" }, 500);
+  });
+  app.get("/api/moderation/pending-count", async c => {
+    object(c.req.query(), []);
+    return c.json(await readModerationPendingCount(db, c.get("user").id));
   });
   app.get("/api/moderation/screening-overview", async c => {
     object(c.req.query(), []);
