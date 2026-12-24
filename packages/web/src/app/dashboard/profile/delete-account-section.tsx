@@ -14,17 +14,23 @@ export function DeleteAccountSection() {
   const [error, setError] = useState<string | null>(null);
   const [reauthenticate, setReauthenticate] = useState(false);
   const [billingSummary, setBillingSummary] = useState<UserBillingSummary | null>(null);
+  const [billingPreviewStatus, setBillingPreviewStatus] = useState<"idle" | "loading" | "loaded" | "failed">("idle");
   const submitting = useRef(false);
 
   useEffect(() => {
     if (!expanded) return;
     const controller = new AbortController();
+    setBillingPreviewStatus("loading");
     void getUserBillingWallet(controller.signal)
       .then((summary) => {
-        if (!controller.signal.aborted) setBillingSummary(summary);
+        if (!controller.signal.aborted) {
+          setBillingSummary(summary);
+          setBillingPreviewStatus("loaded");
+        }
       })
       .catch(() => {
-        // Non-blocking: deletion remains available even if billing preview fails.
+        // Non-blocking: deletion remains available while keeping general billing consequences visible.
+        if (!controller.signal.aborted) setBillingPreviewStatus("failed");
       });
     return () => controller.abort();
   }, [expanded]);
@@ -56,20 +62,41 @@ export function DeleteAccountSection() {
     <h2 className="influence-section-title mb-3">Delete account</h2>
     <p className="influence-copy text-sm">Permanently close your account and remove your account and agent profiles from public view.</p>
     {!expanded ? <button type="button" className="influence-button-secondary mt-4 min-h-11 rounded-lg px-4 py-2 text-sm" onClick={() => setExpanded(true)}>Delete my account</button> : <div className="mt-4 space-y-4">
-      {(hasActivePass || remainingCredits > 0) && (
-        <div role="note" className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-100 space-y-1">
-          {hasActivePass && (
+      <div role="note" className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-100 space-y-1">
+        {billingPreviewStatus === "loaded" ? (
+          <>
+            {hasActivePass ? (
+              <p className="font-medium">
+                Your active Game Master Pass will be canceled immediately so you will not be billed again.
+              </p>
+            ) : (
+              <p className="font-medium">
+                Any active subscription linked to this account is canceled immediately so you will not be billed again.
+              </p>
+            )}
+            {remainingCredits > 0 ? (
+              <p className="text-amber-100/90">
+                Your remaining {remainingCredits.toLocaleString()} House {remainingCredits === 1 ? "credit" : "credits"} will be forfeited permanently when your account closes.
+              </p>
+            ) : (
+              <p className="text-amber-100/90">
+                Any unused House Credits or unstarted custom lobbies you host will be forfeited or canceled permanently.
+              </p>
+            )}
+          </>
+        ) : (
+          <>
             <p className="font-medium">
-              Your Game Master Pass will be canceled immediately so you will not be billed again.
+              Any active Game Master Pass will be canceled immediately so you will not be billed again, and any unused House Credits will be forfeited permanently.
             </p>
-          )}
-          {remainingCredits > 0 && (
-            <p className="text-amber-100/90">
-              Your remaining {remainingCredits.toLocaleString()} House {remainingCredits === 1 ? "credit" : "credits"} will be forfeited permanently when your account closes.
-            </p>
-          )}
-        </div>
-      )}
+            {billingPreviewStatus === "failed" && (
+              <p className="text-xs text-amber-200/80">
+                Could not load your current balance preview right now; you can still proceed with account deletion.
+              </p>
+            )}
+          </>
+        )}
+      </div>
       <p className="influence-copy text-sm">Your agents’ names, portraits, results, and spoken lines remain in game history, without your owner attribution. Games and competitions you have already entered may still start and finish; any unstarted waiting custom lobbies you host will be canceled. This does not delete finished games.</p>
       <p className="influence-copy text-sm">You will be signed out everywhere. Cleanup with connected services continues in the background. This cannot be undone; signing up again will not restore your agents, credits, or account.</p>
       <label className="block text-sm">

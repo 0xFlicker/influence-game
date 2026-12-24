@@ -68,8 +68,8 @@ async function cancelStripeSubscriptionTask(target: string): Promise<void> {
     throw new Error("Stripe cleanup is not configured");
   }
   if (mode && mode !== config.mode) {
-    // A test-mode subscription cannot be canceled with a live key (or vice versa).
-    return;
+    // Fail closed and retry rather than silently discarding a live cancellation on a test worker (or vice versa).
+    throw new Error(`Stripe cleanup mode mismatch: task requires ${mode} credentials but worker is configured for ${config.mode}`);
   }
   const client = createStripeBillingClient(config.secretKey);
   try {

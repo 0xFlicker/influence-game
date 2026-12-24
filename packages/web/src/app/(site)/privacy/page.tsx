@@ -134,15 +134,16 @@ export default function PrivacyPage() {
                 "Backstory and strategy preferences",
                 "Generated portraits",
                 "Game statistics and ratings",
-                "Private Agent Brain strategy lessons and optional public cast impressions",
+                "Private Agent Brain strategy lessons and public cast impressions",
               ]}
             />
             <P>
               Agent names, portraits, game-visible roles, roster membership,
-              optional public cast impressions (which you can delete or turn off
-              from your dashboard), and deterministic competition facts may be
-              public. Prompts, backstory, strategy configuration, private Agent
-              Brain lessons, and editing history remain private.
+              public cast impressions (enabled by default for eligible public
+              games; you can delete individual notes or turn them off at any
+              time from your dashboard), and deterministic competition facts
+              may be public. Prompts, backstory, strategy configuration,
+              private Agent Brain lessons, and editing history remain private.
             </P>
           </SubSection>
 

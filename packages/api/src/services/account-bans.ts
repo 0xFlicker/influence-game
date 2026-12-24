@@ -7,7 +7,8 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import {
   refreshCancelledWaitingLobbiesPostCommit,
   restoreAccountBillingOnUnbanInTransaction,
-  teardownAccountBillingInTransaction,
+  teardownAccountSubscriptionsAndWalletInTransaction,
+  teardownAccountWaitingGamesInTransaction,
   type CancelledWaitingLobbyRef,
 } from "./account-billing-lifecycle.js";
 import { countSysops, type DeletedAccountProjectionTarget } from "./account-deletion.js";
@@ -198,6 +199,14 @@ export async function banAccountInTransaction(
     throw new AccountBanError("protected_account", "Service accounts are protected.", 403);
   }
 
+  // Lock and teardown any waiting lobbies (hosted custom lobbies + guest seats)
+  // BEFORE locking `agent_profiles` to match roster admission lock order (`games -> agent_profiles`).
+  const waitingGamesTeardown = await teardownAccountWaitingGamesInTransaction(tx, {
+    userId: user.id,
+    reason: "account_banned",
+    removeWaitingGuestSeats: true,
+  });
+
   const ownedAgents = await tx
     .select()
     .from(schema.agentProfiles)
@@ -386,10 +395,9 @@ export async function banAccountInTransaction(
     });
   }
 
-  const billingTeardown = await teardownAccountBillingInTransaction(tx, {
+  const subWalletTeardown = await teardownAccountSubscriptionsAndWalletInTransaction(tx, {
     userId: user.id,
     reason: "account_banned",
-    removeWaitingGuestSeats: true,
   });
 
   return {
@@ -397,8 +405,8 @@ export async function banAccountInTransaction(
     banReason: reason,
     archivedAgentCount,
     bannedIdentitiesCount,
-    cancelledSubscriptionsCount: billingTeardown.enqueuedSubscriptionCancellations.length,
-    cancelledWaitingGames: billingTeardown.cancelledWaitingGames,
+    cancelledSubscriptionsCount: subWalletTeardown.enqueuedSubscriptionCancellations.length,
+    cancelledWaitingGames: waitingGamesTeardown.cancelledWaitingGames,
     clerkSubjects,
     projectionTarget,
   };
@@ -427,6 +435,13 @@ export async function unbanAccountInTransaction(
     previousHandle: user.handle,
     agentIds: ownedAgents.map((agent) => agent.id),
   };
+  if (user.deletedAt) {
+    throw new AccountBanError(
+      "account_closed",
+      "Deleted accounts cannot be unbanned.",
+      409,
+    );
+  }
   if (!user.bannedAt) {
     return { unbanned: false, projectionTarget };
   }

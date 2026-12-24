@@ -1669,11 +1669,20 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
           </button>
         ) : (
           <div className="space-y-3 rounded-lg border border-red-400/40 bg-black/30 p-3">
-            {billingSummary?.entitlements.gameMasterActive && (
-              <p role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100">
-                <strong>Active Game Master Pass:</strong> banning this account will cancel their Stripe subscription automatically so they will not be billed again. Their credit wallet will be paused (purchased credits preserved if later unbanned) and any unstarted waiting custom lobbies they host will be canceled.
+            <div role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 space-y-1">
+              {billingSummary?.entitlements.gameMasterActive ? (
+                <p>
+                  <strong>Active Game Master Pass:</strong> banning this account will cancel their Stripe subscription automatically so they will not be billed again.
+                </p>
+              ) : !billingSummary ? (
+                <p>
+                  <strong>Billing preview unavailable:</strong> any active Game Master Pass linked to this account will still be canceled automatically on ban.
+                </p>
+              ) : null}
+              <p>
+                Banning pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
               </p>
-            )}
+            </div>
             <div className="flex flex-wrap items-center gap-3">
               <span className="text-sm text-red-200">Confirm permanent ban of {title}?</span>
               <button type="button" disabled={banBusy} onClick={() => void banAccount()}

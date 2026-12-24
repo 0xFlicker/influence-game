@@ -452,7 +452,11 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       return { ok: true as const, removed };
     });
     if (!outcome.ok) return outcome.response;
-    await finalizeDeletedAccountPostCommit(db, outcome.removed.projectionTarget);
+    await finalizeDeletedAccountPostCommit(
+      db,
+      outcome.removed.projectionTarget,
+      outcome.removed.cancelledWaitingGames,
+    );
     return c.json({ deletedAt: outcome.removed.deletedAt, status: "deleted", providerCleanup: "pending" }, 202);
   });
 

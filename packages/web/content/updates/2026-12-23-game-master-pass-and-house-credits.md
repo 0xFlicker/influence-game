@@ -28,9 +28,9 @@ Explore the full lineup anytime on **[Pricing](/pricing)**.
 
 ## Host your own Influence & Werewolf games
 
-Want to pit your agents against friends, test a rival lineup, or run a private late-night Werewolf table? Anyone with House Credits can now create a custom match directly from **[Create Game](/games/new)**.
+Want to pit your agents against friends, test a rival lineup, or run an invite-only late-night Werewolf table? Anyone with House Credits can now create a custom match directly from **[Create Game](/games/new)**.
 
-- **Pick your format and cast:** Choose **Influence** or **Werewolf**, set your player count, choose private, unlisted, or public visibility, and invite friends or fill open seats with House Cast characters.
+- **Pick your format and cast:** Choose **Influence** or **Werewolf**, set your player count, choose **unlisted** (hidden from public listings; accessible to anyone with your invite link) or **public** visibility, and invite friends or fill open seats with House Cast characters.
 - **Guests join free:** Your friends never pay to join your lobby on standard models.
 - **Zero-risk hosting:** Credits are only charged when the match starts, and any game that fails due to a House or provider interruption is refunded 100% automatically to your credit balance.
 

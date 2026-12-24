@@ -4577,4 +4577,303 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(bodyAll.production.userPaidProviderCostUsd).toBe(0.31);
     expect(bodyAll.production.adminMeteredCredits).toBe(19);
   });
+
+  test("Codex R1 regressions: F-002 mode mismatch retry, F-005 override stripping on ban, F-007 internal grant note confidentiality, F-009 deleted unban rejection, and F-010..F-014/F-021 margin accounting", async () => {
+    await seedRBAC(db);
+    const admin = await seedUser("r1-admin");
+    const victim = await seedUser("r1-victim");
+    const host = await seedUser("r1-host");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: admin.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+    const adminToken = await createSessionToken(admin.id);
+    const victimToken = await createSessionToken(victim.id);
+
+    // F-007: Support grant keeps internal audit reason out of customer wallet description
+    const grantRes = await app.request("/api/admin/billing/grants", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: `r1-f007-${randomUUID()}`,
+        userId: victim.id,
+        credits: 250,
+        reason: "INTERNAL_MODERATOR_NOTE_DO_NOT_LEAK",
+      }),
+    });
+    expect(grantRes.status).toBe(200);
+    const walletRes = await app.request("/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${victimToken}` },
+    });
+    expect(walletRes.status).toBe(200);
+    const walletBody = (await walletRes.json()) as {
+      wallet: { recentEntries: Array<{ description: string }> };
+    };
+    expect(walletBody.wallet.recentEntries[0]?.description).toBe("House Credits support grant");
+    expect(JSON.stringify(walletBody)).not.toContain("INTERNAL_MODERATOR_NOTE_DO_NOT_LEAK");
+
+    // F-005: Banning guest strips modelRouting.overrides on both Influence and Werewolf waiting lobbies
+    const victimAgent = await createOwnedAgentProfile(db, { userId: victim.id }, {
+      name: "OverrideVictim",
+      personality: "Tests override cleanup.",
+    });
+    const infGameId = randomUUID();
+    const infSeatId = randomUUID();
+    const wwGameId = randomUUID();
+    const wwSeatId = randomUUID();
+    await db.insert(schema.games).values([
+      {
+        id: infGameId,
+        slug: `r1-inf-${infGameId.slice(0, 6)}`,
+        gameKind: "influence",
+        status: "waiting",
+        minPlayers: 6,
+        maxPlayers: 6,
+        config: JSON.stringify({
+          modelRouting: {
+            overrides: {
+              [infSeatId]: { catalogId: "anthropic:claude-opus-5-5" },
+              "other-seat": { catalogId: "openai:gpt-6.2-sol" },
+            },
+          },
+        }),
+      },
+      {
+        id: wwGameId,
+        slug: `r1-ww-${wwGameId.slice(0, 6)}`,
+        gameKind: "werewolf",
+        status: "waiting",
+        minPlayers: 6,
+        maxPlayers: 6,
+        config: JSON.stringify({
+          modelRouting: {
+            overrides: {
+              [wwSeatId]: { catalogId: "anthropic:claude-opus-5-5" },
+            },
+          },
+        }),
+      },
+    ]);
+    await db.insert(schema.gamePlayers).values({
+      id: infSeatId,
+      gameId: infGameId,
+      userId: victim.id,
+      agentProfileId: victimAgent.profile.id,
+      persona: JSON.stringify({ name: "OverrideVictim", personality: "Test" }),
+      agentConfig: "{}",
+    });
+    await db.insert(schema.werewolfLobbySeats).values({
+      id: wwSeatId,
+      gameId: wwGameId,
+      agentProfileId: victimAgent.profile.id,
+    });
+
+    await db.transaction((tx) =>
+      banAccountInTransaction(tx, {
+        userId: victim.id,
+        actorId: admin.id,
+        reason: "Testing override strip",
+      }),
+    );
+
+    const [infAfter] = await db.select().from(schema.games).where(eq(schema.games.id, infGameId));
+    const [wwAfter] = await db.select().from(schema.games).where(eq(schema.games.id, wwGameId));
+    expect(JSON.parse(infAfter!.config).modelRouting.overrides).toEqual({
+      "other-seat": { catalogId: "openai:gpt-6.2-sol" },
+    });
+    expect(JSON.parse(wwAfter!.config).modelRouting?.overrides?.[wwSeatId]).toBeUndefined();
+
+    // F-009: Ban then delete -> unban must reject with 409 and keep wallet paused
+    await deleteAccount(db, victim.id);
+    await expect(
+      db.transaction((tx) =>
+        unbanAccountInTransaction(tx, { userId: victim.id, actorId: admin.id }),
+      ),
+    ).rejects.toThrow("Deleted accounts cannot be unbanned");
+    expect((await readHouseCreditWallet(db, victim.id)).paused).toBe(true);
+
+    // F-002: Stripe mode mismatch keeps stripe_subscription task pending with target intact
+    await db.delete(schema.accountDeletionTasks);
+    await db.insert(schema.accountDeletionTasks).values({
+      userId: victim.id,
+      provider: "stripe_subscription",
+      target: "live:sub_live_mismatch_1",
+    });
+    const prevStripeKey = process.env.STRIPE_SECRET_KEY;
+    process.env.STRIPE_SECRET_KEY = "sk_test_mismatch_check";
+    try {
+      expect(await processAccountDeletionTask(db)).toBe(true);
+    } finally {
+      if (prevStripeKey === undefined) delete process.env.STRIPE_SECRET_KEY;
+      else process.env.STRIPE_SECRET_KEY = prevStripeKey;
+    }
+    const [mismatchTask] = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.provider, "stripe_subscription"));
+    expect(mismatchTask?.completedAt).toBeNull();
+    expect(mismatchTask?.target).toBe("live:sub_live_mismatch_1");
+    expect(mismatchTask?.attempts).toBe(1);
+
+    // F-010, F-011, F-012, F-013, F-014, F-021: Windowing by fulfillment/settlement, live holds,
+    // failed customer hold-release-cogs attribution, unpriced suppression, order-invariant refunds,
+    // and millicredit precision
+    const now = new Date();
+    const fiveDaysAgo = new Date(now.getTime() - 5 * 24 * 3_600_000);
+    const oneHourAgo = new Date(now.getTime() - 3_600_000);
+
+    const [packItem] = await db
+      .select({ id: schema.billingCatalogItems.id })
+      .from(schema.billingCatalogItems)
+      .where(eq(schema.billingCatalogItems.catalogKey, "credit_pack_500"))
+      .limit(1);
+
+    // Checkout created 5d ago, fulfilled 1h ago -> MUST appear in 24h window
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: `chk_f010_${randomUUID()}`,
+      userId: host.id,
+      stripeMode: "test",
+      idempotencyKey: `idem_f010_${randomUUID()}`,
+      catalogItemId: packItem!.id,
+      kind: "credit_pack",
+      expectedAmountCents: 500,
+      expectedCurrency: "usd",
+      creditsGranted: 500,
+      requestParams: {
+        catalogItemId: packItem!.id,
+        catalogKey: "credit_pack_500",
+        kind: "credit_pack",
+        stripePriceId: "price_1UlxCZ2QlHmoCOWyATYMSGR6",
+        stripeCustomerId: "cus_f010_test",
+        successUrl: "http://localhost:3001/billing?checkout=success",
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        managedPaymentsEnabled: true,
+        integrationIdentifier: STRIPE_INTEGRATION_IDENTIFIER,
+      },
+      status: "completed",
+      createdAt: fiveDaysAgo.toISOString(),
+      fulfilledAt: oneHourAgo.toISOString(),
+      updatedAt: oneHourAgo.toISOString(),
+    });
+
+    // Live gameplay reservation created 5d ago -> MUST remain in credits.reservedCredits under 24h
+    await db.insert(schema.creditReservations).values({
+      id: `res_f011_${randomUUID()}`,
+      userId: host.id,
+      reason: "custom_game_host",
+      totalCredits: 150,
+      monthlyDebited: 0,
+      purchasedDebited: 150,
+      monthlyDebitedMillicredits: 0,
+      purchasedDebitedMillicredits: 150_000,
+      state: "reserved",
+      createdAt: fiveDaysAgo.toISOString(),
+    });
+
+    // Refund-before-debit (F-014), failed customer hold-release-cogs (F-012), unpriced entry (F-013),
+    // and two 400mc admin entries (F-021)
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        userId: host.id,
+        operationKind: "visual_scene",
+        targetId: "f014-refund-first",
+        entryType: "refund",
+        providerCostMicrousd: null,
+        billedMillicredits: 10_000,
+        pricingSource: "visual_pricing",
+        createdAt: oneHourAgo,
+      },
+      {
+        userId: host.id,
+        operationKind: "visual_scene",
+        targetId: "f014-debit-second",
+        entryType: "debit",
+        providerCostMicrousd: 50_000,
+        billedMillicredits: 20_000,
+        pricingSource: "visual_pricing",
+        createdAt: oneHourAgo,
+      },
+      {
+        userId: host.id,
+        operationKind: "audio_track",
+        targetId: "f012-failed-upgrade",
+        entryType: "admin_telemetry",
+        idempotencyKey: `hold-release-cogs:${randomUUID()}`,
+        providerCostMicrousd: 120_000,
+        billedMillicredits: 0,
+        pricingSource: "audio_pricing",
+        createdAt: oneHourAgo,
+      },
+      {
+        userId: host.id,
+        operationKind: "visual_scene",
+        targetId: "f013-unpriced",
+        entryType: "debit",
+        providerCostMicrousd: null,
+        billedMillicredits: 15_000,
+        unpriced: true,
+        pricingSource: "visual_pricing",
+        createdAt: oneHourAgo,
+      },
+      {
+        userId: admin.id,
+        operationKind: "episode_name",
+        targetId: "f021-frac-1",
+        entryType: "admin_telemetry",
+        providerCostMicrousd: 1_000,
+        billedMillicredits: 400,
+        pricingSource: "episode_pricing",
+        createdAt: oneHourAgo,
+      },
+      {
+        userId: admin.id,
+        operationKind: "house_cut",
+        targetId: "f021-frac-2",
+        entryType: "admin_telemetry",
+        providerCostMicrousd: 1_000,
+        billedMillicredits: 400,
+        pricingSource: "cut_pricing",
+        createdAt: oneHourAgo,
+      },
+    ]);
+
+    const mRes = await app.request("/api/admin/billing/margin?window=24h", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(mRes.status).toBe(200);
+    const mBody = (await mRes.json()) as {
+      checkouts: { grossRevenueCents: number };
+      credits: { reservedCredits: number };
+      production: {
+        userPaidNetCredits: number;
+        userPaidNetMillicredits: number;
+        userPaidProviderCostUsd: number;
+        userPaidGrossMarginUsd: number | null;
+        userPaidGrossMarginPct: number | null;
+        userPaidUnpricedCount: number;
+        adminMeteredMillicredits: number;
+        adminMeteredProviderCostUsd: number;
+      };
+    };
+    expect(mBody.checkouts.grossRevenueCents).toBe(500);
+    expect(mBody.credits.reservedCredits).toBe(150);
+    // 20k debit - 10k refund + 15k unpriced debit = 25k mc = 25 cr (order-invariant!)
+    expect(mBody.production.userPaidNetMillicredits).toBe(25_000);
+    expect(mBody.production.userPaidNetCredits).toBe(25);
+    // $0.05 debit COGS + $0.12 failed customer hold-release-cogs = $0.17 (NOT in admin!)
+    expect(mBody.production.userPaidProviderCostUsd).toBe(0.17);
+    expect(mBody.production.userPaidUnpricedCount).toBe(1);
+    expect(mBody.production.userPaidGrossMarginUsd).toBeNull();
+    expect(mBody.production.userPaidGrossMarginPct).toBeNull();
+    expect(mBody.production.adminMeteredMillicredits).toBe(800);
+    expect(mBody.production.adminMeteredProviderCostUsd).toBe(0.002);
+  });
 });

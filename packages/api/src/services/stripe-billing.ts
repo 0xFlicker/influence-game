@@ -1366,6 +1366,10 @@ async function syncFreshSubscriptionInTx(
     catalogItem?.planId ?? subscription.metadata?.planId ?? "game_master";
   const now = new Date().toISOString();
 
+  // Acquire a conflicting row lock on `users` BEFORE checking account status and BEFORE
+  // locking/inserting `billing_subscriptions`, preserving the global `users -> billing_subscriptions`
+  // lock order with account deletion and ban so a racing first-subscription webhook can never
+  // observe an active user while closure/ban is committing.
   const [userAccount] = await tx
     .select({
       deletedAt: schema.users.deletedAt,
@@ -1373,6 +1377,7 @@ async function syncFreshSubscriptionInTx(
     })
     .from(schema.users)
     .where(eq(schema.users.id, userId))
+    .for("no key update")
     .limit(1);
 
   const accountClosedOrBanned = Boolean(userAccount?.deletedAt || userAccount?.bannedAt);

@@ -1,4 +1,4 @@
-import { and, eq, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { StripeMode } from "../db/billing-schema.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -7,6 +7,7 @@ import {
   refundFrontierSeatOnLeaveInTransaction,
   refundFrontierSeatsOnGameCancelled,
 } from "./frontier-seat-billing.js";
+import { stripSeatModelOverrideFromConfig } from "./game-model-routing.js";
 import { expireMonthlyAllowanceOnCancellation } from "./house-credits.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
@@ -22,10 +23,13 @@ export interface CancelledWaitingLobbyRef {
   gameKind: string;
 }
 
-export interface AccountBillingTeardownResult {
-  enqueuedSubscriptionCancellations: string[];
+export interface WaitingGamesTeardownResult {
   cancelledWaitingGames: CancelledWaitingLobbyRef[];
   refundedGuestSeatsCount: number;
+}
+
+export interface AccountBillingTeardownResult extends WaitingGamesTeardownResult {
+  enqueuedSubscriptionCancellations: string[];
   skippedMemoryJobsCount: number;
 }
 
@@ -90,14 +94,6 @@ export async function enqueueStripeSubscriptionCancellationInTransaction(
   return true;
 }
 
-/**
- * Cancels active Stripe subscriptions (enqueuing durable remote cancellation),
- * pauses the user's House Credits wallet (expiring monthly allowance while
- * preserving purchased credits for potential unban), cancels any unstarted
- * waiting custom lobbies hosted by the user (refunding all reservations),
- * optionally removes and refunds the user's waiting guest seats (on ban),
- * skips queued memory compaction jobs, and disables public cast impressions.
- */
 function parseGameConfigRecord(raw: string | null | undefined): Record<string, unknown> {
   if (!raw) return {};
   try {
@@ -111,14 +107,208 @@ function parseGameConfigRecord(raw: string | null | undefined): Record<string, u
   return {};
 }
 
-export async function teardownAccountBillingInTransaction(
+/**
+ * Discovers ONLY the waiting lobbies hosted by (or seated by, when removing guest seats)
+ * `input.userId`, locks them in deterministic ascending `games.id` order BEFORE callers
+ * acquire `agent_profiles` locks (matching roster admission lock order to prevent deadlocks),
+ * re-verifies `status === 'waiting' && startedAt === null` under lock, cancels hosted custom
+ * lobbies (refunding all reservations), and removes/refunds guest seats while stripping their
+ * `modelRouting.overrides` entries so remaining lobbies can still seal and start.
+ */
+export async function teardownAccountWaitingGamesInTransaction(
   tx: Tx,
   input: {
     userId: string;
     reason: "account_deleted" | "account_banned";
     removeWaitingGuestSeats: boolean;
   },
-): Promise<AccountBillingTeardownResult> {
+): Promise<WaitingGamesTeardownResult> {
+  const now = new Date().toISOString();
+
+  // Discover candidate game IDs without locking unrelated waiting lobbies.
+  const hostedCandidateRows = await tx
+    .select({ id: schema.games.id })
+    .from(schema.games)
+    .where(
+      and(
+        ordinaryGameFilter(),
+        eq(schema.games.status, "waiting"),
+        eq(schema.games.trackType, "custom"),
+        sql`(${schema.games.config}::jsonb -> 'customHostBilling' ->> 'hostUserId') = ${input.userId}`,
+      ),
+    );
+
+  const candidateIds = new Set<string>(hostedCandidateRows.map((row) => row.id));
+
+  if (input.removeWaitingGuestSeats) {
+    const [influenceGuestRows, werewolfGuestRows] = await Promise.all([
+      tx
+        .select({ gameId: schema.gamePlayers.gameId })
+        .from(schema.gamePlayers)
+        .innerJoin(schema.games, eq(schema.games.id, schema.gamePlayers.gameId))
+        .where(
+          and(
+            eq(schema.gamePlayers.userId, input.userId),
+            eq(schema.games.status, "waiting"),
+          ),
+        ),
+      tx
+        .select({ gameId: schema.werewolfLobbySeats.gameId })
+        .from(schema.werewolfLobbySeats)
+        .innerJoin(schema.games, eq(schema.games.id, schema.werewolfLobbySeats.gameId))
+        .innerJoin(
+          schema.agentProfiles,
+          eq(schema.agentProfiles.id, schema.werewolfLobbySeats.agentProfileId),
+        )
+        .where(
+          and(
+            eq(schema.agentProfiles.userId, input.userId),
+            eq(schema.games.status, "waiting"),
+          ),
+        ),
+    ]);
+
+    for (const row of influenceGuestRows) candidateIds.add(row.gameId);
+    for (const row of werewolfGuestRows) candidateIds.add(row.gameId);
+  }
+
+  if (candidateIds.size === 0) {
+    return { cancelledWaitingGames: [], refundedGuestSeatsCount: 0 };
+  }
+
+  const sortedIds = [...candidateIds].sort();
+  const lockedGames = await tx
+    .select()
+    .from(schema.games)
+    .where(and(ordinaryGameFilter(), inArray(schema.games.id, sortedIds)))
+    .orderBy(asc(schema.games.id))
+    .for("update");
+
+  const cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
+  let refundedGuestSeatsCount = 0;
+
+  for (const game of lockedGames) {
+    // Re-verify under lock: never mutate a game that crossed its start boundary concurrently.
+    if (game.status !== "waiting" || game.startedAt !== null) {
+      continue;
+    }
+
+    const hostBilling =
+      game.trackType === "custom"
+        ? parseCustomHostBilling(parseGameConfigRecord(game.config))
+        : null;
+    if (hostBilling?.hostUserId === input.userId) {
+      await tx
+        .update(schema.games)
+        .set({ status: "cancelled", endedAt: now })
+        .where(eq(schema.games.id, game.id));
+      await refundFrontierSeatsOnGameCancelled(tx, {
+        gameId: game.id,
+        reason:
+          input.reason === "account_banned"
+            ? "host_account_banned"
+            : "host_account_deleted",
+      });
+      cancelledWaitingGames.push({
+        id: game.id,
+        slug: game.slug,
+        gameKind: game.gameKind,
+      });
+      continue;
+    }
+
+    if (!input.removeWaitingGuestSeats) {
+      continue;
+    }
+
+    let updatedConfig = game.config;
+
+    if (game.gameKind === "werewolf") {
+      const seats = await tx
+        .select({ seatId: schema.werewolfLobbySeats.id })
+        .from(schema.werewolfLobbySeats)
+        .innerJoin(
+          schema.agentProfiles,
+          eq(schema.agentProfiles.id, schema.werewolfLobbySeats.agentProfileId),
+        )
+        .where(
+          and(
+            eq(schema.werewolfLobbySeats.gameId, game.id),
+            eq(schema.agentProfiles.userId, input.userId),
+          ),
+        )
+        .orderBy(asc(schema.werewolfLobbySeats.id));
+
+      for (const seat of seats) {
+        const refund = await refundFrontierSeatOnLeaveInTransaction(tx, {
+          gameId: game.id,
+          seatId: seat.seatId,
+          reason: input.reason,
+        });
+        if (refund.refunded) refundedGuestSeatsCount += 1;
+        await tx
+          .delete(schema.werewolfLobbySeats)
+          .where(eq(schema.werewolfLobbySeats.id, seat.seatId));
+        const stripped = stripSeatModelOverrideFromConfig(updatedConfig, seat.seatId);
+        if (stripped !== null) updatedConfig = stripped;
+      }
+    } else {
+      const seats = await tx
+        .select({ seatId: schema.gamePlayers.id })
+        .from(schema.gamePlayers)
+        .where(
+          and(
+            eq(schema.gamePlayers.gameId, game.id),
+            eq(schema.gamePlayers.userId, input.userId),
+          ),
+        )
+        .orderBy(asc(schema.gamePlayers.id));
+
+      for (const seat of seats) {
+        const refund = await refundFrontierSeatOnLeaveInTransaction(tx, {
+          gameId: game.id,
+          seatId: seat.seatId,
+          reason: input.reason,
+        });
+        if (refund.refunded) refundedGuestSeatsCount += 1;
+        await tx
+          .delete(schema.gamePlayers)
+          .where(eq(schema.gamePlayers.id, seat.seatId));
+        const stripped = stripSeatModelOverrideFromConfig(updatedConfig, seat.seatId);
+        if (stripped !== null) updatedConfig = stripped;
+      }
+    }
+
+    if (updatedConfig !== game.config) {
+      await tx
+        .update(schema.games)
+        .set({ config: updatedConfig })
+        .where(eq(schema.games.id, game.id));
+    }
+  }
+
+  return { cancelledWaitingGames, refundedGuestSeatsCount };
+}
+
+/**
+ * Cancels active Stripe subscriptions (enqueuing durable remote cancellation),
+ * pauses the user's House Credits wallet (expiring monthly allowance while
+ * preserving purchased credits for potential unban), skips queued memory
+ * compaction jobs, and disables public cast impressions on deletion.
+ *
+ * Call `teardownAccountWaitingGamesInTransaction` first (before locking `agent_profiles`)
+ * so any refunded monthly credits from waiting lobbies are also expired here.
+ */
+export async function teardownAccountSubscriptionsAndWalletInTransaction(
+  tx: Tx,
+  input: {
+    userId: string;
+    reason: "account_deleted" | "account_banned";
+  },
+): Promise<{
+  enqueuedSubscriptionCancellations: string[];
+  skippedMemoryJobsCount: number;
+}> {
   const now = new Date().toISOString();
   const nowDate = new Date(now);
   const enqueuedSubscriptionCancellations: string[] = [];
@@ -157,109 +347,7 @@ export async function teardownAccountBillingInTransaction(
     enqueuedSubscriptionCancellations.push(sub.stripeSubscriptionId);
   }
 
-  // 2. Cancel unstarted waiting custom lobbies hosted by this user and refund all seats
-  //    BEFORE expiring monthly allowance so refunded monthly credits are also swept cleanly
-  //    and wallet locks stay in canonical sorted order.
-  const waitingCustomGames = await tx
-    .select()
-    .from(schema.games)
-    .where(
-      and(
-        ordinaryGameFilter(),
-        eq(schema.games.status, "waiting"),
-        eq(schema.games.trackType, "custom"),
-      ),
-    )
-    .for("update");
-
-  const cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
-  for (const game of waitingCustomGames) {
-    const hostBilling = parseCustomHostBilling(parseGameConfigRecord(game.config));
-    if (hostBilling?.hostUserId !== input.userId) continue;
-    await tx
-      .update(schema.games)
-      .set({ status: "cancelled", endedAt: now })
-      .where(eq(schema.games.id, game.id));
-    await refundFrontierSeatsOnGameCancelled(tx, {
-      gameId: game.id,
-      reason:
-        input.reason === "account_banned"
-          ? "host_account_banned"
-          : "host_account_deleted",
-    });
-    cancelledWaitingGames.push({
-      id: game.id,
-      slug: game.slug,
-      gameKind: game.gameKind,
-    });
-  }
-
-  // 3. On ban, remove the user's seats from any other waiting lobbies (Influence & Werewolf)
-  //    and refund any open join-time Frontier reservations so no zombie holds remain.
-  let refundedGuestSeatsCount = 0;
-  if (input.removeWaitingGuestSeats) {
-    const cancelledIds = new Set(cancelledWaitingGames.map((g) => g.id));
-
-    const waitingInfluenceSeats = await tx
-      .select({
-        seatId: schema.gamePlayers.id,
-        gameId: schema.gamePlayers.gameId,
-      })
-      .from(schema.gamePlayers)
-      .innerJoin(schema.games, eq(schema.games.id, schema.gamePlayers.gameId))
-      .where(
-        and(
-          eq(schema.gamePlayers.userId, input.userId),
-          eq(schema.games.status, "waiting"),
-        ),
-      );
-
-    for (const seat of waitingInfluenceSeats) {
-      if (cancelledIds.has(seat.gameId)) continue;
-      const refund = await refundFrontierSeatOnLeaveInTransaction(tx, {
-        gameId: seat.gameId,
-        seatId: seat.seatId,
-        reason: input.reason,
-      });
-      if (refund.refunded) refundedGuestSeatsCount += 1;
-      await tx
-        .delete(schema.gamePlayers)
-        .where(eq(schema.gamePlayers.id, seat.seatId));
-    }
-
-    const waitingWerewolfSeats = await tx
-      .select({
-        seatId: schema.werewolfLobbySeats.id,
-        gameId: schema.werewolfLobbySeats.gameId,
-      })
-      .from(schema.werewolfLobbySeats)
-      .innerJoin(schema.games, eq(schema.games.id, schema.werewolfLobbySeats.gameId))
-      .innerJoin(
-        schema.agentProfiles,
-        eq(schema.agentProfiles.id, schema.werewolfLobbySeats.agentProfileId),
-      )
-      .where(
-        and(
-          eq(schema.agentProfiles.userId, input.userId),
-          eq(schema.games.status, "waiting"),
-        ),
-      );
-
-    for (const seat of waitingWerewolfSeats) {
-      if (cancelledIds.has(seat.gameId)) continue;
-      const refund = await refundFrontierSeatOnLeaveInTransaction(tx, {
-        gameId: seat.gameId,
-        seatId: seat.seatId,
-        reason: input.reason,
-      });
-      if (refund.refunded) refundedGuestSeatsCount += 1;
-      await tx
-        .delete(schema.werewolfLobbySeats)
-        .where(eq(schema.werewolfLobbySeats.id, seat.seatId));
-    }
-  }
-
-  // 4. Expire monthly allowance (preserving purchased credits for unban) and pause wallet.
+  // 2. Expire monthly allowance (preserving purchased credits for unban) and pause wallet.
   const [existingWallet] = await tx
     .select({
       userId: schema.creditAccounts.userId,
@@ -295,7 +383,7 @@ export async function teardownAccountBillingInTransaction(
       .where(eq(schema.creditAccounts.userId, input.userId));
   }
 
-  // 5. Skip any queued agent memory compaction jobs so no LLM tokens are burned.
+  // 3. Skip any queued agent memory compaction jobs so no LLM tokens are burned.
   const skippedJobs = await tx
     .update(schema.agentMemoryCompactionJobs)
     .set({
@@ -316,7 +404,7 @@ export async function teardownAccountBillingInTransaction(
     )
     .returning({ id: schema.agentMemoryCompactionJobs.id });
 
-  // 6. Disable public cast impressions on owned agents so deleted/banned owners' quotes stop showing.
+  // 4. Disable public cast impressions on owned agents when deleted.
   if (input.reason === "account_deleted") {
     await tx
       .update(schema.agentProfiles)
@@ -330,9 +418,30 @@ export async function teardownAccountBillingInTransaction(
 
   return {
     enqueuedSubscriptionCancellations,
-    cancelledWaitingGames,
-    refundedGuestSeatsCount,
     skippedMemoryJobsCount: skippedJobs.length,
+  };
+}
+
+/**
+ * Convenience wrapper for callers that have not locked `agent_profiles` yet
+ * (e.g., account deletion): runs waiting-game teardown first, then subscription/wallet teardown.
+ */
+export async function teardownAccountBillingInTransaction(
+  tx: Tx,
+  input: {
+    userId: string;
+    reason: "account_deleted" | "account_banned";
+    removeWaitingGuestSeats: boolean;
+  },
+): Promise<AccountBillingTeardownResult> {
+  const gamesResult = await teardownAccountWaitingGamesInTransaction(tx, input);
+  const subWalletResult = await teardownAccountSubscriptionsAndWalletInTransaction(tx, {
+    userId: input.userId,
+    reason: input.reason,
+  });
+  return {
+    ...gamesResult,
+    ...subWalletResult,
   };
 }
 

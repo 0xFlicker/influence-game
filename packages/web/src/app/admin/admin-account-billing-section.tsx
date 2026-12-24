@@ -1,11 +1,23 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import {
   grantAdminAccountCredits,
   resolveWalletDisplayBalances,
   type UserBillingSummary,
 } from "@/lib/billing-api";
+
+const MAX_SUPPORT_GRANT_CREDITS = 1_000_000;
+
+function parseWholeCredits(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_SUPPORT_GRANT_CREDITS) {
+    return null;
+  }
+  return parsed;
+}
 
 function formatShortDate(iso: string): string {
   const parsed = Date.parse(iso);
@@ -72,43 +84,58 @@ export function AdminAccountBillingSection({
   const [grantBusy, setGrantBusy] = useState(false);
   const [grantError, setGrantError] = useState("");
   const [grantNotice, setGrantNotice] = useState("");
+  const pendingGrantRef = useRef<{ signature: string; actionId: string } | null>(null);
 
   async function handleGrant(event: React.FormEvent) {
     event.preventDefault();
     if (grantBusy) return;
-    const credits = Number.parseInt(grantCredits.trim(), 10);
+    const credits = parseWholeCredits(grantCredits);
     const reason = grantReason.trim();
-    if (!Number.isSafeInteger(credits) || credits <= 0) {
-      setGrantError("Enter a positive whole number of credits.");
+    if (credits === null) {
+      setGrantError(
+        `Enter a whole number of credits between 1 and ${MAX_SUPPORT_GRANT_CREDITS.toLocaleString()} (digits only).`,
+      );
       return;
     }
     if (!reason) {
-      setGrantError("Enter an audit reason for this credit grant.");
+      setGrantError("Enter an internal audit reason for this credit grant.");
       return;
     }
     setGrantBusy(true);
     setGrantError("");
     setGrantNotice("");
-    try {
-      const actionId =
+    const signature = `${userId}:${credits}:${reason}`;
+    let actionId: string;
+    if (pendingGrantRef.current?.signature === signature) {
+      actionId = pendingGrantRef.current.actionId;
+    } else {
+      actionId =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `ui-grant-${crypto.randomUUID()}`
           : `ui-grant-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      pendingGrantRef.current = { signature, actionId };
+    }
+    try {
       const res = await grantAdminAccountCredits({
         actionId,
         userId,
         credits,
         reason,
       });
+      pendingGrantRef.current = null;
       setGrantCredits("");
       setGrantReason("");
       setGrantNotice(
-        `Granted ${credits.toLocaleString()} purchased credits (new total: ${res.wallet.totalCredits.toLocaleString()} cr).`,
+        res.applied
+          ? `Granted ${credits.toLocaleString()} purchased credits (new total: ${res.wallet.totalCredits.toLocaleString()} cr).`
+          : `Support grant was already applied (total: ${res.wallet.totalCredits.toLocaleString()} cr).`,
       );
       await onRefresh();
     } catch (cause) {
       setGrantError(
-        cause instanceof Error ? cause.message : "Could not grant credits.",
+        cause instanceof Error
+          ? `${cause.message} Retrying with the same amount and reason will safely reuse this request ID.`
+          : "Could not grant credits. Retrying with the same amount and reason will safely reuse this request ID.",
       );
     } finally {
       setGrantBusy(false);
@@ -219,10 +246,9 @@ export function AdminAccountBillingSection({
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 <input
-                  type="number"
-                  min={1}
-                  step={1}
+                  type="text"
                   inputMode="numeric"
+                  pattern="[0-9]*"
                   aria-label="Credits to grant"
                   placeholder="Credits (e.g. 500)"
                   value={grantCredits}
@@ -233,8 +259,8 @@ export function AdminAccountBillingSection({
                 <input
                   type="text"
                   maxLength={500}
-                  aria-label="Credit grant reason"
-                  placeholder="Required audit reason (e.g. Support refund for failed match)"
+                  aria-label="Internal credit grant audit reason"
+                  placeholder="Internal audit reason (operator-only; recipient sees generic support grant)"
                   value={grantReason}
                   onChange={(e) => setGrantReason(e.target.value)}
                   disabled={grantBusy}

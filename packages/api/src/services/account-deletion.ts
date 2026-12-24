@@ -34,7 +34,7 @@ export async function countSysops(db: Pick<DrizzleDB, "execute">) {
 export async function finalizeDeletedAccountPostCommit(
   db: DrizzleDB,
   projectionTarget: DeletedAccountProjectionTarget,
-  cancelledWaitingGames: readonly CancelledWaitingLobbyRef[] = [],
+  cancelledWaitingGames: readonly CancelledWaitingLobbyRef[],
 ): Promise<void> {
   await Promise.all([
     syncUserAuthSnapshotToCloud(db, projectionTarget.userId, {

@@ -26,6 +26,17 @@ function formatCents(cents: number): string {
   return `$${(cents / 100).toFixed(2)}`;
 }
 
+function formatMillicredits(millicredits: number | undefined, fallbackCredits: number): string {
+  if (typeof millicredits !== "number" || !Number.isFinite(millicredits)) {
+    return `${fallbackCredits.toLocaleString()} cr`;
+  }
+  const credits = millicredits / 1_000;
+  if (Number.isInteger(credits)) {
+    return `${credits.toLocaleString()} cr`;
+  }
+  return `${credits.toLocaleString(undefined, { minimumFractionDigits: 1, maximumFractionDigits: 3 })} cr`;
+}
+
 function reasonLabel(reason: string): string {
   if (reason === "custom_game_host") return "Custom Games";
   if (reason === "frontier_seat") return "Frontier Seats";
@@ -58,6 +69,7 @@ function productionOpLabel(kind: string): string {
 
 export function AdminBillingMarginPanel() {
   const [windowKey, setWindowKey] = useState<AdminBillingWindow>("30d");
+  const [refreshSeq, setRefreshSeq] = useState(0);
   const [data, setData] = useState<AdminBillingMarginTelemetry | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -82,6 +94,7 @@ export function AdminBillingMarginPanel() {
       }
     } catch (cause) {
       if (!signal?.aborted) {
+        setData((prev) => (prev?.window === targetWindow ? prev : null));
         setError(
           cause instanceof Error
             ? cause.message
@@ -97,7 +110,7 @@ export function AdminBillingMarginPanel() {
     const controller = new AbortController();
     void load(windowKey, controller.signal);
     return () => controller.abort();
-  }, [load, windowKey]);
+  }, [load, windowKey, refreshSeq]);
 
   async function handleRelease(gameId: string) {
     if (busyAction) return;
@@ -109,7 +122,7 @@ export function AdminBillingMarginPanel() {
       setNotice(
         `Released ${res.totalRefundedCredits.toLocaleString()} credits (${res.refundedCount} reservation${res.refundedCount === 1 ? "" : "s"}) and cancelled game.`,
       );
-      await load(windowKey);
+      setRefreshSeq((n) => n + 1);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not release credits.");
     } finally {
@@ -129,7 +142,7 @@ export function AdminBillingMarginPanel() {
           ? `Reclaimed ${res.reclaimedGames.length} expired game(s) (${res.totalRefundedCredits.toLocaleString()} cr refunded). ${res.skippedWithinGraceCount} still inside 24h recovery window.`
           : `No games past the 24h recovery window (${res.skippedWithinGraceCount} held within grace window).`,
       );
-      await load(windowKey);
+      setRefreshSeq((n) => n + 1);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not sweep expired holds.");
     } finally {
@@ -147,7 +160,7 @@ export function AdminBillingMarginPanel() {
       setNotice(
         `Synced ${res.syncedCount} active Stripe ${res.stripeMode} catalog item${res.syncedCount === 1 ? "" : "s"} (deactivated ${res.deactivatedCount}${res.skippedProducts.length > 0 ? `, skipped ${res.skippedProducts.length}` : ""}).`,
       );
-      await load(windowKey);
+      setRefreshSeq((n) => n + 1);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not sync Stripe catalog.");
     } finally {
@@ -155,12 +168,13 @@ export function AdminBillingMarginPanel() {
     }
   }
 
-  const holdsCount = data?.suspendedHolds?.length ?? 0;
-  const prod = data?.production;
+  const visibleData = data?.window === windowKey ? data : null;
+  const holdsCount = visibleData?.suspendedHolds?.length ?? 0;
+  const prod = visibleData?.production;
   const totalUserCreditsBurned =
-    (data?.credits.settledNetCredits ?? 0) + (prod?.userPaidNetCredits ?? 0);
+    (visibleData?.credits.settledNetCredits ?? 0) + (prod?.userPaidNetCredits ?? 0);
   const totalActiveHeldCredits =
-    (data?.credits.reservedCredits ?? 0) + (prod?.activeHeldCredits ?? 0);
+    (visibleData?.credits.reservedCredits ?? 0) + (prod?.activeHeldCredits ?? 0);
 
   return (
     <div className="space-y-6">
@@ -170,15 +184,15 @@ export function AdminBillingMarginPanel() {
             <h1 className="text-2xl font-semibold tracking-tight text-white">
               Billing &amp; Credit Margin
             </h1>
-            {data && (
+            {visibleData && (
               <span
                 className={`rounded-full border px-2.5 py-0.5 text-[11px] font-mono uppercase ${
-                  data.stripeMode === "live"
+                  visibleData.stripeMode === "live"
                     ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
                     : "border-amber-400/40 bg-amber-500/15 text-amber-200"
                 }`}
               >
-                Stripe {data.stripeMode}
+                Stripe {visibleData.stripeMode}
               </span>
             )}
             {holdsCount > 0 && (
@@ -246,28 +260,28 @@ export function AdminBillingMarginPanel() {
         </p>
       )}
 
-      {loading && !data ? (
+      {loading && !visibleData ? (
         <p className="text-sm text-white/45">Loading billing &amp; margin telemetry…</p>
-      ) : data ? (
+      ) : visibleData ? (
         <>
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Active Pass Subs</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
-                {data.subscriptions.activeCount}
+                {visibleData.subscriptions.activeCount}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                Est. MRR {formatCents(data.subscriptions.estimatedMrrCents)}
+                Est. MRR {formatCents(visibleData.subscriptions.estimatedMrrCents)}
               </div>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Fulfilled Revenue</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
-                {formatCents(data.checkouts.grossRevenueCents)}
+                {formatCents(visibleData.checkouts.grossRevenueCents)}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {data.checkouts.fulfilledCount} checkout{data.checkouts.fulfilledCount === 1 ? "" : "s"}
+                {visibleData.checkouts.fulfilledCount} checkout{visibleData.checkouts.fulfilledCount === 1 ? "" : "s"}
               </div>
             </div>
 
@@ -277,52 +291,56 @@ export function AdminBillingMarginPanel() {
                 {totalUserCreditsBurned.toLocaleString()} cr
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {formatUsd(totalUserCreditsBurned * 0.01)} retail · {totalActiveHeldCredits.toLocaleString()} held
+                {formatUsd(totalUserCreditsBurned * 0.01)} retail · {totalActiveHeldCredits.toLocaleString()} live held
               </div>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Gameplay Margin</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
-                {data.paidGamesMargin.grossMarginPct !== null
-                  ? `${data.paidGamesMargin.grossMarginPct}%`
+                {visibleData.paidGamesMargin.grossMarginPct !== null
+                  ? `${visibleData.paidGamesMargin.grossMarginPct}%`
                   : "—"}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {formatUsd(data.paidGamesMargin.providerCostUsd)} COGS · {data.paidGamesMargin.paidGameCount} game{data.paidGamesMargin.paidGameCount === 1 ? "" : "s"}
+                {formatUsd(visibleData.paidGamesMargin.providerCostUsd)} COGS · {visibleData.paidGamesMargin.paidGameCount} game{visibleData.paidGamesMargin.paidGameCount === 1 ? "" : "s"}
               </div>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Post-Game Media Burn</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
-                {(prod?.userPaidNetCredits ?? 0).toLocaleString()} cr
+                {formatMillicredits(prod?.userPaidNetMillicredits, prod?.userPaidNetCredits ?? 0)}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {prod?.userPaidGrossMarginPct !== null && prod?.userPaidGrossMarginPct !== undefined
-                  ? `${prod.userPaidGrossMarginPct}% margin · ${formatUsd(prod.userPaidProviderCostUsd)} COGS`
-                  : `${formatUsd(prod?.userPaidProviderCostUsd ?? 0)} COGS`}
+                {(prod?.userPaidUnpricedCount ?? 0) > 0
+                  ? `Incomplete COGS (${prod?.userPaidUnpricedCount} unpriced)`
+                  : prod?.userPaidGrossMarginPct !== null && prod?.userPaidGrossMarginPct !== undefined
+                    ? `${prod.userPaidGrossMarginPct}% margin · ${formatUsd(prod.userPaidProviderCostUsd)} COGS`
+                    : `${formatUsd(prod?.userPaidProviderCostUsd ?? 0)} COGS`}
               </div>
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Admin Studio Spend</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-white/80 tabular-nums">
-                {(prod?.adminMeteredCredits ?? 0).toLocaleString()} cr
+                {formatMillicredits(prod?.adminMeteredMillicredits, prod?.adminMeteredCredits ?? 0)}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {formatUsd(prod?.adminMeteredProviderCostUsd ?? 0)} COGS (operator)
+                {(prod?.adminMeteredUnpricedCount ?? 0) > 0
+                  ? `${formatUsd(prod?.adminMeteredProviderCostUsd ?? 0)} + ${prod?.adminMeteredUnpricedCount} unpriced`
+                  : `${formatUsd(prod?.adminMeteredProviderCostUsd ?? 0)} COGS (operator)`}
               </div>
             </div>
           </div>
 
-          {data.suspendedHolds.length > 0 && (
+          {visibleData.suspendedHolds.length > 0 && (
             <section className="rounded-xl border border-amber-400/25 bg-amber-500/[0.04] p-4 space-y-3">
               <h2 className="text-xs font-semibold uppercase tracking-wider text-amber-200/85">
-                Suspended Games Holding Credits ({data.recoveryGraceHours}h Recovery Window)
+                Suspended Games Holding Credits ({visibleData.recoveryGraceHours}h Recovery Window)
               </h2>
               <div className="divide-y divide-white/10">
-                {data.suspendedHolds.map((hold) => (
+                {visibleData.suspendedHolds.map((hold) => (
                   <div
                     key={hold.gameId}
                     className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
@@ -382,7 +400,7 @@ export function AdminBillingMarginPanel() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5 font-mono text-white/85 tabular-nums">
-                    {data.credits.byReason.map((row) => (
+                    {visibleData.credits.byReason.map((row) => (
                       <tr key={row.reason}>
                         <td className="py-2 pr-3 font-sans">{reasonLabel(row.reason)}</td>
                         <td className="py-2 pr-3 text-right">
@@ -429,13 +447,14 @@ export function AdminBillingMarginPanel() {
                             {productionOpLabel(row.operationKind)}
                           </td>
                           <td className="py-2 pr-3 text-right">
-                            {row.userPaidNetCredits.toLocaleString()} cr
+                            {formatMillicredits(row.userPaidNetMillicredits, row.userPaidNetCredits)}
                           </td>
                           <td className="py-2 pr-3 text-right text-white/55">
                             {formatUsd(row.userPaidProviderCostUsd)}
+                            {(row.userPaidUnpricedCount ?? 0) > 0 ? ` (+${row.userPaidUnpricedCount} unpriced)` : ""}
                           </td>
                           <td className="py-2 pr-3 text-right text-white/65">
-                            {row.adminMeteredCredits.toLocaleString()} cr
+                            {formatMillicredits(row.adminMeteredMillicredits, row.adminMeteredCredits)}
                           </td>
                           <td className="py-2 text-right text-white/55">
                             {formatUsd(row.adminMeteredProviderCostUsd)}
@@ -453,7 +472,7 @@ export function AdminBillingMarginPanel() {
             <h2 className="text-xs font-semibold uppercase tracking-wider text-white/55">
               Frontier Seat Burn by Model
             </h2>
-            {data.frontierModels.length === 0 ? (
+            {visibleData.frontierModels.length === 0 ? (
               <p className="text-xs text-white/45">No Frontier seats settled in this window.</p>
             ) : (
               <div className="overflow-x-auto">
@@ -468,7 +487,7 @@ export function AdminBillingMarginPanel() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-white/5 font-mono text-white/85 tabular-nums">
-                    {data.frontierModels.slice(0, 12).map((row) => (
+                    {visibleData.frontierModels.slice(0, 12).map((row) => (
                       <tr key={row.catalogId}>
                         <td className="py-2 pr-3 truncate max-w-[260px]">{row.catalogId}</td>
                         <td className="py-2 pr-3 text-right">{row.settledCount}</td>

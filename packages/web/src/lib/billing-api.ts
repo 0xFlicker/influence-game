@@ -392,12 +392,16 @@ export type AdminBillingWindow = "24h" | "7d" | "30d" | "all";
 export interface AdminBillingProductionOperationBreakdown {
   operationKind: string;
   userPaidNetCredits: number;
+  userPaidNetMillicredits?: number;
   userPaidRetailUsd: number;
   userPaidProviderCostUsd: number;
   userPaidEntryCount: number;
+  userPaidUnpricedCount?: number;
   adminMeteredCredits: number;
+  adminMeteredMillicredits?: number;
   adminMeteredProviderCostUsd: number;
   adminMeteredEntryCount: number;
+  adminMeteredUnpricedCount?: number;
 }
 
 export interface AdminBillingMarginTelemetry {
@@ -426,14 +430,18 @@ export interface AdminBillingMarginTelemetry {
   };
   production?: {
     userPaidNetCredits: number;
+    userPaidNetMillicredits?: number;
     userPaidRetailUsd: number;
     userPaidProviderCostMicrousd: number;
     userPaidProviderCostUsd: number;
-    userPaidGrossMarginUsd: number;
+    userPaidGrossMarginUsd: number | null;
     userPaidGrossMarginPct: number | null;
+    userPaidUnpricedCount?: number;
     adminMeteredCredits: number;
+    adminMeteredMillicredits?: number;
     adminMeteredProviderCostMicrousd: number;
     adminMeteredProviderCostUsd: number;
+    adminMeteredUnpricedCount?: number;
     activeHeldCredits: number;
     byOperationKind: AdminBillingProductionOperationBreakdown[];
   };

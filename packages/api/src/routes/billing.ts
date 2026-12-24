@@ -380,7 +380,8 @@ export function createBillingRoutes(
         credits,
         entryType: "admin_grant",
         referenceId: actionId,
-        description: `Support grant: ${reason}`,
+        // Keep internal operator audit reasons restricted to metadata; never expose them to recipients.
+        description: "House Credits support grant",
         metadata: { actorId, reason },
       }),
     );
