@@ -1,6 +1,6 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ApiError } from "@/lib/api";
 import {
   formatLedgerBalanceAfter,
@@ -124,11 +124,30 @@ export function AdminAccountBillingSection({
   const pendingCompRef = useRef<{ signature: string; actionId: string } | null>(null);
   const compMutationRef = useRef(false);
 
-  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [revokeTargetPassId, setRevokeTargetPassId] = useState<string | null>(null);
   const [revokeReason, setRevokeReason] = useState("");
   const [revokeError, setRevokeError] = useState("");
 
   const compLocked = compAction !== null || loading;
+  const currentActiveCompPassId = summary?.activeCompPassId ?? null;
+
+  // Clear pending idempotency keys when switching to a different account.
+  useEffect(() => {
+    pendingGrantRef.current = null;
+    pendingCompRef.current = null;
+    setRevokeTargetPassId(null);
+    setRevokeReason("");
+    setRevokeError("");
+  }, [userId]);
+
+  // F-010: If the active comp pass changes while a revoke confirmation is open (e.g. replacement
+  // pass B appears after a refresh or 409), close and clear the stale confirmation immediately.
+  useEffect(() => {
+    if (revokeTargetPassId && currentActiveCompPassId !== revokeTargetPassId) {
+      setRevokeTargetPassId(null);
+      setRevokeReason("");
+    }
+  }, [currentActiveCompPassId, revokeTargetPassId]);
 
   async function handleGrantCompPass(event: React.FormEvent) {
     event.preventDefault();
@@ -215,9 +234,12 @@ export function AdminAccountBillingSection({
   async function handleRevokeCompPass(event: React.FormEvent) {
     event.preventDefault();
     if (compMutationRef.current || compLocked) return;
-    const expectedCompPassId = summary?.activeCompPassId ?? null;
-    if (!expectedCompPassId) {
-      setRevokeError("Refresh billing state before revoking the complimentary pass.");
+    // F-010: Always submit the exact pass ID captured when the operator opened confirmation.
+    const expectedCompPassId = revokeTargetPassId;
+    if (!expectedCompPassId || expectedCompPassId !== currentActiveCompPassId) {
+      setRevokeTargetPassId(null);
+      setRevokeReason("");
+      setRevokeError("The active complimentary pass changed. Refresh and confirm again before revoking.");
       return;
     }
     const reason = revokeReason.trim();
@@ -239,7 +261,7 @@ export function AdminAccountBillingSection({
       // F-004: Clear any retained ambiguous grant key after revocation so a deliberate
       // replacement grant with identical inputs always receives a fresh action ID.
       pendingCompRef.current = null;
-      setRevokeOpen(false);
+      setRevokeTargetPassId(null);
       setRevokeReason("");
       setCompNotice(
         res.revokedCount > 0
@@ -252,6 +274,8 @@ export function AdminAccountBillingSection({
         cause instanceof Error ? cause.message : "Could not revoke complimentary pass.",
       );
       if (cause instanceof ApiError && cause.status === 409) {
+        setRevokeTargetPassId(null);
+        setRevokeReason("");
         await onRefresh();
       }
     } finally {
@@ -343,7 +367,8 @@ export function AdminAccountBillingSection({
         <button
           type="button"
           onClick={() => {
-            pendingCompRef.current = null;
+            // F-009: Preserve pendingCompRef across manual refresh so retrying an ambiguous
+            // grant after a failed or racy refresh still reuses the original actionId.
             void onRefresh();
           }}
           disabled={loading || compAction !== null}
@@ -477,12 +502,13 @@ export function AdminAccountBillingSection({
                     Unlocks 10 agent slots, Pro models, unlimited coaching reviews, and Agent Brain. Stacks onto any active comp pass end date.
                   </p>
                 </div>
-                {summary.compPass && summary.activeCompPassId && !revokeOpen && (
+                {summary.compPass && currentActiveCompPassId && revokeTargetPassId !== currentActiveCompPassId && (
                   <button
                     type="button"
                     disabled={compLocked}
                     onClick={() => {
-                      setRevokeOpen(true);
+                      setRevokeTargetPassId(currentActiveCompPassId);
+                      setRevokeReason("");
                       setRevokeError("");
                     }}
                     className="rounded-lg border border-red-400/35 bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20 disabled:opacity-40"
@@ -507,7 +533,7 @@ export function AdminAccountBillingSection({
                 </div>
               )}
 
-              {revokeOpen && summary.compPass && (
+              {revokeTargetPassId && summary.compPass && currentActiveCompPassId === revokeTargetPassId && (
                 <form
                   onSubmit={(e) => void handleRevokeCompPass(e)}
                   className="rounded-md border border-red-400/30 bg-red-500/[0.07] p-3 space-y-2"
@@ -537,7 +563,8 @@ export function AdminAccountBillingSection({
                       type="button"
                       disabled={compLocked}
                       onClick={() => {
-                        setRevokeOpen(false);
+                        setRevokeTargetPassId(null);
+                        setRevokeReason("");
                         setRevokeError("");
                       }}
                       className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/75 hover:bg-white/10 disabled:opacity-40"
@@ -545,12 +572,12 @@ export function AdminAccountBillingSection({
                       Cancel
                     </button>
                   </div>
-                  {revokeError && (
-                    <p role="alert" className="text-xs text-red-300">
-                      {revokeError}
-                    </p>
-                  )}
                 </form>
+              )}
+              {revokeError && (
+                <p role="alert" className="text-xs text-red-300">
+                  {revokeError}
+                </p>
               )}
 
               <form onSubmit={(e) => void handleGrantCompPass(e)} className="space-y-2.5">

@@ -240,6 +240,11 @@ export function PricingContent() {
   const isGameMaster = Boolean(activeWalletSummary?.entitlements.gameMasterActive);
   const isCompPassOnly =
     isGameMaster && activeWalletSummary?.entitlements.source === "comp";
+  const hasOpenStripeSub = Boolean(
+    activeWalletSummary?.subscription &&
+      activeWalletSummary.subscription.status !== "canceled" &&
+      activeWalletSummary.subscription.status !== "incomplete_expired",
+  );
   const compPassExpiresAt = activeWalletSummary?.compPass?.expiresAt ?? null;
   // F-024: Keep checkout readiness strictly separate from billing-portal readiness, and never
   // treat unloaded fallback catalog entries as purchasable.
@@ -660,7 +665,26 @@ export function PricingContent() {
           </div>
 
           <div className="space-y-2.5 pt-2">
-            {isCompPassOnly ? (
+            {isCompPassOnly && hasOpenStripeSub ? (
+              <>
+                <button
+                  type="button"
+                  disabled={!portalReady || actionBusy !== null}
+                  onClick={() => void handleManageBilling()}
+                  className="influence-button-secondary min-h-11 w-full rounded-lg px-5 py-2.5 text-sm font-medium disabled:opacity-50"
+                >
+                  {actionBusy === "portal"
+                    ? "Opening Stripe Portal…"
+                    : "Manage Outstanding Stripe Subscription"}
+                </button>
+                <Link
+                  href="/dashboard/billing"
+                  className="influence-copy-muted hover:text-text-primary block text-center text-xs underline underline-offset-4"
+                >
+                  View Complimentary Pass &amp; Billing
+                </Link>
+              </>
+            ) : isCompPassOnly ? (
               <Link
                 href="/dashboard/billing"
                 className="influence-button-secondary min-h-11 w-full inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-medium"
@@ -693,9 +717,11 @@ export function PricingContent() {
               </button>
             )}
             <p className="influence-copy-muted text-xs text-center">
-              {isCompPassOnly
-                ? "Complimentary access expires automatically — no Stripe billing or cancellation needed."
-                : "Cancel anytime at period end via Stripe Customer Portal."}
+              {isCompPassOnly && hasOpenStripeSub
+                ? "Complimentary access expires automatically; manage or cancel your outstanding Stripe subscription in Stripe Customer Portal."
+                : isCompPassOnly
+                  ? "Complimentary access expires automatically — no Stripe billing or cancellation needed."
+                  : "Cancel anytime at period end via Stripe Customer Portal."}
             </p>
           </div>
         </article>

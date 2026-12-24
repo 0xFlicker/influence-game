@@ -1496,11 +1496,19 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           assert.ok(billingView.queryByText(/Billing & Invoices/i));
           cleanup();
 
-          // 3. F-007: DeleteAccountSection with Comp Pass + past_due Stripe sub warns about BOTH
+          // 3. F-007 & F-011: Mixed Comp Pass + past_due Stripe sub warns on DeleteAccount AND preserves Stripe Portal CTA on Pricing
           walletPayload = {
             ...walletPayload,
             subscription: { ...walletPayload.subscription, status: "past_due", canceledAt: null },
           };
+          const mixedPricingView = render(createElement(PricingContent));
+          await waitFor(() =>
+            assert.ok(mixedPricingView.queryByRole("button", { name: /Manage Outstanding Stripe Subscription/i })),
+          );
+          assert.equal(mixedPricingView.queryByText(/no Stripe billing or cancellation needed/i), null);
+          assert.ok(mixedPricingView.queryByText(/manage or cancel your outstanding Stripe subscription/i));
+          cleanup();
+
           const delView = render(createElement(DeleteAccountSection));
           fireEvent.click(delView.getByRole("button", { name: /Delete my account/i }));
           await waitFor(() =>
@@ -1510,12 +1518,11 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           );
           cleanup();
 
-          // 4. F-004 & F-005: AdminAccountBillingSection clears pendingCompRef after revoke (new actionId) & blocks concurrent grant/revoke
+          // 4. F-004, F-005, F-009, F-010: AdminAccountBillingSection preserves actionId across Refresh,
+          //    closes revoke confirmation if active pass changes from A -> B, clears key after revoke,
+          //    and serializes grant vs revoke.
           let resolveGrant;
-          grantImpl = () =>
-            new Promise((resolve) => {
-              resolveGrant = resolve;
-            });
+          grantImpl = async () => { throw new Error("network dropped"); };
           revokeImpl = async () => ({ revokedCount: 1, revokedAt: "2026-12-24T12:00:00Z" });
 
           const adminSummary = {
@@ -1534,8 +1541,7 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
             }),
           );
 
-          // Simulate ambiguous grant failure -> retains pendingCompRef
-          grantImpl = async () => { throw new Error("network dropped"); };
+          // Simulate ambiguous grant failure -> retains pendingCompRef EVEN across manual Refresh (F-009)
           fireEvent.change(adminView.getByLabelText(/Internal comp pass audit reason/i), {
             target: { value: "Creator grant" },
           });
@@ -1543,14 +1549,40 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
           await waitFor(() => assert.equal(grantCalls.length, 1));
           const firstActionId = grantCalls[0].actionId;
 
-          // Revoke clears pendingCompRef & passes expectedCompPassId
+          fireEvent.click(adminView.getByRole("button", { name: /^Refresh$/i }));
+          fireEvent.click(adminView.getByRole("button", { name: /Extend Comp Pass/i }));
+          await waitFor(() => assert.equal(grantCalls.length, 2));
+          assert.equal(grantCalls[1].actionId, firstActionId);
+
+          // F-010: Open revoke confirmation for pass A, then update summary to replacement pass B -> confirmation MUST close & clear!
           fireEvent.click(adminView.getByRole("button", { name: /Revoke Comp Pass/i }));
           fireEvent.change(adminView.getByLabelText(/Internal comp pass revoke reason/i), {
-            target: { value: "Revoked first" },
+            target: { value: "Revoke pass A" },
+          });
+          const replacedSummary = {
+            ...adminSummary,
+            activeCompPassId: "comp-pass:second",
+          };
+          adminView.rerender(
+            createElement(AdminAccountBillingSection, {
+              userId: "u1",
+              summary: replacedSummary,
+              loading: false,
+              error: "",
+              canGrant: true,
+              onRefresh: async () => {},
+            }),
+          );
+          await waitFor(() => assert.equal(adminView.queryByRole("button", { name: /Confirm revoke/i }), null));
+
+          // Re-open revoke for pass B -> submits pass B's ID and clears pendingCompRef (F-004)
+          fireEvent.click(adminView.getByRole("button", { name: /Revoke Comp Pass/i }));
+          fireEvent.change(adminView.getByLabelText(/Internal comp pass revoke reason/i), {
+            target: { value: "Revoked pass B" },
           });
           fireEvent.click(adminView.getByRole("button", { name: /Confirm revoke/i }));
           await waitFor(() => assert.equal(revokeCalls.length, 1));
-          assert.equal(revokeCalls[0].expectedCompPassId, "comp-pass:first");
+          assert.equal(revokeCalls[0].expectedCompPassId, "comp-pass:second");
 
           // Resubmit identical grant inputs -> MUST receive a fresh actionId (F-004), and while pending, Revoke button is disabled (F-005)
           grantImpl = () =>
@@ -1558,8 +1590,8 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
               resolveGrant = resolve;
             });
           fireEvent.click(adminView.getByRole("button", { name: /Extend Comp Pass/i }));
-          await waitFor(() => assert.equal(grantCalls.length, 2));
-          assert.notEqual(grantCalls[1].actionId, firstActionId);
+          await waitFor(() => assert.equal(grantCalls.length, 3));
+          assert.notEqual(grantCalls[2].actionId, firstActionId);
           const revokeBtnWhileGranting = adminView.getByRole("button", { name: /Revoke Comp Pass/i });
           assert.equal(revokeBtnWhileGranting.disabled, true);
 
