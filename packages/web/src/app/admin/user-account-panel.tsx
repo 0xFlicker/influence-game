@@ -1675,9 +1675,15 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
           <div className="space-y-3 rounded-lg border border-red-400/40 bg-black/30 p-3">
             <div role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 space-y-1">
               {billingSummary?.entitlements.gameMasterActive ? (
-                <p>
-                  <strong>Active Game Master Pass:</strong> banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
-                </p>
+                billingSummary.entitlements.source === "comp" ? (
+                  <p>
+                    <strong>Complimentary Game Master Pass:</strong> banning immediately revokes their complimentary Pass benefits.
+                  </p>
+                ) : (
+                  <p>
+                    <strong>Active Game Master Pass:</strong> banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
+                  </p>
+                )
               ) : billingSummary?.subscription &&
                 billingSummary.subscription.status !== "canceled" &&
                 billingSummary.subscription.status !== "incomplete_expired" ? (

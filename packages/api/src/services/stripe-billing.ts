@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, gt, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasRole } from "../db/rbac.js";
 import type {
@@ -197,33 +197,401 @@ export function isSubscriptionEntitled(status: string | null | undefined): boole
  */
 const UNRECOGNIZED_SUBSCRIPTION_PLAN_ID = "unrecognized" as const;
 
+export const MAX_ADMIN_COMP_PASS_MONTHS = 36;
+export const MAX_ADMIN_COMP_PASS_CREDITS = 1_000_000;
+export const GAME_MASTER_DEFAULT_MONTHLY_CREDITS = 1900;
+
+export interface SafeCompPassSummary {
+  planId: string;
+  months: number;
+  creditsGranted: number;
+  startsAt: string;
+  expiresAt: string;
+}
+
+export interface AdminCompPassRecord extends SafeCompPassSummary {
+  id: string;
+  userId: string;
+  grantedByUserId: string;
+  reason: string;
+  revokedAt: string | null;
+  revokedByUserId: string | null;
+  revokedReason: string | null;
+  createdAt: string;
+}
+
+export function addCalendarMonthsUtc(base: Date, months: number): Date {
+  const year = base.getUTCFullYear();
+  const month = base.getUTCMonth();
+  const day = base.getUTCDate();
+  const targetTotalMonths = year * 12 + month + months;
+  const targetYear = Math.floor(targetTotalMonths / 12);
+  const targetMonth = targetTotalMonths % 12;
+  const lastDayOfTargetMonth = new Date(
+    Date.UTC(targetYear, targetMonth + 1, 0),
+  ).getUTCDate();
+  const clampedDay = Math.min(day, lastDayOfTargetMonth);
+  return new Date(
+    Date.UTC(
+      targetYear,
+      targetMonth,
+      clampedDay,
+      base.getUTCHours(),
+      base.getUTCMinutes(),
+      base.getUTCSeconds(),
+      base.getUTCMilliseconds(),
+    ),
+  );
+}
+
+function normalizeCompTimestamp(raw: string): string {
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? new Date(parsed).toISOString() : raw;
+}
+
+function mapSafeCompPass(
+  row: typeof schema.billingCompPasses.$inferSelect,
+): SafeCompPassSummary {
+  return {
+    planId: row.planId,
+    months: row.months,
+    creditsGranted: row.creditsGranted,
+    startsAt: normalizeCompTimestamp(row.startsAt),
+    expiresAt: normalizeCompTimestamp(row.expiresAt),
+  };
+}
+
+function mapAdminCompPassRecord(
+  row: typeof schema.billingCompPasses.$inferSelect,
+): AdminCompPassRecord {
+  return {
+    id: row.id,
+    userId: row.userId,
+    planId: row.planId,
+    months: row.months,
+    creditsGranted: row.creditsGranted,
+    startsAt: normalizeCompTimestamp(row.startsAt),
+    expiresAt: normalizeCompTimestamp(row.expiresAt),
+    grantedByUserId: row.grantedByUserId,
+    reason: row.reason,
+    revokedAt: row.revokedAt ? normalizeCompTimestamp(row.revokedAt) : null,
+    revokedByUserId: row.revokedByUserId,
+    revokedReason: row.revokedReason,
+    createdAt: normalizeCompTimestamp(row.createdAt),
+  };
+}
+
+export async function readActiveCompPass(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  nowIso: string = new Date().toISOString(),
+): Promise<typeof schema.billingCompPasses.$inferSelect | null> {
+  const [activeComp] = await db
+    .select()
+    .from(schema.billingCompPasses)
+    .where(
+      and(
+        eq(schema.billingCompPasses.userId, userId),
+        isNull(schema.billingCompPasses.revokedAt),
+        gt(schema.billingCompPasses.expiresAt, nowIso),
+      ),
+    )
+    .orderBy(desc(schema.billingCompPasses.expiresAt))
+    .limit(1);
+
+  return activeComp ?? null;
+}
+
 export async function hasActiveGameMasterSubscription(
   db: Pick<DrizzleDB, "select">,
   userId: string,
   mode: StripeMode = resolveStripeRuntimeConfig().mode,
 ): Promise<boolean> {
-  const [activeSub] = await db
-    .select({
-      status: schema.billingSubscriptions.status,
-      planId: schema.billingSubscriptions.planId,
-    })
-    .from(schema.billingSubscriptions)
-    .where(
-      and(
-        eq(schema.billingSubscriptions.userId, userId),
-        eq(schema.billingSubscriptions.stripeMode, mode),
-        ne(schema.billingSubscriptions.planId, UNRECOGNIZED_SUBSCRIPTION_PLAN_ID),
-        inArray(schema.billingSubscriptions.status, [
-          ...ACTIVE_SUBSCRIPTION_STATUSES,
-        ]),
-      ),
-    )
-    .limit(1);
+  const nowIso = new Date().toISOString();
+  const [[activeSub], activeComp] = await Promise.all([
+    db
+      .select({
+        status: schema.billingSubscriptions.status,
+        planId: schema.billingSubscriptions.planId,
+      })
+      .from(schema.billingSubscriptions)
+      .where(
+        and(
+          eq(schema.billingSubscriptions.userId, userId),
+          eq(schema.billingSubscriptions.stripeMode, mode),
+          ne(schema.billingSubscriptions.planId, UNRECOGNIZED_SUBSCRIPTION_PLAN_ID),
+          inArray(schema.billingSubscriptions.status, [
+            ...ACTIVE_SUBSCRIPTION_STATUSES,
+          ]),
+        ),
+      )
+      .limit(1),
+    readActiveCompPass(db, userId, nowIso),
+  ]);
 
-  return (
+  if (
     activeSub?.planId !== UNRECOGNIZED_SUBSCRIPTION_PLAN_ID &&
     isSubscriptionEntitled(activeSub?.status)
-  );
+  ) {
+    return true;
+  }
+  return Boolean(activeComp);
+}
+
+export async function grantAdminCompPass(
+  db: DrizzleDB,
+  input: {
+    actionId: string;
+    userId: string;
+    actorId: string;
+    months: number;
+    credits?: number;
+    reason: string;
+    now?: Date;
+  },
+): Promise<{
+  applied: boolean;
+  compPass: SafeCompPassSummary;
+  adminCompPass: AdminCompPassRecord;
+  wallet: {
+    monthlyBalance: number;
+    purchasedGrant: number;
+    totalCredits: number;
+    monthlyAllowanceCap: number;
+  };
+}> {
+  const actionId = input.actionId.trim();
+  const userId = input.userId.trim();
+  const actorId = input.actorId.trim();
+  const reason = input.reason.trim();
+  const months = input.months;
+  const credits = input.credits ?? 0;
+
+  if (!actionId || actionId.length > 128) {
+    throw new BillingError(
+      "invalid_action_id",
+      "A unique actionId (1-128 chars) is required for idempotent comp pass grants.",
+      400,
+    );
+  }
+  if (!userId) {
+    throw new BillingError("invalid_user_id", "Target userId is required.", 400);
+  }
+  if (
+    !Number.isSafeInteger(months) ||
+    months < 1 ||
+    months > MAX_ADMIN_COMP_PASS_MONTHS
+  ) {
+    throw new BillingError(
+      "invalid_months",
+      `Complimentary pass duration must be a whole number of months between 1 and ${MAX_ADMIN_COMP_PASS_MONTHS}.`,
+      400,
+    );
+  }
+  if (
+    !Number.isSafeInteger(credits) ||
+    credits < 0 ||
+    credits > MAX_ADMIN_COMP_PASS_CREDITS
+  ) {
+    throw new BillingError(
+      "invalid_credits",
+      `Included credits must be a whole number between 0 and ${MAX_ADMIN_COMP_PASS_CREDITS.toLocaleString()}.`,
+      400,
+    );
+  }
+  if (!reason || reason.length > 500) {
+    throw new BillingError(
+      "invalid_reason",
+      "An internal audit reason (1-500 chars) is required.",
+      400,
+    );
+  }
+
+  const compPassId = `comp-pass:${actionId}`;
+  const now = input.now ?? new Date();
+  const nowIso = now.toISOString();
+
+  return db.transaction(async (tx) => {
+    // Lock target user first (matching ban/delete lock order: users -> billing_comp_passes -> credit_accounts).
+    const [targetUser] = await tx
+      .select({
+        id: schema.users.id,
+        bannedAt: schema.users.bannedAt,
+        deletedAt: schema.users.deletedAt,
+      })
+      .from(schema.users)
+      .where(eq(schema.users.id, userId))
+      .for("update");
+
+    if (!targetUser) {
+      throw new BillingError("user_not_found", "Target user was not found.", 404);
+    }
+
+    const [existing] = await tx
+      .select()
+      .from(schema.billingCompPasses)
+      .where(eq(schema.billingCompPasses.id, compPassId))
+      .limit(1);
+
+    if (existing) {
+      if (
+        existing.userId !== userId ||
+        existing.months !== months ||
+        existing.creditsGranted !== credits
+      ) {
+        throw new BillingError(
+          "idempotency_conflict",
+          "Comp pass actionId was reused with a different recipient, duration, or credit amount.",
+          409,
+        );
+      }
+      const wallet = await readHouseCreditWallet(tx, userId);
+      return {
+        applied: false,
+        compPass: mapSafeCompPass(existing),
+        adminCompPass: mapAdminCompPassRecord(existing),
+        wallet: {
+          monthlyBalance: wallet.monthlyBalance,
+          purchasedGrant: wallet.purchasedGrant,
+          totalCredits: wallet.totalCredits,
+          monthlyAllowanceCap: wallet.monthlyAllowanceCap,
+        },
+      };
+    }
+
+    if (targetUser.bannedAt || targetUser.deletedAt) {
+      throw new BillingError(
+        "account_not_active",
+        "Cannot grant a complimentary Game Master Pass to a banned or deleted account.",
+        409,
+      );
+    }
+
+    const activeComp = await readActiveCompPass(tx, userId, nowIso);
+    const activeEndMs = activeComp ? Date.parse(activeComp.expiresAt) : NaN;
+    const baseAnchor =
+      Number.isFinite(activeEndMs) && activeEndMs > now.getTime()
+        ? new Date(activeEndMs)
+        : now;
+    const expiresAtIso = addCalendarMonthsUtc(baseAnchor, months).toISOString();
+
+    const [created] = await tx
+      .insert(schema.billingCompPasses)
+      .values({
+        id: compPassId,
+        userId,
+        planId: "game_master",
+        months,
+        creditsGranted: credits,
+        startsAt: nowIso,
+        expiresAt: expiresAtIso,
+        grantedByUserId: actorId,
+        reason,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      })
+      .onConflictDoNothing({ target: schema.billingCompPasses.id })
+      .returning();
+
+    if (!created) {
+      // Cross-user concurrent reuse of the same actionId.
+      throw new BillingError(
+        "idempotency_conflict",
+        "Comp pass actionId was already used by another request.",
+        409,
+      );
+    }
+
+    if (credits > 0) {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `comp-pass-credits:${actionId}`,
+        userId,
+        credits,
+        entryType: "admin_grant",
+        referenceId: compPassId,
+        // Keep internal operator audit reasons restricted to metadata; never expose them to recipients.
+        description: "Complimentary Game Master Pass credits",
+        metadata: { actorId, compPassId, months, reason },
+      });
+    }
+
+    const wallet = await readHouseCreditWallet(tx, userId);
+    return {
+      applied: true,
+      compPass: mapSafeCompPass(created),
+      adminCompPass: mapAdminCompPassRecord(created),
+      wallet: {
+        monthlyBalance: wallet.monthlyBalance,
+        purchasedGrant: wallet.purchasedGrant,
+        totalCredits: wallet.totalCredits,
+        monthlyAllowanceCap: wallet.monthlyAllowanceCap,
+      },
+    };
+  });
+}
+
+export async function revokeAdminCompPass(
+  db: DrizzleDB,
+  input: {
+    userId: string;
+    actorId: string;
+    reason: string;
+    now?: Date;
+  },
+): Promise<{
+  revokedCount: number;
+  revokedAt: string | null;
+}> {
+  const userId = input.userId.trim();
+  const actorId = input.actorId.trim();
+  const reason = input.reason.trim();
+
+  if (!userId) {
+    throw new BillingError("invalid_user_id", "Target userId is required.", 400);
+  }
+  if (!reason || reason.length > 500) {
+    throw new BillingError(
+      "invalid_reason",
+      "An internal audit reason (1-500 chars) is required.",
+      400,
+    );
+  }
+
+  const nowIso = (input.now ?? new Date()).toISOString();
+
+  return db.transaction(async (tx) => {
+    const [targetUser] = await tx
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(eq(schema.users.id, userId))
+      .for("update");
+
+    if (!targetUser) {
+      throw new BillingError("user_not_found", "Target user was not found.", 404);
+    }
+
+    const revoked = await tx
+      .update(schema.billingCompPasses)
+      .set({
+        revokedAt: nowIso,
+        revokedByUserId: actorId,
+        revokedReason: reason,
+        updatedAt: nowIso,
+      })
+      .where(
+        and(
+          eq(schema.billingCompPasses.userId, userId),
+          isNull(schema.billingCompPasses.revokedAt),
+          gt(schema.billingCompPasses.expiresAt, nowIso),
+        ),
+      )
+      .returning({ id: schema.billingCompPasses.id });
+
+    return {
+      revokedCount: revoked.length,
+      revokedAt: revoked.length > 0 ? nowIso : null,
+    };
+  });
 }
 
 export async function resolveUserAgentRosterQuota(
@@ -2629,8 +2997,10 @@ export async function readUserBillingSummary(
   db: DrizzleDB,
   userId: string,
   config: StripeRuntimeConfig,
+  options?: { includeAdminDetails?: boolean },
 ) {
-  const [catalog, subscriptions, recentCheckouts, customer, rosterQuota] =
+  const nowIso = new Date().toISOString();
+  const [catalog, subscriptions, recentCheckouts, customer, rosterQuota, activeCompPass, adminCompPassRows] =
     await Promise.all([
       listBillingCatalog(db, config.mode),
       db
@@ -2676,6 +3046,15 @@ export async function readUserBillingSummary(
           ),
         ),
       resolveUserAgentRosterQuota(db, userId, config.mode),
+      readActiveCompPass(db, userId, nowIso),
+      options?.includeAdminDetails
+        ? db
+            .select()
+            .from(schema.billingCompPasses)
+            .where(eq(schema.billingCompPasses.userId, userId))
+            .orderBy(desc(schema.billingCompPasses.createdAt))
+            .limit(10)
+        : Promise.resolve(null),
     ]);
 
   // Determine whether each recent subscription checkout has received its monthly credit
@@ -2789,17 +3168,36 @@ export async function readUserBillingSummary(
       ? activeSubscriptionRow
       : null;
 
+  const hasStripePass = Boolean(entitledActiveSub);
+  const hasCompPass = Boolean(activeCompPass);
+  const entitlementSource: "stripe" | "comp" | "none" = hasStripePass
+    ? "stripe"
+    : hasCompPass
+      ? "comp"
+      : "none";
+
   return {
     stripeConfigured: config.configured,
     checkoutConfigured: config.webhookConfigured,
     stripeMode: config.mode,
     hasBillingCustomer: customer.length > 0,
     entitlements: {
-      gameMasterActive: Boolean(entitledActiveSub),
-      planId: entitledActiveSub ? entitledActiveSub.planId : "free",
+      gameMasterActive: hasStripePass || hasCompPass,
+      planId: hasStripePass
+        ? entitledActiveSub!.planId
+        : hasCompPass
+          ? activeCompPass!.planId
+          : "free",
+      source: entitlementSource,
     },
     rosterQuota,
     subscription: safeSubscription,
+    compPass: activeCompPass ? mapSafeCompPass(activeCompPass) : null,
+    ...(options?.includeAdminDetails
+      ? {
+          adminCompPasses: (adminCompPassRows ?? []).map(mapAdminCompPassRecord),
+        }
+      : {}),
     wallet,
     catalog,
     recentCheckouts: safeRecentCheckouts,

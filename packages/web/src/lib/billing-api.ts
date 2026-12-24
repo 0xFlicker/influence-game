@@ -84,6 +84,25 @@ export interface AgentRosterQuota {
   grandfatheredOverLimit: boolean;
 }
 
+export interface BillingCompPassSummary {
+  planId: string;
+  months: number;
+  creditsGranted: number;
+  startsAt: string;
+  expiresAt: string;
+}
+
+export interface AdminCompPassRecord extends BillingCompPassSummary {
+  id: string;
+  userId: string;
+  grantedByUserId: string;
+  reason: string;
+  revokedAt: string | null;
+  revokedByUserId: string | null;
+  revokedReason: string | null;
+  createdAt: string;
+}
+
 export interface UserBillingSummary {
   stripeConfigured: boolean;
   checkoutConfigured?: boolean;
@@ -92,9 +111,12 @@ export interface UserBillingSummary {
   entitlements: {
     gameMasterActive: boolean;
     planId: string;
+    source?: "stripe" | "comp" | "none";
   };
   rosterQuota: AgentRosterQuota;
   subscription: BillingSubscriptionSummary | null;
+  compPass?: BillingCompPassSummary | null;
+  adminCompPasses?: AdminCompPassRecord[];
   wallet: {
     monthlyBalance: number;
     purchasedGrant: number;
@@ -601,6 +623,42 @@ export async function grantAdminAccountCredits(input: {
   };
 }> {
   return apiFetch("/api/admin/billing/grants", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function grantAdminCompPass(input: {
+  actionId: string;
+  userId: string;
+  months: number;
+  credits: number;
+  reason: string;
+}): Promise<{
+  applied: boolean;
+  compPass: BillingCompPassSummary;
+  adminCompPass: AdminCompPassRecord;
+  wallet: {
+    monthlyBalance: number;
+    purchasedGrant: number;
+    totalCredits: number;
+    monthlyAllowanceCap: number;
+  };
+}> {
+  return apiFetch("/api/admin/billing/comp-passes", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+export async function revokeAdminCompPass(input: {
+  userId: string;
+  reason: string;
+}): Promise<{
+  revokedCount: number;
+  revokedAt: string | null;
+}> {
+  return apiFetch("/api/admin/billing/comp-passes/revoke", {
     method: "POST",
     body: JSON.stringify(input),
   });

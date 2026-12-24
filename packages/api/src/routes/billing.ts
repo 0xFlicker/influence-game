@@ -22,10 +22,12 @@ import {
   createBillingCheckout,
   createBillingPortalSession,
   createStripeBillingClient,
+  grantAdminCompPass,
   handleStripeWebhook,
   listBillingCatalog,
   readUserBillingSummary,
   resolveStripeRuntimeConfig,
+  revokeAdminCompPass,
   syncBillingCatalogFromStripe,
   type StripeBillingClient,
   type StripeRuntimeConfig,
@@ -352,7 +354,9 @@ export function createBillingRoutes(
     await requireAccountAdmin(db, c.get("user").id);
     const config = getConfig();
     const targetUserId = c.req.param("userId");
-    const summary = await readUserBillingSummary(db, targetUserId, config);
+    const summary = await readUserBillingSummary(db, targetUserId, config, {
+      includeAdminDetails: true,
+    });
     return c.json(summary);
   });
 
@@ -427,6 +431,52 @@ export function createBillingRoutes(
       },
       entry: result.entry,
     });
+  });
+
+  app.post("/api/admin/billing/comp-passes", async (c) => {
+    const actorId = c.get("user").id;
+    await requireAccountAdmin(db, actorId);
+    const body = await parseJsonObject(c);
+    const actionId =
+      typeof body.actionId === "string" ? body.actionId.trim() : "";
+    const targetUserId =
+      typeof body.userId === "string" ? body.userId.trim() : "";
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+    const months = typeof body.months === "number" ? body.months : NaN;
+    const credits =
+      body.credits === undefined
+        ? 0
+        : typeof body.credits === "number"
+          ? body.credits
+          : NaN;
+
+    const result = await grantAdminCompPass(db, {
+      actionId,
+      userId: targetUserId,
+      actorId,
+      months,
+      credits,
+      reason,
+    });
+
+    return c.json(result);
+  });
+
+  app.post("/api/admin/billing/comp-passes/revoke", async (c) => {
+    const actorId = c.get("user").id;
+    await requireAccountAdmin(db, actorId);
+    const body = await parseJsonObject(c);
+    const targetUserId =
+      typeof body.userId === "string" ? body.userId.trim() : "";
+    const reason = typeof body.reason === "string" ? body.reason.trim() : "";
+
+    const result = await revokeAdminCompPass(db, {
+      userId: targetUserId,
+      actorId,
+      reason,
+    });
+
+    return c.json(result);
   });
 
   return app;

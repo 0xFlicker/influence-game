@@ -5,17 +5,32 @@ import {
   formatLedgerBalanceAfter,
   formatLedgerSplitDeltas,
   grantAdminAccountCredits,
+  grantAdminCompPass,
   resolveWalletDisplayBalances,
+  revokeAdminCompPass,
   type UserBillingSummary,
 } from "@/lib/billing-api";
 
 const MAX_SUPPORT_GRANT_CREDITS = 1_000_000;
+const MAX_COMP_PASS_MONTHS = 36;
+const DEFAULT_COMP_MONTHLY_CREDITS = 1_900;
+const COMP_MONTH_PRESETS = [1, 3, 6, 12] as const;
 
 function parseWholeCredits(raw: string): number | null {
   const trimmed = raw.trim();
   if (!/^\d+$/.test(trimmed)) return null;
   const parsed = Number(trimmed);
   if (!Number.isSafeInteger(parsed) || parsed <= 0 || parsed > MAX_SUPPORT_GRANT_CREDITS) {
+    return null;
+  }
+  return parsed;
+}
+
+function parseCompMonths(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > MAX_COMP_PASS_MONTHS) {
     return null;
   }
   return parsed;
@@ -36,15 +51,26 @@ function subscriptionBadge(summary: UserBillingSummary): {
   tone: string;
 } {
   const sub = summary.subscription;
+  const comp = summary.compPass ?? null;
   if (summary.entitlements.gameMasterActive) {
+    if (summary.entitlements.source === "comp" && comp) {
+      return {
+        label: `Complimentary Pass (until ${formatShortDate(comp.expiresAt)})`,
+        tone: "border-indigo-400/40 bg-indigo-500/15 text-indigo-200",
+      };
+    }
     if (sub?.cancelAtPeriodEnd || sub?.cancelAt) {
       return {
-        label: "Game Master Pass (canceling)",
+        label: comp
+          ? `Game Master Pass (canceling · comp until ${formatShortDate(comp.expiresAt)})`
+          : "Game Master Pass (canceling)",
         tone: "border-amber-400/40 bg-amber-500/15 text-amber-200",
       };
     }
     return {
-      label: "Game Master Pass (active)",
+      label: comp
+        ? `Game Master Pass (Stripe + comp until ${formatShortDate(comp.expiresAt)})`
+        : "Game Master Pass (active)",
       tone: "border-emerald-400/40 bg-emerald-500/15 text-emerald-200",
     };
   }
@@ -87,6 +113,108 @@ export function AdminAccountBillingSection({
   const [grantError, setGrantError] = useState("");
   const [grantNotice, setGrantNotice] = useState("");
   const pendingGrantRef = useRef<{ signature: string; actionId: string } | null>(null);
+
+  const [compMonths, setCompMonths] = useState("1");
+  const [compIncludeCredits, setCompIncludeCredits] = useState(true);
+  const [compReason, setCompReason] = useState("");
+  const [compBusy, setCompBusy] = useState(false);
+  const [compError, setCompError] = useState("");
+  const [compNotice, setCompNotice] = useState("");
+  const pendingCompRef = useRef<{ signature: string; actionId: string } | null>(null);
+
+  const [revokeOpen, setRevokeOpen] = useState(false);
+  const [revokeReason, setRevokeReason] = useState("");
+  const [revokeBusy, setRevokeBusy] = useState(false);
+  const [revokeError, setRevokeError] = useState("");
+
+  async function handleGrantCompPass(event: React.FormEvent) {
+    event.preventDefault();
+    if (compBusy) return;
+    const months = parseCompMonths(compMonths);
+    const reason = compReason.trim();
+    if (months === null) {
+      setCompError(
+        `Enter a whole number of months between 1 and ${MAX_COMP_PASS_MONTHS}.`,
+      );
+      return;
+    }
+    if (!reason) {
+      setCompError("Enter an internal audit reason for this complimentary pass.");
+      return;
+    }
+    const credits = compIncludeCredits ? months * DEFAULT_COMP_MONTHLY_CREDITS : 0;
+    setCompBusy(true);
+    setCompError("");
+    setCompNotice("");
+    const signature = `${userId}:${months}:${credits}:${reason}`;
+    let actionId: string;
+    if (pendingCompRef.current?.signature === signature) {
+      actionId = pendingCompRef.current.actionId;
+    } else {
+      actionId =
+        typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+          ? `ui-comp-${crypto.randomUUID()}`
+          : `ui-comp-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+      pendingCompRef.current = { signature, actionId };
+    }
+    try {
+      const res = await grantAdminCompPass({
+        actionId,
+        userId,
+        months,
+        credits,
+        reason,
+      });
+      pendingCompRef.current = null;
+      setCompReason("");
+      const creditNote =
+        credits > 0 ? ` + ${credits.toLocaleString()} purchased cr` : " (perks only)";
+      setCompNotice(
+        res.applied
+          ? `Granted ${months}-month Complimentary Pass${creditNote} — active through ${formatShortDate(res.compPass.expiresAt)}.`
+          : `Complimentary Pass grant was already applied (active through ${formatShortDate(res.compPass.expiresAt)}).`,
+      );
+      await onRefresh();
+    } catch (cause) {
+      setCompError(
+        cause instanceof Error
+          ? `${cause.message} Retrying with the same inputs will safely reuse this request ID.`
+          : "Could not grant complimentary pass. Retrying with the same inputs will safely reuse this request ID.",
+      );
+    } finally {
+      setCompBusy(false);
+    }
+  }
+
+  async function handleRevokeCompPass(event: React.FormEvent) {
+    event.preventDefault();
+    if (revokeBusy) return;
+    const reason = revokeReason.trim();
+    if (!reason) {
+      setRevokeError("Enter an internal audit reason to revoke the complimentary pass.");
+      return;
+    }
+    setRevokeBusy(true);
+    setRevokeError("");
+    setCompNotice("");
+    try {
+      const res = await revokeAdminCompPass({ userId, reason });
+      setRevokeOpen(false);
+      setRevokeReason("");
+      setCompNotice(
+        res.revokedCount > 0
+          ? `Revoked complimentary Game Master Pass access immediately (${res.revokedCount} active grant${res.revokedCount === 1 ? "" : "s"}). Previously granted purchased credits remain.`
+          : "No active complimentary pass remained to revoke.",
+      );
+      await onRefresh();
+    } catch (cause) {
+      setRevokeError(
+        cause instanceof Error ? cause.message : "Could not revoke complimentary pass.",
+      );
+    } finally {
+      setRevokeBusy(false);
+    }
+  }
 
   async function handleGrant(event: React.FormEvent) {
     event.preventDefault();
@@ -231,9 +359,11 @@ export function AdminAccountBillingSection({
               <div className="text-[11px] text-white/45">
                 {summary.subscription?.currentPeriodEnd
                   ? `Renews/ends ${formatShortDate(summary.subscription.currentPeriodEnd)}`
-                  : summary.hasBillingCustomer
-                    ? "Stripe customer linked"
-                    : "No Stripe customer"}
+                  : summary.compPass?.expiresAt
+                    ? `Comp until ${formatShortDate(summary.compPass.expiresAt)}`
+                    : summary.hasBillingCustomer
+                      ? "Stripe customer linked"
+                      : "No Stripe customer"}
               </div>
             </div>
           </div>
@@ -287,6 +417,216 @@ export function AdminAccountBillingSection({
                 </p>
               )}
             </form>
+          )}
+
+          {canGrant && (
+            <div className="rounded-lg border border-indigo-400/20 bg-indigo-500/[0.04] p-3.5 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="text-xs font-semibold uppercase tracking-wider text-indigo-200/85">
+                    Complimentary Game Master Pass (No Card Required)
+                  </div>
+                  <p className="text-[11px] text-white/50 mt-0.5">
+                    Unlocks 10 agent slots, Pro models, unlimited coaching reviews, and Agent Brain. Stacks onto any active comp pass end date.
+                  </p>
+                </div>
+                {summary.compPass && !revokeOpen && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRevokeOpen(true);
+                      setRevokeError("");
+                    }}
+                    className="rounded-lg border border-red-400/35 bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20"
+                  >
+                    Revoke Comp Pass
+                  </button>
+                )}
+              </div>
+
+              {summary.compPass && (
+                <div className="rounded-md border border-indigo-400/25 bg-black/25 px-3 py-2 text-xs text-indigo-100 flex flex-wrap items-center justify-between gap-2">
+                  <span>
+                    Active through <strong>{formatShortDate(summary.compPass.expiresAt)}</strong>{" "}
+                    <span className="text-white/55">
+                      (latest grant: {summary.compPass.months} mo
+                      {summary.compPass.creditsGranted > 0
+                        ? ` · +${summary.compPass.creditsGranted.toLocaleString()} cr`
+                        : " · perks only"}
+                      )
+                    </span>
+                  </span>
+                </div>
+              )}
+
+              {revokeOpen && summary.compPass && (
+                <form
+                  onSubmit={(e) => void handleRevokeCompPass(e)}
+                  className="rounded-md border border-red-400/30 bg-red-500/[0.07] p-3 space-y-2"
+                >
+                  <p className="text-xs text-red-100">
+                    Revokes complimentary Game Master Pass access immediately. Previously granted purchased credits remain in the wallet.
+                  </p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <input
+                      type="text"
+                      maxLength={500}
+                      aria-label="Internal comp pass revoke reason"
+                      placeholder="Internal audit reason for revoking"
+                      value={revokeReason}
+                      onChange={(e) => setRevokeReason(e.target.value)}
+                      disabled={revokeBusy}
+                      className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-black/30 px-3 py-1.5 text-xs text-white placeholder:text-white/35 focus:border-white/40 focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      disabled={revokeBusy || !revokeReason.trim()}
+                      className="rounded-lg border border-red-400/40 bg-red-500/20 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/30 disabled:opacity-40"
+                    >
+                      {revokeBusy ? "Revoking…" : "Confirm revoke"}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={revokeBusy}
+                      onClick={() => {
+                        setRevokeOpen(false);
+                        setRevokeError("");
+                      }}
+                      className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/75 hover:bg-white/10"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                  {revokeError && (
+                    <p role="alert" className="text-xs text-red-300">
+                      {revokeError}
+                    </p>
+                  )}
+                </form>
+              )}
+
+              <form onSubmit={(e) => void handleGrantCompPass(e)} className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center gap-1">
+                    <input
+                      type="text"
+                      inputMode="numeric"
+                      pattern="[0-9]*"
+                      aria-label="Complimentary pass months"
+                      placeholder="Months"
+                      value={compMonths}
+                      onChange={(e) => setCompMonths(e.target.value)}
+                      disabled={compBusy}
+                      className="w-20 rounded-lg border border-white/15 bg-black/30 px-2.5 py-1.5 text-sm font-mono text-white placeholder:text-white/35 focus:border-white/40 focus:outline-none"
+                    />
+                    <span className="text-xs text-white/55 pr-1">mo</span>
+                    {COMP_MONTH_PRESETS.map((preset) => (
+                      <button
+                        key={preset}
+                        type="button"
+                        disabled={compBusy}
+                        onClick={() => setCompMonths(String(preset))}
+                        className={`rounded-md border px-2 py-1 text-[11px] font-mono transition-colors ${
+                          compMonths.trim() === String(preset)
+                            ? "border-indigo-400/50 bg-indigo-500/25 text-indigo-100"
+                            : "border-white/15 bg-white/5 text-white/65 hover:text-white"
+                        }`}
+                      >
+                        {preset}m
+                      </button>
+                    ))}
+                  </div>
+                  <input
+                    type="text"
+                    maxLength={500}
+                    aria-label="Internal comp pass audit reason"
+                    placeholder="Internal audit reason (e.g. creator promo, beta tester)"
+                    value={compReason}
+                    onChange={(e) => setCompReason(e.target.value)}
+                    disabled={compBusy}
+                    className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-black/30 px-3 py-1.5 text-sm text-white placeholder:text-white/35 focus:border-white/40 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={compBusy || parseCompMonths(compMonths) === null || !compReason.trim()}
+                    className="rounded-lg border border-indigo-400/45 bg-indigo-500/20 px-3.5 py-1.5 text-xs font-medium text-indigo-100 hover:bg-indigo-500/30 disabled:opacity-40"
+                  >
+                    {compBusy
+                      ? "Granting…"
+                      : summary.compPass
+                        ? "Extend Comp Pass"
+                        : "Grant Comp Pass"}
+                  </button>
+                </div>
+
+                <label className="inline-flex items-center gap-2 text-xs text-white/75 cursor-pointer select-none">
+                  <input
+                    type="checkbox"
+                    checked={compIncludeCredits}
+                    onChange={(e) => setCompIncludeCredits(e.target.checked)}
+                    disabled={compBusy}
+                    className="h-3.5 w-3.5 rounded border-white/30 bg-black/40 accent-indigo-400"
+                  />
+                  <span>
+                    Include Pass credits ({DEFAULT_COMP_MONTHLY_CREDITS.toLocaleString()} cr/mo
+                    {(() => {
+                      const parsed = parseCompMonths(compMonths);
+                      return parsed !== null
+                        ? ` = +${(parsed * DEFAULT_COMP_MONTHLY_CREDITS).toLocaleString()} purchased cr upfront`
+                        : "";
+                    })()}
+                    )
+                  </span>
+                </label>
+
+                {compNotice && (
+                  <p role="status" className="text-xs text-emerald-300">
+                    {compNotice}
+                  </p>
+                )}
+                {compError && (
+                  <p role="alert" className="text-xs text-red-300">
+                    {compError}
+                  </p>
+                )}
+              </form>
+
+              {summary.adminCompPasses && summary.adminCompPasses.length > 0 && (
+                <div className="pt-2 border-t border-white/10 space-y-1.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-white/45">
+                    Comp Pass History ({summary.adminCompPasses.length})
+                  </div>
+                  <div className="space-y-1">
+                    {summary.adminCompPasses.slice(0, 5).map((item) => {
+                      const expired = Date.parse(item.expiresAt) <= Date.now();
+                      const statusText = item.revokedAt
+                        ? `Revoked ${formatShortDate(item.revokedAt)}`
+                        : expired
+                          ? `Expired ${formatShortDate(item.expiresAt)}`
+                          : `Active until ${formatShortDate(item.expiresAt)}`;
+                      return (
+                        <div
+                          key={item.id}
+                          className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/65"
+                        >
+                          <span>
+                            <span className="font-mono text-white/85">
+                              {item.months} mo
+                              {item.creditsGranted > 0
+                                ? ` · +${item.creditsGranted.toLocaleString()} cr`
+                                : ""}
+                            </span>{" "}
+                            · {item.reason}
+                            {item.revokedReason ? ` (revoked: ${item.revokedReason})` : ""}
+                          </span>
+                          <span className="font-mono text-white/50">{statusText}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
           )}
 
           {summary.wallet.recentEntries.length > 0 && (

@@ -1,4 +1,4 @@
-import { and, asc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
+import { and, asc, eq, gt, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { StripeMode } from "../db/billing-schema.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -486,6 +486,23 @@ export async function teardownAccountSubscriptionsAndWalletInTransaction(
     });
     enqueuedSubscriptionCancellations.push(sub.stripeSubscriptionId);
   }
+
+  // 1a. Revoke any active complimentary Game Master Passes immediately.
+  await tx
+    .update(schema.billingCompPasses)
+    .set({
+      revokedAt: now,
+      revokedByUserId: null,
+      revokedReason: input.reason,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(schema.billingCompPasses.userId, input.userId),
+        isNull(schema.billingCompPasses.revokedAt),
+        gt(schema.billingCompPasses.expiresAt, now),
+      ),
+    );
 
   // 1b. Expire any pending/open checkout operations locally AND enqueue durable remote
   //     Stripe Checkout Session expiration for any operation with a Stripe session ID so

@@ -237,6 +237,47 @@ export const billingSubscriptions = pgTable(
   ],
 );
 
+export const billingCompPasses = pgTable(
+  "billing_comp_passes",
+  {
+    id: text("id").primaryKey(),
+    userId: text("user_id")
+      .notNull()
+      .references(() => users.id),
+    planId: text("plan_id").notNull().default("game_master"),
+    months: integer("months").notNull(),
+    creditsGranted: integer("credits_granted").notNull().default(0),
+    startsAt: timestamp("starts_at", { withTimezone: true, mode: "string" }).notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true, mode: "string" }).notNull(),
+    grantedByUserId: text("granted_by_user_id")
+      .notNull()
+      .references(() => users.id),
+    reason: text("reason").notNull(),
+    revokedAt: timestamp("revoked_at", { withTimezone: true, mode: "string" }),
+    revokedByUserId: text("revoked_by_user_id").references(() => users.id),
+    revokedReason: text("revoked_reason"),
+    createdAt: timestamp("created_at", { withTimezone: true, mode: "string" })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true, mode: "string" })
+      .notNull()
+      .defaultNow(),
+  },
+  (t) => [
+    index("billing_comp_passes_user_active_idx")
+      .on(t.userId, t.expiresAt)
+      .where(sql`${t.revokedAt} IS NULL`),
+    index("billing_comp_passes_user_created_idx").on(t.userId, t.createdAt),
+    check("billing_comp_passes_plan_check", sql`${t.planId} = 'game_master'`),
+    check(
+      "billing_comp_passes_months_check",
+      sql`${t.months} >= 1 AND ${t.months} <= 36`,
+    ),
+    check("billing_comp_passes_credits_check", sql`${t.creditsGranted} >= 0`),
+    check("billing_comp_passes_window_check", sql`${t.expiresAt} > ${t.startsAt}`),
+  ],
+);
+
 export const billingWebhookEvents = pgTable(
   "billing_webhook_events",
   {

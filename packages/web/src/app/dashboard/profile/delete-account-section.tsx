@@ -75,9 +75,15 @@ export function DeleteAccountSection() {
         {billingPreviewStatus === "loaded" ? (
           <>
             {hasActivePass ? (
-              <p className="font-medium">
-                Your Game Master Pass benefits end immediately, and automatic Stripe subscription cancellation is queued in the background.
-              </p>
+              billingSummary?.entitlements?.source === "comp" ? (
+                <p className="font-medium">
+                  Your complimentary Game Master Pass benefits end immediately.
+                </p>
+              ) : (
+                <p className="font-medium">
+                  Your Game Master Pass benefits end immediately, and automatic Stripe subscription cancellation is queued in the background.
+                </p>
+              )
             ) : (
               <p className="font-medium">
                 Any open subscription linked to this account is queued for automatic Stripe cancellation in the background.

@@ -375,7 +375,7 @@ export function BillingContent() {
                 )}
               {entitlements.gameMasterActive && (
                 <span className="rounded-full bg-emerald-500/15 border border-emerald-400/40 px-2.5 py-0.5 text-xs font-medium text-emerald-200">
-                  Active
+                  {entitlements.source === "comp" ? "Complimentary Pass" : "Active"}
                 </span>
               )}
               {subscription?.status === "past_due" && (
@@ -386,7 +386,15 @@ export function BillingContent() {
             </div>
             <p className="influence-copy-muted text-xs">
               {entitlements.gameMasterActive ? (
-                subscription?.cancelAtPeriodEnd ? (
+                entitlements.source === "comp" && summary.compPass ? (
+                  <>
+                    Complimentary access active through{" "}
+                    <span className="text-text-primary font-medium">
+                      {formatDate(summary.compPass.expiresAt)}
+                    </span>
+                    . Includes Pro models, 10 agent slots, unlimited reviews, and Agent Brain.
+                  </>
+                ) : subscription?.cancelAtPeriodEnd ? (
                   <>
                     Cancels on{" "}
                     <span className="text-text-primary font-medium">

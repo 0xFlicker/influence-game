@@ -45,7 +45,10 @@ import {
   settleCreditHold,
 } from "../services/credit-metering.js";
 import {
+  addCalendarMonthsUtc,
+  hasActiveGameMasterSubscription,
   resolveStripeRuntimeConfig,
+  resolveUserAgentRosterQuota,
   STRIPE_INTEGRATION_IDENTIFIER,
   syncBillingCatalogFromStripe,
   type StripeBillingClient,
@@ -244,7 +247,7 @@ function createMockStripeClient() {
 }
 
 describe("Phase 0 billing migration policy", () => {
-  test("0221 through 0227 migrations pass additive release migration checks", () => {
+  test("0221 through 0228 migrations pass additive release migration checks", () => {
     const migrations = [
       path.resolve(import.meta.dir, "../../drizzle/0221_stripe_billing_and_credits.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0222_agent_memory_notebooks.sql"),
@@ -253,6 +256,7 @@ describe("Phase 0 billing migration policy", () => {
       path.resolve(import.meta.dir, "../../drizzle/0225_agent_memory_v2_writer_fence.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0226_account_deletion_stripe_tasks.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0227_billing_and_memory_indexes.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0228_admin_comp_passes.sql"),
     ];
     expect(inspectReleaseMigrationFiles(migrations)).toEqual([]);
   });
@@ -6621,5 +6625,343 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       incompleteCostGameCount: 1,
       grossMarginPct: null,
     });
+  });
+
+  test("Admin Comp Pass: grants timed Game Master Pass with optional purchased credits, stacks months, enforces idempotency/confidentiality, revokes cleanly, and terminates on ban", async () => {
+    // 0. Pure calendar-month UTC clamping (non-leap & leap year)
+    expect(
+      addCalendarMonthsUtc(new Date("2026-01-31T12:30:00.000Z"), 1).toISOString(),
+    ).toBe("2026-02-28T12:30:00.000Z");
+    expect(
+      addCalendarMonthsUtc(new Date("2028-01-31T12:30:00.000Z"), 1).toISOString(),
+    ).toBe("2028-02-29T12:30:00.000Z");
+    expect(
+      addCalendarMonthsUtc(new Date("2026-12-24T15:00:00.000Z"), 3).toISOString(),
+    ).toBe("2027-03-24T15:00:00.000Z");
+
+    await seedRBAC(db);
+    const admin = await seedUser("comp-admin");
+    const player = await seedUser("comp-player");
+    const otherPlayer = await seedUser("comp-other");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: admin.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+
+    const adminToken = await createSessionToken(admin.id);
+    const playerToken = await createSessionToken(player.id);
+
+    // 1. Non-admin rejected with 403
+    const forbiddenGrant = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${playerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-unauth-1",
+        userId: player.id,
+        months: 1,
+        credits: 0,
+        reason: "self grant attempt",
+      }),
+    });
+    expect(forbiddenGrant.status).toBe(403);
+
+    const forbiddenRevoke = await app.request("/api/admin/billing/comp-passes/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${playerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ userId: player.id, reason: "self revoke" }),
+    });
+    expect(forbiddenRevoke.status).toBe(403);
+
+    // 2. Input validation (months bounds, negative credits, missing reason, unknown user)
+    for (const badBody of [
+      { actionId: "bad-1", userId: player.id, months: 0, credits: 0, reason: "zero" },
+      { actionId: "bad-2", userId: player.id, months: 37, credits: 0, reason: "too long" },
+      { actionId: "bad-3", userId: player.id, months: 1.5, credits: 0, reason: "frac" },
+      { actionId: "bad-4", userId: player.id, months: 1, credits: -10, reason: "neg" },
+      { actionId: "bad-5", userId: player.id, months: 1, credits: 0, reason: "   " },
+    ]) {
+      const badRes = await app.request("/api/admin/billing/comp-passes", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(badBody),
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    const missingUserRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "missing-user-1",
+        userId: "nonexistent-user-id",
+        months: 1,
+        credits: 0,
+        reason: "ghost",
+      }),
+    });
+    expect(missingUserRes.status).toBe(404);
+
+    // 3. Grant 3-month Comp Pass + 5,700 upfront purchased credits
+    const secretAuditReason = "VIP creator promo code SECRET-INTERNAL-99";
+    const grantRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-grant-3mo",
+        userId: player.id,
+        months: 3,
+        credits: 5700,
+        reason: secretAuditReason,
+      }),
+    });
+    expect(grantRes.status).toBe(200);
+    const grantBody = (await grantRes.json()) as {
+      applied: boolean;
+      compPass: { planId: string; months: number; creditsGranted: number; startsAt: string; expiresAt: string };
+      wallet: { purchasedGrant: number; totalCredits: number };
+    };
+    expect(grantBody.applied).toBe(true);
+    expect(grantBody.compPass).toMatchObject({
+      planId: "game_master",
+      months: 3,
+      creditsGranted: 5700,
+    });
+    expect(grantBody.wallet.purchasedGrant).toBe(5700);
+    expect(grantBody.wallet.totalCredits).toBe(5700);
+
+    // Entitlement & 10-agent roster quota immediately active without Stripe subscription
+    expect(await hasActiveGameMasterSubscription(db, player.id, "test")).toBe(true);
+    expect(await hasActiveGameMasterSubscription(db, player.id, "live")).toBe(true);
+    const quota = await resolveUserAgentRosterQuota(db, player.id, "test");
+    expect(quota).toMatchObject({ limit: 10, planId: "game_master", canCreate: true });
+
+    // Recipient /api/billing/wallet sees Comp Pass WITHOUT internal audit reason or adminCompPasses
+    const walletRes = await app.request("/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${playerToken}` },
+    });
+    expect(walletRes.status).toBe(200);
+    const walletText = await walletRes.text();
+    expect(walletText).not.toContain(secretAuditReason);
+    expect(walletText).not.toContain("adminCompPasses");
+    const walletJson = JSON.parse(walletText) as {
+      entitlements: { gameMasterActive: boolean; planId: string; source: string };
+      compPass: { planId: string; months: number; expiresAt: string } | null;
+      wallet: { purchasedGrant: number; recentEntries: Array<{ description: string }> };
+    };
+    expect(walletJson.entitlements).toEqual({
+      gameMasterActive: true,
+      planId: "game_master",
+      source: "comp",
+    });
+    expect(walletJson.compPass?.months).toBe(3);
+    expect(walletJson.wallet.recentEntries[0]?.description).toBe(
+      "Complimentary Game Master Pass credits",
+    );
+
+    // Admin /api/admin/billing/accounts/:userId DOES see full audit history
+    const adminAcctRes = await app.request(`/api/admin/billing/accounts/${player.id}`, {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(adminAcctRes.status).toBe(200);
+    const adminAcctJson = (await adminAcctRes.json()) as {
+      adminCompPasses?: Array<{ id: string; reason: string; grantedByUserId: string }>;
+    };
+    expect(adminAcctJson.adminCompPasses).toHaveLength(1);
+    expect(adminAcctJson.adminCompPasses?.[0]).toMatchObject({
+      id: "comp-pass:comp-grant-3mo",
+      reason: secretAuditReason,
+      grantedByUserId: admin.id,
+    });
+
+    // Comp Pass does NOT inflate Stripe MRR / active Pass subscriptions on /api/admin/billing/margin
+    const marginRes = await app.request("/api/admin/billing/margin", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(marginRes.status).toBe(200);
+    const marginJson = (await marginRes.json()) as {
+      subscriptions: { activeCount: number; estimatedMrrCents: number };
+    };
+    expect(marginJson.subscriptions).toEqual({ activeCount: 0, estimatedMrrCents: 0 });
+
+    // 4. Idempotent replay returns applied=false without double-crediting or extending;
+    //    reusing actionId with different user/months/credits returns 409 idempotency_conflict
+    const replayRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-grant-3mo",
+        userId: player.id,
+        months: 3,
+        credits: 5700,
+        reason: secretAuditReason,
+      }),
+    });
+    expect(replayRes.status).toBe(200);
+    const replayBody = (await replayRes.json()) as {
+      applied: boolean;
+      compPass: { expiresAt: string };
+      wallet: { purchasedGrant: number };
+    };
+    expect(replayBody.applied).toBe(false);
+    expect(replayBody.compPass.expiresAt).toBe(grantBody.compPass.expiresAt);
+    expect(replayBody.wallet.purchasedGrant).toBe(5700);
+
+    for (const conflictBody of [
+      { actionId: "comp-grant-3mo", userId: otherPlayer.id, months: 3, credits: 5700, reason: "other" },
+      { actionId: "comp-grant-3mo", userId: player.id, months: 6, credits: 5700, reason: "diff months" },
+      { actionId: "comp-grant-3mo", userId: player.id, months: 3, credits: 0, reason: "diff credits" },
+    ]) {
+      const conflictRes = await app.request("/api/admin/billing/comp-passes", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(conflictBody),
+      });
+      expect(conflictRes.status).toBe(409);
+    }
+
+    // 5. Stacking extension: granting +2 months (perks only, 0 credits) extends from previous expiresAt
+    const extendRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-extend-2mo",
+        userId: player.id,
+        months: 2,
+        credits: 0,
+        reason: "Extension bonus",
+      }),
+    });
+    expect(extendRes.status).toBe(200);
+    const extendBody = (await extendRes.json()) as {
+      applied: boolean;
+      compPass: { expiresAt: string };
+      wallet: { purchasedGrant: number };
+    };
+    expect(extendBody.applied).toBe(true);
+    expect(extendBody.wallet.purchasedGrant).toBe(5700);
+    expect(extendBody.compPass.expiresAt).toBe(
+      addCalendarMonthsUtc(new Date(grantBody.compPass.expiresAt), 2).toISOString(),
+    );
+
+    // 6. Revoking immediately removes Pass perks (revoking both stacked grants) while preserving purchased credits
+    const revokeRes = await app.request("/api/admin/billing/comp-passes/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        userId: player.id,
+        reason: "Promo concluded early",
+      }),
+    });
+    expect(revokeRes.status).toBe(200);
+    const revokeBody = (await revokeRes.json()) as { revokedCount: number; revokedAt: string | null };
+    expect(revokeBody.revokedCount).toBe(2);
+    expect(revokeBody.revokedAt).not.toBeNull();
+    expect(await hasActiveGameMasterSubscription(db, player.id, "test")).toBe(false);
+    expect((await resolveUserAgentRosterQuota(db, player.id, "test")).limit).toBe(2);
+    expect((await readHouseCreditWallet(db, player.id)).purchasedGrant).toBe(5700);
+
+    // Second revoke is an idempotent no-op
+    const revokeAgainRes = await app.request("/api/admin/billing/comp-passes/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ userId: player.id, reason: "already revoked" }),
+    });
+    expect(revokeAgainRes.status).toBe(200);
+    expect(((await revokeAgainRes.json()) as { revokedCount: number }).revokedCount).toBe(0);
+
+    // 7. Banning an account immediately revokes its active Comp Pass, and banned users cannot receive a new Comp Pass
+    const grantForBanRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-before-ban",
+        userId: otherPlayer.id,
+        months: 6,
+        credits: 0,
+        reason: "Active before ban",
+      }),
+    });
+    expect(grantForBanRes.status).toBe(200);
+    expect(await hasActiveGameMasterSubscription(db, otherPlayer.id, "test")).toBe(true);
+
+    await db.transaction((tx) =>
+      banAccountInTransaction(tx, {
+        actorId: admin.id,
+        userId: otherPlayer.id,
+        reason: "Policy violation",
+      }),
+    );
+    expect(await hasActiveGameMasterSubscription(db, otherPlayer.id, "test")).toBe(false);
+
+    const grantWhileBannedRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-while-banned",
+        userId: otherPlayer.id,
+        months: 1,
+        credits: 0,
+        reason: "Should fail",
+      }),
+    });
+    expect(grantWhileBannedRes.status).toBe(409);
+
+    // 8. Expired Comp Pass grants no entitlement
+    const expiredUser = await seedUser("comp-expired");
+    const pastStart = new Date(Date.now() - 40 * 86_400_000).toISOString();
+    const pastEnd = new Date(Date.now() - 10 * 86_400_000).toISOString();
+    await db.insert(schema.billingCompPasses).values({
+      id: "comp-pass:already-expired",
+      userId: expiredUser.id,
+      planId: "game_master",
+      months: 1,
+      creditsGranted: 0,
+      startsAt: pastStart,
+      expiresAt: pastEnd,
+      grantedByUserId: admin.id,
+      reason: "Expired promo",
+    });
+    expect(await hasActiveGameMasterSubscription(db, expiredUser.id, "test")).toBe(false);
   });
 });

@@ -238,6 +238,9 @@ export function PricingContent() {
   );
 
   const isGameMaster = Boolean(activeWalletSummary?.entitlements.gameMasterActive);
+  const isCompPassOnly =
+    isGameMaster && activeWalletSummary?.entitlements.source === "comp";
+  const compPassExpiresAt = activeWalletSummary?.compPass?.expiresAt ?? null;
   // F-024: Keep checkout readiness strictly separate from billing-portal readiness, and never
   // treat unloaded fallback catalog entries as purchasable.
   const liveCatalogItems = catalogResponse?.items ?? [];
@@ -534,7 +537,18 @@ export function PricingContent() {
                 </p>
               </div>
               <div className="text-right shrink-0">
-                {isGameMaster ? (
+                {isCompPassOnly ? (
+                  <>
+                    <p className="text-lg font-semibold text-emerald-200">
+                      Complimentary
+                    </p>
+                    <p className="influence-copy-muted text-[11px]">
+                      {compPassExpiresAt
+                        ? `Active through ${new Date(compPassExpiresAt).toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`
+                        : "Complimentary access"}
+                    </p>
+                  </>
+                ) : isGameMaster ? (
                   subscriberRateCents !== null ? (
                     <>
                       <p className="text-3xl font-bold font-mono tabular-nums text-text-primary">
@@ -630,7 +644,14 @@ export function PricingContent() {
           </div>
 
           <div className="space-y-2.5 pt-2">
-            {isGameMaster ? (
+            {isCompPassOnly ? (
+              <Link
+                href="/dashboard/billing"
+                className="influence-button-secondary min-h-11 w-full inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-medium"
+              >
+                View Complimentary Pass
+              </Link>
+            ) : isGameMaster ? (
               <button
                 type="button"
                 disabled={!portalReady || actionBusy !== null}
