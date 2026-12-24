@@ -21,6 +21,7 @@ import {
   AdminFilterBar,
   AdminKpiCard,
   AdminKpiStrip,
+  AdminKpiStripSkeleton,
   AdminPageHeader,
   AdminStatusPill,
   AdminTableSkeleton,
@@ -58,6 +59,12 @@ function agentActivityTimestamp(agent: AdminAgent): string {
   return agent.lastActivityAt ?? agent.lastGameAt ?? agent.updatedAt ?? agent.createdAt;
 }
 
+function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) return -Infinity;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
 function agentSortValue(agent: AdminAgent, key: AgentSortKey): string | number | null {
   switch (key) {
     case "name":
@@ -73,9 +80,9 @@ function agentSortValue(agent: AdminAgent, key: AgentSortKey): string | number |
     case "winRate":
       return agent.gamesPlayed > 0 ? agent.gamesWon / agent.gamesPlayed : null;
     case "activity":
-      return agentActivityTimestamp(agent);
+      return parseTimestampMs(agentActivityTimestamp(agent));
     case "created":
-      return agent.createdAt;
+      return parseTimestampMs(agent.createdAt);
   }
 }
 
@@ -606,7 +613,9 @@ export function AgentsAdminPanel() {
         }
       />
 
-      {!loading && (
+      {loading ? (
+        <AdminKpiStripSkeleton />
+      ) : (
         <AdminKpiStrip>
           <AdminKpiCard
             label="Total agents"

@@ -10,6 +10,7 @@ import {
   AdminFilterBar,
   AdminKpiCard,
   AdminKpiStrip,
+  AdminKpiStripSkeleton,
   AdminPageHeader,
   AdminStatusPill,
   AdminTableSkeleton,
@@ -273,6 +274,7 @@ export function AccountInferencePanel() {
         }
       />
 
+      {!userId && !data && !error && <AdminKpiStripSkeleton />}
       {!userId && data && (
         <AdminKpiStrip>
           <AdminKpiCard

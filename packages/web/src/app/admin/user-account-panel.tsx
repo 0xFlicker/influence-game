@@ -26,6 +26,7 @@ import {
   AdminFilterBar,
   AdminKpiCard,
   AdminKpiStrip,
+  AdminKpiStripSkeleton,
   AdminPageHeader,
   AdminStatusPill,
   AdminTableSkeleton,
@@ -117,6 +118,12 @@ function userActivityTimestamp(user: AdminUser): string {
   return user.lastActivityAt ?? user.lastInferenceAt ?? user.lastGameAt ?? user.createdAt;
 }
 
+function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) return -Infinity;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
 function userSortValue(user: AdminUser, key: UserSortKey): string | number {
   switch (key) {
     case "name":
@@ -128,9 +135,9 @@ function userSortValue(user: AdminUser, key: UserSortKey): string | number {
     case "inference":
       return user.inferenceSpendMicrousd30d ?? 0;
     case "activity":
-      return userActivityTimestamp(user);
+      return parseTimestampMs(userActivityTimestamp(user));
     case "created":
-      return user.createdAt;
+      return parseTimestampMs(user.createdAt);
   }
 }
 
@@ -401,11 +408,14 @@ export function UserDirectory() {
     let closed = 0;
 
     for (const user of list) {
-      if (!user.isServiceAccount && !user.isSynthetic) humans += 1;
-      const createdMs = Date.parse(user.createdAt);
-      if (Number.isFinite(createdMs)) {
-        if (createdMs >= dayAgo) joined24h += 1;
-        if (createdMs >= weekAgo) joined7d += 1;
+      const isHuman = !user.isServiceAccount && !user.isSynthetic;
+      if (isHuman) {
+        humans += 1;
+        const createdMs = Date.parse(user.createdAt);
+        if (Number.isFinite(createdMs)) {
+          if (createdMs >= dayAgo) joined24h += 1;
+          if (createdMs >= weekAgo) joined7d += 1;
+        }
       }
       const actMs = Date.parse(userActivityTimestamp(user));
       if (Number.isFinite(actMs)) {
@@ -495,6 +505,7 @@ export function UserDirectory() {
         }
       />
 
+      {!users && !loadError && <AdminKpiStripSkeleton />}
       {users && (
         <AdminKpiStrip>
           <AdminKpiCard

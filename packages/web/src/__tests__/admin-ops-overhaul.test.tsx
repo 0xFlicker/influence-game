@@ -437,4 +437,91 @@ describe("AgentsAdminPanel filters and cross-links", () => {
     await waitFor(() => expect(mounted.getByText("Unavailable")).not.toBeNull());
     expect(mounted.queryByText("19")).toBeNull();
   });
+
+  test("reserves KPI strip footprint while loading and sorts mixed Postgres/ISO activity timestamps chronologically", async () => {
+    setupDom("http://localhost/admin/agents");
+    let resolveAgents: ((value: Response) => void) | null = null;
+    const agents: AdminAgent[] = [
+      {
+        id: "older-iso",
+        userId: "u1",
+        name: "OlderIsoAgent",
+        publicProfileAvailable: true,
+        backstory: null,
+        personality: "",
+        strategyStyle: null,
+        personaKey: null,
+        avatarUrl: null,
+        gamesPlayed: 0,
+        gamesWon: 0,
+        ownerWallet: null,
+        ownerDisplayName: "Alice",
+        ownerPublicId: "pub-1",
+        lastActivityAt: "2026-12-23T10:00:00.000Z",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-23T10:00:00.000Z",
+      },
+      {
+        id: "newer-pg",
+        userId: "u2",
+        name: "NewerPgAgent",
+        publicProfileAvailable: true,
+        backstory: null,
+        personality: "",
+        strategyStyle: null,
+        personaKey: null,
+        avatarUrl: null,
+        gamesPlayed: 1,
+        gamesWon: 0,
+        ownerWallet: null,
+        ownerDisplayName: "Bob",
+        ownerPublicId: "pub-2",
+        lastActivityAt: "2026-12-23 20:00:00+00",
+        createdAt: "2026-12-20T00:00:00.000Z",
+        updatedAt: "2026-12-23 20:00:00+00",
+      },
+    ];
+
+    globalThis.fetch = ((input: RequestInfo | URL) => {
+      if (String(input).includes("/api/admin/anonymous-overview")) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              last24h: { text_requests: 0, visitors: 0, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+              last7d: { text_requests: 0, visitors: 0, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+              last30d: { text_requests: 0, visitors: 0, failures: 0, pending: 0, unpriced: 0, estimated_microusd: 0, last_activity: null },
+              source: "postgres",
+              truncated: false,
+              asOf: "2026-12-23T20:00:00.000Z",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+      }
+      return new Promise<Response>((resolve) => {
+        resolveAgents = resolve;
+      });
+    }) as unknown as typeof fetch;
+
+    const mounted = render(<AgentsAdminPanel />);
+    // KPI placeholder strip is rendered immediately while loading
+    expect(mounted.getByLabelText("Loading summary metrics")).not.toBeNull();
+
+    await act(async () => {
+      resolveAgents?.(
+        new Response(JSON.stringify(agents), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+    });
+    await waitFor(() => expect(mounted.getByRole("table")).not.toBeNull());
+
+    fireEvent.click(mounted.getByRole("button", { name: "Recent activity" }));
+    const table = mounted.getByRole("table");
+    const renderedNames = Array.from(table.querySelectorAll("tbody tr td:first-child a")).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(renderedNames).toEqual(["NewerPgAgent", "OlderIsoAgent"]);
+  });
 });

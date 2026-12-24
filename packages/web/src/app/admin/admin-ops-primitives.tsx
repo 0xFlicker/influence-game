@@ -134,6 +134,27 @@ export function AdminKpiStrip({ children }: { children: ReactNode }) {
   );
 }
 
+export function AdminKpiStripSkeleton({ count = 5 }: { count?: number }) {
+  return (
+    <div
+      className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5"
+      aria-busy="true"
+      aria-label="Loading summary metrics"
+    >
+      {Array.from({ length: count }, (_, index) => (
+        <div
+          key={index}
+          className="flex min-h-[5.75rem] flex-col justify-between rounded-xl border border-white/10 bg-white/[0.025] p-4"
+        >
+          <div className="h-3 w-24 animate-pulse rounded bg-white/10" />
+          <div className="mt-2 h-6 w-16 animate-pulse rounded bg-white/10" />
+          <div className="mt-2 h-3 w-32 animate-pulse rounded bg-white/10" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
 export function AdminKpiCard({
   label,
   value,
