@@ -6270,4 +6270,292 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(rebateOutcome.reservation.refundedMonthlyMillicredits).toBe(0);
     expect((await readHouseCreditWallet(db, f017RebateUser.id)).monthlyBalance).toBe(100);
   });
+
+  test("Gameplay margin ignores zero-token failed retries, tracks zero-token indeterminate calls without hiding margin, and still flags unpriced token-bearing or zero-priced-row games", async () => {
+    await seedRBAC(db);
+    const admin = await seedUser("margin-retry-admin");
+    const player = await seedUser("margin-retry-player");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: admin.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `margin-retry-grant-${randomUUID()}`,
+        userId: player.id,
+        credits: 1000,
+        description: "Fund gameplay margin tests",
+      });
+    });
+
+    const app = createBillingRoutes(db);
+    const adminToken = await createSessionToken(admin.id);
+    const fetchMargin = async () => {
+      const res = await app.request("/api/admin/billing/margin", {
+        headers: { Authorization: `Bearer ${adminToken}` },
+      });
+      expect(res.status).toBe(200);
+      return (await res.json()) as {
+        paidGamesMargin: {
+          paidGameCount: number;
+          pricedGameCount: number;
+          incompleteCostGameCount: number;
+          indeterminateCallCount: number;
+          retailUsd: number;
+          providerCostUsd: number;
+          grossMarginUsd: number | null;
+          grossMarginPct: number | null;
+          byGameKind: Array<{
+            gameKind: string;
+            gameCount: number;
+            pricedGameCount: number;
+            incompleteCostGameCount: number;
+            indeterminateCallCount: number;
+            grossMarginPct: number | null;
+          }>;
+        };
+      };
+    };
+
+    // 1. Game with priced calls + benign zero-token failed retries (429/5xx) + started retry
+    //    ancestor that crashed on a 0-token failed call -> complete margin, 0 indeterminate.
+    const ancestorId = randomUUID();
+    const gameAId = randomUUID();
+    await db.insert(schema.games).values([
+      {
+        id: ancestorId,
+        slug: `margin-ancestor-${ancestorId.slice(0, 8)}`,
+        gameKind: "werewolf",
+        status: "cancelled",
+        minPlayers: 6,
+        maxPlayers: 8,
+        config: "{}",
+        startedAt: new Date(Date.now() - 600_000).toISOString(),
+      },
+      {
+        id: gameAId,
+        slug: `margin-game-a-${gameAId.slice(0, 8)}`,
+        gameKind: "werewolf",
+        status: "completed",
+        minPlayers: 6,
+        maxPlayers: 8,
+        config: "{}",
+        startedAt: new Date(Date.now() - 300_000).toISOString(),
+        endedAt: new Date().toISOString(),
+      },
+    ]);
+    await db.insert(schema.gameRetries).values({
+      originalGameId: ancestorId,
+      replacementGameId: gameAId,
+      actorId: admin.id,
+      createdAt: new Date().toISOString(),
+    });
+    await db.transaction(async (tx) => {
+      await reserveHouseCredits(tx, {
+        reservationId: `custom-host:${gameAId}`,
+        userId: player.id,
+        amount: 200,
+        reason: "custom_game_host",
+        description: "Werewolf game A",
+        metadata: { gameId: gameAId, gameKind: "werewolf" },
+      });
+      await settleHouseCredits(tx, {
+        reservationId: `custom-host:${gameAId}`,
+        userId: player.id,
+      });
+    });
+    await db.insert(schema.gameProviderSpendEntries).values([
+      {
+        id: randomUUID(),
+        gameId: ancestorId,
+        sourceKey: `anc-fail-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "unavailable",
+        callStatus: "failed",
+        provider: "google",
+        catalogId: "google:gemini-4-neon",
+        modelName: "gemini-4-neon",
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      },
+      {
+        id: randomUUID(),
+        gameId: gameAId,
+        sourceKey: `a-ok-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "provider_actual",
+        callStatus: "succeeded",
+        provider: "google",
+        catalogId: "google:gemini-4-neon",
+        modelName: "gemini-4-neon",
+        promptTokens: 1000,
+        completionTokens: 200,
+        totalTokens: 1200,
+        actualCostMicrousd: 1_000_000,
+      },
+      {
+        id: randomUUID(),
+        gameId: gameAId,
+        sourceKey: `a-429-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "unavailable",
+        callStatus: "failed",
+        provider: "openai",
+        catalogId: "openai:gpt-6-luna",
+        modelName: "gpt-6-luna",
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      },
+    ]);
+
+    const m1 = await fetchMargin();
+    expect(m1.paidGamesMargin.paidGameCount).toBe(1);
+    expect(m1.paidGamesMargin.pricedGameCount).toBe(1);
+    expect(m1.paidGamesMargin.incompleteCostGameCount).toBe(0);
+    expect(m1.paidGamesMargin.indeterminateCallCount).toBe(0);
+    expect(m1.paidGamesMargin.retailUsd).toBeCloseTo(2.0, 4);
+    expect(m1.paidGamesMargin.providerCostUsd).toBeCloseTo(1.0, 4);
+    expect(m1.paidGamesMargin.grossMarginUsd).toBeCloseTo(1.0, 4);
+    expect(m1.paidGamesMargin.grossMarginPct).toBe(50);
+
+    // 2. Adding zero-token `unknown` (indeterminate) rows keeps margin visible and surfaces
+    //    `indeterminateCallCount` (top-level and per gameKind).
+    await db.insert(schema.gameProviderSpendEntries).values([
+      {
+        id: randomUUID(),
+        gameId: gameAId,
+        sourceKey: `a-indet-1-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "unavailable",
+        callStatus: "unknown",
+        provider: "openai",
+        catalogId: "openai:gpt-6-luna",
+        modelName: "gpt-6-luna",
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      },
+      {
+        id: randomUUID(),
+        gameId: gameAId,
+        sourceKey: `a-indet-2-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "unavailable",
+        callStatus: "unknown",
+        provider: "openai",
+        catalogId: "openai:gpt-6-luna",
+        modelName: "gpt-6-luna",
+        promptTokens: 0,
+        completionTokens: 0,
+        totalTokens: 0,
+      },
+    ]);
+
+    const m2 = await fetchMargin();
+    expect(m2.paidGamesMargin.incompleteCostGameCount).toBe(0);
+    expect(m2.paidGamesMargin.indeterminateCallCount).toBe(2);
+    expect(m2.paidGamesMargin.grossMarginPct).toBe(50);
+    expect(m2.paidGamesMargin.byGameKind[0]).toMatchObject({
+      gameKind: "werewolf",
+      incompleteCostGameCount: 0,
+      indeterminateCallCount: 2,
+      grossMarginPct: 50,
+    });
+
+    // 3. A settled game with ONLY zero-token failed rows (0 priced rows) MUST still be marked incomplete.
+    const gameZeroPricedId = randomUUID();
+    await db.insert(schema.games).values({
+      id: gameZeroPricedId,
+      slug: `margin-zero-${gameZeroPricedId.slice(0, 8)}`,
+      gameKind: "influence",
+      status: "completed",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: "{}",
+      startedAt: new Date(Date.now() - 200_000).toISOString(),
+      endedAt: new Date().toISOString(),
+    });
+    await db.transaction(async (tx) => {
+      await reserveHouseCredits(tx, {
+        reservationId: `custom-host:${gameZeroPricedId}`,
+        userId: player.id,
+        amount: 100,
+        reason: "custom_game_host",
+        description: "Zero-priced game",
+        metadata: { gameId: gameZeroPricedId, gameKind: "influence" },
+      });
+      await settleHouseCredits(tx, {
+        reservationId: `custom-host:${gameZeroPricedId}`,
+        userId: player.id,
+      });
+    });
+    await db.insert(schema.gameProviderSpendEntries).values({
+      id: randomUUID(),
+      gameId: gameZeroPricedId,
+      sourceKey: `zero-fail-${randomUUID()}`,
+      captureSource: "live_trace",
+      costSource: "unavailable",
+      callStatus: "failed",
+      provider: "openai",
+      catalogId: "openai:gpt-6-luna",
+      modelName: "gpt-6-luna",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+    });
+
+    const m3 = await fetchMargin();
+    expect(m3.paidGamesMargin.paidGameCount).toBe(2);
+    expect(m3.paidGamesMargin.pricedGameCount).toBe(1);
+    expect(m3.paidGamesMargin.incompleteCostGameCount).toBe(1);
+    expect(m3.paidGamesMargin.grossMarginUsd).toBeNull();
+    expect(m3.paidGamesMargin.grossMarginPct).toBeNull();
+
+    // 4. Giving gameZeroPriced a priced row + an unpriced failed row WITH non-zero tokens
+    //    MUST still mark it incomplete (failed calls that consumed tokens without pricing are material).
+    await db.insert(schema.gameProviderSpendEntries).values([
+      {
+        id: randomUUID(),
+        gameId: gameZeroPricedId,
+        sourceKey: `zero-priced-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "provider_actual",
+        callStatus: "succeeded",
+        provider: "openai",
+        catalogId: "openai:gpt-6-luna",
+        modelName: "gpt-6-luna",
+        promptTokens: 500,
+        completionTokens: 100,
+        totalTokens: 600,
+        actualCostMicrousd: 250_000,
+      },
+      {
+        id: randomUUID(),
+        gameId: gameZeroPricedId,
+        sourceKey: `zero-unpriced-tokens-${randomUUID()}`,
+        captureSource: "live_trace",
+        costSource: "unavailable",
+        callStatus: "failed",
+        provider: "openai",
+        catalogId: "openai:gpt-6-luna",
+        modelName: "gpt-6-luna",
+        promptTokens: 400,
+        completionTokens: 0,
+        totalTokens: 400,
+      },
+    ]);
+
+    const m4 = await fetchMargin();
+    expect(m4.paidGamesMargin.incompleteCostGameCount).toBe(1);
+    expect(m4.paidGamesMargin.grossMarginUsd).toBeNull();
+    expect(m4.paidGamesMargin.grossMarginPct).toBeNull();
+  });
 });

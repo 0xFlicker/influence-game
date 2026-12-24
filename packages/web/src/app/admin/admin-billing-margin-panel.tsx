@@ -299,18 +299,34 @@ export function AdminBillingMarginPanel() {
 
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Gameplay Margin</div>
-              <div className="mt-1.5 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
-                {(visibleData.paidGamesMargin.incompleteCostGameCount ?? 0) > 0
-                  ? "Incomplete"
-                  : visibleData.paidGamesMargin.grossMarginPct !== null
-                    ? `${visibleData.paidGamesMargin.grossMarginPct}%`
-                    : "—"}
-              </div>
-              <div className="text-xs font-mono text-white/45 mt-0.5">
-                {(visibleData.paidGamesMargin.incompleteCostGameCount ?? 0) > 0
-                  ? `${formatUsd(visibleData.paidGamesMargin.providerCostUsd)} known · ${visibleData.paidGamesMargin.incompleteCostGameCount} missing cost`
-                  : `${formatUsd(visibleData.paidGamesMargin.providerCostUsd)} COGS · ${visibleData.paidGamesMargin.paidGameCount} game${visibleData.paidGamesMargin.paidGameCount === 1 ? "" : "s"}`}
-              </div>
+              {(() => {
+                const incomplete = (visibleData.paidGamesMargin.incompleteCostGameCount ?? 0) > 0;
+                const indeterminate = visibleData.paidGamesMargin.indeterminateCallCount ?? 0;
+                const marginPct = visibleData.paidGamesMargin.grossMarginPct;
+                const valueColor = incomplete
+                  ? "text-amber-300"
+                  : marginPct === null
+                    ? "text-white/60"
+                    : marginPct < 0
+                      ? "text-red-300"
+                      : "text-emerald-300";
+                return (
+                  <>
+                    <div className={`mt-1.5 font-mono text-xl font-semibold ${valueColor} tabular-nums`}>
+                      {incomplete
+                        ? "Incomplete"
+                        : marginPct !== null
+                          ? `${indeterminate > 0 ? "~" : ""}${marginPct}%`
+                          : "—"}
+                    </div>
+                    <div className="text-xs font-mono text-white/45 mt-0.5">
+                      {incomplete
+                        ? `${formatUsd(visibleData.paidGamesMargin.providerCostUsd)} known · ${visibleData.paidGamesMargin.incompleteCostGameCount} missing cost`
+                        : `${formatUsd(visibleData.paidGamesMargin.providerCostUsd)} COGS · ${visibleData.paidGamesMargin.paidGameCount} game${visibleData.paidGamesMargin.paidGameCount === 1 ? "" : "s"}${indeterminate > 0 ? ` · ${indeterminate} indeterminate` : ""}`}
+                    </div>
+                  </>
+                );
+              })()}
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">

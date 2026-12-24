@@ -530,6 +530,7 @@ export interface AdminBillingMarginTelemetry {
     paidGameCount: number;
     pricedGameCount?: number;
     incompleteCostGameCount?: number;
+    indeterminateCallCount?: number;
     settledNetCredits: number;
     retailUsd: number;
     providerCostMicrousd: number;
@@ -541,6 +542,7 @@ export interface AdminBillingMarginTelemetry {
       gameCount: number;
       pricedGameCount?: number;
       incompleteCostGameCount?: number;
+      indeterminateCallCount?: number;
       settledNetCredits: number;
       retailUsd: number;
       providerCostUsd: number;

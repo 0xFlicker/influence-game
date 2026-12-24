@@ -131,6 +131,7 @@ export interface AdminBillingMarginTelemetry {
     paidGameCount: number;
     pricedGameCount: number;
     incompleteCostGameCount: number;
+    indeterminateCallCount: number;
     settledNetCredits: number;
     retailUsd: number;
     providerCostMicrousd: number;
@@ -142,6 +143,7 @@ export interface AdminBillingMarginTelemetry {
       gameCount: number;
       pricedGameCount: number;
       incompleteCostGameCount: number;
+      indeterminateCallCount: number;
       settledNetCredits: number;
       retailUsd: number;
       providerCostUsd: number;
@@ -620,6 +622,7 @@ export async function readAdminBillingMarginTelemetry(
       gameCount: number;
       pricedGameCount: number;
       incompleteCostGameCount: number;
+      indeterminateCallCount: number;
       settledNetCredits: number;
       providerCostMicrousd: number;
     }
@@ -628,6 +631,7 @@ export async function readAdminBillingMarginTelemetry(
   let paidGamesSettledCreditsTotal = 0;
   let paidGamesPricedCount = 0;
   let paidGamesIncompleteCostCount = 0;
+  let paidGamesIndeterminateCallCount = 0;
 
   if (paidGameIds.length > 0) {
     // Walk `game_retries` lineage until all unseen ancestors are traversed (F-026) so sunk
@@ -692,7 +696,13 @@ export async function readAdminBillingMarginTelemetry(
           gameId: schema.gameProviderSpendEntries.gameId,
           costMicrousd: sql<number>`coalesce(sum(coalesce(${schema.gameProviderSpendEntries.actualCostMicrousd}, ${schema.gameProviderSpendEntries.estimatedCostMicrousd})), 0)::bigint`,
           totalRowCount: sql<number>`count(*)::int`,
-          unpricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null)::int`,
+          pricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is not null or ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is not null)::int`,
+          // Materially unpriced calls: any unpriced succeeded call or any unpriced call that
+          // recorded non-zero token usage. Zero-token failed retries (429/5xx/transport) are
+          // non-billed and do not invalidate margin; zero-token unknown calls are tracked
+          // separately as indeterminate.
+          unpricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null and (${schema.gameProviderSpendEntries.callStatus} = 'succeeded' or ${schema.gameProviderSpendEntries.promptTokens} > 0 or ${schema.gameProviderSpendEntries.cachedTokens} > 0 or ${schema.gameProviderSpendEntries.completionTokens} > 0 or ${schema.gameProviderSpendEntries.reasoningTokens} > 0 or ${schema.gameProviderSpendEntries.totalTokens} > 0))::int`,
+          indeterminateRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null and ${schema.gameProviderSpendEntries.callStatus} = 'unknown' and ${schema.gameProviderSpendEntries.promptTokens} = 0 and ${schema.gameProviderSpendEntries.cachedTokens} = 0 and ${schema.gameProviderSpendEntries.completionTokens} = 0 and ${schema.gameProviderSpendEntries.reasoningTokens} = 0 and ${schema.gameProviderSpendEntries.totalTokens} = 0)::int`,
         })
         .from(schema.gameProviderSpendEntries)
         .where(inArray(schema.gameProviderSpendEntries.gameId, [...allSpendGameIds]))
@@ -705,7 +715,9 @@ export async function readAdminBillingMarginTelemetry(
         {
           costMicrousd: Number(row.costMicrousd ?? 0),
           totalRowCount: Number(row.totalRowCount ?? 0),
+          pricedRowCount: Number(row.pricedRowCount ?? 0),
           unpricedRowCount: Number(row.unpricedRowCount ?? 0),
+          indeterminateRowCount: Number(row.indeterminateRowCount ?? 0),
         },
       ]),
     );
@@ -719,6 +731,7 @@ export async function readAdminBillingMarginTelemetry(
       let costMicrousd = 0;
       let missingRequiredSpendEvidence = truncatedFinalGames.has(gameId);
       let unpricedSpendRows = 0;
+      let indeterminateSpendRows = 0;
       for (const lineageId of lineageIds) {
         const entry = spendByGameId.get(lineageId);
         const isSettledFinal = lineageId === gameId;
@@ -732,13 +745,20 @@ export async function readAdminBillingMarginTelemetry(
           }
           continue;
         }
+        // A completed settled game must have at least one priced spend row (avoid treating
+        // a game with only 0-token failed/unknown rows as $0 COGS / 100% margin).
+        if (isSettledFinal && entry.pricedRowCount === 0) {
+          missingRequiredSpendEvidence = true;
+        }
         costMicrousd += entry.costMicrousd;
         unpricedSpendRows += entry.unpricedRowCount;
+        indeterminateSpendRows += entry.indeterminateRowCount;
       }
       const costComplete = !missingRequiredSpendEvidence && unpricedSpendRows === 0;
       const gameKind = gameMetaById.get(gameId)?.gameKind ?? "influence";
       paidGamesSettledCreditsTotal += credits;
       paidGamesProviderCostMicrousd += costMicrousd;
+      paidGamesIndeterminateCallCount += indeterminateSpendRows;
       if (costComplete) {
         paidGamesPricedCount += 1;
       } else {
@@ -749,10 +769,12 @@ export async function readAdminBillingMarginTelemetry(
         gameCount: 0,
         pricedGameCount: 0,
         incompleteCostGameCount: 0,
+        indeterminateCallCount: 0,
         settledNetCredits: 0,
         providerCostMicrousd: 0,
       };
       kindBucket.gameCount += 1;
+      kindBucket.indeterminateCallCount += indeterminateSpendRows;
       if (costComplete) {
         kindBucket.pricedGameCount += 1;
       } else {
@@ -905,6 +927,7 @@ export async function readAdminBillingMarginTelemetry(
       paidGameCount: paidGameIds.length,
       pricedGameCount: paidGamesPricedCount,
       incompleteCostGameCount: paidGamesIncompleteCostCount,
+      indeterminateCallCount: paidGamesIndeterminateCallCount,
       settledNetCredits: paidGamesSettledCreditsTotal,
       retailUsd: paidGamesRetailUsd,
       providerCostMicrousd: paidGamesProviderCostMicrousd,
@@ -924,6 +947,7 @@ export async function readAdminBillingMarginTelemetry(
             gameCount: row.gameCount,
             pricedGameCount: row.pricedGameCount,
             incompleteCostGameCount: row.incompleteCostGameCount,
+            indeterminateCallCount: row.indeterminateCallCount,
             settledNetCredits: row.settledNetCredits,
             retailUsd,
             providerCostUsd,
