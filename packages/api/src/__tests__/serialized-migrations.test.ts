@@ -392,3 +392,113 @@ for (const startHistory of ["pre-renumbered-branch", "main-through-0220"] as con
     }
   }), 60_000);
 }
+
+for (const scenario of [
+  { name: "full-branch-after-merge-replay", priorBranchCount: 5 },
+  { name: "partial-branch-through-0222-after-merge-replay", priorBranchCount: 3 },
+  { name: "partial-branch-through-0221-direct", priorBranchCount: 2, simulateMergeReplay: false },
+] as const) {
+  test(`migrations 0220-0225 reconcile ${scenario.name}`, async () => fixture(async f => {
+    process.env.ACCOUNT_EMAIL_HMAC_KEY ??= Buffer.alloc(32, 7).toString("base64");
+    const full = path.resolve(import.meta.dir, "../../drizzle");
+    const journal = JSON.parse(readFileSync(path.join(full, "meta/_journal.json"), "utf8")) as {
+      entries: { idx: number; version: string; when: number; tag: string; breakpoints: boolean }[];
+    };
+    const through219 = journal.entries.filter(entry => entry.idx <= 219);
+    const branch221to225 = journal.entries.filter(entry => entry.idx >= 221 && entry.idx <= 225);
+    const priorBranch = branch221to225.slice(0, scenario.priorBranchCount).map((entry, offset) => ({
+      ...entry,
+      idx: 220 + offset,
+      when: entry.when - 1_000_000,
+    }));
+    const priorEntries = [...through219, ...priorBranch];
+    writeFileSync(path.join(f.folder, "meta/_journal.json"), JSON.stringify({ ...journal, entries: priorEntries }));
+    for (const { tag } of priorEntries) {
+      symlinkSync(path.join(full, `${tag}.sql`), path.join(f.folder, `${tag}.sql`));
+    }
+
+    await applyMigrationsSerialized(f.url, f.folder);
+    const originalBranchReceipts = await f.observer<{ id: number; created_at: string; hash: string }[]>`
+      SELECT id, created_at::text, hash
+      FROM drizzle.__drizzle_migrations
+      WHERE created_at >= 1797663000000
+      ORDER BY id
+    `;
+    expect(originalBranchReceipts).toHaveLength(scenario.priorBranchCount);
+
+    if (!("simulateMergeReplay" in scenario && scenario.simulateMergeReplay === false)) {
+      // Simulate the intermediate merge commit (cddc8b46c) running stock timestamp filtering:
+      // it skips every entry <= last pre-renumber timestamp (including 0220_admin_ops_activity_indexes),
+      // replays the boundary branch migration at its new timestamp, and applies any remaining branch migrations.
+      const lastPreStamp = priorBranch.at(-1)!.when;
+      const replayedByMerge = branch221to225.filter(entry => entry.when > lastPreStamp);
+      for (const entry of replayedByMerge) {
+        const sqlText = readFileSync(path.join(full, `${entry.tag}.sql`), "utf8");
+        const hash = createHash("sha256").update(sqlText).digest("hex");
+        for (const stmt of sqlText.split("--> statement-breakpoint")) {
+          if (stmt.trim()) await f.observer.unsafe(stmt);
+        }
+        await f.observer`
+          INSERT INTO drizzle.__drizzle_migrations (hash, created_at)
+          VALUES (${hash}, ${entry.when})
+        `;
+      }
+
+      // Ambiguous duplicate at the same timestamp must still fail closed and roll back.
+      const lastDup = replayedByMerge.at(-1)!;
+      const lastDupHash = createHash("sha256").update(readFileSync(path.join(full, `${lastDup.tag}.sql`), "utf8")).digest("hex");
+      const [ambiguous] = await f.observer<{ id: number }[]>`
+        INSERT INTO drizzle.__drizzle_migrations (hash, created_at)
+        VALUES (${lastDupHash}, ${lastDup.when})
+        RETURNING id
+      `;
+      await expect(applyMigrationsSerialized(f.url, full)).rejects.toThrow(
+        "Conflicting local monetization migration receipt",
+      );
+      expect(
+        await f.observer`
+          SELECT indexname FROM pg_indexes
+          WHERE schemaname = 'public' AND indexname = ANY(${ADMIN_ACTIVITY_INDEXES})
+        `,
+      ).toHaveLength(0);
+      await f.observer`DELETE FROM drizzle.__drizzle_migrations WHERE id = ${ambiguous!.id}`;
+    }
+
+    await applyMigrationsSerialized(f.url, full);
+    const receiptsAfterFirst = await f.observer<{ id: number; created_at: string; hash: string }[]>`
+      SELECT id, created_at::text, hash
+      FROM drizzle.__drizzle_migrations
+      ORDER BY created_at, id
+    `;
+
+    await applyMigrationsSerialized(f.url, full);
+    const receiptsAfterSecond = await f.observer<{ id: number; created_at: string; hash: string }[]>`
+      SELECT id, created_at::text, hash
+      FROM drizzle.__drizzle_migrations
+      ORDER BY created_at, id
+    `;
+    expect([...receiptsAfterSecond]).toEqual([...receiptsAfterFirst]);
+
+    const installedIndexes = await f.observer<{ indexname: string }[]>`
+      SELECT indexname FROM pg_indexes
+      WHERE schemaname = 'public' AND indexname = ANY(${ADMIN_ACTIVITY_INDEXES})
+      ORDER BY indexname
+    `;
+    expect(installedIndexes.map(row => row.indexname)).toEqual([...ADMIN_ACTIVITY_INDEXES].sort());
+
+    const expectedWindow = journal.entries
+      .filter(entry => entry.idx >= 220 && entry.idx <= 225)
+      .map(entry => ({
+        created_at: String(entry.when),
+        hash: createHash("sha256").update(readFileSync(path.join(full, `${entry.tag}.sql`))).digest("hex"),
+      }));
+    const actualWindow = receiptsAfterFirst
+      .filter(row => Number(row.created_at) >= 1797663000000 && Number(row.created_at) <= 1797668000000)
+      .map(({ created_at, hash }) => ({ created_at, hash }));
+    expect(actualWindow).toEqual(expectedWindow);
+
+    for (const prior of originalBranchReceipts) {
+      expect(receiptsAfterFirst.find(row => row.id === prior.id)?.hash).toBe(prior.hash);
+    }
+  }), 60_000);
+}

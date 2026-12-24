@@ -51,28 +51,85 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
           "SELECT id, created_at, hash FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN $1 AND $2",
           [PUZZLER_PREVIOUS_STARTS[0], LAST_FORK_STAMP])
         : [];
+      type MonetizationReceipt = { id: number; created_at: string; hash: string };
       const monetizationWindowMigrations = migrations.filter(
         m => m.folderMillis >= MONETIZATION_MAIN_ADMIN_INDEXES && m.folderMillis <= MONETIZATION_FORK_LAST,
       );
       const monetizationReceipts = last
         && monetizationWindowMigrations.length > 0
         && Number(last.created_at) >= MONETIZATION_MAIN_ADMIN_INDEXES
-        ? await tx.unsafe<{id: number; created_at: string; hash: string}[]>(
+        ? await tx.unsafe<MonetizationReceipt[]>(
           "SELECT id, created_at, hash FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN $1 AND $2",
           [MONETIZATION_MAIN_ADMIN_INDEXES, MONETIZATION_FORK_LAST])
         : [];
+      let reconcilableMonetizationDuplicate: {
+        stamp: number;
+        preReceipt: MonetizationReceipt;
+        dupReceipt: MonetizationReceipt;
+      } | null = null;
       if (monetizationReceipts.length > 0) {
         const validReceiptKeys = new Set<string>();
+        const matchingByStamp = new Map<number, MonetizationReceipt[]>();
         for (const m of monetizationWindowMigrations) {
           validReceiptKeys.add(`${m.folderMillis}:${m.hash}`);
+          const validStamps = [m.folderMillis];
           if (m.folderMillis >= MONETIZATION_BRANCH_NEW_FIRST) {
-            validReceiptKeys.add(`${m.folderMillis - MONETIZATION_BRANCH_SHIFT_MS}:${m.hash}`);
+            const preStamp = m.folderMillis - MONETIZATION_BRANCH_SHIFT_MS;
+            validReceiptKeys.add(`${preStamp}:${m.hash}`);
+            validStamps.push(preStamp);
           }
+          matchingByStamp.set(
+            m.folderMillis,
+            monetizationReceipts.filter(
+              row => validStamps.includes(Number(row.created_at)) && row.hash === m.hash,
+            ),
+          );
         }
         for (const row of monetizationReceipts) {
           if (!validReceiptKeys.has(`${Number(row.created_at)}:${row.hash}`)) {
             throw new Error(`Conflicting local monetization migration receipt at ${row.created_at}`);
           }
+        }
+        const duplicatedMigrations = monetizationWindowMigrations.filter(
+          m => (matchingByStamp.get(m.folderMillis)?.length ?? 0) > 1,
+        );
+        if (duplicatedMigrations.length > 1) {
+          throw new Error(`Conflicting local monetization migration receipt at ${duplicatedMigrations[0]!.folderMillis}`);
+        }
+        if (duplicatedMigrations.length === 1) {
+          const dupMigration = duplicatedMigrations[0]!;
+          const dupRows = matchingByStamp.get(dupMigration.folderMillis) ?? [];
+          const adminRows = matchingByStamp.get(MONETIZATION_MAIN_ADMIN_INDEXES) ?? [];
+          const preStamp = dupMigration.folderMillis - MONETIZATION_BRANCH_SHIFT_MS;
+          const preReceipt = dupRows.find(row => Number(row.created_at) === preStamp);
+          const dupReceipt = dupRows.find(row => Number(row.created_at) === dupMigration.folderMillis);
+          const matchesMergeReplayShape =
+            dupMigration.folderMillis >= MONETIZATION_BRANCH_NEW_FIRST
+            && dupRows.length === 2
+            && adminRows.length === 0
+            && preReceipt !== undefined
+            && dupReceipt !== undefined
+            && preReceipt.id < dupReceipt.id
+            && monetizationWindowMigrations
+              .filter(m => m.folderMillis >= MONETIZATION_BRANCH_NEW_FIRST && m.folderMillis < dupMigration.folderMillis)
+              .every(m => {
+                const rows = matchingByStamp.get(m.folderMillis) ?? [];
+                return rows.length === 1 && Number(rows[0]!.created_at) === m.folderMillis - MONETIZATION_BRANCH_SHIFT_MS;
+              })
+            && monetizationWindowMigrations
+              .filter(m => m.folderMillis > dupMigration.folderMillis)
+              .every(m => {
+                const rows = matchingByStamp.get(m.folderMillis) ?? [];
+                return rows.length === 1 && Number(rows[0]!.created_at) === m.folderMillis;
+              });
+          if (!matchesMergeReplayShape) {
+            throw new Error(`Conflicting local monetization migration receipt at ${dupMigration.folderMillis}`);
+          }
+          reconcilableMonetizationDuplicate = {
+            stamp: dupMigration.folderMillis,
+            preReceipt,
+            dupReceipt,
+          };
         }
       }
       if (options.verifyWritersStopped) {
@@ -107,6 +164,16 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
             continue;
           }
         } else if (stamp >= MONETIZATION_MAIN_ADMIN_INDEXES && stamp <= MONETIZATION_FORK_LAST) {
+          if (reconcilableMonetizationDuplicate?.stamp === stamp) {
+            await tx.unsafe("DELETE FROM drizzle.__drizzle_migrations WHERE id = $1", [
+              reconcilableMonetizationDuplicate.dupReceipt.id,
+            ]);
+            await tx.unsafe("UPDATE drizzle.__drizzle_migrations SET created_at = $1 WHERE id = $2", [
+              stamp,
+              reconcilableMonetizationDuplicate.preReceipt.id,
+            ]);
+            continue;
+          }
           const stamps = stamp >= MONETIZATION_BRANCH_NEW_FIRST
             ? [stamp, stamp - MONETIZATION_BRANCH_SHIFT_MS]
             : [stamp];
