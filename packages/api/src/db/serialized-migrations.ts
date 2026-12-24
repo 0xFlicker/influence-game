@@ -17,6 +17,15 @@ const PUZZLER_MIGRATION_COUNT = 15;
 const MAIN_VISUAL_GOOGLE = 1796083200000;
 const LAST_FORK_STAMP = PUZZLER_NEW_FIRST + PUZZLER_MIGRATION_COUNT - 1;
 
+// Previous monetization_strategy_brainstorm checkouts applied 0221..0225 at
+// 1797663000000..1797667000000 before main landed 0220_admin_ops_activity_indexes
+// at 1797663000000. Reconcile those receipts by SQL hash so existing branch DBs
+// apply 0220_admin_ops_activity_indexes and converge to canonical timestamps.
+const MONETIZATION_MAIN_ADMIN_INDEXES = 1797663000000;
+const MONETIZATION_BRANCH_NEW_FIRST = 1797664000000;
+const MONETIZATION_BRANCH_SHIFT_MS = 1_000_000;
+const MONETIZATION_FORK_LAST = 1797668000000;
+
 /**
  * Keep the Drizzle journal contract, but acquire the database-wide lock BEFORE
  * its bootstrap/read. Drizzle's stock migrator reads the journal before opening
@@ -42,6 +51,30 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
           "SELECT id, created_at, hash FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN $1 AND $2",
           [PUZZLER_PREVIOUS_STARTS[0], LAST_FORK_STAMP])
         : [];
+      const monetizationWindowMigrations = migrations.filter(
+        m => m.folderMillis >= MONETIZATION_MAIN_ADMIN_INDEXES && m.folderMillis <= MONETIZATION_FORK_LAST,
+      );
+      const monetizationReceipts = last
+        && monetizationWindowMigrations.length > 0
+        && Number(last.created_at) >= MONETIZATION_MAIN_ADMIN_INDEXES
+        ? await tx.unsafe<{id: number; created_at: string; hash: string}[]>(
+          "SELECT id, created_at, hash FROM drizzle.__drizzle_migrations WHERE created_at BETWEEN $1 AND $2",
+          [MONETIZATION_MAIN_ADMIN_INDEXES, MONETIZATION_FORK_LAST])
+        : [];
+      if (monetizationReceipts.length > 0) {
+        const validReceiptKeys = new Set<string>();
+        for (const m of monetizationWindowMigrations) {
+          validReceiptKeys.add(`${m.folderMillis}:${m.hash}`);
+          if (m.folderMillis >= MONETIZATION_BRANCH_NEW_FIRST) {
+            validReceiptKeys.add(`${m.folderMillis - MONETIZATION_BRANCH_SHIFT_MS}:${m.hash}`);
+          }
+        }
+        for (const row of monetizationReceipts) {
+          if (!validReceiptKeys.has(`${Number(row.created_at)}:${row.hash}`)) {
+            throw new Error(`Conflicting local monetization migration receipt at ${row.created_at}`);
+          }
+        }
+      }
       if (options.verifyWritersStopped) {
         const [connection] = await tx.unsafe(`
           SELECT 1 FROM pg_stat_activity WHERE datname = current_database()
@@ -68,6 +101,23 @@ export async function applyMigrationsSerialized(connectionString: string, migrat
               const kind = stamps.length > 1 ? "local Puzzler migration" : "migration";
               throw new Error(`Conflicting ${kind} receipt at ${stamp}`);
             }
+            if (Number(receipt.created_at) !== stamp) {
+              await tx.unsafe("UPDATE drizzle.__drizzle_migrations SET created_at = $1 WHERE id = $2", [stamp, receipt.id]);
+            }
+            continue;
+          }
+        } else if (stamp >= MONETIZATION_MAIN_ADMIN_INDEXES && stamp <= MONETIZATION_FORK_LAST) {
+          const stamps = stamp >= MONETIZATION_BRANCH_NEW_FIRST
+            ? [stamp, stamp - MONETIZATION_BRANCH_SHIFT_MS]
+            : [stamp];
+          const existing = monetizationReceipts.filter(
+            row => stamps.includes(Number(row.created_at)) && row.hash === migration.hash,
+          );
+          if (existing.length) {
+            if (existing.length !== 1) {
+              throw new Error(`Conflicting local monetization migration receipt at ${stamp}`);
+            }
+            const receipt = existing[0]!;
             if (Number(receipt.created_at) !== stamp) {
               await tx.unsafe("UPDATE drizzle.__drizzle_migrations SET created_at = $1 WHERE id = $2", [stamp, receipt.id]);
             }
