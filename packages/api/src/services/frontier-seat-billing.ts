@@ -8,6 +8,7 @@ import {
   type GameModelRouting,
   type ModelPreference,
 } from "@influence/engine/game-model-routing";
+import { MILLICREDITS_PER_CREDIT } from "@influence/engine/credit-metering";
 import { replayWerewolf } from "@influence/engine/werewolf";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
@@ -431,7 +432,7 @@ export async function refundFrontierSeatOnLeaveInTransaction(
     return { refunded: false, credits: 0 };
   }
   let refundedAny = false;
-  let totalRefundedCredits = 0;
+  let totalRefundedMillicredits = 0;
   for (const reservation of reservations) {
     const result = await refundHouseCredits(tx, {
       reservationId: reservation.id,
@@ -448,12 +449,12 @@ export async function refundFrontierSeatOnLeaveInTransaction(
     });
     if (result.refunded) {
       refundedAny = true;
-      totalRefundedCredits += reservation.totalCredits;
+      totalRefundedMillicredits += result.actualRefundedMillicredits;
     }
   }
   return {
     refunded: refundedAny,
-    credits: totalRefundedCredits,
+    credits: Math.round(totalRefundedMillicredits / MILLICREDITS_PER_CREDIT),
   };
 }
 
@@ -1105,7 +1106,7 @@ export async function settleFrontierSeatsOnGameCompleted(
   const prefix = `frontier-seat:${input.gameId}:`;
   let settledCount = 0;
   let rebatedCount = 0;
-  let totalRebatedCredits = 0;
+  let totalRebatedMillicredits = 0;
 
   for (const reservation of reservations) {
     const metadata =
@@ -1158,14 +1159,18 @@ export async function settleFrontierSeatsOnGameCompleted(
     });
     if (result.changed) {
       settledCount += 1;
-      if (rebateCredits > 0) {
+      if (result.actualRebatedMillicredits > 0) {
         rebatedCount += 1;
-        totalRebatedCredits += rebateCredits;
+        totalRebatedMillicredits += result.actualRebatedMillicredits;
       }
     }
   }
 
-  return { settledCount, rebatedCount, totalRebatedCredits };
+  return {
+    settledCount,
+    rebatedCount,
+    totalRebatedCredits: Math.round(totalRebatedMillicredits / MILLICREDITS_PER_CREDIT),
+  };
 }
 
 /**
@@ -1182,7 +1187,24 @@ export async function transferGameCreditReservationsOnRetry(
     seatIdMap: ReadonlyMap<string, string>;
   },
 ): Promise<{ transferredCount: number }> {
-  const reservations = await listOpenGameCreditReservations(tx, input.originalGameId);
+  // F-017: Lock candidate reservations `FOR UPDATE` and merge ONLY retry-specific keys
+  // via PostgreSQL JSONB `||` so concurrent `expireMonthlyAllowanceOnCancellation`
+  // writes to `metadata.monthlyGrantExpiredAt` can NEVER be overwritten.
+  const reservations = await tx
+    .select()
+    .from(schema.creditReservations)
+    .where(
+      and(
+        eq(schema.creditReservations.state, "reserved"),
+        inArray(schema.creditReservations.reason, [
+          FRONTIER_SEAT_RESERVATION_REASON,
+          CUSTOM_GAME_HOST_RESERVATION_REASON,
+        ]),
+        sql`coalesce(${schema.creditReservations.metadata}->>'activeGameId', ${schema.creditReservations.metadata}->>'gameId') = ${input.originalGameId}`,
+      ),
+    )
+    .orderBy(asc(schema.creditReservations.id))
+    .for("update");
   if (reservations.length === 0) {
     return { transferredCount: 0 };
   }
@@ -1193,8 +1215,7 @@ export async function transferGameCreditReservationsOnRetry(
       reservation.metadata && typeof reservation.metadata === "object"
         ? (reservation.metadata as Record<string, unknown>)
         : {};
-    const nextMetadata: Record<string, unknown> = {
-      ...currentMetadata,
+    const patch: Record<string, unknown> = {
       activeGameId: input.replacementGameId,
       retriedFromGameId: input.originalGameId,
     };
@@ -1204,13 +1225,15 @@ export async function transferGameCreditReservationsOnRetry(
     ) {
       const remapped = input.seatIdMap.get(currentMetadata.seatId);
       if (remapped) {
-        nextMetadata.seatId = remapped;
+        patch.seatId = remapped;
       }
     }
 
     await tx
       .update(schema.creditReservations)
-      .set({ metadata: nextMetadata })
+      .set({
+        metadata: sql`coalesce(${schema.creditReservations.metadata}, '{}'::jsonb) || ${JSON.stringify(patch)}::jsonb`,
+      })
       .where(eq(schema.creditReservations.id, reservation.id));
     transferredCount += 1;
   }
@@ -1240,7 +1263,7 @@ export async function refundFrontierSeatsOnGameCancelled(
   });
 
   let refundedCount = 0;
-  let totalRefundedCredits = 0;
+  let totalRefundedMillicredits = 0;
 
   for (const reservation of reservations) {
     const result = await refundHouseCredits(tx, {
@@ -1254,11 +1277,14 @@ export async function refundFrontierSeatsOnGameCancelled(
     });
     if (result.refunded) {
       refundedCount += 1;
-      totalRefundedCredits += result.actualRefundedCredits;
+      totalRefundedMillicredits += result.actualRefundedMillicredits;
     }
   }
 
-  return { refundedCount, totalRefundedCredits };
+  return {
+    refundedCount,
+    totalRefundedCredits: Math.round(totalRefundedMillicredits / MILLICREDITS_PER_CREDIT),
+  };
 }
 
 /**

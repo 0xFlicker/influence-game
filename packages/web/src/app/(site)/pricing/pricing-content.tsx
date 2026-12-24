@@ -124,7 +124,7 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
     label: "Frontier model seat (Opus, Astra, Fable, Neon, Sonnet)",
     estimate: "10 – 230 cr",
     detail:
-      "Flat seat fee scaled by model tier and cast size. Winning never costs extra, and Round-1 / Night-1 exits auto-refund 50%.",
+      "Flat seat fee scaled by model tier and cast size. Winning never costs extra, and Round-1 / Night-1 exits receive a 50% Early-Exit Rebate (purchased portion returns in full; active monthly Pass portion returns up to your 2× rollover cap).",
   },
   {
     label: "Upgraded & extra Owner Learning Reviews",
@@ -155,7 +155,7 @@ const FAQ_ITEMS: ReadonlyArray<{ q: string; a: string }> = [
   },
   {
     q: "What if a game fails or I get eliminated on Round 1?",
-    a: "Incomplete or House-failed games refund 100% of reserved credits automatically. For Frontier model seats, surviving longer never costs extra, and Round-1 (Influence) or Night-1 (Werewolf) exits automatically receive a 50% Early-Exit Rebate.",
+    a: "Incomplete or House-failed games automatically refund the full eligible reservation, and Round-1 (Influence) or Night-1 (Werewolf) Frontier seat exits automatically receive a 50% Early-Exit Rebate. In all refunds and rebates, the purchased-credit share returns to your non-expiring purchased balance, while any monthly Pass share returns to your monthly allowance up to your active 2× rollover cap (monthly credits that expired after cancellation do not revive).",
   },
   {
     q: "How are payments and taxes handled?",
@@ -280,7 +280,23 @@ export function PricingContent() {
     catalogKey: string,
     err: unknown,
   ) {
-    if (err instanceof ApiError && (err.status === 400 || err.status === 404 || err.status === 409)) {
+    // F-023: Rotate the client idempotency key ONLY on explicitly terminal billing errors.
+    // Preserve the key across nonterminal 409 conflicts (`checkout_operation_in_progress`,
+    // `subscription_checkout_in_progress`) and ambiguous network/5xx errors so retries recover
+    // the original operation instead of creating duplicates.
+    const TERMINAL_CHECKOUT_ERROR_CODES = new Set([
+      "checkout_operation_terminal",
+      "idempotency_conflict",
+      "subscription_already_active",
+      "catalog_item_not_found",
+      "catalog_kind_mismatch",
+    ]);
+    if (
+      err instanceof ApiError &&
+      (err.status === 400 ||
+        err.status === 404 ||
+        (typeof err.code === "string" && TERMINAL_CHECKOUT_ERROR_CODES.has(err.code)))
+    ) {
       checkoutKeysRef.current.delete(`${accountId ?? "anon"}:${kind}:${catalogKey}`);
     }
   }
@@ -728,8 +744,10 @@ export function PricingContent() {
               <dd className="influence-copy-muted mt-1 leading-relaxed">
                 Frontier seats use one flat price so winning never costs extra,
                 while Round-1 Influence or Night-1 Werewolf exits automatically
-                rebate 50% (purchased credits return in full; active monthly
-                Pass credits return up to your 2× rollover cap).
+                rebate 50% of the seat fee (the purchased-credit share of the
+                50% rebate returns to your purchased balance; any monthly Pass
+                share returns up to your active 2× rollover cap, and expired
+                monthly credits do not revive).
               </dd>
             </div>
             <div>
@@ -738,9 +756,10 @@ export function PricingContent() {
               </dt>
               <dd className="influence-copy-muted mt-1 leading-relaxed">
                 Custom game credits reserve only when a match starts. If a match
-                fails or is cancelled, purchased credits refund 100% and active
-                monthly Pass credits return to your monthly allowance (up to
-                your 2× rollover cap; expired monthly credits do not revive).
+                fails or is cancelled, the purchased-credit share refunds 100%
+                to your purchased balance and any monthly Pass share returns to
+                your monthly allowance up to your active 2× rollover cap
+                (expired monthly credits do not revive).
               </dd>
             </div>
           </dl>

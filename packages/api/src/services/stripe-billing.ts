@@ -195,6 +195,8 @@ export function isSubscriptionEntitled(status: string | null | undefined): boole
  * continue viewing, editing, and playing all existing agents, but cannot create
  * a new agent until `activeCount < limit` or they upgrade.
  */
+const UNRECOGNIZED_SUBSCRIPTION_PLAN_ID = "unrecognized" as const;
+
 export async function hasActiveGameMasterSubscription(
   db: Pick<DrizzleDB, "select">,
   userId: string,
@@ -203,12 +205,14 @@ export async function hasActiveGameMasterSubscription(
   const [activeSub] = await db
     .select({
       status: schema.billingSubscriptions.status,
+      planId: schema.billingSubscriptions.planId,
     })
     .from(schema.billingSubscriptions)
     .where(
       and(
         eq(schema.billingSubscriptions.userId, userId),
         eq(schema.billingSubscriptions.stripeMode, mode),
+        ne(schema.billingSubscriptions.planId, UNRECOGNIZED_SUBSCRIPTION_PLAN_ID),
         inArray(schema.billingSubscriptions.status, [
           ...ACTIVE_SUBSCRIPTION_STATUSES,
         ]),
@@ -216,7 +220,10 @@ export async function hasActiveGameMasterSubscription(
     )
     .limit(1);
 
-  return isSubscriptionEntitled(activeSub?.status);
+  return (
+    activeSub?.planId !== UNRECOGNIZED_SUBSCRIPTION_PLAN_ID &&
+    isSubscriptionEntitled(activeSub?.status)
+  );
 }
 
 export async function resolveUserAgentRosterQuota(
@@ -1194,7 +1201,12 @@ export async function createBillingCheckout(
         }
       }
 
-      if (remoteSession && (remoteSession.status === "complete" || remoteSession.payment_status === "paid")) {
+      if (
+        remoteSession &&
+        (remoteSession.payment_status === "paid" ||
+          remoteSession.payment_status === "no_payment_required")
+      ) {
+        const confirmedAt = new Date().toISOString();
         await db.transaction(async (tx) => {
           await applyFreshCheckoutSessionInTx(
             tx,
@@ -1203,10 +1215,54 @@ export async function createBillingCheckout(
             remoteSession!,
             remoteSubscription,
           );
+          await tx
+            .update(schema.billingCheckoutOperations)
+            .set({
+              updatedAt: confirmedAt,
+              requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{remoteExpiredAt}', to_jsonb(${confirmedAt}::text), true)`,
+            })
+            .where(eq(schema.billingCheckoutOperations.id, expiredTarget.id));
         });
         throw new BillingError(
           "subscription_already_active",
           "Your prior Game Master Pass checkout completed. Refresh billing to view your subscription.",
+          409,
+        );
+      }
+
+      // F-028: Distinguish completed-but-unpaid delayed-payment sessions (e.g. SEPA/ACH):
+      // if async payment already failed or the remote subscription is terminal/absent, clear
+      // the reconciliation flag and admit a replacement checkout; if still processing, block.
+      if (remoteSession && remoteSession.status === "complete") {
+        const remoteSubTerminal =
+          !remoteSubscription ||
+          remoteSubscription.status === "canceled" ||
+          remoteSubscription.status === "incomplete_expired";
+        if (remoteSubTerminal) {
+          const confirmedAt = new Date().toISOString();
+          await db.transaction(async (tx) => {
+            if (remoteSubscription) {
+              await syncFreshSubscriptionInTx(tx, input.mode, remoteSubscription);
+            }
+            await tx
+              .update(schema.billingCheckoutOperations)
+              .set({
+                updatedAt: confirmedAt,
+                requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{remoteExpiredAt}', to_jsonb(${confirmedAt}::text), true)`,
+              })
+              .where(eq(schema.billingCheckoutOperations.id, expiredTarget.id));
+          });
+          admission = await runAdmission();
+          continue;
+        }
+        if (remoteSubscription) {
+          await db.transaction(async (tx) => {
+            await syncFreshSubscriptionInTx(tx, input.mode, remoteSubscription!);
+          });
+        }
+        throw new BillingError(
+          "subscription_checkout_in_progress",
+          "Your prior Game Master Pass payment is still processing. Please wait for payment confirmation before starting a new checkout.",
           409,
         );
       }
@@ -1664,7 +1720,13 @@ async function syncFreshSubscriptionInTx(
   if (!catalogItem) {
     // Distinguish brand-new unrelated Stripe subscriptions (ignore cleanly) from
     // previously tracked House subscriptions whose items changed to an unrecognized
-    // price/product (revoke entitlement & expire allowance so stale active rows cannot linger, F-002).
+    // price/product (F-002 & F-027). Preserve Stripe's real lifecycle `status` while
+    // setting `planId = "unrecognized"` so:
+    //  1. Local Game Master entitlement is revoked & monthly allowance expires,
+    //  2. Account deletion/ban still cancels the live Stripe subscription remotely,
+    //  3. Duplicate recurring checkout stays blocked while Stripe still bills it, and
+    //  4. Returning to a recognized House price reconciles cleanly without hitting the
+    //     monotonic `canceled` guard.
     const [existingTracked] = await tx
       .select({ stripeSubscriptionId: schema.billingSubscriptions.stripeSubscriptionId })
       .from(schema.billingSubscriptions)
@@ -1691,16 +1753,25 @@ async function syncFreshSubscriptionInTx(
       return null;
     }
 
-    const terminalStatus =
-      subscription.status === "incomplete_expired" ? "incomplete_expired" : "canceled";
+    if (lockedTracked.status === "canceled" && subscription.status !== "canceled") {
+      return { userId, catalogItem: null, subscription, staleSkipped: true };
+    }
+
     await tx
       .update(schema.billingSubscriptions)
       .set({
-        status: terminalStatus,
-        cancelAt: null,
-        cancelAtPeriodEnd: false,
+        stripeProductId: period.productId ?? lockedTracked.stripeProductId,
+        stripePriceId: period.priceId ?? lockedTracked.stripePriceId,
+        planId: UNRECOGNIZED_SUBSCRIPTION_PLAN_ID,
+        status: subscription.status,
+        currentPeriodStart: period.currentPeriodStart ?? lockedTracked.currentPeriodStart,
+        currentPeriodEnd: period.currentPeriodEnd ?? lockedTracked.currentPeriodEnd,
+        cancelAt: unixToIso(subscription.cancel_at),
+        cancelAtPeriodEnd: Boolean(
+          subscription.cancel_at_period_end || subscription.cancel_at !== null,
+        ),
         canceledAt:
-          lockedTracked.canceledAt ?? unixToIso(subscription.canceled_at) ?? nowRevoke,
+          unixToIso(subscription.canceled_at) ?? lockedTracked.canceledAt,
         lastSyncedAt: nowRevoke,
         updatedAt: nowRevoke,
       })
@@ -1713,14 +1784,19 @@ async function syncFreshSubscriptionInTx(
         and(
           eq(schema.billingSubscriptions.userId, userId),
           eq(schema.billingSubscriptions.stripeMode, mode),
+          ne(schema.billingSubscriptions.planId, UNRECOGNIZED_SUBSCRIPTION_PLAN_ID),
           inArray(schema.billingSubscriptions.status, [
             ...ACTIVE_SUBSCRIPTION_STATUSES,
           ]),
         ),
       );
     if (otherActive.length === 0) {
+      const expireKey =
+        subscription.status === "canceled" || subscription.status === "incomplete_expired"
+          ? `sub-cancel-expire:${subscription.id}`
+          : `sub-unrecognized-expire:${subscription.id}:${period.priceId ?? "none"}`;
       await expireMonthlyAllowanceOnCancellation(tx, {
-        ledgerId: `sub-cancel-expire:${subscription.id}`,
+        ledgerId: expireKey,
         userId,
         referenceId: subscription.id,
         description:
@@ -1865,6 +1941,7 @@ async function syncFreshSubscriptionInTx(
         and(
           eq(schema.billingSubscriptions.userId, userId),
           eq(schema.billingSubscriptions.stripeMode, mode),
+          ne(schema.billingSubscriptions.planId, UNRECOGNIZED_SUBSCRIPTION_PLAN_ID),
           inArray(schema.billingSubscriptions.status, [
             ...ACTIVE_SUBSCRIPTION_STATUSES,
           ]),
@@ -2259,6 +2336,11 @@ async function applyFreshCheckoutSessionInTx(
     nextStatus,
   );
 
+  const markRemoteReconciled =
+    Boolean(operation.requestParams.needsRemoteExpire) &&
+    !operation.requestParams.remoteExpiredAt &&
+    (nextStatus === "completed" || nextStatus === "failed" || nextStatus === "expired");
+
   await tx
     .update(schema.billingCheckoutOperations)
     .set({
@@ -2266,6 +2348,11 @@ async function applyFreshCheckoutSessionInTx(
       stripePaymentIntentId: paymentIntentId ?? operation.stripePaymentIntentId,
       stripeSubscriptionId: subscriptionId ?? operation.stripeSubscriptionId,
       ...(shouldUpdateStatus ? { status: nextStatus } : {}),
+      ...(markRemoteReconciled
+        ? {
+            requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{remoteExpiredAt}', to_jsonb(${now}::text), true)`,
+          }
+        : {}),
       ...(nextStatus === "completed" && !operation.fulfilledAt
         ? { fulfilledAt: now }
         : {}),
@@ -2485,7 +2572,11 @@ export async function readUserBillingSummary(
   const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 25 });
 
   const activeSubscriptionRow =
-    subscriptions.find((s) => isSubscriptionEntitled(s.status)) ??
+    subscriptions.find(
+      (s) =>
+        s.planId !== UNRECOGNIZED_SUBSCRIPTION_PLAN_ID &&
+        isSubscriptionEntitled(s.status),
+    ) ??
     subscriptions[0] ??
     null;
 
@@ -2546,16 +2637,21 @@ export async function readUserBillingSummary(
     createdAt: op.createdAt,
   }));
 
+  const entitledActiveSub =
+    activeSubscriptionRow &&
+    activeSubscriptionRow.planId !== UNRECOGNIZED_SUBSCRIPTION_PLAN_ID &&
+    isSubscriptionEntitled(activeSubscriptionRow.status)
+      ? activeSubscriptionRow
+      : null;
+
   return {
     stripeConfigured: config.configured,
     checkoutConfigured: config.webhookConfigured,
     stripeMode: config.mode,
     hasBillingCustomer: customer.length > 0,
     entitlements: {
-      gameMasterActive: isSubscriptionEntitled(activeSubscriptionRow?.status),
-      planId: isSubscriptionEntitled(activeSubscriptionRow?.status)
-        ? activeSubscriptionRow!.planId
-        : "free",
+      gameMasterActive: Boolean(entitledActiveSub),
+      planId: entitledActiveSub ? entitledActiveSub.planId : "free",
     },
     rosterQuota,
     subscription: safeSubscription,

@@ -20,6 +20,7 @@ type Preview = {
   profiles: (PreferenceChange & { name: string; userId: string })[];
   lobbies: { id: string; slug: string; kind: string; before: GameModelRouting; after: GameModelRouting; routeChanged: boolean; seats: PreferenceChange[] }[];
   seasonRoutes: { id: string; name: string; before: GameProviderManifest; after: GameProviderManifest }[];
+  policyManifests?: { field: string; before: GameProviderManifest; after: GameProviderManifest }[];
   defaults: { before: GameProviderManifest; after: GameProviderManifest; changed: boolean };
   blocked: string[];
   sourceRateCard: ModelRateCard | null;
@@ -169,6 +170,16 @@ export function AdminModelLifecycle() {
             <RouteDiff label="Contestants" before={route.before} after={route.after} />
           </li>)}</ul>
         </details>
+        {(preview.policyManifests?.length ?? 0) > 0 && <details open className="text-sm text-white/75">
+          <summary className="cursor-pointer py-1 font-medium text-white">
+            {preview.policyManifests!.length} model policy {preview.policyManifests!.length === 1 ? "override" : "overrides"}
+          </summary>
+          <ul className="mt-1 space-y-3 pl-4">
+            {preview.policyManifests!.map(entry => <li key={entry.field} className="break-words">
+              <RouteDiff label={describePolicyManifestField(entry.field)} before={entry.before} after={entry.after} />
+            </li>)}
+          </ul>
+        </details>}
         <div className="break-words text-sm text-white/75">
           <p className="font-medium text-white">Shared defaults</p>
           {preview.defaults.changed
@@ -184,6 +195,17 @@ export function AdminModelLifecycle() {
       </section>}
     </>}
   </section>;
+}
+
+function describePolicyManifestField(field: string) {
+  switch (field) {
+    case "defaultManifest": return "Global default override";
+    case "influenceManifest": return "Influence contestant override";
+    case "influenceHouseManifest": return "Influence House override";
+    case "werewolfManifest": return "Werewolf contestant override";
+    case "werewolfHouseManifest": return "Werewolf House override";
+    default: return field;
+  }
 }
 
 function describePreference(preference: ModelPreference) {

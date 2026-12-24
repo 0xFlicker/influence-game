@@ -1111,7 +1111,8 @@ export interface SettleHouseCreditsInput {
  * Settles a reserved House Credits debit, optionally applying a partial rebate
  * (e.g. 50% Round-1 / Night-1 Early-Exit Rebate on Frontier seats).
  * Partial rebates restore `purchased_millicredits` first, then `grant_millicredits`
- * while an allowance cap is active (overflowing to purchased if sub ended mid-game).
+ * up to active subscription rollover headroom (never reviving expired monthly credits
+ * or overflowing monthly credits into purchased credits).
  */
 export async function settleHouseCredits(
   tx: CreditTx,
@@ -1139,7 +1140,13 @@ export async function settleHouseCredits(
     );
   }
   if (reservation.state !== "reserved") {
-    return { wallet, reservation, changed: false };
+    return {
+      wallet,
+      reservation,
+      changed: false,
+      actualRebatedMillicredits: 0,
+      actualRebatedCredits: 0,
+    };
   }
   if (rebate > reservation.totalCredits) {
     throw new HouseCreditsError(
@@ -1157,7 +1164,13 @@ export async function settleHouseCredits(
       .set({ state: "settled", settledAt: nowIso })
       .where(eq(schema.creditReservations.id, reservation.id))
       .returning();
-    return { wallet, reservation: settled!, changed: true };
+    return {
+      wallet,
+      reservation: settled!,
+      changed: true,
+      actualRebatedMillicredits: 0,
+      actualRebatedCredits: 0,
+    };
   }
 
   const rebateMc = rebate * MILLICREDITS_PER_CREDIT;
@@ -1272,6 +1285,8 @@ export async function settleHouseCredits(
     wallet: toWalletSnapshot(updatedAccount!),
     reservation: settled!,
     changed: true,
+    actualRebatedMillicredits: actualRestoredMc,
+    actualRebatedCredits: actualRestoredWhole,
   };
 }
 

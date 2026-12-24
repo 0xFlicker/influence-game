@@ -205,6 +205,7 @@ export async function readAdminBillingMarginTelemetry(
       .where(
         and(
           eq(schema.billingSubscriptions.stripeMode, options.stripeMode),
+          sql`${schema.billingSubscriptions.planId} <> 'unrecognized'`,
           inArray(schema.billingSubscriptions.status, [...ACTIVE_SUBSCRIPTION_STATUSES]),
         ),
       ),
