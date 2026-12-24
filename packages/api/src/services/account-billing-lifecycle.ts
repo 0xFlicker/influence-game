@@ -59,6 +59,62 @@ export function parseStripeSubscriptionTaskTarget(target: string): {
   return { mode: null, stripeSubscriptionId: target };
 }
 
+export function formatStripeCheckoutExpireTaskTarget(
+  mode: StripeMode,
+  stripeSessionId: string,
+): string {
+  return `checkout_expire:${mode}:${stripeSessionId}`;
+}
+
+export function parseStripeCheckoutExpireTaskTarget(target: string): {
+  mode: StripeMode;
+  stripeSessionId: string;
+} | null {
+  if (!target.startsWith("checkout_expire:")) return null;
+  const rest = target.slice("checkout_expire:".length);
+  if (!rest.startsWith("test:") && !rest.startsWith("live:")) return null;
+  const colonIdx = rest.indexOf(":");
+  const mode = rest.slice(0, colonIdx) as StripeMode;
+  const stripeSessionId = rest.slice(colonIdx + 1);
+  if (!stripeSessionId) return null;
+  return { mode, stripeSessionId };
+}
+
+export async function enqueueStripeCheckoutExpirationInTransaction(
+  tx: Tx,
+  input: {
+    userId: string;
+    mode: StripeMode;
+    stripeSessionId: string;
+  },
+): Promise<boolean> {
+  const target = formatStripeCheckoutExpireTaskTarget(
+    input.mode,
+    input.stripeSessionId,
+  );
+  const [existing] = await tx
+    .select({ id: schema.accountDeletionTasks.id })
+    .from(schema.accountDeletionTasks)
+    .where(
+      and(
+        eq(schema.accountDeletionTasks.userId, input.userId),
+        eq(schema.accountDeletionTasks.provider, "stripe_subscription"),
+        eq(schema.accountDeletionTasks.target, target),
+        isNull(schema.accountDeletionTasks.completedAt),
+      ),
+    )
+    .limit(1);
+  if (existing) {
+    return false;
+  }
+  await tx.insert(schema.accountDeletionTasks).values({
+    userId: input.userId,
+    provider: "stripe_subscription",
+    target,
+  });
+  return true;
+}
+
 /**
  * Idempotently enqueues a durable Stripe subscription cancellation task in
  * `account_deletion_tasks` (deduplicated against any incomplete task for the
@@ -431,17 +487,38 @@ export async function teardownAccountSubscriptionsAndWalletInTransaction(
     enqueuedSubscriptionCancellations.push(sub.stripeSubscriptionId);
   }
 
-  // 1b. Expire any pending/open checkout operations so unbanned users are never stuck on
-  //     pre-ban open subscription checkouts (G-SEC-003).
-  await tx
+  // 1b. Expire any pending/open checkout operations locally AND enqueue durable remote
+  //     Stripe Checkout Session expiration for any operation with a Stripe session ID so
+  //     an unbanned user cannot pay an old open subscription URL alongside a new checkout (F-016).
+  const expiredCheckouts = await tx
     .update(schema.billingCheckoutOperations)
-    .set({ status: "expired", updatedAt: now })
+    .set({
+      status: "expired",
+      updatedAt: now,
+      requestParams: sql`CASE WHEN ${schema.billingCheckoutOperations.stripeSessionId} IS NOT NULL THEN jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{needsRemoteExpire}', 'true'::jsonb, true) ELSE ${schema.billingCheckoutOperations.requestParams} END`,
+    })
     .where(
       and(
         eq(schema.billingCheckoutOperations.userId, input.userId),
         inArray(schema.billingCheckoutOperations.status, ["pending", "open"]),
       ),
-    );
+    )
+    .returning({
+      id: schema.billingCheckoutOperations.id,
+      stripeMode: schema.billingCheckoutOperations.stripeMode,
+      stripeSessionId: schema.billingCheckoutOperations.stripeSessionId,
+    });
+
+  let enqueuedCheckoutExpirationsCount = 0;
+  for (const op of expiredCheckouts) {
+    if (!op.stripeSessionId) continue;
+    const queued = await enqueueStripeCheckoutExpirationInTransaction(tx, {
+      userId: input.userId,
+      mode: op.stripeMode,
+      stripeSessionId: op.stripeSessionId,
+    });
+    if (queued) enqueuedCheckoutExpirationsCount += 1;
+  }
 
   // 1c. Supersede any unresolved Owner Learning Reviews (queued/retry_queued/running/failed)
   //     so workers stop burning LLM tokens and refund any open review reservations BEFORE
@@ -550,7 +627,7 @@ export async function teardownAccountSubscriptionsAndWalletInTransaction(
     )
     .returning({ id: schema.agentMemoryCompactionJobs.id });
 
-  if (enqueuedSubscriptionCancellations.length > 0) {
+  if (enqueuedSubscriptionCancellations.length > 0 || enqueuedCheckoutExpirationsCount > 0) {
     fireAndForgetAsyncJob("account_deletion", input.userId, { delaySeconds: 2 });
   }
 

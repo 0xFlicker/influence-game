@@ -1079,6 +1079,7 @@ export async function enqueueBatchVisuals(
     for (const row of preparingScenes) pendingSceneIds.add(row.id);
   }
 
+  const effectiveImageModel = request.imageModel ?? (await readGameVisualImageModel(db, game.id));
   const [cachedWolfIds, activeWolfIds] = game.gameKind === "werewolf"
     ? await Promise.all([
         readCachedWolfFormPlayerIds(db, game.id),
@@ -1109,13 +1110,13 @@ export async function enqueueBatchVisuals(
     const uncachedWolfForms = newWolfIds.length;
     requiredBatchMillicredits += options.fixedPrice
       ? computeFixedVisualSceneMillicredits({
-          imageModel: request.imageModel,
+          imageModel: effectiveImageModel,
           panelCount,
           uncachedWolfForms,
         })
       : effectiveEnforcedHoldMillicredits(
           estimateVisualSceneQuote({
-            imageModel: request.imageModel,
+            imageModel: effectiveImageModel,
             sceneCount: 1,
             panelCount,
             uncachedWolfForms,
@@ -1156,10 +1157,13 @@ export async function enqueueBatchVisuals(
         sceneInput.sceneId === undefined
         || sceneInput.sceneId === null
         || priorRequest.sceneId === sceneInput.sceneId;
+      const sameImageModel =
+        priorRequest.input.imageModel === effectiveImageModel
+        || (request.imageModel === undefined && priorRequest.input.imageModel === undefined);
       const samePreview =
         priorRequest.input.previewKey === sceneInput.key
         && priorRequest.input.previewHash === sceneInput.previewHash
-        && priorRequest.input.imageModel === request.imageModel
+        && sameImageModel
         && sameSceneId;
       if (!samePreview) {
         skipped.push({
@@ -1209,13 +1213,13 @@ export async function enqueueBatchVisuals(
     const scenePanelCount = visualScenePanelCount(catalogScene.participants.length);
     const sceneExpectedReservationMc = options.fixedPrice
       ? computeFixedVisualSceneMillicredits({
-          imageModel: request.imageModel,
+          imageModel: effectiveImageModel,
           panelCount: scenePanelCount,
           uncachedWolfForms: sceneNewWolfIds.length,
         })
       : effectiveEnforcedHoldMillicredits(
           estimateVisualSceneQuote({
-            imageModel: request.imageModel,
+            imageModel: effectiveImageModel,
             sceneCount: 1,
             panelCount: scenePanelCount,
             uncachedWolfForms: sceneNewWolfIds.length,
@@ -1243,7 +1247,7 @@ export async function enqueueBatchVisuals(
             key: sceneInput.key,
             previewHash: sceneInput.previewHash,
             requestId: sceneRequestId,
-            ...(request.imageModel ? { imageModel: request.imageModel } : {}),
+            imageModel: effectiveImageModel,
           },
           {
             studioSessionId: options.studioSessionId,
@@ -1333,7 +1337,7 @@ export async function enqueueBatchVisuals(
           sceneId: effectiveSceneId,
           expectedVersion,
           action: "regenerate",
-          ...(request.imageModel ? { imageModel: request.imageModel } : {}),
+          imageModel: effectiveImageModel,
           previewKey: sceneInput.key,
           previewHash: sceneInput.previewHash,
         },
@@ -1479,6 +1483,8 @@ export async function enqueueStudioMedia(
         : effectiveEnforcedHoldMillicredits(audioPreflight.requiredRawHoldMillicredits);
   }
 
+  const effectivePlanImageModel =
+    request.imageModel ?? (await readGameVisualImageModel(db, game.id));
   let requiredVisualMillicredits = 0;
   let validatedPlanVisualMillicredits = 0;
   if (targetScenes.length > 0) {
@@ -1527,13 +1533,13 @@ export async function enqueueStudioMedia(
         for (const id of newWolfIds) billedWolfIds.add(id);
         requiredVisualMillicredits += options.fixedPrice
           ? computeFixedVisualSceneMillicredits({
-              imageModel: request.imageModel,
+              imageModel: effectivePlanImageModel,
               panelCount,
               uncachedWolfForms: newWolfIds.length,
             })
           : effectiveEnforcedHoldMillicredits(
               estimateVisualSceneQuote({
-                imageModel: request.imageModel,
+                imageModel: effectivePlanImageModel,
                 sceneCount: 1,
                 panelCount,
                 uncachedWolfForms: newWolfIds.length,
@@ -1571,7 +1577,7 @@ export async function enqueueStudioMedia(
           previewHash: scene.previewHash,
           sceneId: scene.sceneId,
         })),
-        ...(request.imageModel !== undefined ? { imageModel: request.imageModel } : {}),
+        imageModel: effectivePlanImageModel,
         autoPublishVerified: request.autoPublishVerified ?? false,
       },
       {

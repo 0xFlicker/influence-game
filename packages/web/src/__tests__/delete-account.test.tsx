@@ -41,7 +41,28 @@ function mount() {
 
 test("explains preserved games, requires exact confirmation, and submits deletion once", async () => {
   const requests: RequestInit[] = [];
-  globalThis.fetch = Object.assign(async (_input: string | URL | Request, init?: RequestInit) => {
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/billing/wallet")) {
+      return Response.json({
+        stripeConfigured: true,
+        stripeMode: "test",
+        hasBillingCustomer: false,
+        entitlements: { gameMasterActive: false, planId: "free" },
+        subscription: null,
+        wallet: {
+          monthlyBalance: 0,
+          purchasedGrant: 0,
+          totalCredits: 0,
+          heldCredits: 0,
+          monthlyAllowanceCap: 0,
+          updatedAt: null,
+          recentEntries: [],
+        },
+        catalog: [],
+        recentCheckouts: [],
+      });
+    }
     requests.push(init!);
     return Response.json({ status: "deleted", deletedAt: "2026-11-12T12:00:00Z", providerCleanup: "pending" }, { status: 202 });
   }, { preconnect: originalFetch.preconnect });
@@ -59,7 +80,13 @@ test("explains preserved games, requires exact confirmation, and submits deletio
 });
 
 test("a stale session offers sign-out without pretending deletion succeeded", async () => {
-  globalThis.fetch = Object.assign(async () => Response.json({ error: "Sign in again", code: "REAUTH_REQUIRED" }, { status: 403 }), { preconnect: originalFetch.preconnect });
+  globalThis.fetch = Object.assign(async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (url.includes("/api/billing/wallet")) {
+      return Response.json({ error: "Unauthorized" }, { status: 401 });
+    }
+    return Response.json({ error: "Sign in again", code: "REAUTH_REQUIRED" }, { status: 403 });
+  }, { preconnect: originalFetch.preconnect });
   const view = mount();
   fireEvent.input(view.getByLabelText("Type DELETE to confirm"), { target: { value: "DELETE" } });
   fireEvent.click(view.getByRole("button", { name: "Permanently delete account" }));

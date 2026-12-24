@@ -1254,11 +1254,78 @@ export async function refundFrontierSeatsOnGameCancelled(
     });
     if (result.refunded) {
       refundedCount += 1;
-      totalRefundedCredits += reservation.totalCredits;
+      totalRefundedCredits += result.actualRefundedCredits;
     }
   }
 
   return { refundedCount, totalRefundedCredits };
+}
+
+/**
+ * Shared canonical-outcome & history readability guard for destructive suspended-game
+ * cleanup (automatic reclaim, operator release, and Daily Free supersession, F-007).
+ * Returns `"no_outcome"` ONLY when there is no completion settlement row and canonical
+ * history validates cleanly with no recorded outcome.
+ */
+export async function checkGameCanonicalOutcomeForDestructiveCleanup(
+  tx: BillingTx,
+  gameId: string,
+  gameKind: string,
+): Promise<"no_outcome" | "has_outcome" | "unreadable"> {
+  const [settlementRow] = await tx
+    .select({ gameId: schema.gameCompletionSettlements.gameId })
+    .from(schema.gameCompletionSettlements)
+    .where(eq(schema.gameCompletionSettlements.gameId, gameId))
+    .limit(1);
+  if (settlementRow) {
+    return "has_outcome";
+  }
+
+  if (gameKind === "werewolf") {
+    const rows = await tx
+      .select({ event: schema.werewolfEvents.event })
+      .from(schema.werewolfEvents)
+      .where(eq(schema.werewolfEvents.gameId, gameId))
+      .orderBy(asc(schema.werewolfEvents.sequence));
+    if (rows.length > 0) {
+      try {
+        if (replayWerewolf(rows.map((r) => r.event)).outcome) {
+          return "has_outcome";
+        }
+      } catch (error) {
+        console.error(
+          "[frontier-seat-billing] Skipping destructive cleanup for Werewolf game with unreadable history",
+          {
+            gameId,
+            error: error instanceof Error ? error.message : String(error),
+          },
+        );
+        return "unreadable";
+      }
+    }
+    return "no_outcome";
+  }
+
+  const persisted = await getPersistedGameEvents(tx, gameId);
+  if (persisted.status === "invalid") {
+    console.error(
+      "[frontier-seat-billing] Skipping destructive cleanup for Influence game with invalid history",
+      { gameId },
+    );
+    return "unreadable";
+  }
+  const projection = getPersistedGameProjection(persisted);
+  if (projection.status === "failed") {
+    console.error(
+      "[frontier-seat-billing] Skipping destructive cleanup for Influence game with failed projection",
+      { gameId },
+    );
+    return "unreadable";
+  }
+  if (projection.summary?.retrospective.outcome) {
+    return "has_outcome";
+  }
+  return "no_outcome";
 }
 
 export interface ReclaimSuspendedGameCreditsResult {
@@ -1378,52 +1445,16 @@ export async function reclaimExpiredSuspendedGameCredits(
 
       // Never cancel a game that already has a sealed completion settlement or canonical outcome,
       // and NEVER destructively cancel/refund/purge memory when canonical history is unreadable (F-007).
-      const [settlementRow] = await tx
-        .select({ gameId: schema.gameCompletionSettlements.gameId })
-        .from(schema.gameCompletionSettlements)
-        .where(eq(schema.gameCompletionSettlements.gameId, gameId))
-        .limit(1);
-      if (settlementRow) {
+      const outcomeCheck = await checkGameCanonicalOutcomeForDestructiveCleanup(
+        tx,
+        gameId,
+        game.gameKind,
+      );
+      if (outcomeCheck === "has_outcome") {
         return { action: "has_outcome" as const };
       }
-
-      if (game.gameKind === "werewolf") {
-        const rows = await tx
-          .select({ event: schema.werewolfEvents.event })
-          .from(schema.werewolfEvents)
-          .where(eq(schema.werewolfEvents.gameId, gameId))
-          .orderBy(asc(schema.werewolfEvents.sequence));
-        if (rows.length > 0) {
-          try {
-            if (replayWerewolf(rows.map((r) => r.event)).outcome) {
-              return { action: "has_outcome" as const };
-            }
-          } catch (error) {
-            console.error("[frontier-seat-billing] Skipping automatic credit reclaim for Werewolf game with unreadable history", {
-              gameId,
-              error: error instanceof Error ? error.message : String(error),
-            });
-            return { action: "unreadable_history" as const };
-          }
-        }
-      } else {
-        const persisted = await getPersistedGameEvents(tx, gameId);
-        if (persisted.status === "invalid") {
-          console.error("[frontier-seat-billing] Skipping automatic credit reclaim for Influence game with invalid history", {
-            gameId,
-          });
-          return { action: "unreadable_history" as const };
-        }
-        const projection = getPersistedGameProjection(persisted);
-        if (projection.status === "failed") {
-          console.error("[frontier-seat-billing] Skipping automatic credit reclaim for Influence game with failed projection", {
-            gameId,
-          });
-          return { action: "unreadable_history" as const };
-        }
-        if (projection.summary?.retrospective.outcome) {
-          return { action: "has_outcome" as const };
-        }
+      if (outcomeCheck === "unreadable") {
+        return { action: "unreadable_history" as const };
       }
 
       const endedAt = now.toISOString();

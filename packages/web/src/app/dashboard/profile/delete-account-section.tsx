@@ -39,8 +39,10 @@ export function DeleteAccountSection() {
     return () => controller.abort();
   }, [expanded]);
 
-  const hasActivePass = Boolean(billingSummary?.entitlements.gameMasterActive);
-  const displayWallet = billingSummary ? resolveWalletDisplayBalances(billingSummary.wallet) : null;
+  const hasActivePass = Boolean(billingSummary?.entitlements?.gameMasterActive);
+  const displayWallet = billingSummary?.wallet
+    ? resolveWalletDisplayBalances(billingSummary.wallet)
+    : null;
   const remainingCredits = displayWallet
     ? displayWallet.totalCredits + displayWallet.heldCredits
     : 0;

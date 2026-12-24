@@ -238,27 +238,70 @@ export function PricingContent() {
   );
 
   const isGameMaster = Boolean(activeWalletSummary?.entitlements.gameMasterActive);
-  const stripeConfigured =
-    catalogResponse?.checkoutConfigured ?? catalogResponse?.stripeConfigured ?? true;
+  // F-024: Keep checkout readiness strictly separate from billing-portal readiness, and never
+  // treat unloaded fallback catalog entries as purchasable.
+  const liveCatalogItems = catalogResponse?.items ?? [];
+  const checkoutConfigured = Boolean(catalogResponse?.checkoutConfigured);
+  const subscriptionCheckoutReady =
+    checkoutConfigured && liveCatalogItems.some((item) => item.kind === "subscription");
+  const packsCheckoutReady =
+    checkoutConfigured && liveCatalogItems.some((item) => item.kind === "credit_pack");
+  const portalReady = Boolean(
+    (activeWalletSummary?.stripeConfigured ?? catalogResponse?.stripeConfigured) &&
+      activeWalletSummary?.hasBillingCustomer,
+  );
   const isSandboxMode = catalogResponse?.stripeMode === "test";
   const actionBusyRef = useRef(false);
+  // F-023: Retain client idempotency keys per (accountId, kind, catalogKey) across ambiguous
+  // retries so a lost response or failed redirect recovers the original Stripe session instead
+  // of creating a duplicate operation. Rotate only on account change or terminal conflict.
+  const checkoutKeysRef = useRef<Map<string, string>>(new Map());
+
+  useEffect(() => {
+    checkoutKeysRef.current.clear();
+  }, [accountId]);
+
+  function getOrCreateCheckoutKey(
+    kind: "subscription" | "credit_pack",
+    catalogKey: string,
+  ): string {
+    const scopeKey = `${accountId ?? "anon"}:${kind}:${catalogKey}`;
+    const existing = checkoutKeysRef.current.get(scopeKey);
+    if (existing) return existing;
+    const created = makeClientIdempotencyKey(
+      kind === "subscription" ? "pricing_sub" : "pricing_pack",
+    );
+    checkoutKeysRef.current.set(scopeKey, created);
+    return created;
+  }
+
+  function clearCheckoutKeyIfTerminal(
+    kind: "subscription" | "credit_pack",
+    catalogKey: string,
+    err: unknown,
+  ) {
+    if (err instanceof ApiError && (err.status === 400 || err.status === 404 || err.status === 409)) {
+      checkoutKeysRef.current.delete(`${accountId ?? "anon"}:${kind}:${catalogKey}`);
+    }
+  }
 
   async function handleSubscribe() {
     if (!authenticated) {
       openSignIn();
       return;
     }
-    if (actionBusyRef.current) return;
+    if (!subscriptionCheckoutReady || actionBusyRef.current) return;
     actionBusyRef.current = true;
     setActionError(null);
     setActionBusy(subscriptionItem.catalogKey);
     try {
       const result = await startSubscriptionCheckout(
         subscriptionItem.catalogKey,
-        makeClientIdempotencyKey("pricing_sub"),
+        getOrCreateCheckoutKey("subscription", subscriptionItem.catalogKey),
       );
       window.location.assign(result.url);
     } catch (err) {
+      clearCheckoutKeyIfTerminal("subscription", subscriptionItem.catalogKey, err);
       setActionError(
         err instanceof ApiError
           ? err.message
@@ -274,17 +317,18 @@ export function PricingContent() {
       openSignIn();
       return;
     }
-    if (actionBusyRef.current) return;
+    if (!packsCheckoutReady || actionBusyRef.current) return;
     actionBusyRef.current = true;
     setActionError(null);
     setActionBusy(pack.catalogKey);
     try {
       const result = await startCreditPackCheckout(
         pack.catalogKey,
-        makeClientIdempotencyKey("pricing_pack"),
+        getOrCreateCheckoutKey("credit_pack", pack.catalogKey),
       );
       window.location.assign(result.url);
     } catch (err) {
+      clearCheckoutKeyIfTerminal("credit_pack", pack.catalogKey, err);
       setActionError(
         err instanceof ApiError
           ? err.message
@@ -294,6 +338,13 @@ export function PricingContent() {
       setActionBusy(null);
     }
   }
+
+  const subscriberRateCents =
+    isGameMaster ? (activeWalletSummary?.subscription?.unitAmountCents ?? null) : null;
+  const subscriberHasDifferentRate =
+    isGameMaster &&
+    subscriberRateCents !== null &&
+    subscriberRateCents !== subscriptionItem.unitAmountCents;
 
   async function handleManageBilling() {
     if (actionBusyRef.current) return;
@@ -467,10 +518,39 @@ export function PricingContent() {
                 </p>
               </div>
               <div className="text-right shrink-0">
-                <p className="text-3xl font-bold font-mono tabular-nums text-text-primary">
-                  {formatUsd(subscriptionItem.unitAmountCents)}
-                </p>
-                <p className="influence-copy-muted text-xs">per month</p>
+                {isGameMaster ? (
+                  subscriberRateCents !== null ? (
+                    <>
+                      <p className="text-3xl font-bold font-mono tabular-nums text-text-primary">
+                        {formatUsd(subscriberRateCents)}
+                      </p>
+                      <p className="influence-copy-muted text-xs">
+                        your plan / month
+                      </p>
+                      {subscriberHasDifferentRate && (
+                        <p className="influence-copy-muted text-[11px] mt-0.5">
+                          Public offer: {formatUsd(subscriptionItem.unitAmountCents)}/mo
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                    <>
+                      <p className="text-lg font-semibold text-emerald-200">
+                        Active
+                      </p>
+                      <p className="influence-copy-muted text-[11px]">
+                        See Billing Portal for renewal rate
+                      </p>
+                    </>
+                  )
+                ) : (
+                  <>
+                    <p className="text-3xl font-bold font-mono tabular-nums text-text-primary">
+                      {formatUsd(subscriptionItem.unitAmountCents)}
+                    </p>
+                    <p className="influence-copy-muted text-xs">per month</p>
+                  </>
+                )}
               </div>
             </div>
 
@@ -481,13 +561,12 @@ export function PricingContent() {
                   Credits every month
                 </p>
                 <p className="influence-copy-muted text-xs">
-                  Unused monthly credits roll over up to{" "}
-                  {(
-                    subscriptionItem.creditsGranted *
-                    subscriptionItem.rolloverCapMultiplier
-                  ).toLocaleString()}{" "}
-                  credits ({subscriptionItem.rolloverCapMultiplier}× cap) while
-                  subscribed.
+                  {subscriberHasDifferentRate
+                    ? "Current public offer includes "
+                    : "Unused monthly credits roll over up to "}
+                  {subscriberHasDifferentRate
+                    ? `${subscriptionItem.creditsGranted.toLocaleString()} monthly credits (${subscriptionItem.rolloverCapMultiplier}× rollover cap). Check Billing & Credits for your active plan allowance.`
+                    : `${(subscriptionItem.creditsGranted * subscriptionItem.rolloverCapMultiplier).toLocaleString()} credits (${subscriptionItem.rolloverCapMultiplier}× cap) while subscribed.`}
                 </p>
               </div>
               <span className="font-mono text-xs text-accent shrink-0">
@@ -538,7 +617,7 @@ export function PricingContent() {
             {isGameMaster ? (
               <button
                 type="button"
-                disabled={!stripeConfigured || actionBusy !== null}
+                disabled={!portalReady || actionBusy !== null}
                 onClick={() => void handleManageBilling()}
                 className="influence-button-secondary min-h-11 w-full rounded-lg px-5 py-2.5 text-sm font-medium disabled:opacity-50"
               >
@@ -549,7 +628,7 @@ export function PricingContent() {
             ) : (
               <button
                 type="button"
-                disabled={!stripeConfigured || actionBusy !== null}
+                disabled={(authenticated && !subscriptionCheckoutReady) || actionBusy !== null}
                 onClick={() => void handleSubscribe()}
                 className="influence-button-primary min-h-11 w-full rounded-lg px-5 py-2.5 text-sm font-semibold disabled:opacity-50"
               >
@@ -587,7 +666,7 @@ export function PricingContent() {
         <CreditPackGrid
           packs={packItems}
           authenticated={authenticated}
-          stripeConfigured={stripeConfigured}
+          stripeConfigured={!authenticated || packsCheckoutReady}
           actionBusy={actionBusy}
           onBuyPack={(pack) => void handleBuyPack(pack)}
         />
@@ -649,16 +728,19 @@ export function PricingContent() {
               <dd className="influence-copy-muted mt-1 leading-relaxed">
                 Frontier seats use one flat price so winning never costs extra,
                 while Round-1 Influence or Night-1 Werewolf exits automatically
-                refund 50%.
+                rebate 50% (purchased credits return in full; active monthly
+                Pass credits return up to your 2× rollover cap).
               </dd>
             </div>
             <div>
               <dt className="font-semibold text-text-primary text-sm">
-                100% refund on failed or cancelled games
+                Automatic refunds on failed or cancelled games
               </dt>
               <dd className="influence-copy-muted mt-1 leading-relaxed">
-                Custom game credits reserve only when a match starts, and
-                incomplete or failed House games refund in full automatically.
+                Custom game credits reserve only when a match starts. If a match
+                fails or is cancelled, purchased credits refund 100% and active
+                monthly Pass credits return to your monthly allowance (up to
+                your 2× rollover cap; expired monthly credits do not revive).
               </dd>
             </div>
           </dl>

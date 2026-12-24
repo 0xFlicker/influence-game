@@ -53,6 +53,10 @@ export interface BillingCheckoutRequestParams {
   managedPaymentsEnabled: boolean;
   /** Actual Stripe Checkout Session expiration ISO timestamp persisted once Stripe issues the session. */
   stripeSessionExpiresAt?: string | null;
+  /** Set when local account teardown expires an open Stripe session before remote expiration finishes. */
+  needsRemoteExpire?: boolean;
+  /** ISO timestamp once Stripe confirms the checkout session is expired or no longer open. */
+  remoteExpiredAt?: string | null;
 }
 
 export const billingCatalogItems = pgTable(

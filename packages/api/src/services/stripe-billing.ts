@@ -73,6 +73,7 @@ export interface StripeBillingClient {
     options?: Stripe.RequestOptions,
   ): Promise<Stripe.Checkout.Session>;
   retrieveCheckoutSession(sessionId: string): Promise<Stripe.Checkout.Session>;
+  expireCheckoutSession(sessionId: string): Promise<Stripe.Checkout.Session>;
   createPortalSession(
     params: Stripe.BillingPortal.SessionCreateParams,
   ): Promise<Stripe.BillingPortal.Session>;
@@ -98,6 +99,8 @@ export function createStripeBillingClient(secretKey: string): StripeBillingClien
       stripe.checkout.sessions.create(params, options),
     retrieveCheckoutSession: (sessionId) =>
       stripe.checkout.sessions.retrieve(sessionId),
+    expireCheckoutSession: (sessionId) =>
+      stripe.checkout.sessions.expire(sessionId),
     createPortalSession: (params) => stripe.billingPortal.sessions.create(params),
     retrieveSubscription: (subscriptionId) =>
       stripe.subscriptions.retrieve(subscriptionId),
@@ -1031,6 +1034,7 @@ export async function createBillingCheckout(
           // this transaction so missed `checkout.session.expired` webhooks never lock a user out.
           return {
             reconcileOpenOperation: outstanding,
+            reconcileExpiredOperation: null,
             reusedRedirect: null,
             operation: null,
           };
@@ -1041,6 +1045,35 @@ export async function createBillingCheckout(
             409,
           );
         }
+      }
+
+      // F-016: Also check any locally-expired subscription checkout (e.g. from a ban/unban cycle)
+      // whose remote Stripe Checkout Session has not yet been confirmed expired. Reconcile and
+      // remotely expire it before admitting a replacement subscription session.
+      const [unconfirmedExpired] = await tx
+        .select()
+        .from(schema.billingCheckoutOperations)
+        .where(
+          and(
+            eq(schema.billingCheckoutOperations.userId, input.userId),
+            eq(schema.billingCheckoutOperations.stripeMode, input.mode),
+            eq(schema.billingCheckoutOperations.kind, "subscription"),
+            eq(schema.billingCheckoutOperations.status, "expired"),
+            sql`${schema.billingCheckoutOperations.stripeSessionId} IS NOT NULL`,
+            sql`(${schema.billingCheckoutOperations.requestParams}->>'needsRemoteExpire') = 'true'`,
+            sql`(${schema.billingCheckoutOperations.requestParams}->>'remoteExpiredAt') IS NULL`,
+          ),
+        )
+        .orderBy(desc(schema.billingCheckoutOperations.createdAt))
+        .limit(1)
+        .for("update");
+      if (unconfirmedExpired) {
+        return {
+          reconcileOpenOperation: null,
+          reconcileExpiredOperation: unconfirmedExpired,
+          reusedRedirect: null,
+          operation: null,
+        };
       }
 
       // If `existing` is still present here, it is a valid within-TTL `pending` subscription
@@ -1060,6 +1093,8 @@ export async function createBillingCheckout(
         return {
           reusedRedirect: null,
           operation: refreshedExisting ?? existing,
+          reconcileOpenOperation: null,
+          reconcileExpiredOperation: null,
         };
       }
     }
@@ -1101,13 +1136,105 @@ export async function createBillingCheckout(
       })
       .returning();
 
-    return { reusedRedirect: null, operation: inserted!, reconcileOpenOperation: null };
+    return {
+      reusedRedirect: null,
+      operation: inserted!,
+      reconcileOpenOperation: null,
+      reconcileExpiredOperation: null,
+    };
   });
 
   let admission = await runAdmission();
 
-  if ("reconcileOpenOperation" in admission && admission.reconcileOpenOperation) {
-    const staleOpen = admission.reconcileOpenOperation;
+  for (let reconcileStep = 0; reconcileStep < 5; reconcileStep += 1) {
+    const expiredTarget =
+      "reconcileExpiredOperation" in admission ? admission.reconcileExpiredOperation : null;
+    if (expiredTarget && expiredTarget.stripeSessionId) {
+      let remoteSession: Stripe.Checkout.Session | null = null;
+      let remoteSubscription: Stripe.Subscription | null = null;
+      let remoteGone = false;
+      try {
+        remoteSession = await client.retrieveCheckoutSession(expiredTarget.stripeSessionId);
+        if (remoteSession.status === "open") {
+          try {
+            remoteSession = await client.expireCheckoutSession(expiredTarget.stripeSessionId);
+          } catch (expireErr) {
+            const statusCode =
+              expireErr && typeof expireErr === "object" && "statusCode" in expireErr
+                ? (expireErr as { statusCode?: number }).statusCode
+                : undefined;
+            if (statusCode === 400) {
+              remoteSession = await client.retrieveCheckoutSession(expiredTarget.stripeSessionId);
+            } else {
+              throw expireErr;
+            }
+          }
+        }
+        const subId = stripeIdOf(remoteSession.subscription);
+        if (subId) {
+          remoteSubscription = await client.retrieveSubscription(subId);
+        }
+      } catch (error) {
+        const statusCode =
+          error && typeof error === "object" && "statusCode" in error
+            ? (error as { statusCode?: number }).statusCode
+            : undefined;
+        const code =
+          error && typeof error === "object" && "code" in error
+            ? (error as { code?: string }).code
+            : undefined;
+        if (statusCode === 404 || code === "resource_missing") {
+          remoteGone = true;
+        } else {
+          throw new BillingError(
+            "subscription_checkout_in_progress",
+            "A prior Game Master Pass checkout session could not be verified yet. Please retry shortly.",
+            409,
+          );
+        }
+      }
+
+      if (remoteSession && (remoteSession.status === "complete" || remoteSession.payment_status === "paid")) {
+        await db.transaction(async (tx) => {
+          await applyFreshCheckoutSessionInTx(
+            tx,
+            input.mode,
+            "checkout.session.completed",
+            remoteSession!,
+            remoteSubscription,
+          );
+        });
+        throw new BillingError(
+          "subscription_already_active",
+          "Your prior Game Master Pass checkout completed. Refresh billing to view your subscription.",
+          409,
+        );
+      }
+
+      if (remoteGone || remoteSession?.status === "expired") {
+        const confirmedAt = new Date().toISOString();
+        await db
+          .update(schema.billingCheckoutOperations)
+          .set({
+            updatedAt: confirmedAt,
+            requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{remoteExpiredAt}', to_jsonb(${confirmedAt}::text), true)`,
+          })
+          .where(eq(schema.billingCheckoutOperations.id, expiredTarget.id));
+        admission = await runAdmission();
+        continue;
+      }
+
+      throw new BillingError(
+        "subscription_checkout_in_progress",
+        "A prior Game Master Pass checkout session is still active. Please wait a moment and try again.",
+        409,
+      );
+    }
+
+    const staleOpen =
+      "reconcileOpenOperation" in admission ? admission.reconcileOpenOperation : null;
+    if (!staleOpen) break;
+
     let remoteSession: Stripe.Checkout.Session | null = null;
     let remoteSubscription: Stripe.Subscription | null = null;
     let remoteMissing = false;
@@ -1141,7 +1268,11 @@ export async function createBillingCheckout(
       const expireNow = new Date().toISOString();
       await db
         .update(schema.billingCheckoutOperations)
-        .set({ status: "expired", updatedAt: expireNow })
+        .set({
+          status: "expired",
+          updatedAt: expireNow,
+          requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{remoteExpiredAt}', to_jsonb(${expireNow}::text), true)`,
+        })
         .where(
           and(
             eq(schema.billingCheckoutOperations.id, staleOpen.id),
@@ -1149,6 +1280,7 @@ export async function createBillingCheckout(
           ),
         );
       admission = await runAdmission();
+      continue;
     } else if (remoteSession && (remoteSession.status === "complete" || remoteSession.payment_status === "paid")) {
       await db.transaction(async (tx) => {
         await applyFreshCheckoutSessionInTx(
@@ -1512,27 +1644,101 @@ async function syncFreshSubscriptionInTx(
   }
 
   const period = extractSubscriptionPeriod(subscription);
-  if (!period.priceId || !period.productId) {
-    return null;
-  }
+  const catalogItem =
+    period.priceId && period.productId
+      ? (
+          await tx
+            .select()
+            .from(schema.billingCatalogItems)
+            .where(
+              and(
+                eq(schema.billingCatalogItems.stripeMode, mode),
+                eq(schema.billingCatalogItems.stripePriceId, period.priceId),
+                eq(schema.billingCatalogItems.stripeProductId, period.productId),
+                eq(schema.billingCatalogItems.kind, "subscription"),
+              ),
+            )
+        )[0] ?? null
+      : null;
 
-  const [catalogItem] = await tx
-    .select()
-    .from(schema.billingCatalogItems)
-    .where(
-      and(
-        eq(schema.billingCatalogItems.stripeMode, mode),
-        eq(schema.billingCatalogItems.stripePriceId, period.priceId),
-        eq(schema.billingCatalogItems.stripeProductId, period.productId),
-        eq(schema.billingCatalogItems.kind, "subscription"),
-      ),
-    );
   if (!catalogItem) {
-    // Ignore unrelated Stripe subscriptions whose product/price is not a recognized
-    // House subscription catalog entry (including historical grandfathered rows).
-    return null;
+    // Distinguish brand-new unrelated Stripe subscriptions (ignore cleanly) from
+    // previously tracked House subscriptions whose items changed to an unrecognized
+    // price/product (revoke entitlement & expire allowance so stale active rows cannot linger, F-002).
+    const [existingTracked] = await tx
+      .select({ stripeSubscriptionId: schema.billingSubscriptions.stripeSubscriptionId })
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, subscription.id))
+      .limit(1);
+    if (!existingTracked) {
+      return null;
+    }
+
+    const nowRevoke = new Date().toISOString();
+    await tx
+      .select({ id: schema.users.id })
+      .from(schema.users)
+      .where(eq(schema.users.id, userId))
+      .for("no key update")
+      .limit(1);
+
+    const [lockedTracked] = await tx
+      .select()
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, subscription.id))
+      .for("update");
+    if (!lockedTracked) {
+      return null;
+    }
+
+    const terminalStatus =
+      subscription.status === "incomplete_expired" ? "incomplete_expired" : "canceled";
+    await tx
+      .update(schema.billingSubscriptions)
+      .set({
+        status: terminalStatus,
+        cancelAt: null,
+        cancelAtPeriodEnd: false,
+        canceledAt:
+          lockedTracked.canceledAt ?? unixToIso(subscription.canceled_at) ?? nowRevoke,
+        lastSyncedAt: nowRevoke,
+        updatedAt: nowRevoke,
+      })
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, subscription.id));
+
+    const otherActive = await tx
+      .select({ id: schema.billingSubscriptions.stripeSubscriptionId })
+      .from(schema.billingSubscriptions)
+      .where(
+        and(
+          eq(schema.billingSubscriptions.userId, userId),
+          eq(schema.billingSubscriptions.stripeMode, mode),
+          inArray(schema.billingSubscriptions.status, [
+            ...ACTIVE_SUBSCRIPTION_STATUSES,
+          ]),
+        ),
+      );
+    if (otherActive.length === 0) {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: `sub-cancel-expire:${subscription.id}`,
+        userId,
+        referenceId: subscription.id,
+        description:
+          "Monthly Game Master Pass allowance expired (subscription no longer carries a recognized House plan)",
+        metadata: {
+          stripeSubscriptionId: subscription.id,
+          stripePriceId: period.priceId ?? null,
+          stripeProductId: period.productId ?? null,
+          reason: "unrecognized_subscription_item",
+        },
+      });
+    }
+
+    return { userId, catalogItem: null, subscription, staleSkipped: false };
   }
 
+  const stripeProductId = period.productId!;
+  const stripePriceId = period.priceId!;
   const planId = catalogItem.planId ?? "game_master";
   const now = new Date().toISOString();
 
@@ -1570,8 +1776,8 @@ async function syncFreshSubscriptionInTx(
         userId,
         stripeMode: mode,
         stripeCustomerId,
-        stripeProductId: period.productId,
-        stripePriceId: period.priceId,
+        stripeProductId,
+        stripePriceId,
         planId,
         status: "canceled",
         currentPeriodStart: period.currentPeriodStart,
@@ -1615,8 +1821,8 @@ async function syncFreshSubscriptionInTx(
       userId,
       stripeMode: mode,
       stripeCustomerId,
-      stripeProductId: period.productId,
-      stripePriceId: period.priceId,
+      stripeProductId,
+      stripePriceId,
       planId,
       status: subscription.status,
       currentPeriodStart: period.currentPeriodStart,
@@ -1632,8 +1838,8 @@ async function syncFreshSubscriptionInTx(
     .onConflictDoUpdate({
       target: schema.billingSubscriptions.stripeSubscriptionId,
       set: {
-        stripeProductId: period.productId,
-        stripePriceId: period.priceId,
+        stripeProductId,
+        stripePriceId,
         planId,
         status: subscription.status,
         currentPeriodStart: period.currentPeriodStart,
@@ -2192,9 +2398,8 @@ export async function readUserBillingSummary(
   userId: string,
   config: StripeRuntimeConfig,
 ) {
-  const [wallet, catalog, subscriptions, recentCheckouts, customer, rosterQuota] =
+  const [catalog, subscriptions, recentCheckouts, customer, rosterQuota] =
     await Promise.all([
-      readHouseCreditWallet(db, userId, { ledgerLimit: 25 }),
       listBillingCatalog(db, config.mode),
       db
         .select()
@@ -2241,38 +2446,9 @@ export async function readUserBillingSummary(
       resolveUserAgentRosterQuota(db, userId, config.mode),
     ]);
 
-  const activeSubscriptionRow =
-    subscriptions.find((s) => isSubscriptionEntitled(s.status)) ??
-    subscriptions[0] ??
-    null;
-
-  // Resolve the subscriber's actual recurring rate from `billing_catalog_items` (including
-  // historical inactive prices) so grandfathered subscribers see their true renewal price.
-  let subscriptionPriceMeta: { unitAmountCents: number; currency: string } | null = null;
-  if (activeSubscriptionRow?.stripePriceId) {
-    const [subCatalogRow] = await db
-      .select({
-        unitAmountCents: schema.billingCatalogItems.unitAmountCents,
-        currency: schema.billingCatalogItems.currency,
-      })
-      .from(schema.billingCatalogItems)
-      .where(
-        and(
-          eq(schema.billingCatalogItems.stripeMode, config.mode),
-          eq(schema.billingCatalogItems.stripePriceId, activeSubscriptionRow.stripePriceId),
-        ),
-      )
-      .limit(1);
-    if (subCatalogRow) {
-      subscriptionPriceMeta = {
-        unitAmountCents: subCatalogRow.unitAmountCents,
-        currency: subCatalogRow.currency,
-      };
-    }
-  }
-
   // Determine whether each recent subscription checkout has received its monthly credit
-  // allowance (`invoice.paid` -> `sub-period:<subId>:...`), distinct from checkout completion.
+  // allowance (`invoice.paid` -> `sub-period:<subId>:...`) BEFORE reading the wallet balance
+  // so `allowanceFulfilled: true` can NEVER be paired with a pre-grant wallet balance (F-014).
   const recentSubIds = [
     ...new Set(
       recentCheckouts
@@ -2303,6 +2479,38 @@ export async function readUserBillingSummary(
           grantedSubIds.add(subId);
         }
       }
+    }
+  }
+
+  const wallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 25 });
+
+  const activeSubscriptionRow =
+    subscriptions.find((s) => isSubscriptionEntitled(s.status)) ??
+    subscriptions[0] ??
+    null;
+
+  // Resolve the subscriber's actual recurring rate from `billing_catalog_items` (including
+  // historical inactive prices) so grandfathered subscribers see their true renewal price.
+  let subscriptionPriceMeta: { unitAmountCents: number; currency: string } | null = null;
+  if (activeSubscriptionRow?.stripePriceId) {
+    const [subCatalogRow] = await db
+      .select({
+        unitAmountCents: schema.billingCatalogItems.unitAmountCents,
+        currency: schema.billingCatalogItems.currency,
+      })
+      .from(schema.billingCatalogItems)
+      .where(
+        and(
+          eq(schema.billingCatalogItems.stripeMode, config.mode),
+          eq(schema.billingCatalogItems.stripePriceId, activeSubscriptionRow.stripePriceId),
+        ),
+      )
+      .limit(1);
+    if (subCatalogRow) {
+      subscriptionPriceMeta = {
+        unitAmountCents: subCatalogRow.unitAmountCents,
+        currency: subCatalogRow.currency,
+      };
     }
   }
 

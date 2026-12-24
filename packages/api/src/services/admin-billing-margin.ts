@@ -289,7 +289,7 @@ export async function readAdminBillingMarginTelemetry(
         and(
           inArray(schema.creditHolds.state, ["held", "uncertain"]),
           sql`${schema.creditHolds.idempotencyKey} NOT LIKE 'opexempt:%'`,
-          sql`(${schema.creditAccounts.billingMode} = 'credit_enforced' OR ${schema.creditHolds.idempotencyKey} LIKE 'fixed:%' OR ${schema.creditHolds.idempotencyKey} LIKE 'enforced:%')`,
+          sql`(${schema.creditAccounts.billingMode} = 'credit_enforced' OR (${schema.creditAccounts.billingMode} = 'admin_metered' AND (${schema.creditHolds.idempotencyKey} LIKE 'fixed:%' OR ${schema.creditHolds.idempotencyKey} LIKE 'enforced:%')))`,
         ),
       ),
   ]);
@@ -435,8 +435,16 @@ export async function readAdminBillingMarginTelemetry(
       res.reason === FRONTIER_SEAT_RESERVATION_REASON;
 
     if (res.state === "refunded") {
-      refundedCredits += res.totalCredits;
-      bucket.refundedCredits += res.totalCredits;
+      // F-018: Report actual restored credits (excluding expired/unrevived monthly portions).
+      const actualRefundedMc =
+        Number(res.refundedMonthlyMillicredits ?? 0) +
+        Number(res.refundedPurchasedMillicredits ?? 0);
+      const actualRefunded =
+        actualRefundedMc > 0
+          ? Math.round((actualRefundedMc / MILLICREDITS_PER_CREDIT) * 1000) / 1000
+          : res.refundedMonthly + res.refundedPurchased;
+      refundedCredits += actualRefunded;
+      bucket.refundedCredits += actualRefunded;
       bucket.refundedCount += 1;
       if (res.reason === FRONTIER_SEAT_RESERVATION_REASON && typeof meta.catalogId === "string") {
         ensureFrontierModel(meta.catalogId).refundedCount += 1;
@@ -621,15 +629,32 @@ export async function readAdminBillingMarginTelemetry(
   let paidGamesIncompleteCostCount = 0;
 
   if (paidGameIds.length > 0) {
-    // Walk `game_retries` lineage so sunk LLM spend on original retried attempts is
-    // attributed to the settled replacement game (G-LED-008).
+    // Walk `game_retries` lineage until all unseen ancestors are traversed (F-026) so sunk
+    // LLM spend on retried attempts is attributed to the settled replacement game without
+    // silently truncating long retry chains.
     const lineageByFinalGame = new Map<string, Set<string>>();
+    const truncatedFinalGames = new Set<string>();
     const allSpendGameIds = new Set<string>(paidGameIds);
     for (const id of paidGameIds) {
       lineageByFinalGame.set(id, new Set([id]));
     }
     let frontier = [...paidGameIds];
-    for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+    const MAX_LINEAGE_HOPS = 1000;
+    let hops = 0;
+    while (frontier.length > 0) {
+      if (hops >= MAX_LINEAGE_HOPS) {
+        const frontierSet = new Set(frontier);
+        for (const [finalId, set] of lineageByFinalGame) {
+          for (const node of frontierSet) {
+            if (set.has(node)) {
+              truncatedFinalGames.add(finalId);
+              break;
+            }
+          }
+        }
+        break;
+      }
+      hops += 1;
       const retryLinks = await db
         .select({
           originalGameId: schema.gameRetries.originalGameId,
@@ -652,14 +677,15 @@ export async function readAdminBillingMarginTelemetry(
       frontier = nextFrontier;
     }
 
-    const [paidGameRows, spendRows] = await Promise.all([
+    const [lineageGameRows, spendRows] = await Promise.all([
       db
         .select({
           id: schema.games.id,
           gameKind: schema.games.gameKind,
+          startedAt: schema.games.startedAt,
         })
         .from(schema.games)
-        .where(inArray(schema.games.id, paidGameIds)),
+        .where(inArray(schema.games.id, [...allSpendGameIds])),
       db
         .select({
           gameId: schema.gameProviderSpendEntries.gameId,
@@ -682,25 +708,34 @@ export async function readAdminBillingMarginTelemetry(
         },
       ]),
     );
-    const kindByGameId = new Map(
-      paidGameRows.map((row) => [row.id, row.gameKind]),
+    const gameMetaById = new Map(
+      lineageGameRows.map((row) => [row.id, { gameKind: row.gameKind, startedAt: row.startedAt }]),
     );
 
     for (const gameId of paidGameIds) {
       const credits = settledCreditsByGameId.get(gameId) ?? 0;
       const lineageIds = lineageByFinalGame.get(gameId) ?? new Set([gameId]);
       let costMicrousd = 0;
-      let totalSpendRows = 0;
+      let missingRequiredSpendEvidence = truncatedFinalGames.has(gameId);
       let unpricedSpendRows = 0;
       for (const lineageId of lineageIds) {
         const entry = spendByGameId.get(lineageId);
-        if (!entry) continue;
+        const isSettledFinal = lineageId === gameId;
+        const attemptMeta = gameMetaById.get(lineageId);
+        const attemptStarted = Boolean(attemptMeta?.startedAt);
+        if (!entry || entry.totalRowCount === 0) {
+          // F-009: A priced retry ancestor can NEVER mask missing cost evidence on the settled
+          // replacement game (or on any started retry attempt whose spend rows are missing).
+          if (isSettledFinal || attemptStarted) {
+            missingRequiredSpendEvidence = true;
+          }
+          continue;
+        }
         costMicrousd += entry.costMicrousd;
-        totalSpendRows += entry.totalRowCount;
         unpricedSpendRows += entry.unpricedRowCount;
       }
-      const costComplete = totalSpendRows > 0 && unpricedSpendRows === 0;
-      const gameKind = kindByGameId.get(gameId) ?? "influence";
+      const costComplete = !missingRequiredSpendEvidence && unpricedSpendRows === 0;
+      const gameKind = gameMetaById.get(gameId)?.gameKind ?? "influence";
       paidGamesSettledCreditsTotal += credits;
       paidGamesProviderCostMicrousd += costMicrousd;
       if (costComplete) {

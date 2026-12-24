@@ -64,6 +64,10 @@ import {
 } from "../services/frontier-seat-billing.js";
 import { deleteAccount } from "../services/account-deletion.js";
 import {
+  restoreAccountBillingOnUnbanInTransaction,
+  teardownAccountBillingInTransaction,
+} from "../services/account-billing-lifecycle.js";
+import {
   banAccountInTransaction,
   unbanAccountInTransaction,
 } from "../services/account-bans.js";
@@ -145,6 +149,21 @@ function createMockStripeClient() {
       const session = sessionsById.get(sessionId);
       if (!session) throw new Error(`Mock Checkout Session ${sessionId} not found`);
       return session;
+    },
+
+    async expireCheckoutSession(sessionId) {
+      const session = sessionsById.get(sessionId);
+      if (!session) throw new Error(`Mock Checkout Session ${sessionId} not found`);
+      if (session.status !== "open") {
+        const err = new Error(`Checkout Session is in status of \`${session.status}\``) as Error & {
+          statusCode?: number;
+        };
+        err.statusCode = 400;
+        throw err;
+      }
+      const expired = { ...session, status: "expired" as const } as Stripe.Checkout.Session;
+      sessionsById.set(sessionId, expired);
+      return expired;
     },
 
     async createPortalSession(params) {
@@ -5598,5 +5617,205 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         });
       }),
     ).rejects.toThrow("idempotency key was reused");
+  });
+
+  test("Round 2 Codex regressions: F-002 tracked sub switched to unknown price revokes entitlement, F-016 ban/unban remotely expires open checkout, F-017/F-018 cancel+resubscribe never revives expired monthly reservations or overstates refunded credits", async () => {
+    // 1. F-002: Tracked active House sub switched to an unrecognized Stripe price revokes entitlement & expires allowance
+    const f002User = await seedUser("r2-f002");
+    await db.insert(schema.billingCustomers).values({
+      userId: f002User.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_r2_f002",
+    });
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_r2_switched",
+      userId: f002User.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_r2_f002",
+      stripeProductId: "prod_gm_test",
+      stripePriceId: "price_gm_test",
+      planId: "game_master",
+      status: "active",
+      cancelAtPeriodEnd: false,
+    });
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "sub-period:sub_r2_switched:1",
+        userId: f002User.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Initial Pass allowance",
+      });
+    });
+    mock.subscriptionsById.set("sub_r2_switched", {
+      id: "sub_r2_switched",
+      object: "subscription",
+      customer: "cus_r2_f002",
+      status: "active",
+      cancel_at_period_end: false,
+      cancel_at: null,
+      canceled_at: null,
+      metadata: { userId: f002User.id },
+      items: {
+        object: "list",
+        data: [
+          {
+            current_period_start: Math.floor(Date.now() / 1000),
+            current_period_end: Math.floor(Date.now() / 1000) + 2_592_000,
+            price: { id: "price_unknown_other_app", product: "prod_unknown_other_app" },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription);
+    const switchedEvt = await mock.signWebhook({
+      id: `evt_r2_switch_${randomUUID()}`,
+      type: "customer.subscription.updated",
+      livemode: false,
+      data: { object: { id: "sub_r2_switched" } },
+    });
+    const switchedRes = await app.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": switchedEvt.signature },
+      body: switchedEvt.payload,
+    });
+    expect(switchedRes.status).toBe(200);
+    const f002WalletAfter = await readHouseCreditWallet(db, f002User.id);
+    expect(f002WalletAfter.monthlyBalance).toBe(0);
+    const [f002SubAfter] = await db
+      .select({ status: schema.billingSubscriptions.status })
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_r2_switched"));
+    expect(f002SubAfter?.status).toBe("canceled");
+
+    // 2. F-016: Ban expires open checkout locally with needsRemoteExpire; after unban, new subscription checkout remotely expires the old open Stripe session first
+    const f016User = await seedUser("r2-f016");
+    const subStartRes = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${f016User.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "game_master_monthly",
+        idempotencyKey: "r2-f016-before-ban",
+      }),
+    });
+    expect(subStartRes.status).toBe(200);
+    const subStartJson = (await subStartRes.json()) as { sessionId: string };
+    expect(mock.sessionsById.get(subStartJson.sessionId)?.status).toBe("open");
+
+    await db.transaction(async (tx) => {
+      await teardownAccountBillingInTransaction(tx, {
+        userId: f016User.id,
+        reason: "account_banned",
+        removeWaitingGuestSeats: true,
+      });
+    });
+    // Simulate quick unban before background deletion worker ran
+    await db.transaction(async (tx) => {
+      await restoreAccountBillingOnUnbanInTransaction(tx, f016User.id);
+    });
+    const subRetryRes = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${f016User.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "game_master_monthly",
+        idempotencyKey: "r2-f016-after-unban",
+      }),
+    });
+    expect(subRetryRes.status).toBe(200);
+    // Original Stripe Checkout Session was remotely expired before issuing the replacement!
+    expect(mock.sessionsById.get(subStartJson.sessionId)?.status).toBe("expired");
+
+    // 3. F-017 & F-018: Reserve 80 of 100 monthly credits, cancel, resubscribe for 100, then refund old reservation ->
+    //    new grant receives FULL 100 (old expired reservation does NOT eat rollover headroom),
+    //    refunding old reservation restores 0 (does NOT print 180 credits!), and reservation records actual refunded=0.
+    const f017User = await seedUser("r2-f017");
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "r2-f017-sub1",
+        userId: f017User.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Sub 1 monthly grant",
+      });
+      await reserveHouseCredits(tx, {
+        reservationId: "r2-f017-res-full",
+        userId: f017User.id,
+        amount: 80,
+        reason: "frontier_seat",
+        description: "Pre-cancel Frontier seat",
+      });
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "r2-f017-cancel-1",
+        userId: f017User.id,
+        description: "Sub 1 ended",
+      });
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "r2-f017-sub2",
+        userId: f017User.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Sub 2 monthly grant",
+      });
+    });
+    const walletAfterResub = await readHouseCreditWallet(db, f017User.id);
+    expect(walletAfterResub.monthlyBalance).toBe(100);
+
+    const refundOutcome = await db.transaction(async (tx) =>
+      refundHouseCredits(tx, {
+        reservationId: "r2-f017-res-full",
+        userId: f017User.id,
+        description: "Old reservation cancelled after resubscribe",
+      }),
+    );
+    expect(refundOutcome.actualRefundedCredits).toBe(0);
+    expect(refundOutcome.reservation.refundedMonthly).toBe(0);
+    expect(refundOutcome.reservation.refundedMonthlyMillicredits).toBe(0);
+    expect((await readHouseCreditWallet(db, f017User.id)).monthlyBalance).toBe(100);
+
+    // Same invariant for Early-Exit Rebate across cancel + resubscribe:
+    const f017RebateUser = await seedUser("r2-f017-rebate");
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "r2-f017-reb-sub1",
+        userId: f017RebateUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Sub 1 grant",
+      });
+      await reserveHouseCredits(tx, {
+        reservationId: "r2-f017-res-rebate",
+        userId: f017RebateUser.id,
+        amount: 80,
+        reason: "frontier_seat",
+        description: "Pre-cancel Frontier seat for rebate",
+      });
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: "r2-f017-reb-cancel",
+        userId: f017RebateUser.id,
+        description: "Sub 1 ended",
+      });
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "r2-f017-reb-sub2",
+        userId: f017RebateUser.id,
+        monthlyGrant: 100,
+        rolloverCapMultiplier: 2,
+        description: "Sub 2 grant",
+      });
+    });
+    const rebateOutcome = await db.transaction(async (tx) =>
+      settleHouseCredits(tx, {
+        reservationId: "r2-f017-res-rebate",
+        userId: f017RebateUser.id,
+        rebateCredits: 40,
+      }),
+    );
+    expect(rebateOutcome.reservation.refundedMonthly).toBe(0);
+    expect(rebateOutcome.reservation.refundedMonthlyMillicredits).toBe(0);
+    expect((await readHouseCreditWallet(db, f017RebateUser.id)).monthlyBalance).toBe(100);
   });
 });

@@ -695,6 +695,7 @@ export async function grantSubscriptionMonthlyCredits(
       and(
         eq(schema.creditReservations.userId, input.userId),
         eq(schema.creditReservations.state, "reserved"),
+        sql`(${schema.creditReservations.metadata}->>'monthlyGrantExpiredAt') IS NULL`,
       ),
     );
   const reservedMonthlyMc = Math.max(0, Number(reservedMonthlyRow?.reservedMonthlyMc ?? 0));
@@ -899,6 +900,31 @@ export async function expireMonthlyAllowanceOnCancellation(
     protectedExpiredGrantCutoffAt = new Date(cutoffMs);
   }
   const nextTier: CreditTier = wallet.tier === "pro_viewer" ? "free" : wallet.tier;
+  const nowIso = now.toISOString();
+
+  // F-017: Mark the monthly portion of all currently open reservations as expired so a
+  // later resubscription can neither lose new grant headroom to pre-cancellation reservations
+  // nor revive expired monthly credits when those old reservations refund or rebate.
+  const expiredReservedRows = await tx
+    .update(schema.creditReservations)
+    .set({
+      metadata: sql`jsonb_set(coalesce(${schema.creditReservations.metadata}, '{}'::jsonb), '{monthlyGrantExpiredAt}', to_jsonb(${nowIso}::text), true)`,
+    })
+    .where(
+      and(
+        eq(schema.creditReservations.userId, input.userId),
+        eq(schema.creditReservations.state, "reserved"),
+        sql`${schema.creditReservations.monthlyDebitedMillicredits} > 0`,
+        sql`(${schema.creditReservations.metadata}->>'monthlyGrantExpiredAt') IS NULL`,
+      ),
+    )
+    .returning({
+      monthlyDebitedMillicredits: schema.creditReservations.monthlyDebitedMillicredits,
+    });
+  const expiredReservedMonthlyMc = expiredReservedRows.reduce(
+    (sum, row) => sum + Math.max(0, Number(row.monthlyDebitedMillicredits ?? 0)),
+    0,
+  );
 
   const [updated] = await tx
     .update(schema.creditAccounts)
@@ -928,6 +954,9 @@ export async function expireMonthlyAllowanceOnCancellation(
       description: input.description,
       metadata: {
         ...(input.metadata ?? {}),
+        ...(expiredReservedMonthlyMc > 0
+          ? { expiredReservedMonthlyMillicredits: expiredReservedMonthlyMc }
+          : {}),
         ...(protectedGrantMc > 0
           ? { protectedForActiveHoldsMillicredits: protectedGrantMc }
           : {}),
@@ -1134,7 +1163,12 @@ export async function settleHouseCredits(
   const rebateMc = rebate * MILLICREDITS_PER_CREDIT;
   const restorePurchasedMc = Math.min(reservation.purchasedDebitedMillicredits, rebateMc);
   const remainingRebateMc = rebateMc - restorePurchasedMc;
-  const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
+  const reservationMeta =
+    reservation.metadata && typeof reservation.metadata === "object"
+      ? (reservation.metadata as Record<string, unknown>)
+      : {};
+  const monthlyGrantExpired = typeof reservationMeta.monthlyGrantExpiredAt === "string";
+  const canRestoreGrant = !monthlyGrantExpired && wallet.monthlyAllowanceMillicredits > 0;
   const activeGrantForCapMc = Math.max(
     0,
     wallet.grantMillicredits - wallet.protectedExpiredGrantMillicredits,
@@ -1142,15 +1176,16 @@ export async function settleHouseCredits(
   const grantHeadroomMc = canRestoreGrant
     ? Math.max(0, wallet.monthlyAllowanceMillicredits - activeGrantForCapMc)
     : 0;
-  const actualGrantDeltaMc = Math.min(
+  const eligibleMonthlyRebateMc = Math.min(
     reservation.monthlyDebitedMillicredits,
     remainingRebateMc,
-    grantHeadroomMc,
   );
+  const actualGrantDeltaMc = Math.min(eligibleMonthlyRebateMc, grantHeadroomMc);
+  const unrevivedMonthlyMc = Math.max(0, eligibleMonthlyRebateMc - actualGrantDeltaMc);
   // Purchased credits always return 100% to `purchased_millicredits`. Monthly grant credits
   // restore only into `grant_millicredits` up to the active subscription's rollover headroom
-  // and NEVER convert into permanent purchased credits (matching Terms of Use and preventing
-  // rollover-cap / cancellation laundering via waiting lobbies).
+  // (and never across a prior subscription cancellation, F-017) and NEVER convert into
+  // permanent purchased credits.
   const totalPurchasedCreditMc = restorePurchasedMc;
   const nextGrantMc = wallet.grantMillicredits + actualGrantDeltaMc;
 
@@ -1166,20 +1201,22 @@ export async function settleHouseCredits(
     .returning();
 
   const isFull = rebate === reservation.totalCredits;
-  // Allocate whole-credit columns so `restorePurchasedWhole + restoreMonthlyWhole === rebate`
-  // even when a reservation was split across fractional millicredits (G-LED-005).
+  // F-018: Record ACTUAL restored monthly and purchased amounts (not nominal pre-expiry amounts)
+  // while preserving any unrevived expired/capped monthly portion separately in metadata.
+  const actualRestoredMc = actualGrantDeltaMc + totalPurchasedCreditMc;
+  const actualRestoredWhole = Math.round(actualRestoredMc / MILLICREDITS_PER_CREDIT);
   const restorePurchasedWhole = Math.min(
     reservation.purchasedDebited,
-    Math.ceil(restorePurchasedMc / MILLICREDITS_PER_CREDIT),
-    rebate,
+    Math.ceil(totalPurchasedCreditMc / MILLICREDITS_PER_CREDIT),
+    actualRestoredWhole,
   );
   const restoreMonthlyWhole = Math.min(
     reservation.monthlyDebited,
-    Math.max(0, rebate - restorePurchasedWhole),
+    Math.max(0, actualRestoredWhole - restorePurchasedWhole),
   );
   const adjustedPurchasedWhole = Math.min(
     reservation.purchasedDebited,
-    Math.max(restorePurchasedWhole, rebate - restoreMonthlyWhole),
+    Math.max(restorePurchasedWhole, actualRestoredWhole - restoreMonthlyWhole),
   );
 
   const [settled] = await tx
@@ -1188,11 +1225,16 @@ export async function settleHouseCredits(
       state: isFull ? "refunded" : "partially_refunded",
       refundedMonthly: restoreMonthlyWhole,
       refundedPurchased: adjustedPurchasedWhole,
-      refundedMonthlyMillicredits: Math.min(
-        reservation.monthlyDebitedMillicredits,
-        remainingRebateMc,
-      ),
-      refundedPurchasedMillicredits: restorePurchasedMc,
+      refundedMonthlyMillicredits: actualGrantDeltaMc,
+      refundedPurchasedMillicredits: totalPurchasedCreditMc,
+      ...(unrevivedMonthlyMc > 0
+        ? {
+            metadata: {
+              ...reservationMeta,
+              unrevivedExpiredOrCappedGrantMillicredits: unrevivedMonthlyMc,
+            },
+          }
+        : {}),
       settledAt: nowIso,
     })
     .where(eq(schema.creditReservations.id, reservation.id))
@@ -1204,15 +1246,19 @@ export async function settleHouseCredits(
     operationKind: "early_exit_rebate",
     targetId: reservation.id,
     entryType: "refund",
-    billedMillicredits: actualGrantDeltaMc + totalPurchasedCreditMc,
+    billedMillicredits: actualRestoredMc,
     unpriced: false,
     pricingSource: "house_early_exit_rebate",
     idempotencyKey: `rebate:${reservation.id}`,
     description:
       input.rebateDescription ??
-      `Early-exit rebate (${rebate} credits refunded)`,
+      `Early-exit rebate (${actualRestoredWhole} credits refunded)`,
     metadata: {
       requestedRebate: rebate,
+      actualRestoredMillicredits: actualRestoredMc,
+      ...(unrevivedMonthlyMc > 0
+        ? { unrevivedExpiredOrCappedGrantMillicredits: unrevivedMonthlyMc }
+        : {}),
       ...(input.metadata ?? {}),
     },
     monthlyDeltaMillicredits: actualGrantDeltaMc,
@@ -1239,7 +1285,8 @@ export interface RefundHouseCreditsInput {
 /**
  * Performs a 100% refund of an unrefunded reservation (e.g. cancelled lobby or failed game).
  * Restores exact `purchasedDebitedMillicredits` to `purchased_millicredits`, and restores
- * `monthlyDebitedMillicredits` to `grant_millicredits` while an allowance cap is active.
+ * `monthlyDebitedMillicredits` to `grant_millicredits` while an allowance cap is active
+ * and the reservation's monthly credits have not expired across a prior cancellation.
  */
 export async function refundHouseCredits(
   tx: CreditTx,
@@ -1264,14 +1311,29 @@ export async function refundHouseCredits(
     );
   }
   if (reservation.state === "refunded") {
-    return { wallet, reservation, refunded: false };
+    return {
+      wallet,
+      reservation,
+      refunded: false,
+      actualRefundedMillicredits: 0,
+      actualRefundedCredits: 0,
+    };
   }
 
-  const remainingPurchasedMc =
-    reservation.purchasedDebitedMillicredits - reservation.refundedPurchasedMillicredits;
-  const remainingGrantMc =
-    reservation.monthlyDebitedMillicredits - reservation.refundedMonthlyMillicredits;
-  const canRestoreGrant = wallet.monthlyAllowanceMillicredits > 0;
+  const remainingPurchasedMc = Math.max(
+    0,
+    reservation.purchasedDebitedMillicredits - reservation.refundedPurchasedMillicredits,
+  );
+  const remainingGrantMc = Math.max(
+    0,
+    reservation.monthlyDebitedMillicredits - reservation.refundedMonthlyMillicredits,
+  );
+  const reservationMeta =
+    reservation.metadata && typeof reservation.metadata === "object"
+      ? (reservation.metadata as Record<string, unknown>)
+      : {};
+  const monthlyGrantExpired = typeof reservationMeta.monthlyGrantExpiredAt === "string";
+  const canRestoreGrant = !monthlyGrantExpired && wallet.monthlyAllowanceMillicredits > 0;
   const activeGrantForCapMc = Math.max(
     0,
     wallet.grantMillicredits - wallet.protectedExpiredGrantMillicredits,
@@ -1280,10 +1342,14 @@ export async function refundHouseCredits(
     ? Math.max(0, wallet.monthlyAllowanceMillicredits - activeGrantForCapMc)
     : 0;
   const grantDeltaMc = Math.min(remainingGrantMc, grantHeadroomMc);
+  const unrevivedGrantMc = Math.max(0, remainingGrantMc - grantDeltaMc);
   // Purchased credits always return 100% to `purchased_millicredits`. Monthly grant credits
-  // restore only into `grant_millicredits` up to active subscription rollover headroom and
-  // NEVER overflow into permanent `purchased_millicredits` (preventing rollover/expiration laundering).
+  // restore only into `grant_millicredits` up to active subscription rollover headroom (and
+  // never across a prior subscription cancellation, F-017) and NEVER overflow into permanent
+  // `purchased_millicredits`.
   const totalPurchasedRefundMc = remainingPurchasedMc;
+  const actualRefundedMc = grantDeltaMc + totalPurchasedRefundMc;
+  const actualRefundedCredits = Math.round(actualRefundedMc / MILLICREDITS_PER_CREDIT);
   const nextGrantMc = wallet.grantMillicredits + grantDeltaMc;
   const now = new Date();
   const nowIso = now.toISOString();
@@ -1299,14 +1365,49 @@ export async function refundHouseCredits(
     .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
+  // F-018: Record ACTUAL restored monthly and purchased totals on the reservation row.
+  const nextRefundedMonthlyMc = reservation.refundedMonthlyMillicredits + grantDeltaMc;
+  const nextRefundedPurchasedMc =
+    reservation.refundedPurchasedMillicredits + totalPurchasedRefundMc;
+  const nextRefundedTotalWhole = Math.round(
+    (nextRefundedMonthlyMc + nextRefundedPurchasedMc) / MILLICREDITS_PER_CREDIT,
+  );
+  const nextRefundedPurchasedWhole = Math.min(
+    reservation.purchasedDebited,
+    Math.ceil(nextRefundedPurchasedMc / MILLICREDITS_PER_CREDIT),
+    nextRefundedTotalWhole,
+  );
+  const nextRefundedMonthlyWhole = Math.min(
+    reservation.monthlyDebited,
+    Math.max(0, nextRefundedTotalWhole - nextRefundedPurchasedWhole),
+  );
+  const adjustedRefundedPurchasedWhole = Math.min(
+    reservation.purchasedDebited,
+    Math.max(nextRefundedPurchasedWhole, nextRefundedTotalWhole - nextRefundedMonthlyWhole),
+  );
+
+  const priorUnrevivedMc =
+    typeof reservationMeta.unrevivedExpiredOrCappedGrantMillicredits === "number"
+      ? reservationMeta.unrevivedExpiredOrCappedGrantMillicredits
+      : 0;
+  const totalUnrevivedMc = priorUnrevivedMc + unrevivedGrantMc;
+
   const [refundedReservation] = await tx
     .update(schema.creditReservations)
     .set({
       state: "refunded",
-      refundedMonthly: reservation.monthlyDebited,
-      refundedPurchased: reservation.purchasedDebited,
-      refundedMonthlyMillicredits: reservation.monthlyDebitedMillicredits,
-      refundedPurchasedMillicredits: reservation.purchasedDebitedMillicredits,
+      refundedMonthly: nextRefundedMonthlyWhole,
+      refundedPurchased: adjustedRefundedPurchasedWhole,
+      refundedMonthlyMillicredits: nextRefundedMonthlyMc,
+      refundedPurchasedMillicredits: nextRefundedPurchasedMc,
+      ...(totalUnrevivedMc > 0
+        ? {
+            metadata: {
+              ...reservationMeta,
+              unrevivedExpiredOrCappedGrantMillicredits: totalUnrevivedMc,
+            },
+          }
+        : {}),
       settledAt: nowIso,
     })
     .where(eq(schema.creditReservations.id, reservation.id))
@@ -1318,7 +1419,7 @@ export async function refundHouseCredits(
     operationKind: reasonToOperationKind(reservation.reason),
     targetId: reservation.id,
     entryType: "refund",
-    billedMillicredits: grantDeltaMc + totalPurchasedRefundMc,
+    billedMillicredits: actualRefundedMc,
     unpriced: false,
     pricingSource: `house_${reservation.reason}_refund`,
     idempotencyKey: `refund:${reservation.id}`,
@@ -1326,8 +1427,9 @@ export async function refundHouseCredits(
       input.description ?? `Refunded credits for ${reservation.reason}`,
     metadata: {
       ...(input.metadata ?? {}),
-      ...(remainingGrantMc > grantDeltaMc
-        ? { unrevivedExpiredOrCappedGrantMillicredits: remainingGrantMc - grantDeltaMc }
+      actualRefundedMillicredits: actualRefundedMc,
+      ...(unrevivedGrantMc > 0
+        ? { unrevivedExpiredOrCappedGrantMillicredits: unrevivedGrantMc }
         : {}),
     },
     monthlyDeltaMillicredits: grantDeltaMc,
@@ -1341,6 +1443,8 @@ export async function refundHouseCredits(
     wallet: toWalletSnapshot(updatedAccount!),
     reservation: refundedReservation!,
     refunded: true,
+    actualRefundedMillicredits: actualRefundedMc,
+    actualRefundedCredits,
   };
 }
 

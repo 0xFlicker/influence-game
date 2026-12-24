@@ -275,15 +275,31 @@ async function requireModelPolicyAdmin(db: SelectDb, userId: string): Promise<vo
   }
 }
 
+/**
+ * Shared eligibility predicate used by both the admin model-policy catalog projection
+ * and tier-override write validation so the editor never offers overrides the API rejects (F-022).
+ */
+export function isPolicyTierEditableModel(catalogId: string): boolean {
+  if (
+    catalogId.startsWith("katana:gpt-6-luna")
+    || isKatanaGrokSelection(catalogId)
+    || preferredClaudeCatalogId(catalogId) !== catalogId
+  ) {
+    return false;
+  }
+  const model = modelCatalogEntryById(catalogId);
+  return Boolean(
+    model
+    && model.capabilities.supportsStructuredOutput
+    && model.metadata.documented
+    && !isModelRetired(model.metadata.documented),
+  );
+}
+
 function buildAdminCatalogEntries(
   tierOverrides: ModelTierOverrides,
 ): AdminModelCatalogPolicyEntry[] {
-  return MODEL_CATALOG.filter(
-    (entry) =>
-      entry.capabilities.supportsStructuredOutput
-      && preferredClaudeCatalogId(entry.id) === entry.id
-      && !isKatanaGrokSelection(entry.id),
-  ).map((entry) => {
+  return MODEL_CATALOG.filter((entry) => isPolicyTierEditableModel(entry.id)).map((entry) => {
     const defaultTier = defaultModelPricingTier(entry.id);
     const effectiveTier = modelPricingTier(entry.id, tierOverrides);
     const defaultAnchor = defaultFrontierAnchorCredits(entry.id);
@@ -310,6 +326,14 @@ export async function readAdminModelPolicyView(
 ): Promise<AdminModelPolicyView> {
   await requireModelPolicyAdmin(db, actorUserId);
   const policy = await readModelPolicy(db);
+  // Filter obsolete/retired stored overrides out of the editable map so submitting
+  // changes for active models is never blocked by previously retired entries (F-022).
+  const editableTierOverrides: Record<string, ModelTierOverride> = {};
+  for (const [catalogId, override] of Object.entries(policy.tierOverrides)) {
+    if (isPolicyTierEditableModel(catalogId)) {
+      editableTierOverrides[catalogId] = override;
+    }
+  }
   return {
     codeDefaultManifest: codeDefaultManifest(),
     effective: {
@@ -320,8 +344,8 @@ export async function readAdminModelPolicyView(
       werewolfHouse: policy.werewolfHouse,
     },
     overrides: policy.overrides,
-    tierOverrides: policy.tierOverrides,
-    models: buildAdminCatalogEntries(policy.tierOverrides),
+    tierOverrides: editableTierOverrides,
+    models: buildAdminCatalogEntries(editableTierOverrides),
     updatedAt: policy.updatedAt,
     updatedBy: policy.updatedBy,
   };
@@ -381,20 +405,7 @@ function validateTierOverrides(raw: unknown): Record<string, ModelTierOverride> 
   }
   const result: Record<string, ModelTierOverride> = {};
   for (const [catalogId, value] of Object.entries(raw as Record<string, unknown>)) {
-    if (
-      catalogId.startsWith("katana:gpt-6-luna")
-      || isKatanaGrokSelection(catalogId)
-      || preferredClaudeCatalogId(catalogId) !== catalogId
-    ) {
-      throw new ModelPolicyError(`Unsupported or non-canonical model "${catalogId}".`, 400);
-    }
-    const model = modelCatalogEntryById(catalogId);
-    if (
-      !model
-      || !model.capabilities.supportsStructuredOutput
-      || !model.metadata.documented
-      || isModelRetired(model.metadata.documented)
-    ) {
+    if (!isPolicyTierEditableModel(catalogId)) {
       throw new ModelPolicyError(`Unknown, retired, or unsupported model "${catalogId}".`, 400);
     }
     if (!value || typeof value !== "object" || Array.isArray(value)) {
@@ -563,6 +574,44 @@ export async function updateAdminModelPolicy(
   });
 
   return readAdminModelPolicyView(db, actorUserId);
+}
+
+export type StoredPolicyManifestField =
+  | "defaultManifest"
+  | "influenceManifest"
+  | "influenceHouseManifest"
+  | "werewolfManifest"
+  | "werewolfHouseManifest";
+
+/**
+ * Reads all stored `model_policy` override manifests so lifecycle migration previews
+ * and stale-preview hashes include affected policy overrides (F-021).
+ */
+export async function readStoredModelPolicyManifests(
+  db: SelectDb,
+): Promise<Array<{ field: StoredPolicyManifestField; manifest: GameProviderManifest }>> {
+  const [row] = await db
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, MODEL_POLICY_SETTINGS_KEY))
+    .limit(1);
+  if (!row) return [];
+  const stored = parseStoredPolicy(row.value);
+  const fields: StoredPolicyManifestField[] = [
+    "defaultManifest",
+    "influenceManifest",
+    "influenceHouseManifest",
+    "werewolfManifest",
+    "werewolfHouseManifest",
+  ];
+  const result: Array<{ field: StoredPolicyManifestField; manifest: GameProviderManifest }> = [];
+  for (const field of fields) {
+    const normalized = safeNormalizeStoredManifest(stored[field], field);
+    if (normalized) {
+      result.push({ field, manifest: normalized });
+    }
+  }
+  return result;
 }
 
 /**

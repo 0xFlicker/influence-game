@@ -1733,6 +1733,54 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     });
     expect(badScopeReset.status).toBe(400);
 
+    // Round 2 F-013: `{}` and whitespace-only bodies must ALSO be rejected with 400
+    const emptyObjReset = await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: "{}",
+    });
+    expect(emptyObjReset.status).toBe(400);
+
+    const whitespaceReset = await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: "   ",
+    });
+    expect(whitespaceReset.status).toBe(400);
+
+    // Round 2 F-022: Every model returned by GET /api/admin/model-policy must be accepted by PUT tierOverrides
+    const cleanViewRes = await policyApp.request("/api/admin/model-policy", {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(cleanViewRes.status).toBe(200);
+    const cleanView = (await cleanViewRes.json()) as {
+      models: Array<{ catalogId: string; defaultTier: string; defaultFrontierAnchorCredits: number | null }>;
+    };
+    expect(cleanView.models.length).toBeGreaterThan(0);
+    const fullMap = Object.fromEntries(
+      cleanView.models.map((m) => [
+        m.catalogId,
+        m.defaultTier === "frontier"
+          ? { tier: "frontier", frontierAnchorCredits: m.defaultFrontierAnchorCredits ?? 50 }
+          : { tier: m.defaultTier },
+      ]),
+    );
+    const roundtripPut = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ tierOverrides: fullMap }),
+    });
+    expect(roundtripPut.status).toBe(200);
+
     // G-MEM-003: corrupted/removed catalog ID in stored app_settings falls back safely instead of 500
     await db
       .insert(schema.appSettings)
