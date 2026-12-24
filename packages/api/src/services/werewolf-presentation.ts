@@ -18,6 +18,7 @@ import {
   type WerewolfWatchStaging,
 } from "@influence/engine/werewolf/watch";
 import { schema, type DrizzleDB } from "../db/index.js";
+import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readWerewolfEvents, readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { werewolfReferenceMetadata, WEREWOLF_AUTO_PUBLISHER } from "./werewolf-production.js";
 import { readVisualProfileImage, visualProfileImageSource } from "./visual-game-assets.js";
@@ -50,8 +51,9 @@ export async function readWerewolfPresentation(db: DrizzleDB, id: string, audien
   const query = `audience=${audience}&cursor=${frame.view.cursor}&publishedBefore=${encodeURIComponent(publicationCutoff)}`;
   const view = { ...frame.view, players: frame.view.players.map(player => {
     const reference = referenceByPlayer.get(player.id);
+    const transparentBodyUrl = reference?.kind === "full_body" ? resolveOptionalPublicObjectDeliveryUrl(reference.transparentUrl) : null;
     return { ...player, avatarUrl: `${root}/characters/${encodeURIComponent(player.id)}?${query}`,
-      fullBodyReferenceUrl: reference?.kind === "full_body" ? reference.transparentUrl ?? `${root}/characters/${encodeURIComponent(player.id)}?${query}&image=body` : null,
+      fullBodyReferenceUrl: reference?.kind === "full_body" ? transparentBodyUrl ?? `${root}/characters/${encodeURIComponent(player.id)}?${query}&image=body` : null,
       ...(reference?.profile.headPosition ? { headRectangle: reference.profile.headPosition.rect } : {}) };
   }) };
   const presentation: WerewolfPresentation = { slug: game.slug, status: game.status, latestCursor: frame.latestCursor, publicationCutoff,
@@ -97,8 +99,25 @@ async function resolveFrozenWerewolfCharacter(db: Pick<DrizzleDB, "select">, gam
   const ref = (await werewolfReferenceMetadata(db, gameId, players, { availableHashes })).find(ref => ref.profile.id === playerId);
   if (!ref) return null;
   const hash = image === "body" ? (ref.kind === "full_body" ? ref.bodyHash : null) : ref.portraitHash;
-  if (image === "body" && ref.transparentUrl) return { url: ref.transparentUrl, profile: ref.profile };
-  if (image === "portrait" && ref.portraitTransparentUrl) return { url: ref.portraitTransparentUrl, profile: ref.profile };
+  const deliverableDerivativeUrl = (url: string | null): string | null => {
+    const resolved = resolveOptionalPublicObjectDeliveryUrl(url);
+    if (!resolved) return null;
+    if (draftImageHash(resolved)) return resolved;
+    try {
+      visualProfileImageSource(resolved, ref.profile);
+      return resolved;
+    } catch {
+      return null;
+    }
+  };
+  if (image === "body" && ref.kind === "full_body") {
+    const transparent = deliverableDerivativeUrl(ref.transparentUrl);
+    if (transparent) return { url: transparent, profile: ref.profile };
+  }
+  if (image === "portrait") {
+    const portraitTransparent = deliverableDerivativeUrl(ref.portraitTransparentUrl);
+    if (portraitTransparent) return { url: portraitTransparent, profile: ref.profile };
+  }
   const prepared = image === "body" ? ref.bodyPayload : ref.portraitPayload;
   if (prepared) return prepared;
   if (image === "body" && ref.bundled && ref.kind === "full_body") return { url: ref.profile.fullBodyReferenceUrl, profile: ref.profile };

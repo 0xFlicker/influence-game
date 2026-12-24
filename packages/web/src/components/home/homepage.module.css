@@ -400,6 +400,14 @@
   display: block;
 }
 
+/* Feather the flat bottom crop ONLY on portrait/bust avatar fallbacks; full-body cutouts stay crisp down to their feet */
+.stageActorFrame[data-portrait-fallback="true"] .stageActorImg {
+  height: auto;
+  max-height: 100%;
+  -webkit-mask-image: linear-gradient(to bottom, #000 0%, #000 76%, transparent 100%);
+  mask-image: linear-gradient(to bottom, #000 0%, #000 76%, transparent 100%);
+}
+
 .stageActorMonogram {
   align-self: flex-start;
   width: min(144px, 55%);
