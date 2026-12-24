@@ -494,7 +494,12 @@ export async function readAdminBillingMarginTelemetry(
     };
     const mc = Math.abs(Number(row.billedMillicredits ?? 0));
     const missingCost = row.unpriced || row.providerCostMicrousd === null;
-    const cost = missingCost ? 0 : Math.max(0, Number(row.providerCostMicrousd));
+    // Always preserve known provider cost subtotals even when `unpriced` is true
+    // (e.g. a partially priced rollup with one priced attempt and one unpriced retry).
+    const cost =
+      row.providerCostMicrousd !== null
+        ? Math.max(0, Number(row.providerCostMicrousd))
+        : 0;
 
     if (row.entryType === "debit") {
       bucket.userPaidDebitMc += mc;

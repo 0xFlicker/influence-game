@@ -107,25 +107,19 @@ function parseGameConfigRecord(raw: string | null | undefined): Record<string, u
   return {};
 }
 
+export type LockedWaitingGameRow = typeof schema.games.$inferSelect;
+
 /**
- * Discovers ONLY the waiting lobbies hosted by (or seated by, when removing guest seats)
- * `input.userId`, locks them in deterministic ascending `games.id` order BEFORE callers
- * acquire `agent_profiles` locks (matching roster admission lock order to prevent deadlocks),
- * re-verifies `status === 'waiting' && startedAt === null` under lock, cancels hosted custom
- * lobbies (refunding all reservations), and removes/refunds guest seats while stripping their
- * `modelRouting.overrides` entries so remaining lobbies can still seal and start.
+ * Discovers candidate waiting game IDs hosted by (or seated by, when `includeGuestSeats` is true)
+ * `input.userId`, without taking locks on unrelated waiting lobbies.
  */
-export async function teardownAccountWaitingGamesInTransaction(
+export async function discoverAccountWaitingGameIds(
   tx: Tx,
   input: {
     userId: string;
-    reason: "account_deleted" | "account_banned";
-    removeWaitingGuestSeats: boolean;
+    includeGuestSeats: boolean;
   },
-): Promise<WaitingGamesTeardownResult> {
-  const now = new Date().toISOString();
-
-  // Discover candidate game IDs without locking unrelated waiting lobbies.
+): Promise<string[]> {
   const hostedCandidateRows = await tx
     .select({ id: schema.games.id })
     .from(schema.games)
@@ -140,7 +134,7 @@ export async function teardownAccountWaitingGamesInTransaction(
 
   const candidateIds = new Set<string>(hostedCandidateRows.map((row) => row.id));
 
-  if (input.removeWaitingGuestSeats) {
+  if (input.includeGuestSeats) {
     const [influenceGuestRows, werewolfGuestRows] = await Promise.all([
       tx
         .select({ gameId: schema.gamePlayers.gameId })
@@ -172,18 +166,46 @@ export async function teardownAccountWaitingGamesInTransaction(
     for (const row of werewolfGuestRows) candidateIds.add(row.gameId);
   }
 
-  if (candidateIds.size === 0) {
-    return { cancelledWaitingGames: [], refundedGuestSeatsCount: 0 };
-  }
+  return [...candidateIds].sort();
+}
 
-  const sortedIds = [...candidateIds].sort();
-  const lockedGames = await tx
+/**
+ * Locks the specified candidate games in deterministic ascending ID order (`FOR UPDATE`)
+ * without acquiring any profile or credit-wallet locks. Call before locking `agent_profiles`
+ * to match roster admission's `games -> agent_profiles -> credit_accounts` lock order.
+ */
+export async function lockAccountWaitingGamesInTransaction(
+  tx: Tx,
+  candidateGameIds: readonly string[],
+): Promise<LockedWaitingGameRow[]> {
+  if (candidateGameIds.length === 0) return [];
+  const sortedIds = [...new Set(candidateGameIds)].sort();
+  return tx
     .select()
     .from(schema.games)
     .where(and(ordinaryGameFilter(), inArray(schema.games.id, sortedIds)))
     .orderBy(asc(schema.games.id))
     .for("update");
+}
 
+/**
+ * Applies waiting-game cancellations, guest seat removals, model-override stripping, and
+ * Frontier credit refunds on already-locked waiting games. Call AFTER both candidate `games`
+ * and owned `agent_profiles` are locked so `credit_accounts` locks are strictly acquired last.
+ */
+export async function applyLockedWaitingGamesTeardownInTransaction(
+  tx: Tx,
+  lockedGames: readonly LockedWaitingGameRow[],
+  input: {
+    userId: string;
+    reason: "account_deleted" | "account_banned";
+    removeWaitingGuestSeats: boolean;
+  },
+): Promise<WaitingGamesTeardownResult> {
+  if (lockedGames.length === 0) {
+    return { cancelledWaitingGames: [], refundedGuestSeatsCount: 0 };
+  }
+  const now = new Date().toISOString();
   const cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
   let refundedGuestSeatsCount = 0;
 
@@ -288,6 +310,26 @@ export async function teardownAccountWaitingGamesInTransaction(
   }
 
   return { cancelledWaitingGames, refundedGuestSeatsCount };
+}
+
+/**
+ * Convenience wrapper for callers that do not lock `agent_profiles` (e.g., account deletion):
+ * discovers, locks in ascending game ID order, and tears down waiting hosted custom games.
+ */
+export async function teardownAccountWaitingGamesInTransaction(
+  tx: Tx,
+  input: {
+    userId: string;
+    reason: "account_deleted" | "account_banned";
+    removeWaitingGuestSeats: boolean;
+  },
+): Promise<WaitingGamesTeardownResult> {
+  const candidateIds = await discoverAccountWaitingGameIds(tx, {
+    userId: input.userId,
+    includeGuestSeats: input.removeWaitingGuestSeats,
+  });
+  const lockedGames = await lockAccountWaitingGamesInTransaction(tx, candidateIds);
+  return applyLockedWaitingGamesTeardownInTransaction(tx, lockedGames, input);
 }
 
 /**

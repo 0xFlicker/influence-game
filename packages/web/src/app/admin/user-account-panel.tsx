@@ -1672,15 +1672,21 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
             <div role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 space-y-1">
               {billingSummary?.entitlements.gameMasterActive ? (
                 <p>
-                  <strong>Active Game Master Pass:</strong> banning this account will cancel their Stripe subscription automatically so they will not be billed again.
+                  <strong>Active Game Master Pass:</strong> their Stripe subscription will be canceled immediately so they will not be billed again.
+                </p>
+              ) : billingSummary?.subscription &&
+                billingSummary.subscription.status !== "canceled" &&
+                billingSummary.subscription.status !== "incomplete_expired" ? (
+                <p>
+                  <strong>Open subscription ({billingSummary.subscription.status}):</strong> their Stripe subscription will be canceled immediately so they will not be billed again.
                 </p>
               ) : !billingSummary ? (
                 <p>
-                  <strong>Billing preview unavailable:</strong> any active Game Master Pass linked to this account will still be canceled automatically on ban.
+                  <strong>Billing preview unavailable:</strong> check their subscription status after ban if needed.
                 </p>
               ) : null}
               <p>
-                Banning pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
+                Banning automatically cancels any non-canceled Stripe subscription, pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">

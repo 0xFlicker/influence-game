@@ -171,8 +171,10 @@ export function AdminBillingMarginPanel() {
   const visibleData = data?.window === windowKey ? data : null;
   const holdsCount = visibleData?.suspendedHolds?.length ?? 0;
   const prod = visibleData?.production;
-  const totalUserCreditsBurned =
-    (visibleData?.credits.settledNetCredits ?? 0) + (prod?.userPaidNetCredits ?? 0);
+  const totalUserCreditsBurnedMc =
+    (visibleData?.credits.settledNetCredits ?? 0) * 1_000 +
+    (prod?.userPaidNetMillicredits ?? (prod?.userPaidNetCredits ?? 0) * 1_000);
+  const totalUserCreditsBurned = Math.round(totalUserCreditsBurnedMc / 1_000);
   const totalActiveHeldCredits =
     (visibleData?.credits.reservedCredits ?? 0) + (prod?.activeHeldCredits ?? 0);
 
@@ -288,10 +290,10 @@ export function AdminBillingMarginPanel() {
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">User Credits Burned</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
-                {totalUserCreditsBurned.toLocaleString()} cr
+                {formatMillicredits(totalUserCreditsBurnedMc, totalUserCreditsBurned)}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {formatUsd(totalUserCreditsBurned * 0.01)} retail · {totalActiveHeldCredits.toLocaleString()} live held
+                {formatUsd((totalUserCreditsBurnedMc / 1_000) * 0.01)} retail · {totalActiveHeldCredits.toLocaleString()} live held
               </div>
             </div>
 

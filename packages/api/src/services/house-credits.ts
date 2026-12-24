@@ -161,6 +161,11 @@ function formatWholeCreditEquiv(millicredits: number): string {
 }
 
 function describeUnifiedLedgerEntry(row: LedgerRowWithContext): string {
+  // Never expose stored operator/internal audit notes on admin support grants to recipients,
+  // including historical ledger rows written before descriptions were standardized.
+  if (row.operationKind === "admin_grant" || row.pricingSource === "admin_grant") {
+    return "House Credits support grant";
+  }
   if (row.description && row.description.trim().length > 0) {
     return row.description;
   }

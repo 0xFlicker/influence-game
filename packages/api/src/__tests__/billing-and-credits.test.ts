@@ -4620,6 +4620,26 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(walletBody.wallet.recentEntries[0]?.description).toBe("House Credits support grant");
     expect(JSON.stringify(walletBody)).not.toContain("INTERNAL_MODERATOR_NOTE_DO_NOT_LEAK");
 
+    // F-007 (historical pre-fix row): stored description containing an internal reason is still masked on read
+    await db.insert(schema.creditLedgerEntries).values({
+      userId: victim.id,
+      operationKind: "admin_grant",
+      targetId: `legacy-grant-${randomUUID()}`,
+      entryType: "grant",
+      billedMillicredits: 50_000,
+      pricingSource: "admin_grant",
+      description: "Support grant: LEGACY_SECRET_AUDIT_NOTE",
+      purchasedDeltaMillicredits: 50_000,
+      grantBalanceAfterMillicredits: 0,
+      purchasedBalanceAfterMillicredits: 300_000,
+    });
+    const walletAfterLegacyRes = await app.request("/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${victimToken}` },
+    });
+    expect(walletAfterLegacyRes.status).toBe(200);
+    const walletAfterLegacy = await walletAfterLegacyRes.json();
+    expect(JSON.stringify(walletAfterLegacy)).not.toContain("LEGACY_SECRET_AUDIT_NOTE");
+
     // F-005: Banning guest strips modelRouting.overrides on both Influence and Werewolf waiting lobbies
     const victimAgent = await createOwnedAgentProfile(db, { userId: victim.id }, {
       name: "OverrideVictim",
@@ -4815,9 +4835,10 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       {
         userId: host.id,
         operationKind: "visual_scene",
-        targetId: "f013-unpriced",
+        targetId: "f013-unpriced-partial",
         entryType: "debit",
-        providerCostMicrousd: null,
+        // F-024: partially priced rollup retains a known $0.12 subtotal alongside unpriced=true
+        providerCostMicrousd: 120_000,
         billedMillicredits: 15_000,
         unpriced: true,
         pricingSource: "visual_pricing",
@@ -4868,12 +4889,173 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     // 20k debit - 10k refund + 15k unpriced debit = 25k mc = 25 cr (order-invariant!)
     expect(mBody.production.userPaidNetMillicredits).toBe(25_000);
     expect(mBody.production.userPaidNetCredits).toBe(25);
-    // $0.05 debit COGS + $0.12 failed customer hold-release-cogs = $0.17 (NOT in admin!)
-    expect(mBody.production.userPaidProviderCostUsd).toBe(0.17);
+    // $0.05 debit COGS + $0.12 failed customer hold-release-cogs + $0.12 partial unpriced subtotal = $0.29 (F-024)
+    expect(mBody.production.userPaidProviderCostUsd).toBe(0.29);
     expect(mBody.production.userPaidUnpricedCount).toBe(1);
     expect(mBody.production.userPaidGrossMarginUsd).toBeNull();
     expect(mBody.production.userPaidGrossMarginPct).toBeNull();
     expect(mBody.production.adminMeteredMillicredits).toBe(800);
     expect(mBody.production.adminMeteredProviderCostUsd).toBe(0.002);
+  });
+
+  test("Codex R2 concurrency (F-003 & F-023): ban retries inside savepoint when a concurrent paid join admits a new waiting lobby and completes without deadlock", async () => {
+    await seedRBAC(db);
+    const admin = await seedUser("r2-conc-admin");
+    const target = await seedUser("r2-conc-target");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: admin.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: `r2-conc-grant-${randomUUID()}`,
+        userId: target.id,
+        credits: 500,
+        description: "Fund concurrent ban target",
+      });
+    });
+
+    const targetAgent = await createOwnedAgentProfile(db, { userId: target.id }, {
+      name: "ConcurrentTarget",
+      personality: "Tests concurrent paid join vs ban.",
+    });
+
+    const gameAId = `0000-r2-game-a-${randomUUID().slice(0, 8)}`;
+    const gameBId = `ffff-r2-game-b-${randomUUID().slice(0, 8)}`;
+    const seatAId = randomUUID();
+    const seatBId = randomUUID();
+
+    await db.insert(schema.games).values([
+      {
+        id: gameAId,
+        slug: `r2-a-${gameAId.slice(-6)}`,
+        gameKind: "influence",
+        status: "waiting",
+        minPlayers: 6,
+        maxPlayers: 6,
+        config: "{}",
+      },
+      {
+        id: gameBId,
+        slug: `r2-b-${gameBId.slice(-6)}`,
+        gameKind: "werewolf",
+        status: "waiting",
+        minPlayers: 6,
+        maxPlayers: 6,
+        config: "{}",
+      },
+    ]);
+
+    // Existing paid seat in game A before the race starts
+    await db.insert(schema.gamePlayers).values({
+      id: seatAId,
+      gameId: gameAId,
+      userId: target.id,
+      agentProfileId: targetAgent.profile.id,
+      persona: JSON.stringify({ name: "ConcurrentTarget", personality: "Test" }),
+      agentConfig: "{}",
+    });
+    await db.transaction((tx) =>
+      reserveFrontierSeatOnJoinInTransaction(tx, {
+        gameId: gameAId,
+        seatId: seatAId,
+        userId: target.id,
+        agentProfileId: targetAgent.profile.id,
+        gameKind: "influence",
+        maxPlayers: 6,
+        config: {},
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        authorizedFrontierCredits: 45,
+      }),
+    );
+
+    // Coordinate tx1 (concurrent paid join into game B holding game B -> agent_profile -> wallet)
+    // with tx2 (ban discovering game A, blocking on agent_profile, then retrying via savepoint to catch game B).
+    let signalJoinLockedProfile!: () => void;
+    const joinLockedProfile = new Promise<void>((resolve) => {
+      signalJoinLockedProfile = resolve;
+    });
+    let allowJoinToCommit!: () => void;
+    const waitForBanToBlock = new Promise<void>((resolve) => {
+      allowJoinToCommit = resolve;
+    });
+
+    const joinPromise = db.transaction(async (tx) => {
+      // Exact roster-admission lock order: game B -> agent_profile -> credit_account
+      await tx
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.id, gameBId))
+        .for("update");
+      await tx
+        .select()
+        .from(schema.agentProfiles)
+        .where(eq(schema.agentProfiles.id, targetAgent.profile.id))
+        .for("update");
+      signalJoinLockedProfile();
+      await waitForBanToBlock;
+
+      await tx.insert(schema.werewolfLobbySeats).values({
+        id: seatBId,
+        gameId: gameBId,
+        agentProfileId: targetAgent.profile.id,
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        authorizedFrontierCredits: 45,
+      });
+      await reserveFrontierSeatOnJoinInTransaction(tx, {
+        gameId: gameBId,
+        seatId: seatBId,
+        userId: target.id,
+        agentProfileId: targetAgent.profile.id,
+        gameKind: "werewolf",
+        maxPlayers: 6,
+        config: {},
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        authorizedFrontierCredits: 45,
+      });
+    });
+
+    await joinLockedProfile;
+
+    const banPromise = db.transaction((tx) =>
+      banAccountInTransaction(tx, {
+        userId: target.id,
+        actorId: admin.id,
+        reason: "Concurrent ban test",
+      }),
+    );
+
+    // Give ban transaction time to discover game A, lock game A, and block waiting on targetAgent's profile lock
+    await new Promise((resolve) => setTimeout(resolve, 120));
+    allowJoinToCommit();
+
+    await Promise.all([joinPromise, banPromise]);
+
+    // Both game A and the concurrently admitted game B seats must be removed and both reservations refunded
+    expect(
+      await db.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.id, seatAId)),
+    ).toHaveLength(0);
+    expect(
+      await db.select().from(schema.werewolfLobbySeats).where(eq(schema.werewolfLobbySeats.id, seatBId)),
+    ).toHaveLength(0);
+    const openReservations = await db
+      .select()
+      .from(schema.creditReservations)
+      .where(
+        and(
+          eq(schema.creditReservations.userId, target.id),
+          eq(schema.creditReservations.state, "reserved"),
+        ),
+      );
+    expect(openReservations).toHaveLength(0);
+    const finalWallet = await readHouseCreditWallet(db, target.id);
+    expect(finalWallet.paused).toBe(true);
+    expect(finalWallet.purchasedGrant).toBe(500);
   });
 });
