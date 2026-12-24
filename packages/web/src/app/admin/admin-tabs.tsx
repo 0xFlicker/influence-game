@@ -1,6 +1,7 @@
 "use client";
 
 import { AccountInferencePanel } from "./account-inference-panel";
+import { AdminBillingMarginPanel } from "./admin-billing-margin-panel";
 import { AdminPanel } from "./admin-panel";
 import { UserDirectory } from "./user-account-panel";
 import { SignupSettings, SignupCampaigns } from "./signup-admin-panel";
@@ -21,6 +22,7 @@ export function AdminTabs({ activeTab }: { activeTab: AdminTab }) {
     <div>
       {/* Tab content */}
       {activeTab === "inference" && <AccountInferencePanel />}
+      {activeTab === "billing" && <AdminBillingMarginPanel />}
       {activeTab === "games" && <AdminPanel />}
       {activeTab === "models" && <><AdminModelsPanel /><AdminModelLifecycle /></>}
       {activeTab === "providers" && <AdminProviderHealth />}

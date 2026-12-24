@@ -1,5 +1,6 @@
 export const ADMIN_TABS = [
   { id: "inference", label: "Inference" },
+  { id: "billing", label: "Billing" },
   { id: "seasons", label: "Seasons" },
   { id: "championships", label: "Championships", permission: "manage_championships" },
   { id: "games", label: "Games" },
@@ -42,6 +43,7 @@ export const ADMIN_ENTRIES: readonly AdminEntry[] = [
   { label: "Production", href: "/admin/production", area: "Production", access: "production" },
   { label: "Render jobs", href: "/admin/production/renders", area: "Production", access: "producer" },
   { label: "Inference", href: "/admin/inference", area: "Operations", access: "operator" },
+  { label: "Billing", href: "/admin/billing", area: "Operations", access: "operator" },
   { label: "Models", href: "/admin/models", area: "Operations", access: "operator" },
   { label: "Providers", href: "/admin/providers", area: "Operations", access: "operator" },
   { label: "Free queue", href: "/admin/free-queue", area: "Operations", access: "admin" },

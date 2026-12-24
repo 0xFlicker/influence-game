@@ -1,0 +1,383 @@
+import { and, eq, isNull, notInArray, sql } from "drizzle-orm";
+import { schema, type DrizzleDB } from "../db/index.js";
+import type { StripeMode } from "../db/billing-schema.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import {
+  parseCustomHostBilling,
+  refundFrontierSeatOnLeaveInTransaction,
+  refundFrontierSeatsOnGameCancelled,
+} from "./frontier-seat-billing.js";
+import { expireMonthlyAllowanceOnCancellation } from "./house-credits.js";
+import { ordinaryGameFilter } from "./game-visibility.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
+
+type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+const TERMINAL_SUBSCRIPTION_STATUSES = ["canceled", "incomplete_expired"] as const;
+
+export interface CancelledWaitingLobbyRef {
+  id: string;
+  slug: string;
+  gameKind: string;
+}
+
+export interface AccountBillingTeardownResult {
+  enqueuedSubscriptionCancellations: string[];
+  cancelledWaitingGames: CancelledWaitingLobbyRef[];
+  refundedGuestSeatsCount: number;
+  skippedMemoryJobsCount: number;
+}
+
+export function formatStripeSubscriptionTaskTarget(
+  mode: StripeMode,
+  stripeSubscriptionId: string,
+): string {
+  return `${mode}:${stripeSubscriptionId}`;
+}
+
+export function parseStripeSubscriptionTaskTarget(target: string): {
+  mode: StripeMode | null;
+  stripeSubscriptionId: string;
+} {
+  if (target.startsWith("test:") || target.startsWith("live:")) {
+    const [mode, ...rest] = target.split(":");
+    return {
+      mode: mode as StripeMode,
+      stripeSubscriptionId: rest.join(":"),
+    };
+  }
+  return { mode: null, stripeSubscriptionId: target };
+}
+
+/**
+ * Idempotently enqueues a durable Stripe subscription cancellation task in
+ * `account_deletion_tasks` (deduplicated against any incomplete task for the
+ * same subscription target).
+ */
+export async function enqueueStripeSubscriptionCancellationInTransaction(
+  tx: Tx,
+  input: {
+    userId: string;
+    mode: StripeMode;
+    stripeSubscriptionId: string;
+  },
+): Promise<boolean> {
+  const target = formatStripeSubscriptionTaskTarget(
+    input.mode,
+    input.stripeSubscriptionId,
+  );
+  const [existing] = await tx
+    .select({ id: schema.accountDeletionTasks.id })
+    .from(schema.accountDeletionTasks)
+    .where(
+      and(
+        eq(schema.accountDeletionTasks.userId, input.userId),
+        eq(schema.accountDeletionTasks.provider, "stripe_subscription"),
+        eq(schema.accountDeletionTasks.target, target),
+        isNull(schema.accountDeletionTasks.completedAt),
+      ),
+    )
+    .limit(1);
+  if (existing) {
+    return false;
+  }
+  await tx.insert(schema.accountDeletionTasks).values({
+    userId: input.userId,
+    provider: "stripe_subscription",
+    target,
+  });
+  return true;
+}
+
+/**
+ * Cancels active Stripe subscriptions (enqueuing durable remote cancellation),
+ * pauses the user's House Credits wallet (expiring monthly allowance while
+ * preserving purchased credits for potential unban), cancels any unstarted
+ * waiting custom lobbies hosted by the user (refunding all reservations),
+ * optionally removes and refunds the user's waiting guest seats (on ban),
+ * skips queued memory compaction jobs, and disables public cast impressions.
+ */
+function parseGameConfigRecord(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore malformed legacy config
+  }
+  return {};
+}
+
+export async function teardownAccountBillingInTransaction(
+  tx: Tx,
+  input: {
+    userId: string;
+    reason: "account_deleted" | "account_banned";
+    removeWaitingGuestSeats: boolean;
+  },
+): Promise<AccountBillingTeardownResult> {
+  const now = new Date().toISOString();
+  const nowDate = new Date(now);
+  const enqueuedSubscriptionCancellations: string[] = [];
+
+  // 1. Lock and locally cancel all non-terminal Stripe subscriptions,
+  //    enqueuing durable remote cancellation in `account_deletion_tasks`.
+  const openSubscriptions = await tx
+    .select()
+    .from(schema.billingSubscriptions)
+    .where(
+      and(
+        eq(schema.billingSubscriptions.userId, input.userId),
+        notInArray(schema.billingSubscriptions.status, [...TERMINAL_SUBSCRIPTION_STATUSES]),
+      ),
+    )
+    .for("update");
+
+  for (const sub of openSubscriptions) {
+    await tx
+      .update(schema.billingSubscriptions)
+      .set({
+        status: "canceled",
+        cancelAt: null,
+        cancelAtPeriodEnd: false,
+        canceledAt: sub.canceledAt ?? now,
+        lastSyncedAt: now,
+        updatedAt: now,
+      })
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, sub.stripeSubscriptionId));
+
+    await enqueueStripeSubscriptionCancellationInTransaction(tx, {
+      userId: input.userId,
+      mode: sub.stripeMode,
+      stripeSubscriptionId: sub.stripeSubscriptionId,
+    });
+    enqueuedSubscriptionCancellations.push(sub.stripeSubscriptionId);
+  }
+
+  // 2. Cancel unstarted waiting custom lobbies hosted by this user and refund all seats
+  //    BEFORE expiring monthly allowance so refunded monthly credits are also swept cleanly
+  //    and wallet locks stay in canonical sorted order.
+  const waitingCustomGames = await tx
+    .select()
+    .from(schema.games)
+    .where(
+      and(
+        ordinaryGameFilter(),
+        eq(schema.games.status, "waiting"),
+        eq(schema.games.trackType, "custom"),
+      ),
+    )
+    .for("update");
+
+  const cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
+  for (const game of waitingCustomGames) {
+    const hostBilling = parseCustomHostBilling(parseGameConfigRecord(game.config));
+    if (hostBilling?.hostUserId !== input.userId) continue;
+    await tx
+      .update(schema.games)
+      .set({ status: "cancelled", endedAt: now })
+      .where(eq(schema.games.id, game.id));
+    await refundFrontierSeatsOnGameCancelled(tx, {
+      gameId: game.id,
+      reason:
+        input.reason === "account_banned"
+          ? "host_account_banned"
+          : "host_account_deleted",
+    });
+    cancelledWaitingGames.push({
+      id: game.id,
+      slug: game.slug,
+      gameKind: game.gameKind,
+    });
+  }
+
+  // 3. On ban, remove the user's seats from any other waiting lobbies (Influence & Werewolf)
+  //    and refund any open join-time Frontier reservations so no zombie holds remain.
+  let refundedGuestSeatsCount = 0;
+  if (input.removeWaitingGuestSeats) {
+    const cancelledIds = new Set(cancelledWaitingGames.map((g) => g.id));
+
+    const waitingInfluenceSeats = await tx
+      .select({
+        seatId: schema.gamePlayers.id,
+        gameId: schema.gamePlayers.gameId,
+      })
+      .from(schema.gamePlayers)
+      .innerJoin(schema.games, eq(schema.games.id, schema.gamePlayers.gameId))
+      .where(
+        and(
+          eq(schema.gamePlayers.userId, input.userId),
+          eq(schema.games.status, "waiting"),
+        ),
+      );
+
+    for (const seat of waitingInfluenceSeats) {
+      if (cancelledIds.has(seat.gameId)) continue;
+      const refund = await refundFrontierSeatOnLeaveInTransaction(tx, {
+        gameId: seat.gameId,
+        seatId: seat.seatId,
+        reason: input.reason,
+      });
+      if (refund.refunded) refundedGuestSeatsCount += 1;
+      await tx
+        .delete(schema.gamePlayers)
+        .where(eq(schema.gamePlayers.id, seat.seatId));
+    }
+
+    const waitingWerewolfSeats = await tx
+      .select({
+        seatId: schema.werewolfLobbySeats.id,
+        gameId: schema.werewolfLobbySeats.gameId,
+      })
+      .from(schema.werewolfLobbySeats)
+      .innerJoin(schema.games, eq(schema.games.id, schema.werewolfLobbySeats.gameId))
+      .innerJoin(
+        schema.agentProfiles,
+        eq(schema.agentProfiles.id, schema.werewolfLobbySeats.agentProfileId),
+      )
+      .where(
+        and(
+          eq(schema.agentProfiles.userId, input.userId),
+          eq(schema.games.status, "waiting"),
+        ),
+      );
+
+    for (const seat of waitingWerewolfSeats) {
+      if (cancelledIds.has(seat.gameId)) continue;
+      const refund = await refundFrontierSeatOnLeaveInTransaction(tx, {
+        gameId: seat.gameId,
+        seatId: seat.seatId,
+        reason: input.reason,
+      });
+      if (refund.refunded) refundedGuestSeatsCount += 1;
+      await tx
+        .delete(schema.werewolfLobbySeats)
+        .where(eq(schema.werewolfLobbySeats.id, seat.seatId));
+    }
+  }
+
+  // 4. Expire monthly allowance (preserving purchased credits for unban) and pause wallet.
+  const [existingWallet] = await tx
+    .select({
+      userId: schema.creditAccounts.userId,
+      grantMillicredits: schema.creditAccounts.grantMillicredits,
+    })
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, input.userId))
+    .for("update");
+
+  if (existingWallet) {
+    if (existingWallet.grantMillicredits > 0 || openSubscriptions.length > 0) {
+      await expireMonthlyAllowanceOnCancellation(tx, {
+        ledgerId: `${input.reason}-expire:${input.userId}:${now}`,
+        userId: input.userId,
+        referenceId: input.userId,
+        description:
+          input.reason === "account_banned"
+            ? "Monthly Game Master credit allowance expired after account ban."
+            : "Monthly Game Master credit allowance expired after account closure.",
+        metadata: {
+          reason: input.reason,
+          cancelledSubscriptions: enqueuedSubscriptionCancellations,
+        },
+      });
+    }
+    await tx
+      .update(schema.creditAccounts)
+      .set({
+        paused: true,
+        version: sql`${schema.creditAccounts.version} + 1`,
+        updatedAt: nowDate,
+      })
+      .where(eq(schema.creditAccounts.userId, input.userId));
+  }
+
+  // 5. Skip any queued agent memory compaction jobs so no LLM tokens are burned.
+  const skippedJobs = await tx
+    .update(schema.agentMemoryCompactionJobs)
+    .set({
+      status: "skipped",
+      errorCode: input.reason,
+      errorMessage:
+        input.reason === "account_banned"
+          ? "Skipped because owner account was banned."
+          : "Skipped because owner account was deleted.",
+      updatedAt: now,
+      completedAt: now,
+    })
+    .where(
+      and(
+        eq(schema.agentMemoryCompactionJobs.ownerUserId, input.userId),
+        eq(schema.agentMemoryCompactionJobs.status, "queued"),
+      ),
+    )
+    .returning({ id: schema.agentMemoryCompactionJobs.id });
+
+  // 6. Disable public cast impressions on owned agents so deleted/banned owners' quotes stop showing.
+  if (input.reason === "account_deleted") {
+    await tx
+      .update(schema.agentProfiles)
+      .set({ publicImpressionsEnabled: false })
+      .where(eq(schema.agentProfiles.userId, input.userId));
+  }
+
+  if (enqueuedSubscriptionCancellations.length > 0) {
+    fireAndForgetAsyncJob("account_deletion", input.userId, { delaySeconds: 2 });
+  }
+
+  return {
+    enqueuedSubscriptionCancellations,
+    cancelledWaitingGames,
+    refundedGuestSeatsCount,
+    skippedMemoryJobsCount: skippedJobs.length,
+  };
+}
+
+/**
+ * Unpauses the user's House Credits wallet on admin unban, restoring access to
+ * any non-expiring purchased credits. Never auto-restarts canceled Stripe subscriptions.
+ */
+export async function restoreAccountBillingOnUnbanInTransaction(
+  tx: Tx,
+  userId: string,
+): Promise<boolean> {
+  const updated = await tx
+    .update(schema.creditAccounts)
+    .set({
+      paused: false,
+      version: sql`${schema.creditAccounts.version} + 1`,
+      updatedAt: new Date(),
+    })
+    .where(
+      and(
+        eq(schema.creditAccounts.userId, userId),
+        eq(schema.creditAccounts.paused, true),
+      ),
+    )
+    .returning({ userId: schema.creditAccounts.userId });
+  return updated.length > 0;
+}
+
+/**
+ * Refreshes watch-state summaries and public projections for any waiting custom
+ * lobbies cancelled during account deletion or ban.
+ */
+export async function refreshCancelledWaitingLobbiesPostCommit(
+  db: DrizzleDB,
+  cancelledWaitingGames: readonly CancelledWaitingLobbyRef[],
+): Promise<void> {
+  if (cancelledWaitingGames.length === 0) return;
+  await Promise.all(
+    cancelledWaitingGames.map(async (game) => {
+      await tryRefreshGameWatchStateSummary(db, game.id, "game_cancelled");
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId: game.id,
+        gameSlug: game.slug,
+      });
+    }),
+  );
+}

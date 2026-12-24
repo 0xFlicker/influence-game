@@ -1,5 +1,6 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, sql } from "drizzle-orm";
 import { CUSTOM_GAME_RECOVERY_GRACE_HOURS } from "@influence/engine/game-model-routing";
+import { MILLICREDITS_PER_CREDIT } from "@influence/engine/credit-metering";
 import { schema, type DrizzleDB } from "../db/index.js";
 import type { StripeMode } from "../db/billing-schema.js";
 import {
@@ -10,6 +11,42 @@ import { OWNER_LEARNING_REVIEW_RESERVATION_REASON } from "./owner-learning-model
 
 const ACTIVE_SUBSCRIPTION_STATUSES = ["active", "trialing"] as const;
 const RETAIL_USD_PER_CREDIT = 0.01;
+const PRODUCTION_OPERATION_KINDS = [
+  "visual_scene",
+  "audio_track",
+  "audio_clip_retake",
+  "render_export",
+  "render_trailer",
+  "house_cut",
+  "episode_name",
+  "studio_copilot",
+] as const;
+
+export type AdminBillingWindow = "24h" | "7d" | "30d" | "all";
+
+export function parseAdminBillingWindow(raw: string | undefined): AdminBillingWindow | null {
+  if (!raw || raw === "all") return "all";
+  if (raw === "24h" || raw === "7d" || raw === "30d") return raw;
+  return null;
+}
+
+function windowStartDate(window: AdminBillingWindow, now: Date): Date | null {
+  if (window === "24h") return new Date(now.getTime() - 24 * 3_600_000);
+  if (window === "7d") return new Date(now.getTime() - 7 * 24 * 3_600_000);
+  if (window === "30d") return new Date(now.getTime() - 30 * 24 * 3_600_000);
+  return null;
+}
+
+export interface AdminBillingProductionOperationBreakdown {
+  operationKind: string;
+  userPaidNetCredits: number;
+  userPaidRetailUsd: number;
+  userPaidProviderCostUsd: number;
+  userPaidEntryCount: number;
+  adminMeteredCredits: number;
+  adminMeteredProviderCostUsd: number;
+  adminMeteredEntryCount: number;
+}
 
 export interface AdminBillingReasonBreakdown {
   reason: string;
@@ -47,6 +84,8 @@ export interface AdminSuspendedCreditHold {
 
 export interface AdminBillingMarginTelemetry {
   generatedAt: string;
+  window: AdminBillingWindow;
+  windowSince: string | null;
   stripeMode: StripeMode;
   recoveryGraceHours: number;
   subscriptions: {
@@ -66,6 +105,19 @@ export interface AdminBillingMarginTelemetry {
     refundedCredits: number;
     settledNetRetailUsd: number;
     byReason: AdminBillingReasonBreakdown[];
+  };
+  production: {
+    userPaidNetCredits: number;
+    userPaidRetailUsd: number;
+    userPaidProviderCostMicrousd: number;
+    userPaidProviderCostUsd: number;
+    userPaidGrossMarginUsd: number;
+    userPaidGrossMarginPct: number | null;
+    adminMeteredCredits: number;
+    adminMeteredProviderCostMicrousd: number;
+    adminMeteredProviderCostUsd: number;
+    activeHeldCredits: number;
+    byOperationKind: AdminBillingProductionOperationBreakdown[];
   };
   paidGamesMargin: {
     paidGameCount: number;
@@ -102,13 +154,24 @@ export async function readAdminBillingMarginTelemetry(
   db: DrizzleDB,
   options: {
     stripeMode: StripeMode;
+    window?: AdminBillingWindow;
     now?: Date;
   },
 ): Promise<AdminBillingMarginTelemetry> {
   const now = options.now ?? new Date();
+  const window: AdminBillingWindow = options.window ?? "all";
+  const sinceDate = windowStartDate(window, now);
+  const sinceIso = sinceDate?.toISOString() ?? null;
   const graceHours = CUSTOM_GAME_RECOVERY_GRACE_HOURS;
 
-  const [activeSubs, fulfilledCheckouts, reservations] = await Promise.all([
+  const [
+    activeSubs,
+    fulfilledCheckouts,
+    reservations,
+    openReservedAllTime,
+    productionLedgerRows,
+    enforcedHeldRow,
+  ] = await Promise.all([
     db
       .select({
         stripeSubscriptionId: schema.billingSubscriptions.stripeSubscriptionId,
@@ -131,6 +194,7 @@ export async function readAdminBillingMarginTelemetry(
         and(
           eq(schema.billingCheckoutOperations.stripeMode, options.stripeMode),
           eq(schema.billingCheckoutOperations.status, "completed"),
+          sinceIso ? gte(schema.billingCheckoutOperations.createdAt, sinceIso) : undefined,
         ),
       ),
     db
@@ -145,7 +209,39 @@ export async function readAdminBillingMarginTelemetry(
         metadata: schema.creditReservations.metadata,
         createdAt: schema.creditReservations.createdAt,
       })
-      .from(schema.creditReservations),
+      .from(schema.creditReservations)
+      .where(sinceIso ? gte(schema.creditReservations.createdAt, sinceIso) : undefined),
+    // Suspended holds are always current-state across all time regardless of window.
+    db
+      .select({
+        reason: schema.creditReservations.reason,
+        totalCredits: schema.creditReservations.totalCredits,
+        metadata: schema.creditReservations.metadata,
+        createdAt: schema.creditReservations.createdAt,
+      })
+      .from(schema.creditReservations)
+      .where(eq(schema.creditReservations.state, "reserved")),
+    db
+      .select({
+        operationKind: schema.creditLedgerEntries.operationKind,
+        entryType: schema.creditLedgerEntries.entryType,
+        billedMillicredits: schema.creditLedgerEntries.billedMillicredits,
+        providerCostMicrousd: schema.creditLedgerEntries.providerCostMicrousd,
+      })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          inArray(schema.creditLedgerEntries.operationKind, [...PRODUCTION_OPERATION_KINDS]),
+          inArray(schema.creditLedgerEntries.entryType, ["debit", "refund", "admin_telemetry"]),
+          sinceDate ? gte(schema.creditLedgerEntries.createdAt, sinceDate) : undefined,
+        ),
+      ),
+    db
+      .select({
+        heldMillicredits: sql<number>`coalesce(sum(${schema.creditAccounts.heldMillicredits}), 0)::bigint`,
+      })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.billingMode, "credit_enforced")),
   ]);
 
   // Subscription MRR from catalog prices (fallback $19/mo = 1900 cents).
@@ -235,19 +331,6 @@ export async function readAdminBillingMarginTelemetry(
       reservedCredits += res.totalCredits;
       bucket.reservedCredits += res.totalCredits;
       bucket.reservedCount += 1;
-      if (isGameReason && gameId) {
-        const entry = openReservationsByGameId.get(gameId) ?? {
-          lockedCredits: 0,
-          reservationCount: 0,
-          earliestCreatedAt: res.createdAt,
-        };
-        entry.lockedCredits += res.totalCredits;
-        entry.reservationCount += 1;
-        if (res.createdAt < entry.earliestCreatedAt) {
-          entry.earliestCreatedAt = res.createdAt;
-        }
-        openReservationsByGameId.set(gameId, entry);
-      }
     } else if (res.state === "refunded") {
       refundedCredits += res.totalCredits;
       bucket.refundedCredits += res.totalCredits;
@@ -302,6 +385,113 @@ export async function readAdminBillingMarginTelemetry(
   for (const row of byReasonMap.values()) {
     row.settledNetRetailUsd = roundUsd(row.settledNetCredits * RETAIL_USD_PER_CREDIT);
   }
+
+  for (const res of openReservedAllTime) {
+    const isGameReason =
+      res.reason === CUSTOM_GAME_HOST_RESERVATION_REASON ||
+      res.reason === FRONTIER_SEAT_RESERVATION_REASON;
+    if (!isGameReason) continue;
+    const meta =
+      res.metadata && typeof res.metadata === "object"
+        ? (res.metadata as Record<string, unknown>)
+        : {};
+    const gameId =
+      typeof meta.activeGameId === "string"
+        ? meta.activeGameId
+        : typeof meta.gameId === "string"
+          ? meta.gameId
+          : null;
+    if (!gameId) continue;
+    const entry = openReservationsByGameId.get(gameId) ?? {
+      lockedCredits: 0,
+      reservationCount: 0,
+      earliestCreatedAt: res.createdAt,
+    };
+    entry.lockedCredits += res.totalCredits;
+    entry.reservationCount += 1;
+    if (res.createdAt < entry.earliestCreatedAt) {
+      entry.earliestCreatedAt = res.createdAt;
+    }
+    openReservationsByGameId.set(gameId, entry);
+  }
+
+  // Aggregate post-game Visual/Audio & Studio credit burn from `credit_ledger_entries`.
+  const prodByKind = new Map<
+    string,
+    {
+      userPaidNetMillicredits: number;
+      userPaidProviderCostMicrousd: number;
+      userPaidEntryCount: number;
+      adminMeteredMillicredits: number;
+      adminMeteredProviderCostMicrousd: number;
+      adminMeteredEntryCount: number;
+    }
+  >();
+  let prodUserPaidNetMc = 0;
+  let prodUserPaidCostMicrousd = 0;
+  let prodAdminMeteredMc = 0;
+  let prodAdminMeteredCostMicrousd = 0;
+
+  for (const row of productionLedgerRows) {
+    const bucket = prodByKind.get(row.operationKind) ?? {
+      userPaidNetMillicredits: 0,
+      userPaidProviderCostMicrousd: 0,
+      userPaidEntryCount: 0,
+      adminMeteredMillicredits: 0,
+      adminMeteredProviderCostMicrousd: 0,
+      adminMeteredEntryCount: 0,
+    };
+    const mc = Math.abs(Number(row.billedMillicredits ?? 0));
+    const cost = Math.max(0, Number(row.providerCostMicrousd ?? 0));
+    if (row.entryType === "debit") {
+      bucket.userPaidNetMillicredits += mc;
+      bucket.userPaidProviderCostMicrousd += cost;
+      bucket.userPaidEntryCount += 1;
+      prodUserPaidNetMc += mc;
+      prodUserPaidCostMicrousd += cost;
+    } else if (row.entryType === "refund") {
+      bucket.userPaidNetMillicredits = Math.max(0, bucket.userPaidNetMillicredits - mc);
+      prodUserPaidNetMc = Math.max(0, prodUserPaidNetMc - mc);
+    } else if (row.entryType === "admin_telemetry") {
+      bucket.adminMeteredMillicredits += mc;
+      bucket.adminMeteredProviderCostMicrousd += cost;
+      bucket.adminMeteredEntryCount += 1;
+      prodAdminMeteredMc += mc;
+      prodAdminMeteredCostMicrousd += cost;
+    }
+    prodByKind.set(row.operationKind, bucket);
+  }
+
+  const prodUserPaidNetCredits = Math.round(prodUserPaidNetMc / MILLICREDITS_PER_CREDIT);
+  const prodUserPaidRetailUsd = roundUsd(prodUserPaidNetCredits * RETAIL_USD_PER_CREDIT);
+  const prodUserPaidProviderCostUsd = roundUsd(prodUserPaidCostMicrousd / 1_000_000);
+  const prodUserPaidGrossMarginUsd = roundUsd(prodUserPaidRetailUsd - prodUserPaidProviderCostUsd);
+  const prodAdminMeteredCredits = Math.round(prodAdminMeteredMc / MILLICREDITS_PER_CREDIT);
+  const prodAdminMeteredProviderCostUsd = roundUsd(prodAdminMeteredCostMicrousd / 1_000_000);
+  const activeProductionHeldCredits = Math.ceil(
+    Math.max(0, Number(enforcedHeldRow[0]?.heldMillicredits ?? 0)) / MILLICREDITS_PER_CREDIT,
+  );
+  const productionByOperationKind: AdminBillingProductionOperationBreakdown[] = [
+    ...prodByKind.entries(),
+  ]
+    .map(([operationKind, b]) => {
+      const userPaidNetCredits = Math.round(b.userPaidNetMillicredits / MILLICREDITS_PER_CREDIT);
+      const adminMeteredCredits = Math.round(b.adminMeteredMillicredits / MILLICREDITS_PER_CREDIT);
+      return {
+        operationKind,
+        userPaidNetCredits,
+        userPaidRetailUsd: roundUsd(userPaidNetCredits * RETAIL_USD_PER_CREDIT),
+        userPaidProviderCostUsd: roundUsd(b.userPaidProviderCostMicrousd / 1_000_000),
+        userPaidEntryCount: b.userPaidEntryCount,
+        adminMeteredCredits,
+        adminMeteredProviderCostUsd: roundUsd(b.adminMeteredProviderCostMicrousd / 1_000_000),
+        adminMeteredEntryCount: b.adminMeteredEntryCount,
+      };
+    })
+    .sort(
+      (a, b) =>
+        b.userPaidNetCredits + b.adminMeteredCredits - (a.userPaidNetCredits + a.adminMeteredCredits),
+    );
 
   // Join settled paid games with provider spend entries for actual gross margin.
   const paidGameIds = [...settledCreditsByGameId.keys()];
@@ -445,6 +635,8 @@ export async function readAdminBillingMarginTelemetry(
 
   return {
     generatedAt: now.toISOString(),
+    window,
+    windowSince: sinceIso,
     stripeMode: options.stripeMode,
     recoveryGraceHours: graceHours,
     subscriptions: {
@@ -464,6 +656,19 @@ export async function readAdminBillingMarginTelemetry(
       refundedCredits,
       settledNetRetailUsd: roundUsd(settledNetCredits * RETAIL_USD_PER_CREDIT),
       byReason: [...byReasonMap.values()],
+    },
+    production: {
+      userPaidNetCredits: prodUserPaidNetCredits,
+      userPaidRetailUsd: prodUserPaidRetailUsd,
+      userPaidProviderCostMicrousd: prodUserPaidCostMicrousd,
+      userPaidProviderCostUsd: prodUserPaidProviderCostUsd,
+      userPaidGrossMarginUsd: prodUserPaidGrossMarginUsd,
+      userPaidGrossMarginPct: roundPct(prodUserPaidGrossMarginUsd, prodUserPaidRetailUsd),
+      adminMeteredCredits: prodAdminMeteredCredits,
+      adminMeteredProviderCostMicrousd: prodAdminMeteredCostMicrousd,
+      adminMeteredProviderCostUsd: prodAdminMeteredProviderCostUsd,
+      activeHeldCredits: activeProductionHeldCredits,
+      byOperationKind: productionByOperationKind,
     },
     paidGamesMargin: {
       paidGameCount: paidGameIds.length,

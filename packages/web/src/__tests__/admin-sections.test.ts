@@ -5,6 +5,7 @@ describe("admin section routes", () => {
   test("gives every admin tab a direct route", () => {
     expect(ADMIN_TABS.map((tab) => adminTabHref(tab.id))).toEqual([
       "/admin/inference",
+      "/admin/billing",
       "/admin/seasons",
       "/admin/championships",
       "/admin/games",

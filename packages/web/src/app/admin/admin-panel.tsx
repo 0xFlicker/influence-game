@@ -14,7 +14,6 @@ import { AdminHighlightsDiagnosticsPanel, AdminHighlightsPill } from "./admin-hi
 import { AdminHouseCutsDialog, AdminHouseCutsPill, hasProducerRole } from "./production/house-cuts-panel";
 import { AdminPostgameMediaPill } from "./admin-postgame-media";
 import { AdminDeploymentAdmission } from "./admin-deployment-admission";
-import { AdminBillingMarginPanel } from "./admin-billing-margin-panel";
 import {
   AdminProviderFailuresPanel,
   AdminProviderFailuresPill,
@@ -736,7 +735,6 @@ export function AdminPanel() {
 
       <AdminGameFilterBar filters={filters} hiddenCount={hiddenCount} onChange={updateFilters} />
       <AdminDeploymentAdmission />
-      <AdminBillingMarginPanel />
 
       {!loading && games.length > 0 && filteredGames.length === 0 && (
         <div className="mb-8 rounded-xl border border-white/10 p-8 text-center text-sm text-white/30">

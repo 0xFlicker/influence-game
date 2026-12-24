@@ -319,9 +319,8 @@ export function BillingContent() {
           role="status"
           className="influence-panel rounded-xl border border-amber-400/30 p-4 text-sm text-amber-200"
         >
-          Stripe checkout is not configured in this environment yet (set{" "}
-          <code className="font-mono text-xs">STRIPE_SECRET_KEY</code> to enable
-          checkout).
+          Checkout is temporarily unavailable in this environment. Your existing
+          balance and account history remain available below.
         </section>
       )}
       {actionError && (

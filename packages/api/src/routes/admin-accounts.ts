@@ -15,6 +15,9 @@ import {
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
 import {
+  refreshCancelledWaitingLobbiesPostCommit,
+} from "../services/account-billing-lifecycle.js";
+import {
   AccountBanError,
   banAccountInTransaction,
   banProviderIdentity,
@@ -314,12 +317,15 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       kind: "player_visibility_changed",
       ...result.projectionTarget,
     });
+    await refreshCancelledWaitingLobbiesPostCommit(db, result.cancelledWaitingGames);
     await bestEffortRevokeClerkSessions(result.clerkSubjects);
     return c.json({
       bannedAt: result.bannedAt,
       banReason: result.banReason,
       archivedAgentCount: result.archivedAgentCount,
       bannedIdentitiesCount: result.bannedIdentitiesCount,
+      cancelledSubscriptionsCount: result.cancelledSubscriptionsCount,
+      cancelledWaitingGamesCount: result.cancelledWaitingGames.length,
     });
   });
 

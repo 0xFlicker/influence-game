@@ -102,6 +102,7 @@ export interface UserBillingSummary {
     protectedExpiredGrantMillicredits?: number;
     availableMillicredits?: number;
     billingMode?: "credit_enforced" | "admin_metered" | "exempt";
+    paused?: boolean;
     updatedAt: string | null;
     recentEntries: CreditLedgerEntry[];
   };
@@ -196,8 +197,10 @@ export async function getAgentRosterQuota(
   return apiFetch<AgentRosterQuota>("/api/agent-profiles/quota", { signal });
 }
 
-export async function getUserBillingWallet(): Promise<UserBillingSummary> {
-  return apiFetch<UserBillingSummary>("/api/billing/wallet");
+export async function getUserBillingWallet(
+  signal?: AbortSignal,
+): Promise<UserBillingSummary> {
+  return apiFetch<UserBillingSummary>("/api/billing/wallet", { signal });
 }
 
 export async function startSubscriptionCheckout(
@@ -384,8 +387,23 @@ export interface AdminSuspendedCreditHold {
   eligibleForAutoRefund: boolean;
 }
 
+export type AdminBillingWindow = "24h" | "7d" | "30d" | "all";
+
+export interface AdminBillingProductionOperationBreakdown {
+  operationKind: string;
+  userPaidNetCredits: number;
+  userPaidRetailUsd: number;
+  userPaidProviderCostUsd: number;
+  userPaidEntryCount: number;
+  adminMeteredCredits: number;
+  adminMeteredProviderCostUsd: number;
+  adminMeteredEntryCount: number;
+}
+
 export interface AdminBillingMarginTelemetry {
   generatedAt: string;
+  window: AdminBillingWindow;
+  windowSince: string | null;
   stripeMode: "test" | "live";
   recoveryGraceHours: number;
   subscriptions: {
@@ -405,6 +423,19 @@ export interface AdminBillingMarginTelemetry {
     refundedCredits: number;
     settledNetRetailUsd: number;
     byReason: AdminBillingReasonBreakdown[];
+  };
+  production?: {
+    userPaidNetCredits: number;
+    userPaidRetailUsd: number;
+    userPaidProviderCostMicrousd: number;
+    userPaidProviderCostUsd: number;
+    userPaidGrossMarginUsd: number;
+    userPaidGrossMarginPct: number | null;
+    adminMeteredCredits: number;
+    adminMeteredProviderCostMicrousd: number;
+    adminMeteredProviderCostUsd: number;
+    activeHeldCredits: number;
+    byOperationKind: AdminBillingProductionOperationBreakdown[];
   };
   paidGamesMargin: {
     paidGameCount: number;
@@ -429,10 +460,54 @@ export interface AdminBillingMarginTelemetry {
 }
 
 export async function getAdminBillingMargin(
+  window: AdminBillingWindow = "all",
   signal?: AbortSignal,
 ): Promise<AdminBillingMarginTelemetry> {
-  return apiFetch<AdminBillingMarginTelemetry>("/api/admin/billing/margin", {
+  const qs = window === "all" ? "" : `?window=${encodeURIComponent(window)}`;
+  return apiFetch<AdminBillingMarginTelemetry>(`/api/admin/billing/margin${qs}`, {
     signal,
+  });
+}
+
+export async function syncAdminBillingCatalog(): Promise<{
+  stripeMode: "test" | "live";
+  syncedCount: number;
+  deactivatedCount: number;
+  skippedProducts: string[];
+}> {
+  return apiFetch("/api/admin/billing/sync-catalog", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+export async function getAdminAccountBilling(
+  userId: string,
+  signal?: AbortSignal,
+): Promise<UserBillingSummary> {
+  return apiFetch<UserBillingSummary>(
+    `/api/admin/billing/accounts/${encodeURIComponent(userId)}`,
+    { signal },
+  );
+}
+
+export async function grantAdminAccountCredits(input: {
+  actionId: string;
+  userId: string;
+  credits: number;
+  reason: string;
+}): Promise<{
+  applied: boolean;
+  wallet: {
+    monthlyBalance: number;
+    purchasedGrant: number;
+    totalCredits: number;
+    monthlyAllowanceCap: number;
+  };
+}> {
+  return apiFetch("/api/admin/billing/grants", {
+    method: "POST",
+    body: JSON.stringify(input),
   });
 }
 

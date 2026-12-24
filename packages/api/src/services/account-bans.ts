@@ -4,6 +4,12 @@ import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { BannedIdentityKind } from "../db/schema.js";
 import { getPermissionsForUser } from "../db/rbac.js";
+import {
+  refreshCancelledWaitingLobbiesPostCommit,
+  restoreAccountBillingOnUnbanInTransaction,
+  teardownAccountBillingInTransaction,
+  type CancelledWaitingLobbyRef,
+} from "./account-billing-lifecycle.js";
 import { countSysops, type DeletedAccountProjectionTarget } from "./account-deletion.js";
 import type { AuthenticationProviderName } from "./authentication-providers.js";
 import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
@@ -31,6 +37,8 @@ export interface BanAccountResult {
   banReason: string;
   archivedAgentCount: number;
   bannedIdentitiesCount: number;
+  cancelledSubscriptionsCount: number;
+  cancelledWaitingGames: CancelledWaitingLobbyRef[];
   clerkSubjects: string[];
   projectionTarget: DeletedAccountProjectionTarget;
 }
@@ -378,11 +386,19 @@ export async function banAccountInTransaction(
     });
   }
 
+  const billingTeardown = await teardownAccountBillingInTransaction(tx, {
+    userId: user.id,
+    reason: "account_banned",
+    removeWaitingGuestSeats: true,
+  });
+
   return {
     bannedAt,
     banReason: reason,
     archivedAgentCount,
     bannedIdentitiesCount,
+    cancelledSubscriptionsCount: billingTeardown.enqueuedSubscriptionCancellations.length,
+    cancelledWaitingGames: billingTeardown.cancelledWaitingGames,
     clerkSubjects,
     projectionTarget,
   };
@@ -432,6 +448,8 @@ export async function unbanAccountInTransaction(
       isNull(schema.bannedIdentities.revokedAt),
     ));
 
+  await restoreAccountBillingOnUnbanInTransaction(tx, user.id);
+
   return { unbanned: true, projectionTarget };
 }
 
@@ -457,6 +475,7 @@ export async function banProviderIdentity(
   }
 
   let projectionTarget: DeletedAccountProjectionTarget | null = null;
+  let cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
   let clerkSubjects: string[] = input.provider === "clerk" ? [subject] : [];
 
   const outcome = await db.transaction(async (tx) => {
@@ -496,6 +515,7 @@ export async function banProviderIdentity(
         accountBanned = true;
         archivedAgentCount = banned.archivedAgentCount;
         projectionTarget = banned.projectionTarget;
+        cancelledWaitingGames = banned.cancelledWaitingGames;
         clerkSubjects = [...new Set([...clerkSubjects, ...banned.clerkSubjects])];
       }
     }
@@ -537,6 +557,7 @@ export async function banProviderIdentity(
       kind: "player_visibility_changed",
       ...target,
     });
+    await refreshCancelledWaitingLobbiesPostCommit(db, cancelledWaitingGames);
   }
   await bestEffortRevokeClerkSessions(clerkSubjects);
 

@@ -15,6 +15,8 @@ import {
   grantSubscriptionMonthlyCredits,
   readHouseCreditWallet,
 } from "./house-credits.js";
+import { enqueueStripeSubscriptionCancellationInTransaction } from "./account-billing-lifecycle.js";
+import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
 export const STRIPE_API_VERSION = "2026-11-18.endive" as const;
 export const STRIPE_INTEGRATION_IDENTIFIER = "hosted_web_0001" as const;
@@ -72,6 +74,7 @@ export interface StripeBillingClient {
     params: Stripe.BillingPortal.SessionCreateParams,
   ): Promise<Stripe.BillingPortal.Session>;
   retrieveSubscription(subscriptionId: string): Promise<Stripe.Subscription>;
+  cancelSubscription(subscriptionId: string): Promise<Stripe.Subscription>;
   retrieveInvoice(invoiceId: string): Promise<Stripe.Invoice>;
   listActiveProductsWithPrices(): Promise<Stripe.Product[]>;
   constructWebhookEvent(
@@ -95,6 +98,8 @@ export function createStripeBillingClient(secretKey: string): StripeBillingClien
     createPortalSession: (params) => stripe.billingPortal.sessions.create(params),
     retrieveSubscription: (subscriptionId) =>
       stripe.subscriptions.retrieve(subscriptionId),
+    cancelSubscription: (subscriptionId) =>
+      stripe.subscriptions.cancel(subscriptionId),
     retrieveInvoice: (invoiceId) => stripe.invoices.retrieve(invoiceId),
     listActiveProductsWithPrices: async () => {
       const products: Stripe.Product[] = [];
@@ -1360,6 +1365,61 @@ async function syncFreshSubscriptionInTx(
   const planId =
     catalogItem?.planId ?? subscription.metadata?.planId ?? "game_master";
   const now = new Date().toISOString();
+
+  const [userAccount] = await tx
+    .select({
+      deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
+    })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId))
+    .limit(1);
+
+  const accountClosedOrBanned = Boolean(userAccount?.deletedAt || userAccount?.bannedAt);
+  if (accountClosedOrBanned) {
+    // Late webhook guard: if a subscription checkout or update arrives after the account
+    // was deleted or banned, never grant entitlement or monthly credits—immediately
+    // enqueue remote Stripe cancellation so the user is never billed again.
+    if (subscription.status !== "canceled" && subscription.status !== "incomplete_expired") {
+      await enqueueStripeSubscriptionCancellationInTransaction(tx, {
+        userId,
+        mode,
+        stripeSubscriptionId: subscription.id,
+      });
+      fireAndForgetAsyncJob("account_deletion", userId, { delaySeconds: 2 });
+    }
+    await tx
+      .insert(schema.billingSubscriptions)
+      .values({
+        stripeSubscriptionId: subscription.id,
+        userId,
+        stripeMode: mode,
+        stripeCustomerId,
+        stripeProductId: period.productId,
+        stripePriceId: period.priceId,
+        planId,
+        status: "canceled",
+        currentPeriodStart: period.currentPeriodStart,
+        currentPeriodEnd: period.currentPeriodEnd,
+        cancelAt: null,
+        cancelAtPeriodEnd: false,
+        canceledAt: unixToIso(subscription.canceled_at) ?? now,
+        lastSyncedAt: now,
+        updatedAt: now,
+      })
+      .onConflictDoUpdate({
+        target: schema.billingSubscriptions.stripeSubscriptionId,
+        set: {
+          status: "canceled",
+          cancelAt: null,
+          cancelAtPeriodEnd: false,
+          canceledAt: unixToIso(subscription.canceled_at) ?? now,
+          lastSyncedAt: now,
+          updatedAt: now,
+        },
+      });
+    return { userId, catalogItem: catalogItem ?? null, subscription, staleSkipped: true };
+  }
 
   // Lock existing subscription row to enforce monotonic terminal-state safety:
   // a Stripe subscription in terminal `canceled` state can never revert to active/trialing.

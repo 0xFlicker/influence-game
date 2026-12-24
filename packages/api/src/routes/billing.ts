@@ -9,7 +9,10 @@ import {
   HouseCreditsError,
 } from "../services/house-credits.js";
 import { reclaimExpiredSuspendedGameCredits } from "../services/frontier-seat-billing.js";
-import { readAdminBillingMarginTelemetry } from "../services/admin-billing-margin.js";
+import {
+  parseAdminBillingWindow,
+  readAdminBillingMarginTelemetry,
+} from "../services/admin-billing-margin.js";
 import {
   BillingError,
   createBillingCheckout,
@@ -325,9 +328,18 @@ export function createBillingRoutes(
   app.get("/api/admin/billing/margin", async (c) => {
     const actorId = c.get("user").id;
     await requireAccountAdmin(db, actorId);
+    const window = parseAdminBillingWindow(c.req.query("window"));
+    if (!window) {
+      throw new BillingError(
+        "invalid_window",
+        "Window must be one of 24h, 7d, 30d, or all.",
+        400,
+      );
+    }
     const config = getConfig();
     const telemetry = await readAdminBillingMarginTelemetry(db, {
       stripeMode: config.mode,
+      window,
     });
     return c.json(telemetry);
   });

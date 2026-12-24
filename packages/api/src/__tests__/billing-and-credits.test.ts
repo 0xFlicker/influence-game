@@ -55,9 +55,16 @@ import {
   reclaimExpiredSuspendedGameCredits,
   refundFrontierSeatsOnGameCancelled,
   reserveCustomGameHostCreditsInTransaction,
+  reserveFrontierSeatOnJoinInTransaction,
   settleFrontierSeatsOnGameCompleted,
   transferGameCreditReservationsOnRetry,
 } from "../services/frontier-seat-billing.js";
+import { deleteAccount } from "../services/account-deletion.js";
+import {
+  banAccountInTransaction,
+  unbanAccountInTransaction,
+} from "../services/account-bans.js";
+import { processAccountDeletionTask } from "../services/account-deletion-worker.js";
 import { gameModelPolicy } from "@influence/engine/game-model-routing";
 import { setupTestDB } from "./test-utils.js";
 
@@ -152,6 +159,26 @@ function createMockStripeClient() {
       return sub;
     },
 
+    async cancelSubscription(subscriptionId) {
+      const sub = subscriptionsById.get(subscriptionId);
+      if (!sub) {
+        const err = new Error(`No such subscription: ${subscriptionId}`) as Error & {
+          statusCode?: number;
+          code?: string;
+        };
+        err.statusCode = 404;
+        err.code = "resource_missing";
+        throw err;
+      }
+      const canceled = {
+        ...sub,
+        status: "canceled" as const,
+        canceled_at: Math.floor(Date.now() / 1000),
+      } as Stripe.Subscription;
+      subscriptionsById.set(subscriptionId, canceled);
+      return canceled;
+    },
+
     async retrieveInvoice(invoiceId) {
       const inv = invoicesById.get(invoiceId);
       if (!inv) throw new Error(`Mock Invoice ${invoiceId} not found`);
@@ -195,12 +222,12 @@ function createMockStripeClient() {
 }
 
 describe("Phase 0 billing migration policy", () => {
-  test("0221_stripe_billing_and_credits.sql passes additive release migration checks", () => {
-    const migration = path.resolve(
-      import.meta.dir,
-      "../../drizzle/0221_stripe_billing_and_credits.sql",
-    );
-    expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
+  test("0221_stripe_billing_and_credits.sql and 0226_account_deletion_stripe_tasks.sql pass additive release migration checks", () => {
+    const migrations = [
+      path.resolve(import.meta.dir, "../../drizzle/0221_stripe_billing_and_credits.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0226_account_deletion_stripe_tasks.sql"),
+    ];
+    expect(inspectReleaseMigrationFiles(migrations)).toEqual([]);
   });
 });
 
@@ -1978,7 +2005,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(177);
   });
 
-  test("Slice 1D: Owner Learning Review tiers, 6h Game Master cooldown, credit-funded extras, and refunds", async () => {
+  test("Slice 1D: Owner Learning Review tiers, unlimited Game Master Pass reviews, credit-funded extras, and refunds", async () => {
     const now = new Date("2026-08-04T12:00:00.000Z");
     const freeFixture = await insertPlayedOwnerLearningAgent(db, {
       completedAt: "2026-08-04T01:00:00.000Z",
@@ -2050,7 +2077,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const passEligible = (await passEligibleRes.json()) as typeof freeEligible;
     expect(passEligible.canSelectModelTier).toBe(true);
     expect(passEligible.reviewPricing.hasGameMasterPass).toBe(true);
-    expect(passEligible.reviewPricing.rollingCooldownHours).toBe(6);
+    expect(passEligible.reviewPricing.rollingCooldownHours).toBe(0);
     expect(passEligible.reviewPricing.tiers.high_craft.includedWithEarned).toBe(true);
 
     // 2. Free user requesting high_craft without explicit useHouseCredits -> 403
@@ -2175,7 +2202,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(settled).toBe(true);
     expect((await readHouseCreditWallet(db, freeFixture.ownerUserId)).totalCredits).toBe(25);
 
-    // 5. Game Master Pass user gets High-Craft at 0 cr on earned review + 6h rolling cooldown
+    // 5. Game Master Pass user gets High-Craft at 0 cr with unlimited reviews (0h rolling cooldown)
     const passHcRes = await app.request("/api/agent-learning/reviews", {
       method: "POST",
       headers: {
@@ -2199,7 +2226,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       .where(eq(schema.agentLearningReviews.id, passHcBody.reviewId));
     expect(passReviewRow?.selectedModel).toBe("openai:gpt-6.2-sol");
 
-    // Close Pass review cleanly and insert a newer completed game so only the 6h rolling cooldown applies
+    // Close Pass review cleanly and verify Pass user can immediately start another Balanced/High-Craft review at 0 cr
     await failFixtureOwnerLearningReview(db, {
       reviewId: passHcBody.reviewId,
       failureCode: "provider_error",
@@ -2247,13 +2274,10 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const passAfter = (await passAfterRes.json()) as {
       credit: { mode: string; balance: number; nextAvailableAt: string | null };
     };
-    expect(passAfter.credit.mode).toBe("metered");
-    expect(passAfter.credit.balance).toBe(0);
-    expect(passAfter.credit.nextAvailableAt).toBe(
-      new Date(now.getTime() + 6 * 3_600_000).toISOString(),
-    );
+    expect(passAfter.credit.mode).toBe("unlimited");
+    expect(passAfter.credit.nextAvailableAt).toBeNull();
 
-    // Pass user can bypass the 6h cooldown with 20 House Credits for an extra Balanced review
+    // Pass user can immediately start another Balanced review at 0 cr (no cooldown, no credit charge)
     await db.transaction(async (tx) => {
       await grantPurchasedCredits(tx, {
         ledgerId: `olr-pass-grant-${randomUUID()}`,
@@ -2273,12 +2297,11 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         gameIds: [passFixture.gameId],
         idempotencyKey: "pass-extra-balanced",
         modelTier: "balanced",
-        useHouseCredits: true,
       }),
     });
     expect(extraRes.status).toBe(200);
     expect((await extraRes.json()) as { status: string }).toMatchObject({ status: "started" });
-    expect((await readHouseCreditWallet(db, passFixture.ownerUserId)).totalCredits).toBe(30);
+    expect((await readHouseCreditWallet(db, passFixture.ownerUserId)).totalCredits).toBe(50);
   });
 
   test("Slice 1D: GET /api/admin/billing/margin reports MRR, revenue, paid-game gross margin, Frontier breakdown, and suspended holds", async () => {
@@ -4054,5 +4077,504 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     // Each owner paid 45 cr x 2 games = 90 cr -> 410 cr remaining
     expect((await readHouseCreditWallet(db, ownerA.id)).totalCredits).toBe(410);
     expect((await readHouseCreditWallet(db, ownerB.id)).totalCredits).toBe(410);
+  });
+
+  test("account deletion cancels active Pass, pauses wallet, cancels hosted waiting custom lobby, skips memory jobs, and disables public impressions", async () => {
+    const owner = await seedUser("del-owner");
+    const guest = await seedUser("del-guest");
+
+    // Active Game Master Pass + monthly & purchased credits
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_del_active_1",
+      userId: owner.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_del_1",
+      stripeProductId: "prod_VnYJVwKOeCdaJN",
+      stripePriceId: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+      planId: "game_master",
+      status: "active",
+    });
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: `del-monthly-${randomUUID()}`,
+        userId: owner.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Monthly grant",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: `del-purch-${randomUUID()}`,
+        userId: owner.id,
+        credits: 500,
+        description: "Pack grant",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: `del-guest-purch-${randomUUID()}`,
+        userId: guest.id,
+        credits: 500,
+        description: "Guest pack grant",
+      });
+    });
+
+    const ownerAgent = await createOwnedAgentProfile(db, { userId: owner.id }, {
+      name: "DelAgent",
+      personality: "A calm diplomat who keeps notes across rounds.",
+    });
+    const guestAgent = await createOwnedAgentProfile(db, { userId: guest.id }, {
+      name: "GuestAgent",
+      personality: "A fierce tactician who enters custom lobbies.",
+    });
+    await db
+      .update(schema.agentProfiles)
+      .set({ publicImpressionsEnabled: true })
+      .where(eq(schema.agentProfiles.id, ownerAgent.profile.id));
+
+    // Hosted waiting custom lobby with a guest Frontier seat reservation
+    const customGameId = randomUUID();
+    const guestSeatId = randomUUID();
+    await db.insert(schema.games).values({
+      id: customGameId,
+      slug: `del-custom-${customGameId.slice(0, 6)}`,
+      gameKind: "influence",
+      trackType: "custom",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: JSON.stringify({
+        customHostBilling: {
+          version: 1,
+          hostUserId: owner.id,
+          gameKind: "influence",
+          quotedCredits: 150,
+          playerCount: 6,
+          operatorExempt: false,
+        },
+      }),
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: guestSeatId,
+      gameId: customGameId,
+      userId: guest.id,
+      agentProfileId: guestAgent.profile.id,
+      persona: JSON.stringify({ name: "GuestAgent", personality: "Tactician" }),
+      agentConfig: "{}",
+    });
+    await db.transaction((tx) =>
+      reserveFrontierSeatOnJoinInTransaction(tx, {
+        gameId: customGameId,
+        seatId: guestSeatId,
+        userId: guest.id,
+        agentProfileId: guestAgent.profile.id,
+        gameKind: "influence",
+        maxPlayers: 6,
+        config: {},
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        authorizedFrontierCredits: 45,
+      }),
+    );
+    expect((await readHouseCreditWallet(db, guest.id)).totalCredits).toBe(455);
+
+    // Queued memory compaction job for the deleted owner
+    const completedGameId = randomUUID();
+    await db.insert(schema.games).values({
+      id: completedGameId,
+      slug: `del-comp-${completedGameId.slice(0, 6)}`,
+      gameKind: "influence",
+      status: "completed",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: "{}",
+    });
+    await db.insert(schema.agentMemoryCompactionJobs).values({
+      id: randomUUID(),
+      agentProfileId: ownerAgent.profile.id,
+      ownerUserId: owner.id,
+      gameId: completedGameId,
+      gameKind: "influence",
+      status: "queued",
+    });
+
+    await deleteAccount(db, owner.id);
+
+    // Subscription locally canceled + durable Stripe cancel task enqueued
+    const [sub] = await db
+      .select()
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_del_active_1"));
+    expect(sub?.status).toBe("canceled");
+
+    const tasks = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.userId, owner.id));
+    const stripeTask = tasks.find((t) => t.provider === "stripe_subscription");
+    expect(stripeTask?.target).toBe("test:sub_del_active_1");
+
+    // Wallet paused and monthly allowance expired
+    const ownerWallet = await readHouseCreditWallet(db, owner.id);
+    expect(ownerWallet.paused).toBe(true);
+    expect(ownerWallet.monthlyBalance).toBe(0);
+
+    // Waiting custom lobby canceled and guest's Frontier reservation refunded 100%
+    const [cancelledGame] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, customGameId));
+    expect(cancelledGame?.status).toBe("cancelled");
+    expect((await readHouseCreditWallet(db, guest.id)).totalCredits).toBe(500);
+
+    // Queued memory compaction job skipped & public impressions disabled
+    const [memJob] = await db
+      .select()
+      .from(schema.agentMemoryCompactionJobs)
+      .where(eq(schema.agentMemoryCompactionJobs.ownerUserId, owner.id));
+    expect(memJob?.status).toBe("skipped");
+    expect(memJob?.errorCode).toBe("account_deleted");
+
+    const [updatedAgent] = await db
+      .select({ publicImpressionsEnabled: schema.agentProfiles.publicImpressionsEnabled })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.id, ownerAgent.profile.id));
+    expect(updatedAgent?.publicImpressionsEnabled).toBe(false);
+
+    // Worker executes stripe_subscription cancellation cleanly
+    const seenProviders: string[] = [];
+    while (
+      await processAccountDeletionTask(db, async (task) => {
+        seenProviders.push(`${task.provider}:${task.target}`);
+      })
+    ) {
+      // drain
+    }
+    expect(seenProviders).toContain("stripe_subscription:test:sub_del_active_1");
+  });
+
+  test("admin ban cancels Pass, pauses wallet while preserving purchased credits for unban, cancels waiting lobbies, refunds guest seats, and guards late webhooks", async () => {
+    await seedRBAC(db);
+    const admin = await seedUser("ban-admin");
+    const target = await seedUser("ban-target");
+    const bystander = await seedUser("ban-bystander");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: admin.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+
+    await db.insert(schema.billingCustomers).values({
+      userId: target.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_ban_target_1",
+    });
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_ban_active_1",
+      userId: target.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_ban_target_1",
+      stripeProductId: "prod_VnYJVwKOeCdaJN",
+      stripePriceId: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+      planId: "game_master",
+      status: "active",
+    });
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: `ban-monthly-${randomUUID()}`,
+        userId: target.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Monthly grant",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: `ban-purch-${randomUUID()}`,
+        userId: target.id,
+        credits: 400,
+        description: "Purchased credits",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: `ban-by-purch-${randomUUID()}`,
+        userId: bystander.id,
+        credits: 300,
+        description: "Bystander credits",
+      });
+    });
+
+    const targetAgent = await createOwnedAgentProfile(db, { userId: target.id }, {
+      name: "BannedBot",
+      personality: "Plays aggressively in every round.",
+    });
+    const bystanderAgent = await createOwnedAgentProfile(db, { userId: bystander.id }, {
+      name: "BystanderBot",
+      personality: "Joins custom games cleanly.",
+    });
+
+    // 1) Hosted waiting custom lobby owned by target (with bystander Frontier seat)
+    const hostedGameId = randomUUID();
+    const bystanderSeatId = randomUUID();
+    await db.insert(schema.games).values({
+      id: hostedGameId,
+      slug: `ban-hosted-${hostedGameId.slice(0, 6)}`,
+      gameKind: "influence",
+      trackType: "custom",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: JSON.stringify({
+        customHostBilling: {
+          version: 1,
+          hostUserId: target.id,
+          gameKind: "influence",
+          quotedCredits: 150,
+          playerCount: 6,
+          operatorExempt: false,
+        },
+      }),
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: bystanderSeatId,
+      gameId: hostedGameId,
+      userId: bystander.id,
+      agentProfileId: bystanderAgent.profile.id,
+      persona: JSON.stringify({ name: "BystanderBot", personality: "Clean" }),
+      agentConfig: "{}",
+    });
+    await db.transaction((tx) =>
+      reserveFrontierSeatOnJoinInTransaction(tx, {
+        gameId: hostedGameId,
+        seatId: bystanderSeatId,
+        userId: bystander.id,
+        agentProfileId: bystanderAgent.profile.id,
+        gameKind: "influence",
+        maxPlayers: 6,
+        config: {},
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        authorizedFrontierCredits: 45,
+      }),
+    );
+
+    // 2) Another waiting lobby where target holds a Frontier seat
+    const otherGameId = randomUUID();
+    const targetSeatId = randomUUID();
+    await db.insert(schema.games).values({
+      id: otherGameId,
+      slug: `ban-other-${otherGameId.slice(0, 6)}`,
+      gameKind: "influence",
+      trackType: "free",
+      status: "waiting",
+      minPlayers: 6,
+      maxPlayers: 6,
+      config: "{}",
+    });
+    await db.insert(schema.gamePlayers).values({
+      id: targetSeatId,
+      gameId: otherGameId,
+      userId: target.id,
+      agentProfileId: targetAgent.profile.id,
+      persona: JSON.stringify({ name: "BannedBot", personality: "Aggressive" }),
+      agentConfig: "{}",
+    });
+    await db.transaction((tx) =>
+      reserveFrontierSeatOnJoinInTransaction(tx, {
+        gameId: otherGameId,
+        seatId: targetSeatId,
+        userId: target.id,
+        agentProfileId: targetAgent.profile.id,
+        gameKind: "influence",
+        maxPlayers: 6,
+        config: {},
+        modelPreference: { catalogId: "anthropic:claude-opus-5-5" },
+        authorizedFrontierCredits: 45,
+      }),
+    );
+
+    // Ban target
+    const banResult = await db.transaction((tx) =>
+      banAccountInTransaction(tx, {
+        userId: target.id,
+        actorId: admin.id,
+        reason: "Abuse test",
+      }),
+    );
+    expect(banResult.cancelledSubscriptionsCount).toBe(1);
+    expect(banResult.cancelledWaitingGames.map((g) => g.id)).toEqual([hostedGameId]);
+
+    // Hosted custom game canceled & bystander refunded 100%
+    const [hostedGame] = await db
+      .select()
+      .from(schema.games)
+      .where(eq(schema.games.id, hostedGameId));
+    expect(hostedGame?.status).toBe("cancelled");
+    expect((await readHouseCreditWallet(db, bystander.id)).totalCredits).toBe(300);
+
+    // Target removed from other waiting lobby, Frontier reservation refunded, monthly expired, purchased preserved, wallet paused
+    const remainingTargetSeats = await db
+      .select()
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.id, targetSeatId));
+    expect(remainingTargetSeats).toHaveLength(0);
+
+    const bannedWallet = await readHouseCreditWallet(db, target.id);
+    expect(bannedWallet.paused).toBe(true);
+    expect(bannedWallet.monthlyBalance).toBe(0);
+    expect(bannedWallet.purchasedGrant).toBe(400);
+
+    const banTasks = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.userId, target.id));
+    expect(banTasks.map((t) => `${t.provider}:${t.target}`)).toContain(
+      "stripe_subscription:test:sub_ban_active_1",
+    );
+
+    // Late webhook arriving after ban must NOT reactivate entitlement and must enqueue remote cancel
+    const lateSub = {
+      id: "sub_ban_late_2",
+      object: "subscription",
+      customer: "cus_ban_target_1",
+      status: "active",
+      cancel_at: null,
+      cancel_at_period_end: false,
+      canceled_at: null,
+      items: {
+        data: [
+          {
+            current_period_start: 1797600000,
+            current_period_end: 1800192000,
+            price: {
+              id: "price_1UlxCX2QlHmoCOWyE7gexo0W",
+              product: "prod_VnYJVwKOeCdaJN",
+            },
+          },
+        ],
+      },
+      metadata: { userId: target.id, planId: "game_master" },
+    } as unknown as Stripe.Subscription;
+    mock.subscriptionsById.set(lateSub.id, lateSub);
+
+    const { payload, signature } = await mock.signWebhook({
+      id: `evt_late_ban_${randomUUID()}`,
+      object: "event",
+      type: "customer.subscription.created",
+      livemode: false,
+      data: { object: { id: "sub_ban_late_2" } },
+    });
+    const hookRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": signature },
+      body: payload,
+    });
+    expect(hookRes.status).toBe(200);
+
+    const [lateSubRow] = await db
+      .select()
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_ban_late_2"));
+    expect(lateSubRow?.status).toBe("canceled");
+
+    const tasksAfterLate = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(eq(schema.accountDeletionTasks.userId, target.id));
+    expect(tasksAfterLate.map((t) => `${t.provider}:${t.target}`)).toContain(
+      "stripe_subscription:test:sub_ban_late_2",
+    );
+
+    // Admin unban restores wallet access & preserves purchased credits (without restarting Pass)
+    await db.transaction((tx) =>
+      unbanAccountInTransaction(tx, { userId: target.id, actorId: admin.id }),
+    );
+    const unbannedWallet = await readHouseCreditWallet(db, target.id);
+    expect(unbannedWallet.paused).toBe(false);
+    expect(unbannedWallet.purchasedGrant).toBe(400);
+    expect(unbannedWallet.totalCredits).toBe(400);
+  });
+
+  test("GET /api/admin/billing/margin supports window filter and aggregates post-game Visual/Audio production credit burn separately from admin telemetry", async () => {
+    await seedRBAC(db);
+    const admin = await seedUser("prod-margin-admin");
+    const player = await seedUser("prod-margin-player");
+    const [adminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: admin.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+
+    const now = new Date();
+    const tenDaysAgo = new Date(now.getTime() - 10 * 24 * 3_600_000);
+    const twoHoursAgo = new Date(now.getTime() - 2 * 3_600_000);
+
+    await db.insert(schema.creditLedgerEntries).values([
+      {
+        userId: player.id,
+        operationKind: "visual_scene",
+        targetId: "scene-recent",
+        entryType: "debit",
+        providerCostMicrousd: 60_000,
+        billedMillicredits: 19_000,
+        pricingSource: "visual_pricing",
+        createdAt: twoHoursAgo,
+      },
+      {
+        userId: player.id,
+        operationKind: "audio_track",
+        targetId: "audio-old",
+        entryType: "debit",
+        providerCostMicrousd: 250_000,
+        billedMillicredits: 75_000,
+        pricingSource: "audio_pricing",
+        createdAt: tenDaysAgo,
+      },
+      {
+        userId: admin.id,
+        operationKind: "visual_scene",
+        targetId: "scene-admin",
+        entryType: "admin_telemetry",
+        providerCostMicrousd: 60_000,
+        billedMillicredits: 19_000,
+        pricingSource: "visual_pricing",
+        createdAt: twoHoursAgo,
+      },
+    ]);
+
+    const adminToken = await createSessionToken(admin.id);
+
+    const invalidRes = await app.request("/api/admin/billing/margin?window=bogus", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(invalidRes.status).toBe(400);
+
+    const res24h = await app.request("/api/admin/billing/margin?window=24h", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(res24h.status).toBe(200);
+    const body24h = (await res24h.json()) as {
+      window: string;
+      production: {
+        userPaidNetCredits: number;
+        userPaidProviderCostUsd: number;
+        adminMeteredCredits: number;
+        byOperationKind: Array<{ operationKind: string; userPaidNetCredits: number; adminMeteredCredits: number }>;
+      };
+    };
+    expect(body24h.window).toBe("24h");
+    expect(body24h.production.userPaidNetCredits).toBe(19);
+    expect(body24h.production.userPaidProviderCostUsd).toBe(0.06);
+    expect(body24h.production.adminMeteredCredits).toBe(19);
+
+    const resAll = await app.request("/api/admin/billing/margin?window=all", {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    });
+    expect(resAll.status).toBe(200);
+    const bodyAll = (await resAll.json()) as typeof body24h;
+    expect(bodyAll.window).toBe("all");
+    expect(bodyAll.production.userPaidNetCredits).toBe(94);
+    expect(bodyAll.production.userPaidProviderCostUsd).toBe(0.31);
+    expect(bodyAll.production.adminMeteredCredits).toBe(19);
   });
 });

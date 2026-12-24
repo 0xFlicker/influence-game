@@ -133,11 +133,10 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
       "Free tier: extra Balanced reviews during cooldown (20 cr), High-Craft (35 cr), or Flagship (75 cr). Game Master Pass includes unlimited Balanced & High-Craft reviews at 0 cr (Flagship 75 cr).",
   },
   {
-    label: "Scene-level Visual + Audio + MP4 upgrades",
-    estimate: "Coming soon",
+    label: "Post-game Voice Audio & Illustrated Visuals",
+    estimate: "Exact upfront quote",
     detail:
-      "Upgrade standout moments from completed games with exact upfront credit quotes.",
-    stage: "Coming with Studio update",
+      "Upgrade any completed Influence or Werewolf replay with full-cast voice acting, narration, or illustrated scenes—quoted upfront from the finished game and unlocked permanently for everyone.",
   },
 ];
 

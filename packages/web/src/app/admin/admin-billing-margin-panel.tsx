@@ -6,8 +6,17 @@ import {
   getAdminBillingMargin,
   reclaimExpiredSuspendedCredits,
   releaseAdminGameCredits,
+  syncAdminBillingCatalog,
   type AdminBillingMarginTelemetry,
+  type AdminBillingWindow,
 } from "@/lib/billing-api";
+
+const WINDOW_OPTIONS: ReadonlyArray<{ id: AdminBillingWindow; label: string }> = [
+  { id: "24h", label: "24h" },
+  { id: "7d", label: "7d" },
+  { id: "30d", label: "30d" },
+  { id: "all", label: "All time" },
+];
 
 function formatUsd(amount: number): string {
   return `$${amount.toFixed(2)}`;
@@ -24,19 +33,42 @@ function reasonLabel(reason: string): string {
   return reason;
 }
 
+function productionOpLabel(kind: string): string {
+  switch (kind) {
+    case "visual_scene":
+      return "Visual Scenes";
+    case "audio_track":
+      return "Voice Audio Tracks";
+    case "audio_clip_retake":
+      return "Audio Retakes";
+    case "render_export":
+      return "Video Exports";
+    case "render_trailer":
+      return "Trailers";
+    case "house_cut":
+      return "House Cuts";
+    case "episode_name":
+      return "Episode Titles";
+    case "studio_copilot":
+      return "Studio Copilot";
+    default:
+      return kind;
+  }
+}
+
 export function AdminBillingMarginPanel() {
+  const [windowKey, setWindowKey] = useState<AdminBillingWindow>("30d");
   const [data, setData] = useState<AdminBillingMarginTelemetry | null>(null);
-  const [expanded, setExpanded] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [busyId, setBusyId] = useState<string | null>(null);
+  const [busyAction, setBusyAction] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
+  const load = useCallback(async (targetWindow: AdminBillingWindow, signal?: AbortSignal) => {
     setLoading(true);
     setError(null);
     try {
-      const next = await getAdminBillingMargin(signal);
+      const next = await getAdminBillingMargin(targetWindow, signal);
       if (
         !signal?.aborted &&
         next &&
@@ -63,13 +95,13 @@ export function AdminBillingMarginPanel() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void load(controller.signal);
+    void load(windowKey, controller.signal);
     return () => controller.abort();
-  }, [load]);
+  }, [load, windowKey]);
 
   async function handleRelease(gameId: string) {
-    if (busyId) return;
-    setBusyId(gameId);
+    if (busyAction) return;
+    setBusyAction(gameId);
     setNotice(null);
     setError(null);
     try {
@@ -77,17 +109,17 @@ export function AdminBillingMarginPanel() {
       setNotice(
         `Released ${res.totalRefundedCredits.toLocaleString()} credits (${res.refundedCount} reservation${res.refundedCount === 1 ? "" : "s"}) and cancelled game.`,
       );
-      await load();
+      await load(windowKey);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not release credits.");
     } finally {
-      setBusyId(null);
+      setBusyAction(null);
     }
   }
 
   async function handleSweepExpired() {
-    if (busyId) return;
-    setBusyId("sweep");
+    if (busyAction) return;
+    setBusyAction("sweep");
     setNotice(null);
     setError(null);
     try {
@@ -97,138 +129,203 @@ export function AdminBillingMarginPanel() {
           ? `Reclaimed ${res.reclaimedGames.length} expired game(s) (${res.totalRefundedCredits.toLocaleString()} cr refunded). ${res.skippedWithinGraceCount} still inside 24h recovery window.`
           : `No games past the 24h recovery window (${res.skippedWithinGraceCount} held within grace window).`,
       );
-      await load();
+      await load(windowKey);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : "Could not sweep expired holds.");
     } finally {
-      setBusyId(null);
+      setBusyAction(null);
+    }
+  }
+
+  async function handleSyncCatalog() {
+    if (busyAction) return;
+    setBusyAction("sync-catalog");
+    setNotice(null);
+    setError(null);
+    try {
+      const res = await syncAdminBillingCatalog();
+      setNotice(
+        `Synced ${res.syncedCount} active Stripe ${res.stripeMode} catalog item${res.syncedCount === 1 ? "" : "s"} (deactivated ${res.deactivatedCount}${res.skippedProducts.length > 0 ? `, skipped ${res.skippedProducts.length}` : ""}).`,
+      );
+      await load(windowKey);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not sync Stripe catalog.");
+    } finally {
+      setBusyAction(null);
     }
   }
 
   const holdsCount = data?.suspendedHolds?.length ?? 0;
+  const prod = data?.production;
+  const totalUserCreditsBurned =
+    (data?.credits.settledNetCredits ?? 0) + (prod?.userPaidNetCredits ?? 0);
+  const totalActiveHeldCredits =
+    (data?.credits.reservedCredits ?? 0) + (prod?.activeHeldCredits ?? 0);
 
   return (
-    <section className="mb-8 rounded-xl border border-white/10 bg-white/[0.02] p-5 space-y-4">
-      <div className="flex flex-wrap items-center justify-between gap-3">
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <h2 className="text-xs font-semibold uppercase tracking-wider text-white/60">
-              Billing Margin &amp; Credit Holds
-            </h2>
+          <div className="flex flex-wrap items-center gap-2">
+            <h1 className="text-2xl font-semibold tracking-tight text-white">
+              Billing &amp; Credit Margin
+            </h1>
             {data && (
-              <span className="rounded-full border border-white/15 px-2 py-0.5 text-[10px] font-mono uppercase text-white/50">
-                {data.stripeMode}
+              <span
+                className={`rounded-full border px-2.5 py-0.5 text-[11px] font-mono uppercase ${
+                  data.stripeMode === "live"
+                    ? "border-emerald-400/40 bg-emerald-500/15 text-emerald-200"
+                    : "border-amber-400/40 bg-amber-500/15 text-amber-200"
+                }`}
+              >
+                Stripe {data.stripeMode}
               </span>
             )}
             {holdsCount > 0 && (
-              <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-200">
+              <span className="rounded-full border border-amber-400/40 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-semibold text-amber-200">
                 {holdsCount} suspended hold{holdsCount === 1 ? "" : "s"}
               </span>
             )}
           </div>
-          <p className="text-xs text-white/40 mt-0.5">
-            House Credits burn vs. recorded provider COGS and 24-hour recovery holds.
+          <p className="text-sm text-white/55 mt-1">
+            Subscriptions, credit burn across gameplay and post-game visuals/audio, provider COGS, and 24-hour recovery holds.
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Billing telemetry window"
+            className="inline-flex rounded-lg border border-white/15 bg-white/[0.03] p-0.5"
+          >
+            {WINDOW_OPTIONS.map((opt) => (
+              <button
+                key={opt.id}
+                type="button"
+                aria-pressed={windowKey === opt.id}
+                onClick={() => setWindowKey(opt.id)}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                  windowKey === opt.id
+                    ? "bg-white/15 text-white"
+                    : "text-white/55 hover:text-white"
+                }`}
+              >
+                {opt.label}
+              </button>
+            ))}
+          </div>
+
           <button
             type="button"
-            disabled={busyId !== null}
-            onClick={() => void handleSweepExpired()}
-            className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/80 hover:bg-white/10 disabled:opacity-50"
+            disabled={busyAction !== null}
+            onClick={() => void handleSyncCatalog()}
+            className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white/85 hover:bg-white/10 disabled:opacity-50"
           >
-            {busyId === "sweep" ? "Sweeping…" : "Sweep >24h Holds"}
+            {busyAction === "sync-catalog" ? "Syncing…" : "Sync Stripe Catalog"}
           </button>
+
           <button
             type="button"
-            onClick={() => setExpanded((v) => !v)}
-            className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/80 hover:bg-white/10"
+            disabled={busyAction !== null}
+            onClick={() => void handleSweepExpired()}
+            className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-white/85 hover:bg-white/10 disabled:opacity-50"
           >
-            {expanded ? "Hide Breakdown" : "Show Breakdown"}
+            {busyAction === "sweep" ? "Sweeping…" : "Sweep >24h Holds"}
           </button>
         </div>
       </div>
 
       {notice && (
-        <p role="status" className="text-xs text-emerald-300">
+        <p role="status" className="rounded-lg border border-emerald-400/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-200">
           {notice}
         </p>
       )}
       {error && (
-        <p role="alert" className="text-xs text-red-300">
+        <p role="alert" className="rounded-lg border border-red-400/30 bg-red-500/10 px-3.5 py-2 text-xs text-red-200">
           {error}
         </p>
       )}
 
       {loading && !data ? (
-        <p className="text-xs text-white/40">Loading margin telemetry…</p>
+        <p className="text-sm text-white/45">Loading billing &amp; margin telemetry…</p>
       ) : data ? (
         <>
-          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
-            <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-              <div className="text-[11px] text-white/40">Active Pass Subs</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-white">
+          <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3">
+            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+              <div className="text-[11px] uppercase tracking-wider text-white/45">Active Pass Subs</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
                 {data.subscriptions.activeCount}
               </div>
-              <div className="text-[11px] font-mono text-white/40">
+              <div className="text-xs font-mono text-white/45 mt-0.5">
                 Est. MRR {formatCents(data.subscriptions.estimatedMrrCents)}
               </div>
             </div>
 
-            <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-              <div className="text-[11px] text-white/40">Fulfilled Revenue</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-white">
+            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+              <div className="text-[11px] uppercase tracking-wider text-white/45">Fulfilled Revenue</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
                 {formatCents(data.checkouts.grossRevenueCents)}
               </div>
-              <div className="text-[11px] font-mono text-white/40">
-                {data.checkouts.fulfilledCount} checkouts
+              <div className="text-xs font-mono text-white/45 mt-0.5">
+                {data.checkouts.fulfilledCount} checkout{data.checkouts.fulfilledCount === 1 ? "" : "s"}
               </div>
             </div>
 
-            <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-              <div className="text-[11px] text-white/40">Credits Settled (Net)</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-white">
-                {data.credits.settledNetCredits.toLocaleString()} cr
+            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+              <div className="text-[11px] uppercase tracking-wider text-white/45">User Credits Burned</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
+                {totalUserCreditsBurned.toLocaleString()} cr
               </div>
-              <div className="text-[11px] font-mono text-white/40">
-                {formatUsd(data.credits.settledNetRetailUsd)} retail · {data.credits.reservedCredits.toLocaleString()} held
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-              <div className="text-[11px] text-white/40">Paid-Game Provider COGS</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-white">
-                {formatUsd(data.paidGamesMargin.providerCostUsd)}
-              </div>
-              <div className="text-[11px] font-mono text-white/40">
-                {data.paidGamesMargin.paidGameCount} settled game{data.paidGamesMargin.paidGameCount === 1 ? "" : "s"}
+              <div className="text-xs font-mono text-white/45 mt-0.5">
+                {formatUsd(totalUserCreditsBurned * 0.01)} retail · {totalActiveHeldCredits.toLocaleString()} held
               </div>
             </div>
 
-            <div className="rounded-lg border border-white/10 bg-black/20 p-3">
-              <div className="text-[11px] text-white/40">Paid-Game Gross Margin</div>
-              <div className="mt-1 font-mono text-lg font-semibold text-emerald-300">
+            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+              <div className="text-[11px] uppercase tracking-wider text-white/45">Gameplay Margin</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
                 {data.paidGamesMargin.grossMarginPct !== null
                   ? `${data.paidGamesMargin.grossMarginPct}%`
                   : "—"}
               </div>
-              <div className="text-[11px] font-mono text-white/40">
-                {formatUsd(data.paidGamesMargin.grossMarginUsd)} net
+              <div className="text-xs font-mono text-white/45 mt-0.5">
+                {formatUsd(data.paidGamesMargin.providerCostUsd)} COGS · {data.paidGamesMargin.paidGameCount} game{data.paidGamesMargin.paidGameCount === 1 ? "" : "s"}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+              <div className="text-[11px] uppercase tracking-wider text-white/45">Post-Game Media Burn</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold text-white tabular-nums">
+                {(prod?.userPaidNetCredits ?? 0).toLocaleString()} cr
+              </div>
+              <div className="text-xs font-mono text-white/45 mt-0.5">
+                {prod?.userPaidGrossMarginPct !== null && prod?.userPaidGrossMarginPct !== undefined
+                  ? `${prod.userPaidGrossMarginPct}% margin · ${formatUsd(prod.userPaidProviderCostUsd)} COGS`
+                  : `${formatUsd(prod?.userPaidProviderCostUsd ?? 0)} COGS`}
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+              <div className="text-[11px] uppercase tracking-wider text-white/45">Admin Studio Spend</div>
+              <div className="mt-1.5 font-mono text-xl font-semibold text-white/80 tabular-nums">
+                {(prod?.adminMeteredCredits ?? 0).toLocaleString()} cr
+              </div>
+              <div className="text-xs font-mono text-white/45 mt-0.5">
+                {formatUsd(prod?.adminMeteredProviderCostUsd ?? 0)} COGS (operator)
               </div>
             </div>
           </div>
 
           {data.suspendedHolds.length > 0 && (
-            <div className="space-y-2">
-              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-amber-200/80">
+            <section className="rounded-xl border border-amber-400/25 bg-amber-500/[0.04] p-4 space-y-3">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-amber-200/85">
                 Suspended Games Holding Credits ({data.recoveryGraceHours}h Recovery Window)
-              </h3>
-              <div className="divide-y divide-white/10 rounded-lg border border-amber-400/20 bg-amber-500/[0.04]">
+              </h2>
+              <div className="divide-y divide-white/10">
                 {data.suspendedHolds.map((hold) => (
                   <div
                     key={hold.gameId}
-                    className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 text-xs"
+                    className="flex flex-wrap items-center justify-between gap-3 py-2.5 text-xs"
                   >
                     <div className="space-y-0.5">
                       <div className="flex items-center gap-2">
@@ -238,14 +335,14 @@ export function AdminBillingMarginPanel() {
                         >
                           {hold.slug}
                         </Link>
-                        <span className="uppercase text-[10px] text-white/40">
+                        <span className="uppercase text-[10px] text-white/45">
                           {hold.gameKind}
                         </span>
                         <span className="font-mono text-amber-200">
                           {hold.lockedCredits.toLocaleString()} cr locked
                         </span>
                       </div>
-                      <p className="text-[11px] text-white/50">
+                      <p className="text-[11px] text-white/55">
                         Suspended {hold.hoursSuspended}h ago ·{" "}
                         {hold.eligibleForAutoRefund
                           ? "Past 24h window — eligible for auto-refund"
@@ -254,97 +351,141 @@ export function AdminBillingMarginPanel() {
                     </div>
                     <button
                       type="button"
-                      disabled={busyId !== null}
+                      disabled={busyAction !== null}
                       onClick={() => void handleRelease(hold.gameId)}
                       className="rounded-lg border border-red-400/40 bg-red-500/15 px-3 py-1.5 text-xs font-medium text-red-200 hover:bg-red-500/25 disabled:opacity-50"
                     >
-                      {busyId === hold.gameId
+                      {busyAction === hold.gameId
                         ? "Refunding…"
                         : "Cancel & Refund 100%"}
                     </button>
                   </div>
                 ))}
               </div>
-            </div>
+            </section>
           )}
 
-          {expanded && (
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pt-2 border-t border-white/10">
-              <div className="space-y-2">
-                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/50">
-                  Credits by Category
-                </h3>
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <section className="rounded-xl border border-white/10 bg-white/[0.02] p-5 space-y-3">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-white/55">
+                Gameplay &amp; Review Credits
+              </h2>
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="text-[11px] text-white/45 border-b border-white/10">
+                    <tr>
+                      <th className="py-1.5 pr-3">Category</th>
+                      <th className="py-1.5 pr-3 text-right">Settled Net</th>
+                      <th className="py-1.5 pr-3 text-right">Rebates</th>
+                      <th className="py-1.5 pr-3 text-right">Refunded</th>
+                      <th className="py-1.5 text-right">Held</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5 font-mono text-white/85 tabular-nums">
+                    {data.credits.byReason.map((row) => (
+                      <tr key={row.reason}>
+                        <td className="py-2 pr-3 font-sans">{reasonLabel(row.reason)}</td>
+                        <td className="py-2 pr-3 text-right">
+                          {row.settledNetCredits.toLocaleString()} cr
+                        </td>
+                        <td className="py-2 pr-3 text-right text-white/55">
+                          {row.earlyExitRebatedCredits.toLocaleString()}
+                        </td>
+                        <td className="py-2 pr-3 text-right text-white/55">
+                          {row.refundedCredits.toLocaleString()}
+                        </td>
+                        <td className="py-2 text-right text-amber-200">
+                          {row.reservedCredits.toLocaleString()}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+
+            <section className="rounded-xl border border-white/10 bg-white/[0.02] p-5 space-y-3">
+              <h2 className="text-xs font-semibold uppercase tracking-wider text-white/55">
+                Post-Game Visuals, Audio &amp; Studio Burn
+              </h2>
+              {!prod || prod.byOperationKind.length === 0 ? (
+                <p className="text-xs text-white/45">No production credit entries in this window.</p>
+              ) : (
                 <div className="overflow-x-auto">
                   <table className="w-full text-xs text-left">
-                    <thead className="text-[11px] text-white/40 border-b border-white/10">
+                    <thead className="text-[11px] text-white/45 border-b border-white/10">
                       <tr>
-                        <th className="py-1.5 pr-3">Category</th>
-                        <th className="py-1.5 pr-3 text-right">Settled Net</th>
-                        <th className="py-1.5 pr-3 text-right">Rebates</th>
-                        <th className="py-1.5 pr-3 text-right">Refunded</th>
-                        <th className="py-1.5 text-right">Held</th>
+                        <th className="py-1.5 pr-3">Operation</th>
+                        <th className="py-1.5 pr-3 text-right">User Paid</th>
+                        <th className="py-1.5 pr-3 text-right">User COGS</th>
+                        <th className="py-1.5 pr-3 text-right">Admin Metered</th>
+                        <th className="py-1.5 text-right">Admin COGS</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-white/5 font-mono text-white/80">
-                      {data.credits.byReason.map((row) => (
-                        <tr key={row.reason}>
-                          <td className="py-1.5 pr-3 font-sans">{reasonLabel(row.reason)}</td>
-                          <td className="py-1.5 pr-3 text-right">
-                            {row.settledNetCredits.toLocaleString()} cr
+                    <tbody className="divide-y divide-white/5 font-mono text-white/85 tabular-nums">
+                      {prod.byOperationKind.map((row) => (
+                        <tr key={row.operationKind}>
+                          <td className="py-2 pr-3 font-sans">
+                            {productionOpLabel(row.operationKind)}
                           </td>
-                          <td className="py-1.5 pr-3 text-right text-white/50">
-                            {row.earlyExitRebatedCredits.toLocaleString()}
+                          <td className="py-2 pr-3 text-right">
+                            {row.userPaidNetCredits.toLocaleString()} cr
                           </td>
-                          <td className="py-1.5 pr-3 text-right text-white/50">
-                            {row.refundedCredits.toLocaleString()}
+                          <td className="py-2 pr-3 text-right text-white/55">
+                            {formatUsd(row.userPaidProviderCostUsd)}
                           </td>
-                          <td className="py-1.5 text-right text-amber-200">
-                            {row.reservedCredits.toLocaleString()}
+                          <td className="py-2 pr-3 text-right text-white/65">
+                            {row.adminMeteredCredits.toLocaleString()} cr
+                          </td>
+                          <td className="py-2 text-right text-white/55">
+                            {formatUsd(row.adminMeteredProviderCostUsd)}
                           </td>
                         </tr>
                       ))}
                     </tbody>
                   </table>
                 </div>
-              </div>
+              )}
+            </section>
+          </div>
 
-              <div className="space-y-2">
-                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-white/50">
-                  Frontier Seat Burn by Model
-                </h3>
-                {data.frontierModels.length === 0 ? (
-                  <p className="text-xs text-white/40">No Frontier seats settled yet.</p>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-xs text-left">
-                      <thead className="text-[11px] text-white/40 border-b border-white/10">
-                        <tr>
-                          <th className="py-1.5 pr-3">Model</th>
-                          <th className="py-1.5 pr-3 text-right">Settled</th>
-                          <th className="py-1.5 pr-3 text-right">Early Exit</th>
-                          <th className="py-1.5 text-right">Net Credits</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-white/5 font-mono text-white/80">
-                        {data.frontierModels.slice(0, 8).map((row) => (
-                          <tr key={row.catalogId}>
-                            <td className="py-1.5 pr-3 truncate max-w-[200px]">{row.catalogId}</td>
-                            <td className="py-1.5 pr-3 text-right">{row.settledCount}</td>
-                            <td className="py-1.5 pr-3 text-right text-white/50">{row.earlyExitCount}</td>
-                            <td className="py-1.5 text-right">
-                              {row.settledNetCredits.toLocaleString()} cr
-                            </td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
+          <section className="rounded-xl border border-white/10 bg-white/[0.02] p-5 space-y-3">
+            <h2 className="text-xs font-semibold uppercase tracking-wider text-white/55">
+              Frontier Seat Burn by Model
+            </h2>
+            {data.frontierModels.length === 0 ? (
+              <p className="text-xs text-white/45">No Frontier seats settled in this window.</p>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-left">
+                  <thead className="text-[11px] text-white/45 border-b border-white/10">
+                    <tr>
+                      <th className="py-1.5 pr-3">Model</th>
+                      <th className="py-1.5 pr-3 text-right">Settled</th>
+                      <th className="py-1.5 pr-3 text-right">Early Exit</th>
+                      <th className="py-1.5 pr-3 text-right">Refunded</th>
+                      <th className="py-1.5 text-right">Net Credits</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-white/5 font-mono text-white/85 tabular-nums">
+                    {data.frontierModels.slice(0, 12).map((row) => (
+                      <tr key={row.catalogId}>
+                        <td className="py-2 pr-3 truncate max-w-[260px]">{row.catalogId}</td>
+                        <td className="py-2 pr-3 text-right">{row.settledCount}</td>
+                        <td className="py-2 pr-3 text-right text-white/55">{row.earlyExitCount}</td>
+                        <td className="py-2 pr-3 text-right text-white/55">{row.refundedCount}</td>
+                        <td className="py-2 text-right">
+                          {row.settledNetCredits.toLocaleString()} cr
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-            </div>
-          )}
+            )}
+          </section>
         </>
       ) : null}
-    </section>
+    </div>
   );
 }
