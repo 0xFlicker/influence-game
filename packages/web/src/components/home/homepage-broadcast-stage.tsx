@@ -430,6 +430,15 @@ function StageActorFigure({
           ? "right"
           : "center";
 
+  const hasDistinctCutout = Boolean(actor.cutoutUrl && actor.cutoutUrl !== actor.avatarUrl);
+  const isPortraitFallback = Boolean(
+    src
+    && (
+      (hasDistinctCutout && src === actor.avatarUrl)
+      || (!hasDistinctCutout && actor.avatarUrl && src === actor.avatarUrl && !actor.headRectangle)
+    ),
+  );
+
   return (
     <div
       key={actorKey}
@@ -442,7 +451,10 @@ function StageActorFigure({
       style={{ ["--actor-x" as string]: `${actorSlotPercent(slotIndex, totalActors)}%` }}
     >
       <div className={styles.stageActorDrift}>
-        <div className={styles.stageActorFrame}>
+        <div
+          className={styles.stageActorFrame}
+          data-portrait-fallback={isPortraitFallback ? "true" : undefined}
+        >
           {src ? (
             // Dynamic API/S3 character cutouts and portraits bypass static Next image domain allowlists.
             // eslint-disable-next-line @next/next/no-img-element

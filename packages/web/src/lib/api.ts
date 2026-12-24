@@ -1132,7 +1132,7 @@ export interface HomepageCuratedScene {
 }
 
 export interface PublicHomepageScenesSnapshot {
-  schemaVersion: 1;
+  schemaVersion: 2;
   generatedAt: string;
   influence: HomepageCuratedScene[];
   werewolf: HomepageCuratedScene[];

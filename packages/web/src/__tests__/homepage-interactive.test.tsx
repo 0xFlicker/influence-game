@@ -43,7 +43,7 @@ const BASE_RUNTIME_CONFIG = {
 };
 
 const SAMPLE_SCENES: PublicHomepageScenesSnapshot = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   generatedAt: "2026-12-06T12:00:00.000Z",
   influence: [
     {
@@ -501,8 +501,12 @@ describe("HomepageBroadcastStage", () => {
     expect(Math.abs(caretCenterY - expectedLowY)).toBeLessThan(2);
 
     // 3. Fallback to narrow avatar after cutout error ignores failed cutout's headRectangle (F-029)
+    //    and marks .stageActorFrame with data-portrait-fallback="true" so bust portraits feather softly
+    //    while full-body cutouts stay crisp (no mask fade).
+    expect(imgLow.closest("[data-portrait-fallback]")).toBeNull();
     fireEvent.error(imgLow);
     const fallbackAvatar = viewLow.getByAltText("Claudia") as HTMLImageElement;
+    expect(fallbackAvatar.closest('[data-portrait-fallback="true"]')).toBeTruthy();
     Object.defineProperty(fallbackAvatar, "naturalWidth", { configurable: true, value: 600 });
     Object.defineProperty(fallbackAvatar, "naturalHeight", { configurable: true, value: 900 });
     fireEvent.load(fallbackAvatar);
@@ -2577,7 +2581,7 @@ describe("HomepageBroadcastStage", () => {
 
   test("shows clean empty stage with zero hardcoded dev characters when env has no ready cuts", () => {
     const emptySnapshot: PublicHomepageScenesSnapshot = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       generatedAt: "2026-12-06T12:00:00.000Z",
       influence: [],
       werewolf: [],
@@ -2649,7 +2653,7 @@ describe("HomepageBroadcastStage", () => {
       <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
         <HomepageHero
           initialScenes={{
-            schemaVersion: 1,
+            schemaVersion: 2,
             generatedAt: "2026-12-06T12:00:00.000Z",
             influence: [],
             werewolf: [],

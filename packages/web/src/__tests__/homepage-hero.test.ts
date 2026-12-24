@@ -160,6 +160,12 @@ describe("homepage broadcast revamp contract", () => {
     const actorImgRule = homeCssSource.match(/^\.stageActorImg\s*\{[^}]*\}/m)?.[0] ?? "";
     expect(actorImgRule).toContain("height: 100%");
     expect(actorImgRule).toContain("object-position: center center");
+    expect(actorImgRule).not.toContain("mask-image");
+
+    const portraitFallbackImgRule =
+      homeCssSource.match(/\.stageActorFrame\[data-portrait-fallback="true"\]\s+\.stageActorImg\s*\{[^}]*\}/)?.[0] ?? "";
+    expect(portraitFallbackImgRule).toContain("height: auto");
+    expect(portraitFallbackImgRule).toContain("mask-image: linear-gradient(");
 
     const actorDriftRule = homeCssSource.match(/^\.stageActorDrift\s*\{[^}]*\}/m)?.[0] ?? "";
     expect(actorDriftRule).toContain("transform-origin: center center");
