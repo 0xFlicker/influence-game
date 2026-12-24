@@ -195,10 +195,10 @@ function createMockStripeClient() {
 }
 
 describe("Phase 0 billing migration policy", () => {
-  test("0220_stripe_billing_and_credits.sql passes additive release migration checks", () => {
+  test("0221_stripe_billing_and_credits.sql passes additive release migration checks", () => {
     const migration = path.resolve(
       import.meta.dir,
-      "../../drizzle/0220_stripe_billing_and_credits.sql",
+      "../../drizzle/0221_stripe_billing_and_credits.sql",
     );
     expect(inspectReleaseMigrationFiles([migration])).toEqual([]);
   });

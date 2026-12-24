@@ -2,12 +2,14 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { HouseWakeNotice } from "@/components/cold-start/house-cold-start";
 import {
   ApiError,
   apiFetch,
+  getAdminAnonymousOverview,
   listAdminUsers,
+  type AdminAnonymousOverview,
   type AdminUser,
   type AuthenticatedPublicIdentity,
 } from "@/lib/api";
@@ -15,6 +17,25 @@ import { formatRoleName } from "@/lib/role-display";
 import { usePermissions } from "@/hooks/use-permissions";
 import { TypedConfirmationDialog } from "@/components/confirm-action-dialog";
 import { AccountRoleEditor } from "./account-role-editor";
+import {
+  compareSortValues,
+  SortableColumnHeader,
+  type SortDirection,
+} from "./sortable-column-header";
+import {
+  AdminFilterBar,
+  AdminKpiCard,
+  AdminKpiStrip,
+  AdminKpiStripSkeleton,
+  AdminPageHeader,
+  AdminStatusPill,
+  AdminTableSkeleton,
+  RelativeTime,
+  formatCompactUsd,
+  opsButtonClass,
+  opsControlClass,
+  opsPanelClass,
+} from "./admin-ops-primitives";
 import type { HouseParticipation } from "@influence/engine/house-participation";
 
 const inputStyle = "min-h-11 w-full rounded-lg border border-white/25 bg-black/30 px-3 text-white focus-visible:outline-2 focus-visible:outline-indigo-300";
@@ -83,18 +104,63 @@ type IdentityModerationEventRow = {
   userBannedAt?: string | null;
 };
 
+type UserSortKey = "name" | "agents" | "games" | "inference" | "activity" | "created";
+type UserStatusFilter = "all" | "active" | "onboarding" | "banned" | "closed" | "service";
+type ActivityWindowFilter = "all" | "24h" | "7d" | "30d";
+
+const USER_WINDOW_MS: Record<Exclude<ActivityWindowFilter, "all">, number> = {
+  "24h": 86_400_000,
+  "7d": 7 * 86_400_000,
+  "30d": 30 * 86_400_000,
+};
+
+function userActivityTimestamp(user: AdminUser): string {
+  return user.lastActivityAt ?? user.lastInferenceAt ?? user.lastGameAt ?? user.createdAt;
+}
+
+function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) return -Infinity;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : -Infinity;
+}
+
+function userSortValue(user: AdminUser, key: UserSortKey): string | number {
+  switch (key) {
+    case "name":
+      return (user.displayName || user.handle || user.publicId).toLowerCase();
+    case "agents":
+      return user.agentCount ?? 0;
+    case "games":
+      return user.gamesPlayed ?? 0;
+    case "inference":
+      return user.inferenceSpendMicrousd30d ?? 0;
+    case "activity":
+      return parseTimestampMs(userActivityTimestamp(user));
+    case "created":
+      return parseTimestampMs(user.createdAt);
+  }
+}
+
 export function UserDirectory() {
   const router = useRouter();
   const { roles } = usePermissions();
   const operator = roles.includes("admin") || roles.includes("sysop");
   const [users, setUsers] = useState<AdminUser[] | null>(null);
+  const [anonOverview, setAnonOverview] = useState<AdminAnonymousOverview | null>(null);
+  const [anonError, setAnonError] = useState(false);
   const [loadError, setLoadError] = useState("");
   const [email, setEmail] = useState("");
   const [lookupError, setLookupError] = useState("");
   const [busy, setBusy] = useState(false);
   const [search, setSearch] = useState("");
-  const [order, setOrder] = useState<"newest" | "oldest">("newest");
+  const [statusFilter, setStatusFilter] = useState<UserStatusFilter>("all");
+  const [roleFilter, setRoleFilter] = useState("");
+  const [activityFilter, setActivityFilter] = useState<ActivityWindowFilter>("all");
+  const [sortKey, setSortKey] = useState<UserSortKey>("created");
+  const [sortDirection, setSortDirection] = useState<SortDirection>("desc");
   const [editingRolesFor, setEditingRolesFor] = useState<string | null>(null);
+  const [openTool, setOpenTool] = useState<"lookup" | "ban" | null>(null);
+  const [secondaryTab, setSecondaryTab] = useState<"bans" | "modlog">("bans");
   const [identityBans, setIdentityBans] = useState<IdentityBanRow[] | null>(null);
   const [identityBansNextOffset, setIdentityBansNextOffset] = useState<number | null>(null);
   const [identityBansOffset, setIdentityBansOffset] = useState(0);
@@ -117,6 +183,13 @@ export function UserDirectory() {
   const [banError, setBanError] = useState("");
   const [banStatus, setBanStatus] = useState("");
   const [banBusy, setBanBusy] = useState(false);
+  const usersRequestRef = useRef(0);
+  const anonRequestRef = useRef(0);
+
+  function handleSort(column: UserSortKey) {
+    setSortDirection(column === sortKey && sortDirection === "desc" ? "asc" : "desc");
+    setSortKey(column);
+  }
 
   function changeIdentityBansQuery(nextQuery: string) {
     identityBansFilterRef.current = { offset: 0, query: nextQuery };
@@ -155,11 +228,51 @@ export function UserDirectory() {
     }
   }, [operator]);
 
-  useEffect(() => {
-    let current = true;
-    void listAdminUsers().then(rows => { if (current) setUsers(rows); }, error => { if (current) setLoadError(message(error)); });
-    return () => { current = false; };
+  const reloadAnonOverview = useCallback(async () => {
+    const req = ++anonRequestRef.current;
+    try {
+      const overview = await getAdminAnonymousOverview();
+      if (req !== anonRequestRef.current) return;
+      if (overview && typeof overview === "object" && overview.last7d && overview.last24h) {
+        setAnonOverview(overview);
+        setAnonError(false);
+      } else {
+        setAnonOverview(null);
+        setAnonError(true);
+      }
+    } catch {
+      if (req === anonRequestRef.current) {
+        setAnonOverview(null);
+        setAnonError(true);
+      }
+    }
   }, []);
+
+  const reloadUsers = useCallback(async () => {
+    const req = ++usersRequestRef.current;
+    setLoadError("");
+    try {
+      const rows = await listAdminUsers();
+      if (req === usersRequestRef.current) setUsers(rows);
+    } catch (error) {
+      if (req === usersRequestRef.current) setLoadError(message(error));
+    }
+  }, []);
+
+  const refreshDirectory = useCallback(() => {
+    void reloadUsers();
+    void reloadAnonOverview();
+  }, [reloadUsers, reloadAnonOverview]);
+
+  useEffect(() => {
+    refreshDirectory();
+    const usersReq = usersRequestRef;
+    const anonReq = anonRequestRef;
+    return () => {
+      usersReq.current += 1;
+      anonReq.current += 1;
+    };
+  }, [refreshDirectory]);
 
   function changeModEventsOutcome(nextOutcome: "" | "rejected" | "unavailable") {
     modEventsFilterRef.current = { offset: 0, outcome: nextOutcome };
@@ -248,7 +361,7 @@ export function UserDirectory() {
       );
       await Promise.all([
         loadIdentityBans(),
-        listAdminUsers().then(setUsers, () => {}),
+        reloadUsers(),
       ]);
     } catch (error) {
       setBanError(message(error));
@@ -272,324 +385,829 @@ export function UserDirectory() {
     }
   }
 
-  const query = search.trim().toLowerCase();
-  const visible = users
-    ?.filter(user => [user.displayName, user.handle, user.publicId].some(value => value?.toLowerCase().includes(query)))
-    .sort((a, b) => {
-      const direction = order === "newest" ? -1 : 1;
-      const aDate = Date.parse(a.createdAt);
-      const bDate = Date.parse(b.createdAt);
-      const sortedA = Number.isFinite(aDate) ? aDate * direction : Infinity;
-      const sortedB = Number.isFinite(bDate) ? bDate * direction : Infinity;
-      return sortedA - sortedB || a.publicId.localeCompare(b.publicId);
-    });
-  return <div className="space-y-6">
-    <h1 className="text-2xl font-semibold">Users</h1>
-    {operator && <div className="grid gap-4 lg:grid-cols-2">
-      <form className={panelStyle} onSubmit={lookup} data-analytics-private>
-        <label htmlFor="account-email" className="block font-medium">Find by email</label>
-        <div className="mt-3 flex flex-wrap gap-3">
-          <input id="account-email" type="email" value={email} onChange={event => setEmail(event.target.value)}
-            required maxLength={320} autoComplete="off" className={`${inputStyle} max-w-md`} />
-          <button disabled={busy} className="influence-button-primary min-h-11 rounded-lg px-4">{busy ? "Looking up…" : "Find user"}</button>
-        </div>
-        {lookupError && <p role="alert" className="mt-3 text-red-300">{lookupError}</p>}
-      </form>
-      <form className="rounded-xl border border-red-400/25 bg-red-950/15 p-5" onSubmit={submitIdentityBan}>
-        <h2 className="font-medium text-red-100">Ban by Clerk / provider ID</h2>
-        <p className="mt-1 text-xs text-white/65">Blocks sign-in and new signups at The House API layer, revokes sessions/MCP tokens, and archives linked agents.</p>
-        <div className="mt-3 grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]">
-          <select aria-label="Provider" value={banProvider} onChange={event => setBanProvider(event.target.value as "clerk" | "privy" | "farcaster")}
-            className={`${inputStyle} bg-neutral-950 text-sm`}>
-            <option value="clerk">Clerk</option>
-            <option value="privy">Privy</option>
-            <option value="farcaster">Farcaster</option>
-          </select>
-          <input aria-label="Provider user ID" placeholder="e.g. user_3NBJ..." value={banSubject} onChange={event => setBanSubject(event.target.value)}
-            required maxLength={255} autoComplete="off" className={inputStyle} />
-        </div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {BAN_REASON_PRESETS.map(preset => (
-            <button key={preset} type="button" onClick={() => setBanReason(preset)}
-              className="rounded-md border border-white/15 bg-white/[0.04] px-2.5 py-1 text-xs text-white/80 hover:bg-white/10">
-              {preset}
+  const availableRoles = useMemo(() => {
+    const set = new Set<string>();
+    for (const u of users ?? []) {
+      for (const r of u.roles) set.add(r);
+    }
+    return [...set].sort();
+  }, [users]);
+
+  const metrics = useMemo(() => {
+    const list = users ?? [];
+    const nowMs = Date.now();
+    const dayAgo = nowMs - 86_400_000;
+    const weekAgo = nowMs - 7 * 86_400_000;
+    let humans = 0;
+    let joined24h = 0;
+    let joined7d = 0;
+    let active24h = 0;
+    let active7d = 0;
+    let onboarding = 0;
+    let banned = 0;
+    let closed = 0;
+
+    for (const user of list) {
+      const isHuman = !user.isServiceAccount && !user.isSynthetic;
+      if (isHuman) {
+        humans += 1;
+        const createdMs = Date.parse(user.createdAt);
+        if (Number.isFinite(createdMs)) {
+          if (createdMs >= dayAgo) joined24h += 1;
+          if (createdMs >= weekAgo) joined7d += 1;
+        }
+      }
+      const actMs = Date.parse(userActivityTimestamp(user));
+      if (Number.isFinite(actMs)) {
+        if (actMs >= dayAgo) active24h += 1;
+        if (actMs >= weekAgo) active7d += 1;
+      }
+      if (identityOnboardingBadge(user)) onboarding += 1;
+      if (user.bannedAt) banned += 1;
+      if (user.deletedAt) closed += 1;
+    }
+    return { humans, joined24h, joined7d, active24h, active7d, onboarding, banned, closed };
+  }, [users]);
+
+  const visible = useMemo(() => {
+    if (!users) return null;
+    const query = search.trim().toLowerCase();
+    const nowMs = Date.now();
+    const cutoffMs = activityFilter === "all" ? null : nowMs - USER_WINDOW_MS[activityFilter];
+
+    return users
+      .filter((user) => {
+        if (statusFilter === "active" && (user.bannedAt || user.deletedAt || user.isServiceAccount)) return false;
+        if (statusFilter === "onboarding" && !identityOnboardingBadge(user)) return false;
+        if (statusFilter === "banned" && !user.bannedAt) return false;
+        if (statusFilter === "closed" && !user.deletedAt) return false;
+        if (statusFilter === "service" && !user.isServiceAccount && !user.isSynthetic) return false;
+        if (roleFilter && !user.roles.includes(roleFilter)) return false;
+        if (cutoffMs !== null) {
+          const ts = Date.parse(userActivityTimestamp(user));
+          if (!Number.isFinite(ts) || ts < cutoffMs) return false;
+        }
+        if (!query) return true;
+        return [user.displayName, user.handle, user.publicId, user.walletAddress].some((value) =>
+          value?.toLowerCase().includes(query),
+        );
+      })
+      .sort((a, b) => {
+        const cmp = compareSortValues(userSortValue(a, sortKey), userSortValue(b, sortKey));
+        return cmp * (sortDirection === "asc" ? 1 : -1) || a.publicId.localeCompare(b.publicId);
+      });
+  }, [users, search, statusFilter, roleFilter, activityFilter, sortKey, sortDirection]);
+
+  const hasActiveFilters = Boolean(
+    search.trim() || statusFilter !== "all" || roleFilter || activityFilter !== "all",
+  );
+
+  function clearFilters() {
+    setSearch("");
+    setStatusFilter("all");
+    setRoleFilter("");
+    setActivityFilter("all");
+  }
+
+  return (
+    <div className="space-y-6">
+      <AdminPageHeader
+        eyebrow="People · Users"
+        title="Users"
+        description="Browse accounts, recent signups and activity, agent ownership, inference spend, and access controls."
+        actions={
+          <>
+            {operator && (
+              <>
+                <button
+                  type="button"
+                  className={`${opsButtonClass} ${openTool === "lookup" ? "border-indigo-400/50 bg-indigo-500/15 text-indigo-200" : ""}`}
+                  onClick={() => setOpenTool(openTool === "lookup" ? null : "lookup")}
+                >
+                  Find by email
+                </button>
+                <button
+                  type="button"
+                  className={`${opsButtonClass} ${openTool === "ban" ? "border-rose-400/50 bg-rose-500/15 text-rose-200" : ""}`}
+                  onClick={() => setOpenTool(openTool === "ban" ? null : "ban")}
+                >
+                  Ban provider ID
+                </button>
+              </>
+            )}
+            <Link href="/admin/agents" className={opsButtonClass}>
+              Agents
+            </Link>
+            <button type="button" className={opsButtonClass} onClick={refreshDirectory}>
+              Refresh
             </button>
+          </>
+        }
+      />
+
+      {!users && !loadError && <AdminKpiStripSkeleton />}
+      {users && (
+        <AdminKpiStrip>
+          <AdminKpiCard
+            label="Human accounts"
+            value={metrics.humans}
+            sub={`+${metrics.joined24h} in 24h · +${metrics.joined7d} in 7d`}
+            tone="indigo"
+          />
+          <AdminKpiCard
+            label="Active (7d)"
+            value={metrics.active7d}
+            sub={`${metrics.active24h} active in last 24h`}
+            tone="emerald"
+            active={activityFilter === "7d"}
+            onClick={() => {
+              setActivityFilter(activityFilter === "7d" ? "all" : "7d");
+              setSortKey("activity");
+              setSortDirection("desc");
+            }}
+          />
+          <AdminKpiCard
+            label="Onboarding pending"
+            value={metrics.onboarding}
+            sub="Default or incomplete profile"
+            tone={metrics.onboarding > 0 ? "amber" : "default"}
+            active={statusFilter === "onboarding"}
+            onClick={() => setStatusFilter(statusFilter === "onboarding" ? "all" : "onboarding")}
+          />
+          <AdminKpiCard
+            label="Banned / Closed"
+            value={metrics.banned}
+            sub={`${metrics.closed} closed accounts`}
+            tone={metrics.banned > 0 ? "rose" : "default"}
+            active={statusFilter === "banned"}
+            onClick={() => setStatusFilter(statusFilter === "banned" ? "all" : "banned")}
+          />
+          <AdminKpiCard
+            label="Anon visitors (7d)"
+            value={
+              anonError || anonOverview?.source === "cloud_unavailable"
+                ? "Unavailable"
+                : (anonOverview?.last7d?.visitors ?? "—")
+            }
+            sub={
+              anonError || anonOverview?.source === "cloud_unavailable"
+                ? "Could not refresh — open Inference"
+                : anonOverview?.last7d
+                  ? `${anonOverview.last7d.text_requests} previews · ${anonOverview.last24h?.visitors ?? 0} in 24h${anonOverview.truncated ? " · sampled" : ""}`
+                  : "View anonymous pool"
+            }
+            tone={anonError || anonOverview?.source === "cloud_unavailable" ? "rose" : "amber"}
+            href="/admin/inference#anonymous"
+          />
+        </AdminKpiStrip>
+      )}
+
+      {operator && openTool === "lookup" && (
+        <form className={panelStyle} onSubmit={lookup} data-analytics-private>
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor="account-email" className="block font-medium">Find account by email</label>
+            <button type="button" onClick={() => setOpenTool(null)} className="text-xs text-white/50 hover:text-white">
+              Close
+            </button>
+          </div>
+          <div className="mt-3 flex flex-wrap gap-3">
+            <input
+              id="account-email"
+              type="email"
+              value={email}
+              onChange={(event) => setEmail(event.target.value)}
+              placeholder="player@example.com"
+              required
+              maxLength={320}
+              autoComplete="off"
+              className={`${opsControlClass} max-w-md flex-1`}
+            />
+            <button disabled={busy} className="influence-button-primary min-h-10 rounded-lg px-4 text-sm">
+              {busy ? "Looking up…" : "Find user"}
+            </button>
+          </div>
+          {lookupError && <p role="alert" className="mt-3 text-sm text-rose-300">{lookupError}</p>}
+        </form>
+      )}
+
+      {operator && openTool === "ban" && (
+        <form className="rounded-xl border border-rose-400/25 bg-rose-950/15 p-5" onSubmit={submitIdentityBan}>
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="font-medium text-rose-100">Ban by Clerk / provider ID</h2>
+            <button type="button" onClick={() => setOpenTool(null)} className="text-xs text-white/50 hover:text-white">
+              Close
+            </button>
+          </div>
+          <p className="mt-1 text-xs text-white/65">
+            Blocks sign-in and new signups at The House API layer, revokes sessions/MCP tokens, and archives linked agents.
+          </p>
+          <div className="mt-3 grid gap-3 sm:grid-cols-[8rem_minmax(0,1fr)]">
+            <select
+              aria-label="Provider"
+              value={banProvider}
+              onChange={(event) => setBanProvider(event.target.value as "clerk" | "privy" | "farcaster")}
+              className={opsControlClass}
+            >
+              <option value="clerk">Clerk</option>
+              <option value="privy">Privy</option>
+              <option value="farcaster">Farcaster</option>
+            </select>
+            <input
+              aria-label="Provider user ID"
+              placeholder="e.g. user_3NBJ..."
+              value={banSubject}
+              onChange={(event) => setBanSubject(event.target.value)}
+              required
+              maxLength={255}
+              autoComplete="off"
+              className={opsControlClass}
+            />
+          </div>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {BAN_REASON_PRESETS.map((preset) => (
+              <button
+                key={preset}
+                type="button"
+                onClick={() => setBanReason(preset)}
+                className="rounded-md border border-white/15 bg-white/[0.04] px-2.5 py-1 text-xs text-white/80 hover:bg-white/10"
+              >
+                {preset}
+              </button>
+            ))}
+          </div>
+          <div className="mt-3 flex flex-wrap gap-3">
+            <input
+              aria-label="Ban reason"
+              placeholder="Reason (required)"
+              value={banReason}
+              onChange={(event) => setBanReason(event.target.value)}
+              required
+              maxLength={500}
+              className={`${opsControlClass} flex-1`}
+            />
+            <button
+              disabled={banBusy || !banSubject.trim() || !banReason.trim()}
+              className="influence-button-danger min-h-10 rounded-lg px-4 text-sm disabled:opacity-40"
+            >
+              {banBusy ? "Banning…" : "Ban ID"}
+            </button>
+          </div>
+          {banError && <p role="alert" className="mt-3 text-sm text-rose-300">{banError}</p>}
+          {banStatus && <p role="status" className="mt-3 text-sm text-emerald-300">{banStatus}</p>}
+        </form>
+      )}
+
+      <AdminFilterBar
+        hasActiveFilters={hasActiveFilters}
+        onClearFilters={clearFilters}
+        resultSummary={
+          visible ? (
+            <span>
+              Showing <strong className="text-white/80">{visible.length.toLocaleString()}</strong> of{" "}
+              {(users?.length ?? 0).toLocaleString()} accounts
+            </span>
+          ) : null
+        }
+      >
+        <input
+          id="directory-search"
+          aria-label="Filter by name, handle, or ID"
+          placeholder="Search name, @handle, or ID…"
+          value={search}
+          onChange={(event) => setSearch(event.target.value)}
+          className={`${opsControlClass} min-w-0 flex-1 basis-56`}
+        />
+
+        <select
+          aria-label="Filter users by status"
+          value={statusFilter}
+          onChange={(event) => setStatusFilter(event.target.value as UserStatusFilter)}
+          className={opsControlClass}
+        >
+          <option value="all">All statuses</option>
+          <option value="active">Active humans</option>
+          <option value="onboarding">Onboarding incomplete</option>
+          <option value="banned">Banned</option>
+          <option value="closed">Closed</option>
+          <option value="service">Service / Synthetic</option>
+        </select>
+
+        <select
+          aria-label="Filter users by role"
+          value={roleFilter}
+          onChange={(event) => setRoleFilter(event.target.value)}
+          className={opsControlClass}
+        >
+          <option value="">All roles</option>
+          {availableRoles.map((role) => (
+            <option key={role} value={role}>
+              {formatRoleName(role)}
+            </option>
           ))}
-        </div>
-        <div className="mt-3 flex flex-wrap gap-3">
-          <input aria-label="Ban reason" placeholder="Reason (required)" value={banReason} onChange={event => setBanReason(event.target.value)}
-            required maxLength={500} className={`${inputStyle} flex-1`} />
-          <button disabled={banBusy || !banSubject.trim() || !banReason.trim()} className="influence-button-danger min-h-11 rounded-lg px-4 disabled:opacity-40">
-            {banBusy ? "Banning…" : "Ban ID"}
+        </select>
+
+        <select
+          aria-label="Filter users by recent activity"
+          value={activityFilter}
+          onChange={(event) => setActivityFilter(event.target.value as ActivityWindowFilter)}
+          className={opsControlClass}
+        >
+          <option value="all">Any activity</option>
+          <option value="24h">Active in 24h</option>
+          <option value="7d">Active in 7d</option>
+          <option value="30d">Active in 30d</option>
+        </select>
+
+        <button
+          type="button"
+          onClick={() => {
+            setSortKey("activity");
+            setSortDirection("desc");
+          }}
+          className={`${opsButtonClass} ${
+            sortKey === "activity" ? "border-indigo-400/50 bg-indigo-500/15 text-indigo-200" : ""
+          }`}
+        >
+          Recent activity
+        </button>
+      </AdminFilterBar>
+
+      {loadError ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-400/35 bg-rose-950/25 px-4 py-3 text-sm text-rose-200">
+          <span>{loadError}</span>
+          <button type="button" className={opsButtonClass} onClick={() => void reloadUsers()}>
+            Retry
           </button>
         </div>
-        {banError && <p role="alert" className="mt-3 text-sm text-red-300">{banError}</p>}
-        {banStatus && <p role="status" className="mt-3 text-sm text-emerald-300">{banStatus}</p>}
-      </form>
-    </div>}
-    <section aria-label="Account directory" className={panelStyle}>
-      <div className="flex flex-wrap items-end gap-3">
-        <div className="min-w-0 flex-1 basis-60">
-          <label htmlFor="directory-search" className="block text-sm font-medium">Filter by name, handle, or ID</label>
-          <input id="directory-search" value={search} onChange={event => setSearch(event.target.value)}
-            className={`${inputStyle} mt-2`} />
+      ) : !visible ? (
+        <AdminTableSkeleton rows={6} cols={7} />
+      ) : !visible.length ? (
+        <div className={`${opsPanelClass} p-10 text-center text-sm text-white/45`}>
+          No users match the current filters.
         </div>
-        <div className="min-w-0 flex-1 basis-44 sm:max-w-52">
-          <label htmlFor="directory-order" className="block text-sm font-medium">Sort by joined date</label>
-          <select id="directory-order" value={order} onChange={event => setOrder(event.target.value === "oldest" ? "oldest" : "newest")}
-            className={`${inputStyle} mt-2 bg-neutral-950 text-sm`}>
-            <option value="newest">Newest first</option>
-            <option value="oldest">Oldest first</option>
-          </select>
-        </div>
-      </div>
-      {loadError ? <p role="alert" className="mt-4 text-red-300">{loadError}</p>
-        : !visible ? <p role="status" className="mt-4">Loading users…</p>
-        : !visible.length ? <p className="mt-4">No users found.</p>
-        : <ul className="mt-4 divide-y divide-white/10">
-          {visible.map(user => {
-            const name = user.displayName || user.handle || user.publicId;
-            const expanded = editingRolesFor === user.publicId;
-            const onboardingBadge = identityOnboardingBadge(user);
-            return <li key={user.publicId} className="py-3">
-              <div className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2">
-                <div className="min-w-0 flex-1 basis-48 break-words">
-                  {operator ? <Link className="influence-link font-medium" href={`/admin/users/${user.publicId}`}>{name}</Link> : <span>{name}</span>}
-                  {user.handle && <p className="text-sm text-white/60">@{user.handle}</p>}
-                </div>
-                <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1 text-sm text-white/65">
-                  <JoinedDate value={user.createdAt} />
-                  {onboardingBadge && (
-                    <span className="rounded border border-amber-400/30 bg-amber-500/15 px-2 py-0.5 text-xs font-medium text-amber-200">
-                      {onboardingBadge}
-                    </span>
-                  )}
-                  {user.bannedAt ? (
-                    <span className="rounded bg-red-500/20 px-2 py-0.5 text-xs font-medium text-red-200">Banned</span>
-                  ) : (
-                    <span>{user.deletedAt ? "Closed" : user.roles.map(formatRoleName).join(", ") || "Active"}</span>
-                  )}
-                  {user.canManageRoles && <button type="button" aria-expanded={expanded} aria-label={`Manage roles for ${name}`}
-                    className="influence-button-secondary min-h-11 rounded-lg px-3"
-                    onClick={() => setEditingRolesFor(expanded ? null : user.publicId)}>Manage roles</button>}
-                </div>
-              </div>
-              {expanded && user.canManageRoles && <div className="mt-3 border-l border-white/15 pl-3 sm:max-w-md">
-                <AccountRoleEditor publicId={user.publicId} accountName={name} assigned={user.roles}
-                  onChange={(role, assigned) => setUsers(current => current?.map(candidate =>
-                    candidate.publicId === user.publicId ? { ...candidate, roles: updateRoles(candidate.roles, role, assigned) } : candidate) ?? null)} />
-              </div>}
-            </li>;
-          })}
-        </ul>}
-    </section>
-    {operator && (
-      <section aria-label="Active identity bans" className={panelStyle}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <h2 className="text-lg font-medium">
-            Active banned IDs{identityBans ? ` (${identityBans.length}${identityBansNextOffset != null ? "+" : ""})` : ""}
-          </h2>
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              aria-label="Search banned provider IDs"
-              placeholder="Find banned ID…"
-              value={identityBansQuery}
-              onChange={event => changeIdentityBansQuery(event.target.value)}
-              className="min-h-9 rounded-lg border border-white/25 bg-black/30 px-3 text-xs text-white"
-            />
-            {identityBansError && (
-              <button type="button" onClick={() => void loadIdentityBans()} className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
-                Try again
-              </button>
-            )}
-          </div>
-        </div>
-        {identityBansError && (
-          <p role="alert" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/25 px-3 py-2 text-sm text-red-200">
-            Could not refresh active identity bans: {identityBansError}
-          </p>
-        )}
-        {identityBans === null && !identityBansError && (
-          <div className="mt-3 space-y-2" aria-busy="true" aria-label="Loading active identity bans">
-            <HouseWakeNotice active variant="bar" subject="active identity bans" />
-            {Array.from({ length: 2 }, (_, index) => (
-              <div key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div className="h-4 w-56 max-w-full animate-pulse rounded bg-white/10" />
-                  <div className="h-3 w-40 animate-pulse rounded bg-white/10" />
-                </div>
-                <div className="h-9 w-28 animate-pulse rounded-lg bg-white/10" />
-              </div>
-            ))}
-          </div>
-        )}
-        {identityBans && identityBans.length === 0 && !identityBansError && (
-          <p className="mt-3 text-sm text-white/60">
-            {identityBansQuery.trim() ? "No banned IDs match this filter." : "No active identity bans."}
-          </p>
-        )}
-        {identityBans && identityBans.length > 0 && (
-          <ul className="mt-3 divide-y divide-white/10">
-            {identityBans.map(ban => (
-              <li key={ban.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
-                <div className="min-w-0 space-y-0.5">
-                  <p className="font-mono text-white">
-                    <span className="mr-2 rounded bg-red-500/20 px-1.5 py-0.5 font-sans text-xs text-red-200">{providerLabel(ban.kind)}</span>
-                    {ban.value}
-                  </p>
-                  <p className="text-xs text-white/65">
-                    {ban.reason} · Banned {dateLabel(ban.createdAt)}
-                    {ban.linkedUserPublicId && <> · <Link className="influence-link" href={`/admin/users/${ban.linkedUserPublicId}`}>View account</Link></>}
-                  </p>
-                </div>
-                <button type="button" disabled={banBusy} onClick={() => void revokeBan(ban.id)}
-                  className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
-                  Revoke ID ban
-                </button>
-              </li>
-            ))}
-          </ul>
-        )}
-        {(identityBansOffset > 0 || identityBansNextOffset != null) && (
-          <div className="mt-3 flex gap-2">
-            <button type="button" disabled={banBusy || identityBansOffset === 0}
-              onClick={() => changeIdentityBansOffset(Math.max(0, identityBansOffset - 50))}
-              className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
-              Previous
-            </button>
-            <button type="button" disabled={banBusy || identityBansNextOffset == null}
-              onClick={() => { if (identityBansNextOffset != null) changeIdentityBansOffset(identityBansNextOffset); }}
-              className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
-              Next
-            </button>
-          </div>
-        )}
-      </section>
-    )}
-    {operator && (
-      <section aria-label="Name moderation log" className={panelStyle}>
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            <h2 className="text-lg font-medium">
-              Name moderation log{modEvents ? ` (${modEvents.length}${modEventsNextOffset != null ? "+" : ""})` : ""}
-            </h2>
-            <p className="mt-0.5 text-xs text-white/60">
-              Read-only audit of blocked display names, handles, and moderation endpoint outages.
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <select
-              aria-label="Filter moderation log by outcome"
-              value={modEventsOutcome}
-              onChange={event => {
-                const value = event.target.value;
-                changeModEventsOutcome(value === "rejected" || value === "unavailable" ? value : "");
-              }}
-              className="min-h-9 rounded-lg border border-white/25 bg-neutral-950 px-3 text-xs text-white"
+      ) : (
+        <section aria-label="Account directory" className={`${opsPanelClass} overflow-x-auto`}>
+          <table className="w-full text-left text-sm">
+            <thead className="border-b border-white/10 bg-white/[0.02]">
+              <tr>
+                <SortableColumnHeader
+                  column="name"
+                  label="User"
+                  sortKey={sortKey}
+                  direction={sortDirection}
+                  onSort={handleSort}
+                  defaultDirection="desc"
+                />
+                <th scope="col" className="px-4 py-3 text-xs font-medium text-white/40">
+                  Status &amp; Roles
+                </th>
+                <SortableColumnHeader
+                  column="agents"
+                  label="Agents"
+                  sortKey={sortKey}
+                  direction={sortDirection}
+                  onSort={handleSort}
+                  align="right"
+                  defaultDirection="desc"
+                />
+                <SortableColumnHeader
+                  column="games"
+                  label="Games"
+                  sortKey={sortKey}
+                  direction={sortDirection}
+                  onSort={handleSort}
+                  align="right"
+                  defaultDirection="desc"
+                />
+                <SortableColumnHeader
+                  column="inference"
+                  label="Inference (30d)"
+                  sortKey={sortKey}
+                  direction={sortDirection}
+                  onSort={handleSort}
+                  align="right"
+                  defaultDirection="desc"
+                />
+                <SortableColumnHeader
+                  column="activity"
+                  label="Last activity"
+                  sortKey={sortKey}
+                  direction={sortDirection}
+                  onSort={handleSort}
+                  align="right"
+                  defaultDirection="desc"
+                />
+                <SortableColumnHeader
+                  column="created"
+                  label="Joined"
+                  sortKey={sortKey}
+                  direction={sortDirection}
+                  onSort={handleSort}
+                  align="right"
+                  defaultDirection="desc"
+                />
+                <th scope="col" className="px-4 py-3 text-right text-xs font-medium text-white/40">
+                  Actions
+                </th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-white/5">
+              {visible.map((user) => {
+                const name = user.displayName || user.handle || user.publicId;
+                const expanded = editingRolesFor === user.publicId;
+                const onboardingBadge = identityOnboardingBadge(user);
+                const agentCount = user.agentCount ?? 0;
+                const gamesPlayed = user.gamesPlayed ?? 0;
+                const gamesWon = user.gamesWon ?? 0;
+                const infReq = user.inferenceRequests30d ?? 0;
+                const infSpend = user.inferenceSpendMicrousd30d ?? 0;
+
+                return (
+                  <Fragment key={user.publicId}>
+                    <tr className="transition-colors hover:bg-white/[0.025]">
+                      <td className="min-w-52 px-4 py-3">
+                        <div className="min-w-0 break-words">
+                          {operator ? (
+                            <Link className="font-medium text-indigo-300 hover:text-indigo-200 hover:underline" href={`/admin/users/${user.publicId}`}>
+                              {name}
+                            </Link>
+                          ) : (
+                            <span className="font-medium text-white">{name}</span>
+                          )}
+                          <div className="mt-0.5 flex flex-wrap items-center gap-2 text-xs text-white/45">
+                            {user.handle && <span>@{user.handle}</span>}
+                            <code className="font-mono text-[11px] text-white/30">
+                              {user.publicId.slice(0, 8)}
+                            </code>
+                          </div>
+                        </div>
+                      </td>
+                      <td className="px-4 py-3">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {user.bannedAt ? (
+                            <AdminStatusPill tone="rose">Banned</AdminStatusPill>
+                          ) : user.deletedAt ? (
+                            <AdminStatusPill tone="muted">Closed</AdminStatusPill>
+                          ) : user.isServiceAccount ? (
+                            <AdminStatusPill tone="muted">Service</AdminStatusPill>
+                          ) : user.isSynthetic ? (
+                            <AdminStatusPill tone="muted">Synthetic</AdminStatusPill>
+                          ) : (
+                            <AdminStatusPill tone="emerald">Active</AdminStatusPill>
+                          )}
+                          {onboardingBadge && (
+                            <AdminStatusPill tone="amber">{onboardingBadge}</AdminStatusPill>
+                          )}
+                          {user.inferencePaused && (
+                            <AdminStatusPill tone="rose">Inf paused</AdminStatusPill>
+                          )}
+                          {user.roles.map((role) => (
+                            <AdminStatusPill key={role} tone="indigo">
+                              {formatRoleName(role)}
+                            </AdminStatusPill>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        {agentCount > 0 ? (
+                          <Link
+                            href={`/admin/agents?owner=${encodeURIComponent(user.publicId)}`}
+                            className="font-medium text-indigo-300 hover:text-indigo-200 hover:underline"
+                          >
+                            {agentCount.toLocaleString()}
+                          </Link>
+                        ) : (
+                          <span className="text-white/35">0</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums text-white/70">
+                        {gamesPlayed > 0 ? (
+                          <span>
+                            {gamesPlayed.toLocaleString()}
+                            <span className="ml-1 text-xs text-white/40">({gamesWon}W)</span>
+                          </span>
+                        ) : (
+                          <span className="text-white/35">0</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right tabular-nums">
+                        {operator ? (
+                          <Link
+                            href={`/admin/inference?userId=${encodeURIComponent(user.id)}`}
+                            className="inline-flex flex-col items-end hover:underline"
+                          >
+                            <span className={infSpend > 0 ? "font-medium text-white" : "text-white/45"}>
+                              {infSpend > 0 ? formatCompactUsd(infSpend) : "$0.00"}
+                            </span>
+                            {infReq > 0 && (
+                              <span className="text-[11px] text-white/45">{infReq} req</span>
+                            )}
+                          </Link>
+                        ) : (
+                          <span className="text-white/45">—</span>
+                        )}
+                      </td>
+                      <td className="px-4 py-3 text-right text-xs">
+                        <RelativeTime value={userActivityTimestamp(user)} />
+                      </td>
+                      <td className="px-4 py-3 text-right text-xs tabular-nums text-white/50 whitespace-nowrap">
+                        {dateLabel(user.createdAt)}
+                      </td>
+                      <td className="px-4 py-3 text-right">
+                        <div className="inline-flex items-center justify-end gap-1.5">
+                          {operator && (
+                            <Link
+                              href={`/admin/users/${user.publicId}`}
+                              className="rounded-md px-2 py-1.5 text-xs text-white/65 transition-colors hover:bg-white/5 hover:text-white"
+                            >
+                              View
+                            </Link>
+                          )}
+                          {user.canManageRoles && (
+                            <button
+                              type="button"
+                              aria-expanded={expanded}
+                              aria-label={`Manage roles for ${name}`}
+                              className="min-h-9 rounded-lg border border-white/15 bg-white/[0.04] px-2.5 text-xs font-medium text-white/80 transition-colors hover:bg-white/10 hover:text-white"
+                              onClick={() => setEditingRolesFor(expanded ? null : user.publicId)}
+                            >
+                              Roles
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                    {expanded && user.canManageRoles && (
+                      <tr className="bg-white/[0.02]">
+                        <td colSpan={8} className="px-6 py-4">
+                          <div className="border-l border-indigo-400/40 pl-4 sm:max-w-md">
+                            <AccountRoleEditor
+                              publicId={user.publicId}
+                              accountName={name}
+                              assigned={user.roles}
+                              onChange={(role, assigned) => {
+                                setUsers(
+                                  (current) =>
+                                    current?.map((candidate) =>
+                                      candidate.publicId === user.publicId
+                                        ? { ...candidate, roles: updateRoles(candidate.roles, role, assigned) }
+                                        : candidate,
+                                    ) ?? null,
+                                );
+                                void reloadUsers();
+                              }}
+                            />
+                          </div>
+                        </td>
+                      </tr>
+                    )}
+                  </Fragment>
+                );
+              })}
+            </tbody>
+          </table>
+        </section>
+      )}
+
+      {operator && (
+        <div className="space-y-4">
+          <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-2">
+            <button
+              type="button"
+              onClick={() => setSecondaryTab("bans")}
+              className={`rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
+                secondaryTab === "bans"
+                  ? "bg-white/10 text-white"
+                  : "text-white/50 hover:bg-white/5 hover:text-white"
+              }`}
             >
-              <option value="">All events</option>
-              <option value="rejected">Blocked names</option>
-              <option value="unavailable">Outages</option>
-            </select>
-            {modEventsError && (
-              <button type="button" onClick={() => void loadModEvents()} className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
-                Try again
-              </button>
-            )}
+              Active banned IDs
+              {identityBans ? ` (${identityBans.length}${identityBansNextOffset != null ? "+" : ""})` : ""}
+            </button>
+            <button
+              type="button"
+              onClick={() => setSecondaryTab("modlog")}
+              className={`rounded-lg px-3.5 py-2 text-sm font-medium transition-colors ${
+                secondaryTab === "modlog"
+                  ? "bg-white/10 text-white"
+                  : "text-white/50 hover:bg-white/5 hover:text-white"
+              }`}
+            >
+              Name moderation log
+              {modEvents ? ` (${modEvents.length}${modEventsNextOffset != null ? "+" : ""})` : ""}
+            </button>
           </div>
-        </div>
-        {modEventsError && (
-          <p role="alert" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/25 px-3 py-2 text-sm text-red-200">
-            Could not refresh name moderation log: {modEventsError}
-          </p>
-        )}
-        {modEvents === null && !modEventsError && (
-          <div className="mt-3 space-y-2" aria-busy="true" aria-label="Loading name moderation log">
-            <HouseWakeNotice active variant="bar" subject="name moderation log" />
-            {Array.from({ length: 2 }, (_, index) => (
-              <div key={index} className="flex flex-wrap items-center justify-between gap-3 py-3">
-                <div className="min-w-0 flex-1 space-y-2">
-                  <div className="h-4 w-64 max-w-full animate-pulse rounded bg-white/10" />
-                  <div className="h-3 w-44 animate-pulse rounded bg-white/10" />
+
+          {secondaryTab === "bans" && (
+            <section aria-label="Active identity bans" className={panelStyle}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-base font-medium">
+                  Active banned IDs{identityBans ? ` (${identityBans.length}${identityBansNextOffset != null ? "+" : ""})` : ""}
+                </h2>
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    aria-label="Search banned provider IDs"
+                    placeholder="Find banned ID…"
+                    value={identityBansQuery}
+                    onChange={(event) => changeIdentityBansQuery(event.target.value)}
+                    className="min-h-9 rounded-lg border border-white/20 bg-black/30 px-3 text-xs text-white"
+                  />
+                  {identityBansError && (
+                    <button type="button" onClick={() => void loadIdentityBans()} className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
+                      Try again
+                    </button>
+                  )}
                 </div>
-                <div className="h-6 w-24 animate-pulse rounded bg-white/10" />
               </div>
-            ))}
-          </div>
-        )}
-        {modEvents && modEvents.length === 0 && !modEventsError && (
-          <p className="mt-3 text-sm text-white/60">
-            {modEventsOutcome ? "No moderation events match this filter." : "No blocked name attempts or outages recorded yet."}
-          </p>
-        )}
-        {modEvents && modEvents.length > 0 && (
-          <ul className="mt-3 divide-y divide-white/10">
-            {modEvents.map(event => (
-              <li key={event.id} className="flex flex-wrap items-start justify-between gap-3 py-3 text-sm">
-                <div className="min-w-0 flex-1 space-y-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className={event.outcome === "rejected"
-                      ? "rounded bg-red-500/20 px-1.5 py-0.5 text-xs font-medium text-red-200"
-                      : "rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-medium text-amber-200"}>
-                      {event.outcome === "rejected" ? "Blocked" : "Unavailable"}
-                    </span>
-                    <span className="rounded bg-white/10 px-1.5 py-0.5 text-xs text-white/80">
-                      {surfaceLabel(event.surface)}
-                    </span>
-                    {event.attemptedDisplayName && (
-                      <span className="break-words font-medium text-white">{event.attemptedDisplayName}</span>
-                    )}
-                    {event.attemptedHandle && (
-                      <code className="break-all font-mono text-xs text-red-200">@{event.attemptedHandle}</code>
-                    )}
-                    {event.userBannedAt && (
-                      <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-xs text-red-200">Banned</span>
-                    )}
-                  </div>
-                  <p className="text-xs text-white/65">
-                    {dateTimeLabel(event.createdAt)}
-                    {event.flaggedCategories.length > 0 && <> · Categories: {event.flaggedCategories.join(", ")}</>}
-                    {event.maxCategoryScore !== null && <> ({Math.round(event.maxCategoryScore * 100)}%)</>}
-                    {event.failureReason && <> · Reason: {event.failureReason}</>}
-                    {event.userPublicId && (
-                      <>
-                        {" · "}
-                        <Link className="influence-link" href={`/admin/users/${event.userPublicId}`}>
-                          View account{event.currentHandle ? ` (@${event.currentHandle})` : ""}
-                        </Link>
-                      </>
-                    )}
+              {identityBansError && (
+                <p role="alert" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/25 px-3 py-2 text-sm text-red-200">
+                  Could not refresh active identity bans: {identityBansError}
+                </p>
+              )}
+              {identityBans === null && !identityBansError && (
+                <div className="mt-3 space-y-2" aria-busy="true" aria-label="Loading active identity bans">
+                  <HouseWakeNotice active variant="bar" subject="active identity bans" />
+                </div>
+              )}
+              {identityBans && identityBans.length === 0 && !identityBansError && (
+                <p className="mt-3 text-sm text-white/60">
+                  {identityBansQuery.trim() ? "No banned IDs match this filter." : "No active identity bans."}
+                </p>
+              )}
+              {identityBans && identityBans.length > 0 && (
+                <ul className="mt-3 divide-y divide-white/10">
+                  {identityBans.map((ban) => (
+                    <li key={ban.id} className="flex flex-wrap items-center justify-between gap-3 py-3 text-sm">
+                      <div className="min-w-0 space-y-0.5">
+                        <p className="font-mono text-white">
+                          <span className="mr-2 rounded bg-red-500/20 px-1.5 py-0.5 font-sans text-xs text-red-200">{providerLabel(ban.kind)}</span>
+                          {ban.value}
+                        </p>
+                        <p className="text-xs text-white/65">
+                          {ban.reason} · Banned {dateLabel(ban.createdAt)}
+                          {ban.linkedUserPublicId && <> · <Link className="influence-link" href={`/admin/users/${ban.linkedUserPublicId}`}>View account</Link></>}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        disabled={banBusy}
+                        onClick={() => void revokeBan(ban.id)}
+                        className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs"
+                      >
+                        Revoke ID ban
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {(identityBansOffset > 0 || identityBansNextOffset != null) && (
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={banBusy || identityBansOffset === 0}
+                    onClick={() => changeIdentityBansOffset(Math.max(0, identityBansOffset - 50))}
+                    className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={banBusy || identityBansNextOffset == null}
+                    onClick={() => { if (identityBansNextOffset != null) changeIdentityBansOffset(identityBansNextOffset); }}
+                    className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+
+          {secondaryTab === "modlog" && (
+            <section aria-label="Name moderation log" className={panelStyle}>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-medium">
+                    Name moderation log{modEvents ? ` (${modEvents.length}${modEventsNextOffset != null ? "+" : ""})` : ""}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-white/60">
+                    Read-only audit of blocked display names, handles, and moderation endpoint outages.
                   </p>
                 </div>
-              </li>
-            ))}
-          </ul>
-        )}
-        {(modEventsOffset > 0 || modEventsNextOffset != null) && (
-          <div className="mt-3 flex gap-2">
-            <button type="button" disabled={modEventsOffset === 0}
-              onClick={() => changeModEventsOffset(Math.max(0, modEventsOffset - 50))}
-              className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
-              Previous
-            </button>
-            <button type="button" disabled={modEventsNextOffset == null}
-              onClick={() => { if (modEventsNextOffset != null) changeModEventsOffset(modEventsNextOffset); }}
-              className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40">
-              Next
-            </button>
-          </div>
-        )}
-      </section>
-    )}
-  </div>;
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Filter moderation log by outcome"
+                    value={modEventsOutcome}
+                    onChange={(event) => {
+                      const value = event.target.value;
+                      changeModEventsOutcome(value === "rejected" || value === "unavailable" ? value : "");
+                    }}
+                    className="min-h-9 rounded-lg border border-white/20 bg-neutral-950 px-3 text-xs text-white"
+                  >
+                    <option value="">All events</option>
+                    <option value="rejected">Blocked names</option>
+                    <option value="unavailable">Outages</option>
+                  </select>
+                  {modEventsError && (
+                    <button type="button" onClick={() => void loadModEvents()} className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs">
+                      Try again
+                    </button>
+                  )}
+                </div>
+              </div>
+              {modEventsError && (
+                <p role="alert" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/25 px-3 py-2 text-sm text-red-200">
+                  Could not refresh name moderation log: {modEventsError}
+                </p>
+              )}
+              {modEvents === null && !modEventsError && (
+                <div className="mt-3 space-y-2" aria-busy="true" aria-label="Loading name moderation log">
+                  <HouseWakeNotice active variant="bar" subject="name moderation log" />
+                </div>
+              )}
+              {modEvents && modEvents.length === 0 && !modEventsError && (
+                <p className="mt-3 text-sm text-white/60">
+                  {modEventsOutcome ? "No moderation events match this filter." : "No blocked name attempts or outages recorded yet."}
+                </p>
+              )}
+              {modEvents && modEvents.length > 0 && (
+                <ul className="mt-3 divide-y divide-white/10">
+                  {modEvents.map((event) => (
+                    <li key={event.id} className="flex flex-wrap items-start justify-between gap-3 py-3 text-sm">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className={event.outcome === "rejected"
+                            ? "rounded bg-red-500/20 px-1.5 py-0.5 text-xs font-medium text-red-200"
+                            : "rounded bg-amber-500/20 px-1.5 py-0.5 text-xs font-medium text-amber-200"}>
+                            {event.outcome === "rejected" ? "Blocked" : "Unavailable"}
+                          </span>
+                          <span className="rounded bg-white/10 px-1.5 py-0.5 text-xs text-white/80">
+                            {surfaceLabel(event.surface)}
+                          </span>
+                          {event.attemptedDisplayName && (
+                            <span className="break-words font-medium text-white">{event.attemptedDisplayName}</span>
+                          )}
+                          {event.attemptedHandle && (
+                            <code className="break-all font-mono text-xs text-red-200">@{event.attemptedHandle}</code>
+                          )}
+                          {event.userBannedAt && (
+                            <span className="rounded bg-red-500/20 px-1.5 py-0.5 text-xs text-red-200">Banned</span>
+                          )}
+                        </div>
+                        <p className="text-xs text-white/65">
+                          {dateTimeLabel(event.createdAt)}
+                          {event.flaggedCategories.length > 0 && <> · Categories: {event.flaggedCategories.join(", ")}</>}
+                          {event.maxCategoryScore !== null && <> ({Math.round(event.maxCategoryScore * 100)}%)</>}
+                          {event.failureReason && <> · Reason: {event.failureReason}</>}
+                          {event.userPublicId && (
+                            <>
+                              {" · "}
+                              <Link className="influence-link" href={`/admin/users/${event.userPublicId}`}>
+                                View account{event.currentHandle ? ` (@${event.currentHandle})` : ""}
+                              </Link>
+                            </>
+                          )}
+                        </p>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+              )}
+              {(modEventsOffset > 0 || modEventsNextOffset != null) && (
+                <div className="mt-3 flex gap-2">
+                  <button
+                    type="button"
+                    disabled={modEventsOffset === 0}
+                    onClick={() => changeModEventsOffset(Math.max(0, modEventsOffset - 50))}
+                    className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <button
+                    type="button"
+                    disabled={modEventsNextOffset == null}
+                    onClick={() => { if (modEventsNextOffset != null) changeModEventsOffset(modEventsNextOffset); }}
+                    className="influence-button-secondary min-h-9 rounded-lg px-3 text-xs disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+    </div>
+  );
 }
 
 type Account = {
+  userId?: string;
   publicId: string; name: string | null; handle: string | null; createdAt: string; deletedAt: string | null;
   bannedAt: string | null; banReason: string | null;
   roles: string[]; providers: string[];
   identities?: { provider: string; subject: string; retiredAt: string | null }[];
-  agents: { id: string; name: string; archivedAt: string | null }[];
+  agents: { id: string; name: string; personaKey?: string | null; gamesPlayed?: number; gamesWon?: number; archivedAt: string | null }[];
   identityModerationEvents?: IdentityModerationEventRow[];
   publicIdentityOnboarding?: AuthenticatedPublicIdentity["publicIdentityOnboarding"] | null;
   canDelete: boolean; canManageRoles: boolean; canEditPublicIdentity?: boolean; canBan?: boolean; canUnban?: boolean; confirmationName: string;
@@ -735,20 +1353,32 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   }
 
   return <div className="space-y-6">
-    <header>
-      <Link className="influence-link text-sm" href="/admin/users">Back to users</Link>
-      <div className="mt-3 flex flex-wrap items-center gap-3">
-        <h1 className="break-words text-3xl font-semibold">{title}</h1>
-        {account.bannedAt && <span className="rounded-md border border-red-400/40 bg-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-200">BANNED</span>}
-        {accountOnboardingBadge && <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200">{accountOnboardingBadge}</span>}
+    <header className="flex flex-wrap items-start justify-between gap-4 border-b border-white/10 pb-5">
+      <div>
+        <Link className="influence-link text-sm" href="/admin/users">← Back to users</Link>
+        <div className="mt-3 flex flex-wrap items-center gap-3">
+          <h1 className="break-words text-3xl font-semibold">{title}</h1>
+          {account.bannedAt && <span className="rounded-md border border-red-400/40 bg-red-500/20 px-2.5 py-1 text-xs font-semibold text-red-200">BANNED</span>}
+          {accountOnboardingBadge && <span className="rounded-md border border-amber-400/35 bg-amber-500/15 px-2.5 py-1 text-xs font-medium text-amber-200">{accountOnboardingBadge}</span>}
+        </div>
+        <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm text-white/70">
+          {account.handle && <span>@{account.handle}</span>}
+          <span>{account.deletedAt ? "Closed" : account.bannedAt ? `Banned on ${dateLabel(account.bannedAt)}` : "Active"}</span>
+          <JoinedDate value={account.createdAt} />
+        </p>
       </div>
-      <p className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-sm text-white/70">
-        {account.handle && <span>@{account.handle}</span>}
-        <span>{account.deletedAt ? "Closed" : account.bannedAt ? `Banned on ${dateLabel(account.bannedAt)}` : "Active"}</span>
-        <JoinedDate value={account.createdAt} />
-      </p>
+      <div className="flex flex-wrap items-center gap-2">
+        {account.userId && (
+          <Link href={`/admin/inference?userId=${encodeURIComponent(account.userId)}`} className={opsButtonClass}>
+            Inference &amp; allowances
+          </Link>
+        )}
+        <Link href={`/admin/agents?owner=${encodeURIComponent(account.publicId)}`} className={opsButtonClass}>
+          Filter agents ({account.agents.length})
+        </Link>
+      </div>
       {account.bannedAt && account.banReason && (
-        <p role="status" className="mt-3 rounded-lg border border-red-400/35 bg-red-950/30 px-4 py-3 text-sm text-red-200">
+        <p role="status" className="mt-3 w-full rounded-lg border border-red-400/35 bg-red-950/30 px-4 py-3 text-sm text-red-200">
           <strong>Ban reason:</strong> {account.banReason}
         </p>
       )}
@@ -782,10 +1412,44 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
         )}
       </section>
     </div>
-    <section className={panelStyle}><h2 className="text-lg font-medium">Agents</h2>
-      {account.agents.length ? <ul className="mt-2 divide-y divide-white/10">
-        {account.agents.map(agent => <li key={agent.id} className="flex flex-wrap justify-between gap-2 py-3"><span className="break-words">{agent.name}</span>{agent.archivedAt && <span className="text-sm text-white/60">Archived</span>}</li>)}
-      </ul> : <p className="mt-2 text-white/70">No agents.</p>}
+    <section className={panelStyle}>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="text-lg font-medium">Agents ({account.agents.length})</h2>
+        {account.agents.length > 0 && (
+          <Link href={`/admin/agents?owner=${encodeURIComponent(account.publicId)}`} className="influence-link text-xs">
+            Open in Agents directory →
+          </Link>
+        )}
+      </div>
+      {account.agents.length ? (
+        <ul className="mt-2 divide-y divide-white/10">
+          {account.agents.map((agent) => (
+            <li key={agent.id} className="flex flex-wrap items-center justify-between gap-2 py-3 text-sm">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <Link href={`/agents/${encodeURIComponent(agent.id)}`} className="influence-link break-words font-medium">
+                  {agent.name}
+                </Link>
+                {agent.archivedAt && <AdminStatusPill tone="muted">Archived</AdminStatusPill>}
+              </div>
+              <div className="flex items-center gap-3 text-xs text-white/60 tabular-nums">
+                {typeof agent.gamesPlayed === "number" && (
+                  <span>
+                    {agent.gamesPlayed} games{typeof agent.gamesWon === "number" ? ` · ${agent.gamesWon}W` : ""}
+                  </span>
+                )}
+                <Link
+                  href={`/admin/agents?search=${encodeURIComponent(agent.name)}`}
+                  className="text-indigo-300 hover:underline"
+                >
+                  Admin view
+                </Link>
+              </div>
+            </li>
+          ))}
+        </ul>
+      ) : (
+        <p className="mt-2 text-white/70">No agents.</p>
+      )}
     </section>
     {account.canEditPublicIdentity && (
       <section aria-labelledby="account-public-identity" className={panelStyle}>

@@ -11,10 +11,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import {
-  AnonymousHumanCheck,
-  type AnonymousHumanCheckState,
-} from "@/components/anonymous-human-check";
-import {
   CHARACTER_SPARKS,
   pickRandomSparks,
   type CharacterSpark,
@@ -28,7 +24,6 @@ import {
 } from "@/components/campaigns/season-one-entry";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch } from "@/lib/api";
-import { useRuntimeConfig } from "@/lib/runtime-config";
 import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import styles from "./homepage.module.css";
 
@@ -60,13 +55,11 @@ export function HomepageAiBar({
   const authenticated = auth ? auth.authenticated : false;
   const hydratedAccount = auth?.account ?? null;
   const accountId = hydratedAccount?.id ?? auth?.tokenClaims?.userId ?? null;
-  const { TURNSTILE_SITE_KEY: siteKey } = useRuntimeConfig();
   const hydrated = useSyncExternalStore(
     subscribeHydration,
     isClientHydrated,
     isServerHydrated,
   );
-  const needsHumanCheck = authReady && !authenticated && Boolean(siteKey);
 
   const [idea, setIdea] = useState("");
   const [pendingIdea, setPendingIdea] = useState<string | null>(null);
@@ -74,9 +67,6 @@ export function HomepageAiBar({
   const [busy, setBusy] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [sparks, setSparks] = useState<readonly CharacterSpark[]>(INITIAL_SPARKS);
-  const [humanProof, setHumanProof] = useState("");
-  const [humanCheckState, setHumanCheckState] =
-    useState<AnonymousHumanCheckState>("idle");
   const [remoteDraft, setRemoteDraft] = useState<{
     ownerId: string;
     summary: ExistingCreationDraftSummary;
@@ -86,8 +76,12 @@ export function HomepageAiBar({
   const mountedRef = useRef(true);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const dockRef = useRef<HTMLDivElement>(null);
+  const dockFlowRef = useRef<"sticky" | "static" | null>(null);
+  const syncDockLayoutRef = useRef<() => void>(() => {});
   const shellRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
+  const ideasDialogRef = useRef<HTMLDivElement>(null);
   const ideasTriggerRef = useRef<HTMLButtonElement>(null);
   const firstIdeaOptionRef = useRef<HTMLButtonElement>(null);
 
@@ -164,7 +158,40 @@ export function HomepageAiBar({
     }
   }, []);
 
-  // Focus first spark when Ideas popover opens; close on outside click or Escape.
+  // Ensure a focused control inside the homepage stays visible above any fixed bottom occlusion
+  // (the consent banner in static flow, or consent banner + sticky dock for below-the-fold links).
+  const ensureElementAboveBottomOcclusion = useCallback(
+    (el: HTMLElement | null, extraBottomOffset = 0) => {
+      if (!el || typeof window === "undefined" || window.innerHeight <= 0) {
+        return;
+      }
+      const rootStyle =
+        typeof window.getComputedStyle === "function"
+          ? window.getComputedStyle(document.documentElement)
+          : null;
+      const consentHeight =
+        Number.parseFloat(rootStyle?.getPropertyValue("--consent-banner-height") ?? "0") || 0;
+      const usableBottom = Math.max(0, window.innerHeight - consentHeight - extraBottomOffset);
+      const rect = el.getBoundingClientRect();
+      if (rect.height > 0 && (rect.bottom > usableBottom || rect.top < 0)) {
+        const delta = rect.top < 0 ? rect.top - 12 : rect.bottom - usableBottom + 12;
+        if (typeof window.scrollTo === "function") {
+          window.scrollTo({ top: Math.max(0, (window.scrollY || 0) + delta), behavior: "auto" });
+        }
+      }
+    },
+    [],
+  );
+
+  const ensureStaticElementVisible = useCallback(
+    (el: HTMLElement | null) => {
+      if (dockFlowRef.current !== "static") return;
+      ensureElementAboveBottomOcclusion(el, 0);
+    },
+    [ensureElementAboveBottomOcclusion],
+  );
+
+  // Focus first spark when Ideas popover opens (onFocus handles static-flow visibility); close on outside click or Escape.
   useEffect(() => {
     if (!ideasOpen) return;
     firstIdeaOptionRef.current?.focus();
@@ -181,11 +208,19 @@ export function HomepageAiBar({
         closeIdeas(true);
       }
     };
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target as Node | null;
+      if (target && popoverRef.current && !popoverRef.current.contains(target)) {
+        closeIdeas(false);
+      }
+    };
     document.addEventListener("pointerdown", onPointerDown);
     document.addEventListener("keydown", onKeyDown);
+    document.addEventListener("focusin", onFocusIn);
     return () => {
       document.removeEventListener("pointerdown", onPointerDown);
       document.removeEventListener("keydown", onKeyDown);
+      document.removeEventListener("focusin", onFocusIn);
     };
   }, [closeIdeas, ideasOpen]);
 
@@ -198,7 +233,11 @@ export function HomepageAiBar({
     }
     el.style.height = "auto";
     el.style.height = `${Math.min(el.scrollHeight, 120)}px`;
-  }, [busy, idea]);
+    // Keep growing multiline input and its caret visible above a fixed consent banner in static flow (F-020).
+    if (typeof document !== "undefined" && document.activeElement === el) {
+      ensureStaticElementVisible(el);
+    }
+  }, [busy, ensureStaticElementVisible, idea]);
 
   const ownerMatchedRemoteDraft =
     authenticated && accountId && remoteDraft?.ownerId === accountId
@@ -206,8 +245,171 @@ export function HomepageAiBar({
       : null;
   const existingDraft = localDraft ?? ownerMatchedRemoteDraft;
 
+  // Publish the live sticky dock height (including optional draft pill, multiline composer growth,
+  // error alert, and safe-area inset) onto the enclosing homepage container so the stage HUD keeps
+  // playback controls and the Ideas popover strictly clear of the dock. When the viewport is too
+  // short (<= 520px matching CSS @media, or insufficient height for HUD + dock + consent banner),
+  // drop the dock into normal document flow (data-dock-flow="static") so controls and Ideas stay
+  // reachable (F-008, F-012, F-013, F-014, F-015).
+  useEffect(() => {
+    const dockEl = dockRef.current;
+    if (!dockEl) return;
+    const host = (dockEl.closest("main") as HTMLElement | null) ?? dockEl.parentElement;
+    if (!host) return;
+    const prevScrollPaddingBottom =
+      typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
+    let lastMeasuredDockHeight = 0;
+    let prevUsableBottom: number | null = null;
+    let prevViewportWidth: number | null = null;
+
+    const syncDockLayout = () => {
+      let measured = Math.ceil(dockEl.getBoundingClientRect().height);
+      const dialogEl = ideasDialogRef.current;
+      if (
+        dialogEl
+        && typeof window !== "undefined"
+        && typeof window.getComputedStyle === "function"
+        && window.getComputedStyle(dialogEl).position !== "absolute"
+      ) {
+        measured = Math.max(0, measured - Math.ceil(dialogEl.getBoundingClientRect().height));
+      }
+      if (measured > 0) {
+        lastMeasuredDockHeight = measured;
+        host.style.setProperty("--ai-dock-height", `${measured}px`);
+      }
+
+      if (typeof window !== "undefined" && window.innerHeight > 0 && measured > 0) {
+        const rootStyle =
+          typeof window.getComputedStyle === "function"
+            ? window.getComputedStyle(document.documentElement)
+            : null;
+        const consentRaw = rootStyle?.getPropertyValue("--consent-banner-height") ?? "0";
+        const consentHeight = Number.parseFloat(consentRaw) || 0;
+        const availAboveConsent = window.innerHeight - consentHeight;
+        const usableBottom = Math.max(0, availAboveConsent);
+        const viewportReflowed =
+          (prevUsableBottom !== null && usableBottom < prevUsableBottom)
+          || (prevViewportWidth !== null && window.innerWidth !== prevViewportWidth);
+        prevUsableBottom = usableBottom;
+        prevViewportWidth = window.innerWidth;
+        const isCompact = window.innerWidth > 0 && window.innerWidth <= 720;
+        const isStackedFooter = window.innerWidth > 0 && window.innerWidth <= 900;
+        // <= 900px reserves 300px (matching CSS --stage-min-hud-h across both <= 720px and 721-900px
+        // stacked-footer ranges) so worst-case square-avatar thinking bubbles clear the footer (F-019, F-026).
+        const minHudNeeded = isStackedFooter ? 300 : 260;
+        const hudGap = isCompact ? 8 : 12;
+        // Align with the CSS @media (max-height: 520px) static-flow breakpoint (F-014).
+        const fitsSticky =
+          window.innerHeight > 520
+          && availAboveConsent >= 69 + minHudNeeded + measured + hudGap;
+        const prevFlow = dockFlowRef.current;
+        const nextFlow: "sticky" | "static" = fitsSticky ? "sticky" : "static";
+        dockFlowRef.current = nextFlow;
+
+        if (typeof document !== "undefined") {
+          document.documentElement.style.scrollPaddingBottom = `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`;
+        }
+
+        if (fitsSticky) {
+          host.removeAttribute("data-dock-flow");
+          // If viewport shrink, dock growth, or consent-banner change pushes the sticky dock over
+          // an already-focused non-dock control inside <main>, restore its visibility (F-021).
+          if (
+            typeof document !== "undefined"
+            && document.activeElement instanceof HTMLElement
+            && host.contains(document.activeElement)
+            && !dockEl.contains(document.activeElement)
+          ) {
+            ensureElementAboveBottomOcclusion(document.activeElement, measured);
+          }
+        } else {
+          host.setAttribute("data-dock-flow", "static");
+          // Restore scroll on an actual sticky -> static transition while a dock control holds focus,
+          // or when usable viewport height shrinks (resize / consent banner) while already static (F-015, F-024).
+          if (
+            prevFlow !== "static"
+            && typeof document !== "undefined"
+            && document.activeElement instanceof HTMLElement
+            && dockEl.contains(document.activeElement)
+          ) {
+            const focusedEl = document.activeElement;
+            const dockRect = dockEl.getBoundingClientRect();
+            const targetRect =
+              dockRect.height <= usableBottom ? dockRect : focusedEl.getBoundingClientRect();
+            if (targetRect.bottom > usableBottom || targetRect.top < 0) {
+              const delta =
+                targetRect.top < 0
+                  ? targetRect.top - 12
+                  : targetRect.bottom - usableBottom + 12;
+              const targetTop = Math.max(0, (window.scrollY || 0) + delta);
+              if (typeof window.scrollTo === "function") {
+                window.scrollTo({ top: targetTop, behavior: "auto" });
+              }
+            }
+          } else if (
+            (prevFlow === "sticky" || viewportReflowed)
+            && typeof document !== "undefined"
+            && document.activeElement instanceof HTMLElement
+            && host.contains(document.activeElement)
+          ) {
+            ensureElementAboveBottomOcclusion(document.activeElement, 0);
+          }
+        }
+      }
+    };
+
+    // Keep keyboard-focused below-the-fold links inside <main> clear of the sticky dock overlay (F-021).
+    const onHostFocusIn = (event: FocusEvent) => {
+      if (dockFlowRef.current !== "sticky" || lastMeasuredDockHeight <= 0) return;
+      const target = event.target;
+      if (!(target instanceof HTMLElement) || dockEl.contains(target)) return;
+      ensureElementAboveBottomOcclusion(target, lastMeasuredDockHeight);
+    };
+    host.addEventListener("focusin", onHostFocusIn);
+
+    syncDockLayoutRef.current = syncDockLayout;
+    syncDockLayout();
+    const onResize = () => syncDockLayout();
+    if (typeof window !== "undefined") {
+      window.addEventListener("resize", onResize);
+    }
+    const resizeObserver =
+      typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncDockLayout) : null;
+    resizeObserver?.observe(dockEl);
+    const consentObserver =
+      typeof MutationObserver !== "undefined" && typeof document !== "undefined"
+        ? new MutationObserver(syncDockLayout)
+        : null;
+    if (consentObserver && document.documentElement) {
+      consentObserver.observe(document.documentElement, {
+        attributes: true,
+        attributeFilter: ["style"],
+      });
+    }
+    return () => {
+      syncDockLayoutRef.current = () => {};
+      dockFlowRef.current = null;
+      host.removeEventListener("focusin", onHostFocusIn);
+      if (typeof window !== "undefined") {
+        window.removeEventListener("resize", onResize);
+      }
+      if (typeof document !== "undefined") {
+        document.documentElement.style.scrollPaddingBottom = prevScrollPaddingBottom;
+      }
+      resizeObserver?.disconnect();
+      consentObserver?.disconnect();
+      host.style.removeProperty("--ai-dock-height");
+      host.removeAttribute("data-dock-flow");
+    };
+  }, [ensureElementAboveBottomOcclusion]);
+
+  // Re-measure when dock content changes without tearing down observers or resetting dockFlowRef (F-015).
+  useEffect(() => {
+    syncDockLayoutRef.current();
+  }, [existingDraft, idea, error, busy, ideasOpen]);
+
   const proceedToCreator = useCallback(
-    async (submittedText: string, proof?: string) => {
+    async (submittedText: string) => {
       if (inFlight.current || !mountedRef.current) return;
       inFlight.current = true;
       if (textareaRef.current) {
@@ -241,7 +443,6 @@ export function HomepageAiBar({
           writeCampaignIdea(id, {
             text: submittedText,
             autoStart: true,
-            ...(proof ? { turnstileToken: proof } : {}),
           });
         } catch {
           throw new Error("Could not save idea. Allow browser storage and try again.");
@@ -267,26 +468,8 @@ export function HomepageAiBar({
   useEffect(() => {
     if (pendingIdea === null || inFlight.current) return;
     if (!authReady) return;
-    if (authenticated || !siteKey) {
-      void proceedToCreator(pendingIdea);
-      return;
-    }
-    if (humanProof) {
-      void proceedToCreator(pendingIdea, humanProof);
-      return;
-    }
-    if (humanCheckState === "error" || humanCheckState === "unavailable") {
-      setPendingIdea(null);
-    }
-  }, [
-    authReady,
-    authenticated,
-    humanCheckState,
-    humanProof,
-    pendingIdea,
-    proceedToCreator,
-    siteKey,
-  ]);
+    void proceedToCreator(pendingIdea);
+  }, [authReady, pendingIdea, proceedToCreator]);
 
   async function start() {
     if (inFlight.current || pendingIdea !== null) return;
@@ -302,31 +485,27 @@ export function HomepageAiBar({
       setPendingIdea(trimmed);
       return;
     }
-    if (!authenticated && siteKey) {
-      if (!humanProof) {
-        setPendingIdea(trimmed);
-        return;
-      }
-      await proceedToCreator(trimmed, humanProof);
-      return;
-    }
     await proceedToCreator(trimmed);
   }
 
-  const waitingForCheck = pendingIdea !== null && !busy;
-  const locked = busy || waitingForCheck;
+  const waitingForAuth = pendingIdea !== null && !busy;
+  const locked = busy || waitingForAuth;
   const submitLabel = busy
     ? "Opening creator…"
-    : waitingForCheck
-      ? "Verifying…"
+    : waitingForAuth
+      ? "Opening…"
       : "Create contestant";
-  const promptNotice =
-    waitingForCheck && humanCheckState !== "warming"
-      ? "Complete the quick human check."
-      : undefined;
 
   return (
-    <div className={styles.aiDockBand}>
+    <div
+      ref={dockRef}
+      className={styles.aiDockBand}
+      onFocus={(event) => {
+        if (event.target instanceof HTMLElement) {
+          ensureStaticElementVisible(event.target);
+        }
+      }}
+    >
       <form
         className={styles.aiDockForm}
         onSubmit={(event) => {
@@ -347,18 +526,10 @@ export function HomepageAiBar({
           )}
         </div>
 
-        {needsHumanCheck && (
-          <AnonymousHumanCheck
-            variant="campaign"
-            promptNotice={promptNotice}
-            onProofChange={setHumanProof}
-            onStateChange={setHumanCheckState}
-          />
-        )}
-
         <div className={styles.aiComposerWrap} ref={popoverRef}>
           {ideasOpen && !locked && (
             <div
+              ref={ideasDialogRef}
               role="dialog"
               aria-label="Character ideas"
               className={styles.ideasPopover}

@@ -7,7 +7,9 @@ import {
   type PublishedHouseCut,
 } from "@influence/engine/house-cuts/publication";
 import { walkWerewolfHistory } from "@influence/engine/werewolf/watch";
+import type { VisualRoomId } from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
+import type { TranscriptSafeContext } from "../db/schema.js";
 import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readAudioPublication } from "./audio-publication.js";
 import { readCharacterArtwork } from "./character-art.js";
@@ -15,19 +17,133 @@ import { readEpisodePresentations, type EpisodeCast } from "./episode-presentati
 import { publicGameFilter } from "./game-visibility.js";
 import { loadHouseCutSource } from "./house-cut-source.js";
 import { loadPayloads } from "./payload-storage.js";
-import { readViewerMedia } from "./visual-media-viewer.js";
 
 const MAX_GAMES_PER_KIND = 12;
 const MAX_SCENES_PER_KIND = 12;
 const MAX_CUTS_PER_GAME = 2;
 const MAX_BEATS_PER_SCENE = 4;
 const MAX_ACTORS_PER_SCENE = 4;
-const MAX_SPEECH_CHARS = 240;
-const MAX_THINKING_CHARS = 200;
 
-const INFLUENCE_DEFAULT_BACKDROP = "/home/influence-home-background.png";
+const INFLUENCE_ROOM_PLATES = {
+  lobby: "/visual/influence/rooms-v1/lobby.jpg",
+  "mingle-1": "/visual/influence/rooms-v1/mingle-1.jpg",
+  "mingle-2": "/visual/influence/rooms-v1/mingle-2.jpg",
+  "mingle-3": "/visual/influence/rooms-v1/mingle-3.jpg",
+  "mingle-4": "/visual/influence/rooms-v1/mingle-4.jpg",
+  "mingle-5": "/visual/influence/rooms-v1/mingle-5.jpg",
+  tribunal: "/visual/influence/rooms-v1/council.jpg",
+  finals: "/visual/influence/rooms-v1/empower.jpg",
+  diary: "/visual/influence/rooms-v1/diary.jpg",
+} as const satisfies Record<VisualRoomId, string>;
+
 const WEREWOLF_VILLAGE_BACKDROP = "/visual/werewolf/rooms-v1/village-hall.webp";
 const WEREWOLF_INTRO_BACKDROP = "/visual/werewolf/lantern-village.webp";
+
+const INFLUENCE_CLEAN_BACKDROP_URLS: ReadonlySet<string> = new Set(
+  Object.values(INFLUENCE_ROOM_PLATES),
+);
+const WEREWOLF_CLEAN_BACKDROP_URLS: ReadonlySet<string> = new Set([
+  WEREWOLF_VILLAGE_BACKDROP,
+  WEREWOLF_INTRO_BACKDROP,
+]);
+
+export type InfluenceEndgameStage = "reckoning" | "tribunal" | "judgment";
+
+export interface ResolveInfluenceBackdropInput {
+  phase?: string | null;
+  roomId?: number | null;
+  safeContext?: TranscriptSafeContext | null;
+  endgameStage?: InfluenceEndgameStage;
+}
+
+export function isCleanHomepageBackdropUrl(
+  backdropUrl: string,
+  gameKind: "influence" | "werewolf",
+): boolean {
+  return gameKind === "influence"
+    ? INFLUENCE_CLEAN_BACKDROP_URLS.has(backdropUrl)
+    : WEREWOLF_CLEAN_BACKDROP_URLS.has(backdropUrl);
+}
+
+/**
+ * Always pair 2.5D homepage cutouts with clean empty room plates so characters are never
+ * duplicated against baked-in Visual Mode group illustrations.
+ */
+export function resolveInfluenceHomepageBackdrop(
+  input?: ResolveInfluenceBackdropInput | null,
+): string {
+  if (!input) return INFLUENCE_ROOM_PLATES.lobby;
+
+  const { phase, safeContext, endgameStage } = input;
+  const numericRoomId = safeContext?.roomId ?? input.roomId ?? null;
+
+  if (phase === "DIARY_ROOM" || safeContext?.diaryHighlight) {
+    return INFLUENCE_ROOM_PLATES.diary;
+  }
+
+  if (safeContext?.acceptedBallot) {
+    return safeContext.acceptedBallot.purpose === "empower"
+      || safeContext.acceptedBallot.purpose === "winner"
+      ? INFLUENCE_ROOM_PLATES.finals
+      : INFLUENCE_ROOM_PLATES.tribunal;
+  }
+
+  if (safeContext?.presentationPurpose === "farewell" || safeContext?.decisionSpeech) {
+    return phase === "VOTE" || phase === "FORMAT_MENU" || phase === "FORMAT_PICK"
+      ? INFLUENCE_ROOM_PLATES.finals
+      : INFLUENCE_ROOM_PLATES.tribunal;
+  }
+
+  const recordedRoomId = safeContext?.visualScene?.roomId;
+  if (recordedRoomId && Object.hasOwn(INFLUENCE_ROOM_PLATES, recordedRoomId)) {
+    return INFLUENCE_ROOM_PLATES[recordedRoomId];
+  }
+
+  if (
+    phase === "MINGLE"
+    || phase === "MINGLE_I"
+    || phase === "POST_VOTE_MINGLE"
+    || phase === "FORMAT_MINGLE"
+  ) {
+    if (
+      typeof numericRoomId === "number"
+      && Number.isInteger(numericRoomId)
+      && numericRoomId >= 1
+      && numericRoomId <= 5
+    ) {
+      return INFLUENCE_ROOM_PLATES[`mingle-${numericRoomId}` as VisualRoomId];
+    }
+    return INFLUENCE_ROOM_PLATES["mingle-1"];
+  }
+
+  switch (phase) {
+    case "LOBBY":
+      if (endgameStage === "tribunal") return INFLUENCE_ROOM_PLATES.tribunal;
+      if (endgameStage === "judgment") return INFLUENCE_ROOM_PLATES.finals;
+      return INFLUENCE_ROOM_PLATES.lobby;
+    case "PLEA":
+      return endgameStage === "reckoning"
+        ? INFLUENCE_ROOM_PLATES.lobby
+        : INFLUENCE_ROOM_PLATES.tribunal;
+    case "ACCUSATION":
+    case "DEFENSE":
+    case "COUNCIL":
+    case "FORMAT_RESOLVE":
+    case "REVEAL":
+    case "POWER":
+      return INFLUENCE_ROOM_PLATES.tribunal;
+    case "VOTE":
+    case "FORMAT_MENU":
+    case "FORMAT_PICK":
+    case "OPENING_STATEMENTS":
+    case "JURY_QUESTIONS":
+    case "CLOSING_ARGUMENTS":
+    case "JURY_VOTE":
+      return INFLUENCE_ROOM_PLATES.finals;
+    default:
+      return INFLUENCE_ROOM_PLATES.lobby;
+  }
+}
 
 export interface HomepageSceneBeat {
   id: string;
@@ -36,6 +152,7 @@ export interface HomepageSceneBeat {
   thinking: string | null;
   speech: string;
   audioUrl: string | null;
+  thinkingAudioUrl: string | null;
 }
 
 export interface HomepageHeadRectangle {
@@ -90,6 +207,7 @@ function isHomepageSceneBeat(value: unknown): value is HomepageSceneBeat {
     && typeof value.speech === "string"
     && value.speech.length > 0
     && (value.audioUrl === null || typeof value.audioUrl === "string")
+    && (value.thinkingAudioUrl === null || typeof value.thinkingAudioUrl === "string")
   );
 }
 
@@ -107,17 +225,19 @@ function isHomepageSceneActor(value: unknown): value is HomepageSceneActor {
 
 function isHomepageCuratedScene(value: unknown): value is HomepageCuratedScene {
   if (!isObjectRecord(value)) return false;
+  const gameKind = value.gameKind;
+  if (gameKind !== "influence" && gameKind !== "werewolf") return false;
   return (
     typeof value.id === "string"
     && typeof value.gameId === "string"
     && typeof value.gameSlug === "string"
-    && (value.gameKind === "influence" || value.gameKind === "werewolf")
     && typeof value.gameTitle === "string"
     && typeof value.cutTitle === "string"
     && typeof value.phaseLabel === "string"
     && typeof value.replayHref === "string"
     && typeof value.completedAt === "string"
     && typeof value.backdropUrl === "string"
+    && isCleanHomepageBackdropUrl(value.backdropUrl, gameKind)
     && Array.isArray(value.actors)
     && value.actors.every(isHomepageSceneActor)
     && Array.isArray(value.beats)
@@ -132,21 +252,16 @@ export function isHomepageScenesSnapshot(value: unknown): value is PublicHomepag
     value.schemaVersion === 1
     && typeof value.generatedAt === "string"
     && Array.isArray(value.influence)
-    && value.influence.every(isHomepageCuratedScene)
+    && value.influence.every((scene) => isHomepageCuratedScene(scene) && scene.gameKind === "influence")
     && Array.isArray(value.werewolf)
-    && value.werewolf.every(isHomepageCuratedScene)
+    && value.werewolf.every((scene) => isHomepageCuratedScene(scene) && scene.gameKind === "werewolf")
   );
 }
 
-function clampCopy(raw: string | null | undefined, maxChars: number): string | null {
+function normalizeCopy(raw: string | null | undefined): string | null {
   if (typeof raw !== "string") return null;
   const normalized = raw.replace(/\s+/g, " ").trim();
-  if (!normalized) return null;
-  if (normalized.length <= maxChars) return normalized;
-  const sliced = normalized.slice(0, maxChars - 1);
-  const lastSpace = sliced.lastIndexOf(" ");
-  const cut = lastSpace > maxChars * 0.65 ? sliced.slice(0, lastSpace) : sliced;
-  return `${cut.replace(/[,;:\s]+$/, "")}…`;
+  return normalized || null;
 }
 
 function formatInfluencePhaseLabel(round: number, phase: string): string {
@@ -311,13 +426,16 @@ async function hydrateInfluenceGameScenes(
   if (selectedCuts.length === 0) return [];
 
   const allSequences = [...new Set(selectedCuts.flatMap(parseInfluenceDialogueSequences))];
-  const [transcriptRows, artworkRows, viewerMedia, audioTrack] = await Promise.all([
+  const [transcriptRows, stageEventRows, artworkRows, audioTrack] = await Promise.all([
     allSequences.length > 0
       ? db
           .select({
             entrySequence: schema.transcripts.entrySequence,
             round: schema.transcripts.round,
             phase: schema.transcripts.phase,
+            roomId: schema.transcripts.roomId,
+            firstDurableEventSequence: schema.transcripts.firstDurableEventSequence,
+            safeContext: schema.transcripts.safeContext,
             speakerPlayerId: schema.transcripts.speakerPlayerId,
             text: schema.transcripts.text,
             thinking: schema.transcripts.thinking,
@@ -332,18 +450,51 @@ async function hydrateInfluenceGameScenes(
           )
           .orderBy(asc(schema.transcripts.entrySequence))
       : Promise.resolve([]),
+    allSequences.length > 0
+      ? db
+          .select({
+            sequence: schema.gameEvents.sequence,
+            envelope: schema.gameEvents.envelope,
+          })
+          .from(schema.gameEvents)
+          .where(
+            and(
+              eq(schema.gameEvents.gameId, row.gameId),
+              eq(schema.gameEvents.eventType, "endgame.stage_set"),
+            ),
+          )
+          .orderBy(asc(schema.gameEvents.sequence))
+      : Promise.resolve([]),
     readCharacterArtwork(db, row.gameId).catch(() => []),
-    readViewerMedia(db, row.gameId).catch(() => ({
-      publicationSnapshot: {} as Record<string, number>,
-      bindings: {} as Record<string, string>,
-      scenes: [] as Array<{ id: string; imageUrl: string }>,
-    })),
-    readAudioPublication(db, row.gameId, "public", false).catch(() => null),
+    readAudioPublication(db, row.gameId, "public", true).catch(() => null),
   ]);
 
   const transcriptBySeq = new Map(
     transcriptRows.flatMap((t) => (t.entrySequence !== null ? [[t.entrySequence, t] as const] : [])),
   );
+  const endgameStages: Array<{ sequence: number; stage: InfluenceEndgameStage }> = [];
+  for (const ev of stageEventRows) {
+    if (ev.envelope.type === "endgame.stage_set" && isObjectRecord(ev.envelope.payload)) {
+      const stage = ev.envelope.payload.stage;
+      if (stage === "reckoning" || stage === "tribunal" || stage === "judgment") {
+        endgameStages.push({ sequence: ev.sequence, stage });
+      }
+    }
+  }
+  const resolveEndgameStageAt = (
+    firstDurableEventSequence: number | null,
+  ): InfluenceEndgameStage | undefined => {
+    if (firstDurableEventSequence === null || endgameStages.length === 0) return undefined;
+    let active: InfluenceEndgameStage | undefined;
+    for (const entry of endgameStages) {
+      if (entry.sequence <= firstDurableEventSequence) {
+        active = entry.stage;
+      } else {
+        break;
+      }
+    }
+    return active;
+  };
   const artworkByPlayerId = new Map(artworkRows.map((a) => [a.id, a] as const));
   const actorById = new Map<string, HomepageSceneActor>();
   for (const member of episodeCast) {
@@ -359,66 +510,58 @@ async function hydrateInfluenceGameScenes(
     });
   }
 
-  const audioByEntrySeq = new Map<number, string>();
+  const speechAudioByEntrySeq = new Map<number, string>();
+  const thinkingAudioByEntrySeq = new Map<number, string>();
   if (audioTrack) {
     for (const clip of audioTrack.clips) {
-      if (clip.watch?.kind === "influence" && typeof clip.watch.entrySequence === "number" && !audioByEntrySeq.has(clip.watch.entrySequence)) {
-        audioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+      if (clip.watch?.kind !== "influence" || typeof clip.watch.entrySequence !== "number") continue;
+      if (clip.watch.part === "thinking") {
+        if (!thinkingAudioByEntrySeq.has(clip.watch.entrySequence)) {
+          thinkingAudioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+        }
+      } else if (clip.watch.part === "speech") {
+        if (!speechAudioByEntrySeq.has(clip.watch.entrySequence)) {
+          speechAudioByEntrySeq.set(clip.watch.entrySequence, clip.url);
+        }
       }
     }
   }
-
-  const viewerSceneById = new Map(
-    viewerMedia.scenes.map((scene) => [scene.id, scene.imageUrl] as const),
-  );
-
-  const pickBackdrop = (beatSequences: readonly number[]): string => {
-    for (const seq of beatSequences) {
-      const sceneId = viewerMedia.bindings[String(seq)];
-      if (!sceneId) continue;
-      const imageUrl = viewerSceneById.get(sceneId);
-      if (imageUrl) return imageUrl;
-    }
-    return INFLUENCE_DEFAULT_BACKDROP;
-  };
 
   const scenes: HomepageCuratedScene[] = [];
   for (const cut of selectedCuts) {
     const sequences = parseInfluenceDialogueSequences(cut);
     const beats: HomepageSceneBeat[] = [];
-    const beatSequences: number[] = [];
-    let firstRound = 0;
-    let firstPhase = "";
+    let firstTranscript: (typeof transcriptRows)[number] | null = null;
 
     for (const seq of sequences) {
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
       const tr = transcriptBySeq.get(seq);
       if (!tr || !tr.speakerPlayerId) continue;
-      const speech = clampCopy(tr.text, MAX_SPEECH_CHARS);
+      const speech = normalizeCopy(tr.text);
       if (!speech) continue;
-      if (beatSequences.length === 0) {
-        firstRound = tr.round;
-        firstPhase = tr.phase;
+      if (!firstTranscript) {
+        firstTranscript = tr;
       }
-      beatSequences.push(seq);
       const speakerName =
         actorById.get(tr.speakerPlayerId)?.name
         ?? cut.participants.find((p) => p.id === tr.speakerPlayerId)?.name
         ?? "Contestant";
+      const thinking = normalizeCopy(tr.thinking);
       beats.push({
         id: `i:dialogue:${seq}`,
         speakerId: tr.speakerPlayerId,
         speakerName,
-        thinking: clampCopy(tr.thinking, MAX_THINKING_CHARS),
+        thinking,
         speech,
-        audioUrl: audioByEntrySeq.get(seq) ?? null,
+        audioUrl: speechAudioByEntrySeq.get(seq) ?? null,
+        thinkingAudioUrl: thinking ? (thinkingAudioByEntrySeq.get(seq) ?? null) : null,
       });
     }
 
     // Fallback to published canonical quotes when transcript refs did not resolve
     if (beats.length === 0) {
       for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
-        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        const speech = normalizeCopy(quote.text);
         if (!speech) continue;
         const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
         beats.push({
@@ -428,11 +571,23 @@ async function hydrateInfluenceGameScenes(
           thinking: null,
           speech,
           audioUrl: null,
+          thinkingAudioUrl: null,
         });
       }
     }
 
     if (beats.length === 0) continue;
+
+    const backdropUrl = resolveInfluenceHomepageBackdrop(
+      firstTranscript
+        ? {
+            phase: firstTranscript.phase,
+            roomId: firstTranscript.roomId,
+            safeContext: firstTranscript.safeContext,
+            endgameStage: resolveEndgameStageAt(firstTranscript.firstDurableEventSequence),
+          }
+        : null,
+    );
 
     scenes.push({
       id: `${row.gameId}:${cut.id}`,
@@ -441,10 +596,12 @@ async function hydrateInfluenceGameScenes(
       gameKind: "influence",
       gameTitle,
       cutTitle: cut.title,
-      phaseLabel: firstPhase ? formatInfluencePhaseLabel(firstRound, firstPhase) : "Influence",
+      phaseLabel: firstTranscript?.phase
+        ? formatInfluencePhaseLabel(firstTranscript.round, firstTranscript.phase)
+        : "Influence",
       replayHref: cut.replayHref ?? `/games/${encodeURIComponent(row.slug)}/replay`,
       completedAt: row.endedAt,
-      backdropUrl: pickBackdrop(beatSequences),
+      backdropUrl,
       actors: buildActorsForScene(beats, cut.participants, actorById),
       beats,
     });
@@ -554,7 +711,7 @@ async function hydrateWerewolfGameScenes(
       if (beats.length >= MAX_BEATS_PER_SCENE) break;
       const entry = mysteryDialogueByCursor.get(cursor);
       if (!entry) continue;
-      const speech = clampCopy(entry.text, MAX_SPEECH_CHARS);
+      const speech = normalizeCopy(entry.text);
       if (!speech) continue;
       if (firstDay === null) firstDay = entry.day;
       const speakerName =
@@ -569,12 +726,13 @@ async function hydrateWerewolfGameScenes(
         thinking: null,
         speech,
         audioUrl: audioByCursor.get(cursor) ?? null,
+        thinkingAudioUrl: null,
       });
     }
 
     if (beats.length === 0) {
       for (const [idx, quote] of cut.quotes.slice(0, MAX_BEATS_PER_SCENE).entries()) {
-        const speech = clampCopy(quote.text, MAX_SPEECH_CHARS);
+        const speech = normalizeCopy(quote.text);
         if (!speech) continue;
         const participant = cut.participants.find((p) => p.name === quote.name) ?? cut.participants[0];
         beats.push({
@@ -584,6 +742,7 @@ async function hydrateWerewolfGameScenes(
           thinking: null,
           speech,
           audioUrl: null,
+          thinkingAudioUrl: null,
         });
       }
     }

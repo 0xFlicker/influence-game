@@ -9,10 +9,6 @@ import {
   useSyncExternalStore,
 } from "react";
 import { useRouter } from "next/navigation";
-import {
-  AnonymousHumanCheck,
-  type AnonymousHumanCheckState,
-} from "@/components/anonymous-human-check";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch, listSeasons } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
@@ -68,24 +64,18 @@ export function CreationCta({
   const authenticated = auth ? auth.authenticated : false;
   const hydratedAccount = auth?.account ?? null;
   const accountId = hydratedAccount?.id ?? auth?.tokenClaims?.userId ?? null;
-  const { TURNSTILE_SITE_KEY: siteKey, SEASON_ONE_SLUG: configuredSeasonSlug } =
-    useRuntimeConfig();
+  const { SEASON_ONE_SLUG: configuredSeasonSlug } = useRuntimeConfig();
   const hydrated = useSyncExternalStore(
     subscribeHydration,
     isClientHydrated,
     isServerHydrated,
   );
-  const needsHumanCheck =
-    composer && authReady && !authenticated && Boolean(siteKey);
 
   const [idea, setIdea] = useState("");
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [ideasOpen, setIdeasOpen] = useState(false);
   const [sparks, setSparks] = useState<readonly CharacterSpark[]>(INITIAL_SPARKS);
-  const [humanProof, setHumanProof] = useState("");
-  const [humanCheckState, setHumanCheckState] =
-    useState<AnonymousHumanCheckState>("idle");
   const [pendingSubmit, setPendingSubmit] = useState(false);
   const [remoteDraft, setRemoteDraft] =
     useState<ExistingCreationDraftSummary | null>(null);
@@ -183,7 +173,7 @@ export function CreationCta({
   const existingDraft = localDraft ?? (authenticated ? remoteDraft : null);
 
   const proceedToCreator = useCallback(
-    async (proof?: string) => {
+    async () => {
       if (inFlight.current) return;
       inFlight.current = true;
       if (dock && textareaRef.current) {
@@ -220,7 +210,6 @@ export function CreationCta({
             writeCampaignIdea(id, {
               text: idea.trim(),
               autoStart: true,
-              ...(proof ? { turnstileToken: proof } : {}),
             });
           } catch {
             throw new Error(
@@ -258,57 +247,26 @@ export function CreationCta({
   useEffect(() => {
     if (!pendingSubmit || inFlight.current) return;
     if (!authReady) return;
-    if (authenticated || !siteKey) {
-      void proceedToCreator();
-      return;
-    }
-    if (humanProof) {
-      void proceedToCreator(humanProof);
-      return;
-    }
-    if (humanCheckState === "error" || humanCheckState === "unavailable") {
-      setPendingSubmit(false);
-    }
-  }, [
-    authReady,
-    authenticated,
-    humanCheckState,
-    humanProof,
-    pendingSubmit,
-    proceedToCreator,
-    siteKey,
-  ]);
+    void proceedToCreator();
+  }, [authReady, pendingSubmit, proceedToCreator]);
 
   async function start() {
-    if (inFlight.current) return;
+    if (inFlight.current || pendingSubmit) return;
     if (composer && !idea.trim()) {
       setError("Describe an idea or pick one from Ideas to get started.");
       textareaRef.current?.focus();
       return;
     }
     setError("");
-    if (composer) {
-      if (!authReady) {
-        setPendingSubmit(true);
-        return;
-      }
-      if (!authenticated && siteKey) {
-        if (!humanProof) {
-          setPendingSubmit(true);
-          return;
-        }
-        await proceedToCreator(humanProof);
-        return;
-      }
+    setIdeasOpen(false);
+    if (composer && !authReady) {
+      setPendingSubmit(true);
+      return;
     }
     await proceedToCreator();
   }
 
   const waitingForCheck = pendingSubmit && !busy;
-  const promptNotice =
-    waitingForCheck && humanCheckState !== "warming"
-      ? "Complete the quick human check to start creating."
-      : undefined;
 
   if (composer && dock) {
     const submitLabel = busy
@@ -348,15 +306,6 @@ export function CreationCta({
             {existingDraft ? "Or start someone new" : "Who do you have in mind?"}
           </label>
         </div>
-
-        {needsHumanCheck && (
-          <AnonymousHumanCheck
-            variant="campaign"
-            promptNotice={promptNotice}
-            onProofChange={setHumanProof}
-            onStateChange={setHumanCheckState}
-          />
-        )}
 
         <div className={s.dockComposerWrap} ref={popoverRef}>
           {ideasOpen && (
@@ -497,6 +446,7 @@ export function CreationCta({
 
   return (
     <form
+      className={s.dockForm}
       onSubmit={(event) => {
         event.preventDefault();
         void start();
@@ -520,7 +470,7 @@ export function CreationCta({
         </div>
       )}
       {composer && (
-        <>
+        <div className={s.dockComposerWrap}>
           <label htmlFor="character-idea">
             {existingDraft ? "Or start someone new" : "Who do you have in mind?"}
           </label>
@@ -528,6 +478,7 @@ export function CreationCta({
             ref={textareaRef}
             id="character-idea"
             maxLength={1200}
+            disabled={busy || waitingForCheck}
             value={idea}
             onChange={(event) => setIdea(event.target.value)}
             onInput={(event) => setIdea(event.currentTarget.value)}
@@ -550,7 +501,9 @@ export function CreationCta({
                 type="button"
                 className={s.seed}
                 aria-pressed={idea === spark.prompt}
+                disabled={busy || waitingForCheck}
                 onClick={() => {
+                  if (busy || waitingForCheck) return;
                   setIdea(spark.prompt);
                   setError("");
                 }}
@@ -559,15 +512,7 @@ export function CreationCta({
               </button>
             ))}
           </div>
-          {needsHumanCheck && (
-            <AnonymousHumanCheck
-              variant="campaign"
-              promptNotice={promptNotice}
-              onProofChange={setHumanProof}
-              onStateChange={setHumanCheckState}
-            />
-          )}
-        </>
+        </div>
       )}
       <button
         className={s.primary}

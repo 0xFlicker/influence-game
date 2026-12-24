@@ -56,12 +56,12 @@ import { acceptTestAgent, applyAcceptedTestReview, setupTestDB } from "./test-ut
 const TEST_JWT_SECRET = "agent-memory-test-jwt-secret-at-least-32-chars";
 
 describe("Agent Memory migration policy", () => {
-  test("0221, 0222, 0223, and 0224 migrations pass additive release migration checks", () => {
+  test("0222, 0223, 0224, and 0225 migrations pass additive release migration checks", () => {
     const migrations = [
-      path.resolve(import.meta.dir, "../../drizzle/0221_agent_memory_notebooks.sql"),
-      path.resolve(import.meta.dir, "../../drizzle/0222_agent_memory_v2_and_public_quotes.sql"),
-      path.resolve(import.meta.dir, "../../drizzle/0223_agent_memory_public_quote_opponents.sql"),
-      path.resolve(import.meta.dir, "../../drizzle/0224_agent_memory_v2_writer_fence.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0222_agent_memory_notebooks.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0223_agent_memory_v2_and_public_quotes.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0224_agent_memory_public_quote_opponents.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0225_agent_memory_v2_writer_fence.sql"),
     ];
     expect(inspectReleaseMigrationFiles(migrations)).toEqual([]);
   });

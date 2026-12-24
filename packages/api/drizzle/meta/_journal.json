@@ -1546,35 +1546,42 @@
       "idx": 220,
       "version": "7",
       "when": 1797663000000,
-      "tag": "0220_stripe_billing_and_credits",
+      "tag": "0220_admin_ops_activity_indexes",
       "breakpoints": true
     },
     {
       "idx": 221,
       "version": "7",
       "when": 1797664000000,
-      "tag": "0221_agent_memory_notebooks",
+      "tag": "0221_stripe_billing_and_credits",
       "breakpoints": true
     },
     {
       "idx": 222,
       "version": "7",
       "when": 1797665000000,
-      "tag": "0222_agent_memory_v2_and_public_quotes",
+      "tag": "0222_agent_memory_notebooks",
       "breakpoints": true
     },
     {
       "idx": 223,
       "version": "7",
       "when": 1797666000000,
-      "tag": "0223_agent_memory_public_quote_opponents",
+      "tag": "0223_agent_memory_v2_and_public_quotes",
       "breakpoints": true
     },
     {
       "idx": 224,
       "version": "7",
       "when": 1797667000000,
-      "tag": "0224_agent_memory_v2_writer_fence",
+      "tag": "0224_agent_memory_public_quote_opponents",
+      "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1797668000000,
+      "tag": "0225_agent_memory_v2_writer_fence",
       "breakpoints": true
     }
   ]

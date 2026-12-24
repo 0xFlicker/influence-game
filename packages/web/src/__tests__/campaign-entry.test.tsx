@@ -363,31 +363,18 @@ test("CreationCta surfaces an existing sessionStorage draft card alongside 'Or s
   expect(view.getByLabelText("Or start someone new")).toBeTruthy();
 });
 
-test("CreationCta submits on Enter, completes Turnstile warm check for anonymous visitors, and passes idea + proof in sessionStorage", async () => {
-  let turnstileCallback: ((token: string) => void) | null = null;
-  let capturedAction = "";
-  let capturedAppearance = "";
+test("CreationCta defers Turnstile to /agents/create, submits on Enter, and passes idea in sessionStorage", async () => {
+  let renderedTurnstile = false;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
-    render(_el: HTMLElement, opts: { action: string; appearance?: string; callback: (token: string) => void }) {
-      capturedAction = opts.action;
-      capturedAppearance = opts.appearance ?? "";
-      turnstileCallback = opts.callback;
-      return "widget-1";
+    render() {
+      renderedTurnstile = true;
+      return "widget-unused";
     },
     remove() {},
   };
-  const calls: string[] = [];
   globalThis.fetch = Object.assign(
-    async (input: string | URL | Request, init?: RequestInit) => {
+    async (input: string | URL | Request) => {
       const url = String(input);
-      calls.push(`${init?.method ?? "GET"} ${url}`);
-      if (url.endsWith("/api/agent-profiles/anonymous/warm")) {
-        return Response.json({
-          verified: true,
-          anonymousProof: "hap1.verified-proof",
-          db: "waking",
-        });
-      }
       if (url.endsWith("/api/seasons")) {
         return Response.json({ seasons: [season] });
       }
@@ -421,8 +408,12 @@ test("CreationCta submits on Enter, completes Turnstile warm check for anonymous
     </RuntimeConfigProvider>,
   );
 
-  await waitFor(() => expect(capturedAction).toBe("house_anonymous_create"));
-  expect(capturedAppearance).toBe("interaction-only");
+  // Fresh viewers are never bothered with Turnstile on campaign pages
+  await act(async () => {
+    await Promise.resolve();
+  });
+  expect(view.container.querySelector("[data-anonymous-human-check]")).toBeNull();
+  expect(renderedTurnstile).toBe(false);
   const textarea = view.getByLabelText("Who do you have in mind?");
   fireEvent.input(textarea, {
     target: { value: "A clever clockmaker who bargains in borrowed time" },
@@ -430,29 +421,20 @@ test("CreationCta submits on Enter, completes Turnstile warm check for anonymous
   // Shift+Enter should not submit
   fireEvent.keyDown(textarea, { key: "Enter", shiftKey: true });
   expect(pushedRoutes).toEqual([]);
-  // Enter submits and waits for Turnstile proof
+  // Enter submits immediately and defers human verification to /agents/create
   fireEvent.keyDown(textarea, { key: "Enter" });
-  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
-  expect(pushedRoutes).toEqual([]);
-
-  // Completing Turnstile warms the proof and automatically navigates
-  await act(async () => {
-    turnstileCallback?.("raw-turnstile-token");
-  });
   await waitFor(() => expect(pushedRoutes).toHaveLength(1));
+  expect(renderedTurnstile).toBe(false);
   const dest = new URL(pushedRoutes[0]!, "https://thehouse.game");
   expect(dest.pathname).toBe("/agents/create");
   expect(dest.searchParams.get("season")).toBe(SEASON_ONE_SLUG);
   const ideaId = dest.searchParams.get("idea")!;
   expect(ideaId).toBeTruthy();
   expect(dest.toString()).not.toContain("clockmaker");
-  expect(dest.toString()).not.toContain("hap1");
   expect(readCampaignIdea(ideaId)).toEqual({
     text: "A clever clockmaker who bargains in borrowed time",
     autoStart: true,
-    turnstileToken: "hap1.verified-proof",
   });
-  expect(calls).toContain("POST /api/agent-profiles/anonymous/warm");
 });
 
 test("CreationCta skips Turnstile for already signed-in visitors and submits immediately on Enter", async () => {
@@ -553,6 +535,56 @@ test("loadTurnstileApi removes a failed script element so retries append a fresh
   (dom as unknown as { turnstile?: typeof api }).turnstile = api;
   secondScript.dispatchEvent(new dom.Event("load"));
   expect(await secondAttempt).toBe(api);
+});
+
+test("loadTurnstileApi retires a stalled script after timeout so retries append a fresh script and ignore late events (F-006)", async () => {
+  type HappyNode = Parameters<typeof dom.document.head.appendChild>[0];
+  type HappyElement = ReturnType<typeof dom.document.createElement>;
+  const appended: HappyElement[] = [];
+  const origAppend = dom.document.head.appendChild.bind(dom.document.head);
+  dom.document.head.appendChild = ((node: HappyNode) => {
+    const el = node as HappyElement;
+    if (el.tagName === "SCRIPT") {
+      appended.push(el);
+      Object.defineProperty(el, "remove", {
+        configurable: true,
+        value: () => {
+          const idx = appended.indexOf(el);
+          if (idx >= 0) appended.splice(idx, 1);
+        },
+      });
+      return node;
+    }
+    return origAppend(node);
+  }) as typeof dom.document.head.appendChild;
+  const origQuery = dom.document.querySelector.bind(dom.document);
+  dom.document.querySelector = ((selector: string) =>
+    selector.includes("turnstile")
+      ? (appended.find((el) => el.tagName === "SCRIPT") ?? null)
+      : origQuery(selector)) as typeof dom.document.querySelector;
+
+  const { loadTurnstileApi } = await import("../lib/turnstile-loader");
+  const stalledAttempt = loadTurnstileApi({ timeoutMs: 25 });
+  expect(appended).toHaveLength(1);
+  const firstScript = appended[0]!;
+  await expect(stalledAttempt).rejects.toThrow("Timed out loading Cloudflare Turnstile.");
+  expect(appended).toHaveLength(0);
+
+  const retryAttempt = loadTurnstileApi({ timeoutMs: 500 });
+  expect(appended).toHaveLength(1);
+  const secondScript = appended[0]!;
+  expect(secondScript).not.toBe(firstScript);
+
+  // Late load event on the retired script must not interfere with the active retry promise
+  const api = { render: () => "w2", remove: () => {} };
+  firstScript.dispatchEvent(new dom.Event("load"));
+  const concurrentCaller = loadTurnstileApi({ timeoutMs: 500 });
+  expect(concurrentCaller).toBe(retryAttempt);
+  expect(appended).toHaveLength(1);
+
+  (dom as unknown as { turnstile?: typeof api }).turnstile = api;
+  secondScript.dispatchEvent(new dom.Event("load"));
+  expect(await retryAttempt).toBe(api);
 });
 
 test("CreationCta resolves remote drafts by listing actual creation scopes and preserves scope in the continuation link", async () => {

@@ -1,10 +1,16 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { eq } from "drizzle-orm";
 import { Hono } from "hono";
-import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
+import sharp from "sharp";
+import {
+  DEFAULT_MODEL_CATALOG_ID,
+  Phase,
+  type GameTurnIntentV1,
+} from "@influence/engine";
 import type { HouseCutsPublication } from "@influence/engine/house-cuts/publication";
 import { cutInfluenceFixture, cutWerewolfFixture } from "@influence/engine/house-cuts/fixtures";
 import { werewolfCutSource } from "@influence/engine/house-cuts/werewolf-source";
+import { HOUSE_VOICE } from "@influence/engine/voice-catalog";
 import { insertCanonicalEventRows, insertGame, insertOwner } from "./durable-run-test-utils";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -17,12 +23,21 @@ import {
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
+import { createInitialGameExecutionStateV1 } from "../services/game-turn-commit.js";
 import { backfillMissingHouseCuts } from "../services/house-cut-queue.js";
-import { isHomepageScenesSnapshot } from "../services/homepage-scenes.js";
-import { storeFields } from "../services/payload-storage.js";
+import {
+  isCleanHomepageBackdropUrl,
+  isHomepageScenesSnapshot,
+  resolveInfluenceHomepageBackdrop,
+} from "../services/homepage-scenes.js";
+import { audioRecipe, audioSourceHash, type AudioSourceManifest } from "../services/audio-source.js";
+import { storeBinary, storeFields, storeJson } from "../services/payload-storage.js";
+import { readViewerMedia } from "../services/visual-media-viewer.js";
+import { storeVisualArtifact } from "../services/visual-scene-store.js";
 import {
   PROJECTION_KEYS,
   createMemoryPublicProjectionStore,
+  invalidateStalePublicProjectionsAfterFailure,
   readPublicHomepageScenesSnapshot,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
@@ -356,6 +371,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(payload.influence[0]?.beats[0]?.speech).toContain("first vote");
     expect(payload.influence[0]?.actors.map((a) => a.name)).toEqual(["Claudia", "Milo"]);
     expect(payload.influence[0]?.replayHref).toBe("/games/abacus-spill/replay?seq=10");
+    expect(payload.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/mingle-1.jpg");
 
     expect(payload.werewolf).toHaveLength(1);
     expect(payload.werewolf[0]?.gameSlug).toBe("hazy-ruby-sand");
@@ -606,7 +622,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       phaseLabel: "Round 1 · Mingle",
       replayHref: "/games/test-slug/replay?seq=1",
       completedAt: "2026-12-06T12:00:00.000Z",
-      backdropUrl: "/home/influence-home-background.png",
+      backdropUrl: "/visual/influence/rooms-v1/lobby.jpg",
       beats: [
         {
           id: "i:dialogue:1",
@@ -615,6 +631,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
           thinking: null,
           speech: "Hello.",
           audioUrl: null,
+          thinkingAudioUrl: null,
         },
       ],
     };
@@ -645,6 +662,10 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     // Out-of-bounds rectangle extending past right or bottom edge must be rejected
     expect(isHomepageScenesSnapshot(makeSnap({ x: 0.9, y: 0.1, width: 0.4, height: 0.2 }))).toBe(false);
     expect(isHomepageScenesSnapshot(makeSnap({ x: 0.2, y: 0.85, width: 0.2, height: 0.25 }))).toBe(false);
+    // Legacy cached beats missing thinkingAudioUrl must be rejected so S3 auto-rebuilds with thinking audio
+    const legacyNoThinkingAudio = makeSnap(null);
+    delete (legacyNoThinkingAudio.influence[0]!.beats[0] as Record<string, unknown>).thinkingAudioUrl;
+    expect(isHomepageScenesSnapshot(legacyNoThinkingAudio)).toBe(false);
   });
 
   test("hydrates historical Influence cuts with null stored replayHref via canonical source anchors", async () => {
@@ -757,5 +778,581 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
 
     expect(homepagePutCount).toBe(0);
     expect(result.updatedKeys).not.toContain(PROJECTION_KEYS.homepageScenes);
+  });
+
+  test("resolveInfluenceHomepageBackdrop maps Influence phases, rooms, and endgame stages to clean room plates", () => {
+    expect(resolveInfluenceHomepageBackdrop(null)).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY" })).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY", endgameStage: "reckoning" })).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY", endgameStage: "tribunal" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "LOBBY", endgameStage: "judgment" })).toBe("/visual/influence/rooms-v1/empower.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "PLEA", endgameStage: "reckoning" })).toBe("/visual/influence/rooms-v1/lobby.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "PLEA" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "MINGLE", roomId: 4 })).toBe("/visual/influence/rooms-v1/mingle-4.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "FORMAT_MINGLE", safeContext: { version: 1, roomId: 2 } })).toBe("/visual/influence/rooms-v1/mingle-2.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "MINGLE" })).toBe("/visual/influence/rooms-v1/mingle-1.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "ACCUSATION" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "DEFENSE" })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "OPENING_STATEMENTS" })).toBe("/visual/influence/rooms-v1/empower.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "JURY_QUESTIONS" })).toBe("/visual/influence/rooms-v1/empower.jpg");
+    expect(resolveInfluenceHomepageBackdrop({ phase: "DIARY_ROOM" })).toBe("/visual/influence/rooms-v1/diary.jpg");
+    expect(resolveInfluenceHomepageBackdrop({
+      phase: "LOBBY",
+      safeContext: { version: 1, visualScene: { id: "scene-1", roomId: "tribunal" } },
+    })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({
+      phase: "COUNCIL",
+      safeContext: { version: 1, acceptedBallot: { voterId: "p1", targetId: "p2", purpose: "eliminate" } },
+    })).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(resolveInfluenceHomepageBackdrop({
+      phase: "VOTE",
+      safeContext: { version: 1, acceptedBallot: { voterId: "p1", targetId: "p2", purpose: "empower" } },
+    })).toBe("/visual/influence/rooms-v1/empower.jpg");
+
+    expect(isCleanHomepageBackdropUrl("/visual/influence/rooms-v1/lobby.jpg", "influence")).toBe(true);
+    expect(isCleanHomepageBackdropUrl("/api/games/g1/visual/artifacts/art-1", "influence")).toBe(false);
+    expect(isCleanHomepageBackdropUrl("/home/influence-home-background.png", "influence")).toBe(false);
+    expect(isCleanHomepageBackdropUrl("/visual/werewolf/rooms-v1/village-hall.webp", "werewolf")).toBe(true);
+    expect(isCleanHomepageBackdropUrl("/visual/influence/rooms-v1/lobby.jpg", "werewolf")).toBe(false);
+  });
+
+  test("ignores live published Visual Mode bindings, respects canonical endgame stage ordering, and auto-invalidates stale Visual Mode snapshots", async () => {
+    const gameId = "inf-visual-clean-plate";
+    const slug = "visual-clean-plate";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug,
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    // Seed multiple endgame.stage_set transitions (reckoning -> tribunal -> judgment) and anchor
+    // entrySequence 10 at sequence 2 (tribunal) to verify canonical stage ordering selects
+    // council.jpg rather than earlier lobby.jpg or later empower.jpg.
+    const ownerEpoch = await insertOwner(db, gameId);
+    await insertCanonicalEventRows(db, gameId, ownerEpoch, [
+      {
+        payloadVersion: 1,
+        gameId,
+        sequence: 1,
+        round: 3,
+        phase: Phase.LOBBY,
+        timestamp: "2026-12-06T11:50:00.000Z",
+        source: "engine",
+        visibility: "public",
+        sourcePointers: [],
+        type: "endgame.stage_set",
+        payload: {
+          stage: "reckoning",
+          lastEmpoweredFromRegularRounds: null,
+        },
+      },
+      {
+        payloadVersion: 1,
+        gameId,
+        sequence: 2,
+        round: 4,
+        phase: Phase.LOBBY,
+        timestamp: "2026-12-06T11:55:00.000Z",
+        source: "engine",
+        visibility: "public",
+        sourcePointers: [],
+        type: "endgame.stage_set",
+        payload: {
+          stage: "tribunal",
+          lastEmpoweredFromRegularRounds: null,
+        },
+      },
+      {
+        payloadVersion: 1,
+        gameId,
+        sequence: 3,
+        round: 5,
+        phase: Phase.LOBBY,
+        timestamp: "2026-12-06T11:59:00.000Z",
+        source: "engine",
+        visibility: "public",
+        sourcePointers: [],
+        type: "endgame.stage_set",
+        payload: {
+          stage: "judgment",
+          lastEmpoweredFromRegularRounds: null,
+        },
+      },
+    ]);
+
+    // Seed a committed turn + ready Visual Mode scene bound to entrySequence 10 so readViewerMedia
+    // resolves a live Visual Mode artifact URL for this exact beat.
+    const turnId = `${gameId}-turn-1`;
+    const committedAt = "2026-12-06T11:56:00.000Z";
+    const intentHash = `sha256:${"a".repeat(64)}`;
+    const effectHash = `sha256:${"b".repeat(64)}`;
+    const execution = createInitialGameExecutionStateV1({
+      gameId,
+      ownerEpoch,
+      xstateSnapshot: { value: "lobby" },
+      cursor: { version: 1, kind: "phase_enter", actor: "lobby" },
+    });
+    const intent: GameTurnIntentV1 = {
+      version: 1,
+      gameId,
+      turnId,
+      turnSequence: 1,
+      seed: "test",
+      baseHeads: execution.heads,
+      branch: { version: 1, kind: "engine", action: "round_start" },
+      actorIds: [],
+      targetIds: [],
+      handles: [],
+      participantIds: [],
+      providerSubcalls: [],
+    };
+    await db.insert(schema.gameTurns).values(
+      await storeFields(
+        {
+          id: turnId,
+          gameId,
+          turnSequence: 1,
+          plannedOwnerEpoch: ownerEpoch,
+          committedOwnerEpoch: ownerEpoch,
+          baseEventSequence: 2,
+          baseDialogueSequence: 9,
+          basePublicationSequence: 0,
+          intent,
+          intentHash,
+          effectHash,
+          status: "committed",
+          committedAt,
+          commitResult: {
+            version: 1,
+            gameId,
+            turnId,
+            turnSequence: 1,
+            intentHash,
+            effectHash,
+            committedAt,
+            state: execution,
+            canonicalEvents: [],
+            dialogueSequences: [10],
+            publications: [],
+            alreadyCommitted: false,
+          },
+        },
+        { intent: "json-gzip", commitResult: "json-gzip" },
+      ),
+    );
+
+    const img = await sharp({
+      create: { width: 8, height: 8, channels: 3, background: "#222222" },
+    }).png().toBuffer();
+    const artifactId = await storeVisualArtifact(db, gameId, img);
+    const visualSceneId = `${gameId}-scene-tribunal`;
+    await db.insert(schema.visualScenes).values({
+      id: visualSceneId,
+      gameId,
+      roomId: "tribunal",
+      boundarySequence: 0,
+      afterDialogueSequence: 0,
+      plan: {
+        version: 1,
+        roomId: "tribunal",
+        roomVersion: 2,
+        backgroundArtifactId: null,
+        cast: [
+          { id: `${gameId}-p1`, name: "Claudia", referenceArtifactId: "ref-p1", performanceInstructions: "Calm" },
+          { id: `${gameId}-p2`, name: "Milo", referenceArtifactId: "ref-p2", performanceInstructions: "Alert" },
+        ],
+        placements: [
+          { playerId: `${gameId}-p1`, sectionId: "tribunal-arc", position: "left chair", role: "participant" },
+          { playerId: `${gameId}-p2`, sectionId: "tribunal-arc", position: "right chair", role: "participant" },
+        ],
+        allianceGroups: [],
+        cues: [],
+      },
+      planHash: "sha256:plan-visual-test",
+      status: "ready",
+      imageArtifactId: artifactId,
+      annotatedArtifactId: artifactId,
+      anchors: [],
+    });
+
+    await db
+      .update(schema.transcripts)
+      .set({
+        round: 4,
+        phase: "LOBBY",
+        gameTurnId: turnId,
+        gameTurnTranscriptOrdinal: 1,
+        firstDurableEventSequence: 2,
+        safeContext: {
+          version: 1,
+          visualScene: { id: visualSceneId, roomId: "tribunal" },
+        },
+      })
+      .where(eq(schema.transcripts.entrySequence, 10));
+
+    // Confirm readViewerMedia genuinely binds entrySequence 10 to the Visual Mode artifact URL.
+    const viewerMedia = await readViewerMedia(db, gameId);
+    expect(viewerMedia.bindings["10"]).toBe(visualSceneId);
+    expect(viewerMedia.scenes.find((scene) => scene.id === visualSceneId)?.imageUrl).toBe(
+      `/api/games/${gameId}/visual/artifacts/${artifactId}`,
+    );
+
+    // Seed a stale S3 snapshot containing that Visual Mode artifact URL (pre-fix format).
+    const staleSnapshot: PublicHomepageScenesSnapshot = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-06T12:00:00.000Z",
+      influence: [
+        {
+          id: `${gameId}:cut-1`,
+          gameId,
+          gameSlug: slug,
+          gameKind: "influence",
+          gameTitle: `Episode ${slug}`,
+          cutTitle: "The Abacus Deal",
+          phaseLabel: "Round 4 · Lobby",
+          replayHref: `/games/${slug}/replay?seq=10`,
+          completedAt: "2026-12-06T12:00:00.000Z",
+          backdropUrl: `/api/games/${gameId}/visual/artifacts/${artifactId}`,
+          actors: [{ playerId: `${gameId}-p1`, name: "Claudia", avatarUrl: null, cutoutUrl: null, personaKey: null }],
+          beats: [
+            {
+              id: "i:dialogue:10",
+              speakerId: `${gameId}-p1`,
+              speakerName: "Claudia",
+              thinking: null,
+              speech: "Tell me where your first vote goes and I will back you.",
+              audioUrl: null,
+              thinkingAudioUrl: null,
+            },
+          ],
+        },
+      ],
+      werewolf: [],
+    };
+    expect(isHomepageScenesSnapshot(staleSnapshot)).toBe(false);
+    await store.put(PROJECTION_KEYS.homepageScenes, JSON.stringify(staleSnapshot));
+
+    // First read must treat the stale Visual Mode snapshot as a miss, ignore the live Visual Mode
+    // binding, rebuild with the clean Tribunal room plate, and overwrite the cached S3 object.
+    const rebuilt = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(rebuilt.source).toBe("miss");
+    expect(rebuilt.data.influence).toHaveLength(1);
+    expect(rebuilt.data.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/council.jpg");
+    expect(rebuilt.data.influence[0]?.backdropUrl).not.toContain("/visual/artifacts/");
+
+    // Also verify canonical endgame.stage_set resolution works identically without safeContext.visualScene.
+    await db
+      .update(schema.transcripts)
+      .set({ safeContext: null })
+      .where(eq(schema.transcripts.entrySequence, 10));
+    await store.delete(PROJECTION_KEYS.homepageScenes);
+    const rebuiltFromStageEvent = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(rebuiltFromStageEvent.source).toBe("miss");
+    expect(rebuiltFromStageEvent.data.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/council.jpg");
+
+    // Subsequent read is a 0-DB cache hit serving the clean plate.
+    const cached = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(cached.source).toBe("hit");
+    expect(cached.data.influence[0]?.backdropUrl).toBe("/visual/influence/rooms-v1/council.jpg");
+  });
+
+  test("targeted completed-game refreshes and failure invalidation update homepage/scenes.json only for episode, cuts, and audio views", async () => {
+    const gameId = "inf-targeted-refresh";
+    const slug = "targeted-refresh";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug,
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    // Prime the cached homepage snapshot first.
+    await readPublicHomepageScenesSnapshot(db, { store });
+    expect(await store.get(PROJECTION_KEYS.homepageScenes)).not.toBeNull();
+
+    const runTrackedRefresh = async (
+      views: Array<"visual" | "episode" | "cuts-public" | "audio-public-off">,
+    ) => {
+      let homepagePutCount = 0;
+      const trackingStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        put: async (key, value) => {
+          if (key === PROJECTION_KEYS.homepageScenes) homepagePutCount += 1;
+          return store.put(key, value);
+        },
+        delete: (key) => store.delete(key),
+      };
+      const outcome = await refreshPublicProjectionsForTransition(
+        db,
+        { kind: "game_changed", gameId, gameSlug: slug, views },
+        { store: trackingStore },
+      );
+      return { homepagePutCount, outcome };
+    };
+
+    // Visual-only refresh must skip homepage/scenes.json.
+    const visualOnly = await runTrackedRefresh(["visual"]);
+    expect(visualOnly.homepagePutCount).toBe(0);
+    expect(visualOnly.outcome.updatedKeys).not.toContain(PROJECTION_KEYS.homepageScenes);
+
+    // Episode, cuts, audio, and mixed visual+cuts refreshes must rebuild homepage/scenes.json.
+    for (const relevantViews of [
+      ["episode"] as const,
+      ["cuts-public"] as const,
+      ["audio-public-off"] as const,
+      ["visual", "cuts-public"] as const,
+    ]) {
+      const result = await runTrackedRefresh([...relevantViews]);
+      expect(result.homepagePutCount).toBe(1);
+      expect(result.outcome.updatedKeys).toContain(PROJECTION_KEYS.homepageScenes);
+    }
+
+    // Failure invalidation parity: when refresh fails, visual-only preserves homepage/scenes.json,
+    // while episode, cuts, audio, and mixed visual+cuts invalidate (delete) homepage/scenes.json.
+    const runFailingRefresh = async (
+      views: Array<"visual" | "episode" | "cuts-public" | "audio-public-off">,
+    ) => {
+      await readPublicHomepageScenesSnapshot(db, { store });
+      expect(await store.get(PROJECTION_KEYS.homepageScenes)).not.toBeNull();
+      const deletedKeys: string[] = [];
+      const failingStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        put: async () => {
+          throw new Error("Simulated S3 put failure");
+        },
+        delete: async (key) => {
+          deletedKeys.push(key);
+          return store.delete(key);
+        },
+      };
+      await expect(
+        refreshPublicProjectionsForTransition(
+          db,
+          { kind: "game_changed", gameId, gameSlug: slug, views },
+          { store: failingStore },
+        ),
+      ).rejects.toThrow("Simulated S3 put failure");
+      await invalidateStalePublicProjectionsAfterFailure(
+        db,
+        { kind: "game_changed", gameId, gameSlug: slug, views },
+        { store: failingStore },
+      );
+      return { deletedKeys, stillCached: (await store.get(PROJECTION_KEYS.homepageScenes)) !== null };
+    };
+
+    const failedVisual = await runFailingRefresh(["visual"]);
+    expect(failedVisual.deletedKeys).not.toContain(PROJECTION_KEYS.homepageScenes);
+    expect(failedVisual.stillCached).toBe(true);
+
+    for (const relevantViews of [
+      ["episode"] as const,
+      ["cuts-public"] as const,
+      ["audio-public-off"] as const,
+      ["visual", "cuts-public"] as const,
+    ]) {
+      const failedRelevant = await runFailingRefresh([...relevantViews]);
+      expect(failedRelevant.deletedKeys).toContain(PROJECTION_KEYS.homepageScenes);
+      expect(failedRelevant.stillCached).toBe(false);
+    }
+  });
+
+  test("hydrates both Influence thinking and speaking audio URLs (and omits thinkingAudioUrl when thinking text is absent)", async () => {
+    const gameId = "inf-thinking-audio";
+    const slug = "thinking-audio-game";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug,
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    // Clear thinking text on entrySequence 11 to verify thinkingAudioUrl stays null when no thinking bubble is shown.
+    await db
+      .update(schema.transcripts)
+      .set({ thinking: null })
+      .where(eq(schema.transcripts.entrySequence, 11));
+
+    const trRows = await db
+      .select({ id: schema.transcripts.id, entrySequence: schema.transcripts.entrySequence })
+      .from(schema.transcripts)
+      .where(eq(schema.transcripts.gameId, gameId));
+    const tr10 = trRows.find((r) => r.entrySequence === 10)!;
+    const tr11 = trRows.find((r) => r.entrySequence === 11)!;
+
+    const lines = [
+      {
+        momentId: "m-10-think",
+        speakerId: `${gameId}-p1`,
+        text: "She wants safety, so I will lock her vote before revealing mine.",
+        synthesisText: "She wants safety, so I will lock her vote before revealing mine.",
+        context: "thinking" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr10.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p1`,
+            part: "thinking" as const,
+          },
+        },
+      },
+      {
+        momentId: "m-10-speech",
+        speakerId: `${gameId}-p1`,
+        text: "Tell me where your first vote goes and I will back you.",
+        synthesisText: "Tell me where your first vote goes and I will back you.",
+        context: "speech" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr10.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p1`,
+            part: "speech" as const,
+          },
+        },
+      },
+      {
+        momentId: "m-11-think",
+        speakerId: `${gameId}-p2`,
+        text: "Orphaned thinking audio when transcript thinking is null.",
+        synthesisText: "Orphaned thinking audio when transcript thinking is null.",
+        context: "thinking" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr11.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p2`,
+            part: "thinking" as const,
+          },
+        },
+      },
+      {
+        momentId: "m-11-speech",
+        speakerId: `${gameId}-p2`,
+        text: "Deal. My abacus says we survive tonight together.",
+        synthesisText: "Deal. My abacus says we survive tonight together.",
+        context: "speech" as const,
+        eventSequence: 1,
+        audiences: ["public" as const],
+        watch: {
+          public: {
+            kind: "influence" as const,
+            transcriptId: String(tr11.id),
+            eventSequence: 1,
+            actorId: `${gameId}-p2`,
+            part: "speech" as const,
+          },
+        },
+      },
+    ];
+
+    const manifest: AudioSourceManifest = {
+      version: 1,
+      gameId,
+      throughEventSequence: 5,
+      lines,
+    };
+
+    const [track] = await db
+      .insert(schema.gameAudioTracks)
+      .values({
+        gameId,
+        mode: "backfill",
+        status: "ready",
+        active: true,
+        voices: await storeJson({ house: HOUSE_VOICE }),
+        manifest: await storeJson(manifest),
+        budgetUsd: 1,
+        throughEventSequence: 5,
+        readyEventSequence: 5,
+      })
+      .returning();
+
+    const audioBytes = await storeBinary(Buffer.from("fake-mp3-bytes"));
+    const versionsByMoment = new Map<string, string>();
+    for (const [idx, line] of lines.entries()) {
+      const recipe = audioRecipe(line, HOUSE_VOICE);
+      const recipeHash = `${idx}`.repeat(64);
+      const [clip] = await db
+        .insert(schema.gameAudioClips)
+        .values({
+          trackId: track!.id,
+          momentId: line.momentId,
+          sourceHash: audioSourceHash(line),
+          recipeHash,
+          recipe: await storeJson(recipe),
+          status: "ready",
+        })
+        .returning();
+      const [version] = await db
+        .insert(schema.gameAudioVersions)
+        .values({
+          clipId: clip!.id,
+          recipeHash,
+          audio: audioBytes,
+          durationMs: 1400,
+        })
+        .returning();
+      await db
+        .update(schema.gameAudioClips)
+        .set({ activeVersionId: version!.id })
+        .where(eq(schema.gameAudioClips.id, clip!.id));
+      versionsByMoment.set(line.momentId, version!.id);
+    }
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(snap.data.influence).toHaveLength(1);
+    const beats = snap.data.influence[0]!.beats;
+    expect(beats).toHaveLength(2);
+    expect(beats[0]?.thinkingAudioUrl).toBe(
+      `/api/games/${gameId}/audio/${versionsByMoment.get("m-10-think")}?audience=public&thinking=on`,
+    );
+    expect(beats[0]?.audioUrl).toBe(
+      `/api/games/${gameId}/audio/${versionsByMoment.get("m-10-speech")}?audience=public&thinking=on`,
+    );
+    // Beat 11 has null thinking text -> thinkingAudioUrl must remain null even if an audio clip existed.
+    expect(beats[1]?.thinking).toBeNull();
+    expect(beats[1]?.thinkingAudioUrl).toBeNull();
+    expect(beats[1]?.audioUrl).toBe(
+      `/api/games/${gameId}/audio/${versionsByMoment.get("m-11-speech")}?audience=public&thinking=on`,
+    );
+  });
+
+  test("preserves full unclipped thinking and speech text beyond legacy 200/240 char caps", async () => {
+    const gameId = "inf-unclipped-1";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug: "full-unclipped-speech",
+      endedAt: "2026-12-06T12:00:00.000Z",
+    });
+
+    const longThinking =
+      "I saw the exit coming the moment Lyra framed it as a clean count, and I tried to split that trust before it hardened. "
+      + "With no stage left for me, I want my last line to sound gracious while making every remaining player question whether they are next on the chopping block tonight.";
+    const longSpeech =
+      "Look around this room before you lock your ballots because the three people whispering in the corner already settled the order for the next two eliminations. "
+      + "If you hand them another free round right now, nobody outside that pact gets a second chance to flip the numbers before the finale begins.";
+    expect(longThinking.length).toBeGreaterThan(260);
+    expect(longSpeech.length).toBeGreaterThan(290);
+
+    await db
+      .update(schema.transcripts)
+      .set({ thinking: `  ${longThinking}  `, text: `${longSpeech}\n` })
+      .where(eq(schema.transcripts.gameId, gameId));
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    const beat = snap.data.influence[0]?.beats[0];
+    expect(beat?.thinking).toBe(longThinking);
+    expect(beat?.speech).toBe(longSpeech);
+    expect(beat?.thinking?.endsWith("…")).toBe(false);
+    expect(beat?.speech.endsWith("…")).toBe(false);
   });
 });
