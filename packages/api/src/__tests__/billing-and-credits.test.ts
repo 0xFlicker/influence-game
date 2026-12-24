@@ -6373,20 +6373,6 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     await db.insert(schema.gameProviderSpendEntries).values([
       {
         id: randomUUID(),
-        gameId: ancestorId,
-        sourceKey: `anc-fail-${randomUUID()}`,
-        captureSource: "live_trace",
-        costSource: "unavailable",
-        callStatus: "failed",
-        provider: "google",
-        catalogId: "google:gemini-4-neon",
-        modelName: "gemini-4-neon",
-        promptTokens: 0,
-        completionTokens: 0,
-        totalTokens: 0,
-      },
-      {
-        id: randomUUID(),
         gameId: gameAId,
         sourceKey: `a-ok-${randomUUID()}`,
         captureSource: "live_trace",
@@ -6413,8 +6399,33 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         promptTokens: 0,
         completionTokens: 0,
         totalTokens: 0,
+        providerNativeAmount: "0",
       },
     ]);
+
+    // 1a. Before the started retry ancestor has ANY spend row, lineage completeness MUST fail closed.
+    const mMissingAncestor = await fetchMargin();
+    expect(mMissingAncestor.paidGamesMargin.paidGameCount).toBe(1);
+    expect(mMissingAncestor.paidGamesMargin.pricedGameCount).toBe(0);
+    expect(mMissingAncestor.paidGamesMargin.incompleteCostGameCount).toBe(1);
+    expect(mMissingAncestor.paidGamesMargin.grossMarginUsd).toBeNull();
+    expect(mMissingAncestor.paidGamesMargin.grossMarginPct).toBeNull();
+
+    // 1b. Once the started retry ancestor logs its 0-token failed attempt, margin becomes complete.
+    await db.insert(schema.gameProviderSpendEntries).values({
+      id: randomUUID(),
+      gameId: ancestorId,
+      sourceKey: `anc-fail-${randomUUID()}`,
+      captureSource: "live_trace",
+      costSource: "unavailable",
+      callStatus: "failed",
+      provider: "google",
+      catalogId: "google:gemini-4-neon",
+      modelName: "gemini-4-neon",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+    });
 
     const m1 = await fetchMargin();
     expect(m1.paidGamesMargin.paidGameCount).toBe(1);
@@ -6470,7 +6481,91 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       grossMarginPct: 50,
     });
 
-    // 3. A settled game with ONLY zero-token failed rows (0 priced rows) MUST still be marked incomplete.
+    // Helper to isolate individual unpriced material-evidence rows on gameA without polluting
+    // subsequent assertions.
+    const assertMaterialUnpricedRowMarksIncomplete = async (
+      row: Omit<typeof schema.gameProviderSpendEntries.$inferInsert, "id" | "gameId" | "sourceKey" | "captureSource" | "costSource" | "provider" | "catalogId" | "modelName">,
+    ) => {
+      const rowId = randomUUID();
+      await db.insert(schema.gameProviderSpendEntries).values({
+        id: rowId,
+        gameId: gameAId,
+        sourceKey: `mat-${rowId}`,
+        captureSource: "live_trace",
+        costSource: "unavailable",
+        provider: "openai",
+        catalogId: "openai:gpt-6-luna",
+        modelName: "gpt-6-luna",
+        ...row,
+      });
+      try {
+        const res = await fetchMargin();
+        expect(res.paidGamesMargin.incompleteCostGameCount).toBe(1);
+        expect(res.paidGamesMargin.indeterminateCallCount).toBe(2);
+        expect(res.paidGamesMargin.grossMarginUsd).toBeNull();
+        expect(res.paidGamesMargin.grossMarginPct).toBeNull();
+      } finally {
+        await db
+          .delete(schema.gameProviderSpendEntries)
+          .where(eq(schema.gameProviderSpendEntries.id, rowId));
+      }
+    };
+
+    // 3a. Unpriced 0-token succeeded call MUST mark incomplete.
+    await assertMaterialUnpricedRowMarksIncomplete({
+      callStatus: "succeeded",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+    });
+
+    // 3b. Unpriced failed call with an individual non-zero token bucket while totalTokens === 0 MUST mark incomplete.
+    await assertMaterialUnpricedRowMarksIncomplete({
+      callStatus: "failed",
+      promptTokens: 0,
+      cachedTokens: 0,
+      completionTokens: 0,
+      reasoningTokens: 75,
+      totalTokens: 0,
+    });
+
+    // 3c. F-001: Unpriced failed or unknown call with ONLY safeMetadata.cacheWriteTokens > 0
+    //     MUST mark incomplete (never benign 0-token or merely indeterminate).
+    await assertMaterialUnpricedRowMarksIncomplete({
+      callStatus: "failed",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      safeMetadata: { cacheWriteTokens: 320 },
+    });
+    await assertMaterialUnpricedRowMarksIncomplete({
+      callStatus: "unknown",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      safeMetadata: { cacheWriteTokens: 320 },
+    });
+
+    // 3d. F-002: Unpriced failed or unknown call with positive providerNativeAmount (including scientific notation)
+    //     MUST mark incomplete (never benign 0-token or merely indeterminate).
+    await assertMaterialUnpricedRowMarksIncomplete({
+      callStatus: "failed",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      providerNativeUnit: "katana_credits",
+      providerNativeAmount: "0.0042",
+    });
+    await assertMaterialUnpricedRowMarksIncomplete({
+      callStatus: "unknown",
+      promptTokens: 0,
+      completionTokens: 0,
+      totalTokens: 0,
+      providerNativeUnit: "katana_credits",
+      providerNativeAmount: "1e-5",
+    });
+
+    // 4. A settled game with ONLY zero-token failed rows (0 priced rows) MUST still be marked incomplete.
     const gameZeroPricedId = randomUUID();
     await db.insert(schema.games).values({
       id: gameZeroPricedId,
@@ -6518,44 +6613,13 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(m3.paidGamesMargin.incompleteCostGameCount).toBe(1);
     expect(m3.paidGamesMargin.grossMarginUsd).toBeNull();
     expect(m3.paidGamesMargin.grossMarginPct).toBeNull();
-
-    // 4. Giving gameZeroPriced a priced row + an unpriced failed row WITH non-zero tokens
-    //    MUST still mark it incomplete (failed calls that consumed tokens without pricing are material).
-    await db.insert(schema.gameProviderSpendEntries).values([
-      {
-        id: randomUUID(),
-        gameId: gameZeroPricedId,
-        sourceKey: `zero-priced-${randomUUID()}`,
-        captureSource: "live_trace",
-        costSource: "provider_actual",
-        callStatus: "succeeded",
-        provider: "openai",
-        catalogId: "openai:gpt-6-luna",
-        modelName: "gpt-6-luna",
-        promptTokens: 500,
-        completionTokens: 100,
-        totalTokens: 600,
-        actualCostMicrousd: 250_000,
-      },
-      {
-        id: randomUUID(),
-        gameId: gameZeroPricedId,
-        sourceKey: `zero-unpriced-tokens-${randomUUID()}`,
-        captureSource: "live_trace",
-        costSource: "unavailable",
-        callStatus: "failed",
-        provider: "openai",
-        catalogId: "openai:gpt-6-luna",
-        modelName: "gpt-6-luna",
-        promptTokens: 400,
-        completionTokens: 0,
-        totalTokens: 400,
-      },
-    ]);
-
-    const m4 = await fetchMargin();
-    expect(m4.paidGamesMargin.incompleteCostGameCount).toBe(1);
-    expect(m4.paidGamesMargin.grossMarginUsd).toBeNull();
-    expect(m4.paidGamesMargin.grossMarginPct).toBeNull();
+    expect(
+      m3.paidGamesMargin.byGameKind.find((k) => k.gameKind === "influence"),
+    ).toMatchObject({
+      gameCount: 1,
+      pricedGameCount: 0,
+      incompleteCostGameCount: 1,
+      grossMarginPct: null,
+    });
   });
 });

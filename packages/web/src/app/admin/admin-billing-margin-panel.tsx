@@ -316,7 +316,7 @@ export function AdminBillingMarginPanel() {
                       {incomplete
                         ? "Incomplete"
                         : marginPct !== null
-                          ? `${indeterminate > 0 ? "~" : ""}${marginPct}%`
+                          ? `${indeterminate > 0 ? "~" : ""}${marginPct.toFixed(1)}%`
                           : "—"}
                     </div>
                     <div className="text-xs font-mono text-white/45 mt-0.5">

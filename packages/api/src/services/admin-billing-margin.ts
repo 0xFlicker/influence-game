@@ -682,6 +682,30 @@ export async function readAdminBillingMarginTelemetry(
       frontier = nextFrontier;
     }
 
+    const hasMaterialUsageEvidence = sql`(
+      ${schema.gameProviderSpendEntries.promptTokens} > 0
+      or ${schema.gameProviderSpendEntries.cachedTokens} > 0
+      or ${schema.gameProviderSpendEntries.completionTokens} > 0
+      or ${schema.gameProviderSpendEntries.reasoningTokens} > 0
+      or ${schema.gameProviderSpendEntries.totalTokens} > 0
+      or (
+        case
+          when btrim(coalesce(${schema.gameProviderSpendEntries.safeMetadata}->>'cacheWriteTokens', '')) ~ '^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$'
+            then (btrim(${schema.gameProviderSpendEntries.safeMetadata}->>'cacheWriteTokens'))::numeric > 0
+          else false
+        end
+      )
+      or (
+        case
+          when btrim(coalesce(${schema.gameProviderSpendEntries.providerNativeAmount}, '')) = ''
+            then false
+          when btrim(${schema.gameProviderSpendEntries.providerNativeAmount}) ~ '^[0-9]+(\\.[0-9]+)?([eE][+-]?[0-9]+)?$'
+            then (btrim(${schema.gameProviderSpendEntries.providerNativeAmount}))::numeric > 0
+          else true
+        end
+      )
+    )`;
+
     const [lineageGameRows, spendRows] = await Promise.all([
       db
         .select({
@@ -697,12 +721,12 @@ export async function readAdminBillingMarginTelemetry(
           costMicrousd: sql<number>`coalesce(sum(coalesce(${schema.gameProviderSpendEntries.actualCostMicrousd}, ${schema.gameProviderSpendEntries.estimatedCostMicrousd})), 0)::bigint`,
           totalRowCount: sql<number>`count(*)::int`,
           pricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is not null or ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is not null)::int`,
-          // Materially unpriced calls: any unpriced succeeded call or any unpriced call that
-          // recorded non-zero token usage. Zero-token failed retries (429/5xx/transport) are
-          // non-billed and do not invalidate margin; zero-token unknown calls are tracked
-          // separately as indeterminate.
-          unpricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null and (${schema.gameProviderSpendEntries.callStatus} = 'succeeded' or ${schema.gameProviderSpendEntries.promptTokens} > 0 or ${schema.gameProviderSpendEntries.cachedTokens} > 0 or ${schema.gameProviderSpendEntries.completionTokens} > 0 or ${schema.gameProviderSpendEntries.reasoningTokens} > 0 or ${schema.gameProviderSpendEntries.totalTokens} > 0))::int`,
-          indeterminateRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null and ${schema.gameProviderSpendEntries.callStatus} = 'unknown' and ${schema.gameProviderSpendEntries.promptTokens} = 0 and ${schema.gameProviderSpendEntries.cachedTokens} = 0 and ${schema.gameProviderSpendEntries.completionTokens} = 0 and ${schema.gameProviderSpendEntries.reasoningTokens} = 0 and ${schema.gameProviderSpendEntries.totalTokens} = 0)::int`,
+          // Materially unpriced calls: any unpriced succeeded call or any unpriced call with
+          // recorded token/cache-write usage or a positive provider-native charge. Zero-usage
+          // failed retries (429/5xx/transport) are non-billed and do not invalidate margin;
+          // zero-usage unknown calls are tracked separately as indeterminate.
+          unpricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null and (${schema.gameProviderSpendEntries.callStatus} = 'succeeded' or ${hasMaterialUsageEvidence}))::int`,
+          indeterminateRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null and ${schema.gameProviderSpendEntries.callStatus} = 'unknown' and not (${hasMaterialUsageEvidence}))::int`,
         })
         .from(schema.gameProviderSpendEntries)
         .where(inArray(schema.gameProviderSpendEntries.gameId, [...allSpendGameIds]))
