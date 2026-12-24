@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import path from "node:path";
 import Stripe from "stripe";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import { createSessionToken } from "../middleware/auth.js";
@@ -4986,7 +4986,12 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       allowJoinToCommit = resolve;
     });
 
+    let joinBackendPid = 0;
     const joinPromise = db.transaction(async (tx) => {
+      const [pidRow] = await tx.execute<{ pid: number }>(
+        sql`SELECT pg_backend_pid()::int AS pid`,
+      );
+      joinBackendPid = pidRow!.pid;
       // Exact roster-admission lock order: game B -> agent_profile -> credit_account
       await tx
         .select()
@@ -5022,6 +5027,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     });
 
     await joinLockedProfile;
+    expect(joinBackendPid).toBeGreaterThan(0);
 
     const banPromise = db.transaction((tx) =>
       banAccountInTransaction(tx, {
@@ -5031,11 +5037,31 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       }),
     );
 
-    // Give ban transaction time to discover game A, lock game A, and block waiting on targetAgent's profile lock
-    await new Promise((resolve) => setTimeout(resolve, 120));
-    allowJoinToCommit();
-
+    // Deterministically observe that the ban transaction has completed initial discovery,
+    // locked game A, and is actively blocked waiting on the join transaction's profile lock
+    // before releasing the join so the savepoint rediscovery & retry path is guaranteed to run.
+    let banObservedBlocked = false;
+    try {
+      const deadline = Date.now() + 5_000;
+      while (Date.now() < deadline) {
+        const blockedRows = await db.execute<{ pid: number }>(sql`
+          SELECT pid::int AS pid
+          FROM pg_stat_activity
+          WHERE datname = current_database()
+            AND pid <> ${joinBackendPid}
+            AND ${joinBackendPid} = ANY(pg_blocking_pids(pid))
+        `);
+        if (blockedRows.length > 0) {
+          banObservedBlocked = true;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+    } finally {
+      allowJoinToCommit();
+    }
     await Promise.all([joinPromise, banPromise]);
+    expect(banObservedBlocked).toBe(true);
 
     // Both game A and the concurrently admitted game B seats must be removed and both reservations refunded
     expect(

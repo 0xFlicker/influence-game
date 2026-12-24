@@ -67,11 +67,11 @@ export function DeleteAccountSection() {
           <>
             {hasActivePass ? (
               <p className="font-medium">
-                Your active Game Master Pass will be canceled immediately so you will not be billed again.
+                Your Game Master Pass benefits end immediately, and automatic Stripe subscription cancellation is queued in the background.
               </p>
             ) : (
               <p className="font-medium">
-                Any active subscription linked to this account is canceled immediately so you will not be billed again.
+                Any open subscription linked to this account is queued for automatic Stripe cancellation in the background.
               </p>
             )}
             {remainingCredits > 0 ? (
@@ -87,7 +87,7 @@ export function DeleteAccountSection() {
         ) : (
           <>
             <p className="font-medium">
-              Any active Game Master Pass will be canceled immediately so you will not be billed again, and any unused House Credits will be forfeited permanently.
+              Any open Game Master Pass subscription is queued for automatic Stripe cancellation in the background (with local benefits ending immediately), and any unused House Credits will be forfeited permanently.
             </p>
             {billingPreviewStatus === "failed" && (
               <p className="text-xs text-amber-200/80">

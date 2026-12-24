@@ -1357,7 +1357,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
       setBanReason("");
       const extraParts = [
         result.cancelledSubscriptionsCount
-          ? `canceled ${result.cancelledSubscriptionsCount} subscription(s)`
+          ? `queued Stripe cancellation for ${result.cancelledSubscriptionsCount} subscription(s)`
           : null,
         result.cancelledWaitingGamesCount
           ? `canceled ${result.cancelledWaitingGamesCount} waiting custom lobby(s)`
@@ -1672,13 +1672,13 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
             <div role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 space-y-1">
               {billingSummary?.entitlements.gameMasterActive ? (
                 <p>
-                  <strong>Active Game Master Pass:</strong> their Stripe subscription will be canceled immediately so they will not be billed again.
+                  <strong>Active Game Master Pass:</strong> banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
                 </p>
               ) : billingSummary?.subscription &&
                 billingSummary.subscription.status !== "canceled" &&
                 billingSummary.subscription.status !== "incomplete_expired" ? (
                 <p>
-                  <strong>Open subscription ({billingSummary.subscription.status}):</strong> their Stripe subscription will be canceled immediately so they will not be billed again.
+                  <strong>Open subscription ({billingSummary.subscription.status}):</strong> banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
                 </p>
               ) : !billingSummary ? (
                 <p>
@@ -1686,7 +1686,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
                 </p>
               ) : null}
               <p>
-                Banning automatically cancels any non-canceled Stripe subscription, pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
+                Banning immediately revokes local benefits and queues automatic cancellation for any non-canceled Stripe subscription (retrying in the background until Stripe confirms), pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-3">
