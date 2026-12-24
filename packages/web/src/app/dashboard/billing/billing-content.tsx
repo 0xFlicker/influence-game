@@ -368,6 +368,7 @@ export function BillingContent() {
                   : "Free Contender"}
               </h2>
               {entitlements.gameMasterActive &&
+                entitlements.source !== "comp" &&
                 typeof subscription?.unitAmountCents === "number" && (
                   <span className="font-mono text-sm font-semibold text-accent">
                     {formatUsd(subscription.unitAmountCents)}/mo
@@ -438,7 +439,7 @@ export function BillingContent() {
               >
                 {actionBusy === "portal"
                   ? "Opening Portal…"
-                  : entitlements.gameMasterActive
+                  : entitlements.gameMasterActive && entitlements.source !== "comp"
                     ? "Manage Subscription & Invoices"
                     : "Billing & Invoices"}
               </button>

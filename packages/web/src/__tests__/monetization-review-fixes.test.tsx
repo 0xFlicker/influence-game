@@ -1354,4 +1354,234 @@ describe("Codex review UI fixes (F-015, F-017)", () => {
     }
     expect(result.exitCode).toBe(0);
   });
+
+  test("Comp Pass UI regressions (F-002..F-005, F-007): Pricing/Billing/DeleteAccount copy and Admin grant-revoke serialization & stale key reset", () => {
+    const result = Bun.spawnSync(
+      [
+        process.execPath,
+        "-e",
+        `
+          import assert from "node:assert/strict";
+          import { mock } from "bun:test";
+          import { Window } from "happy-dom";
+          import { createElement } from "react";
+
+          const dom = new Window({ url: "http://localhost/admin/accounts/u1" });
+          Object.assign(globalThis, {
+            window: dom.window,
+            document: dom.window.document,
+            navigator: dom.window.navigator,
+            HTMLElement: dom.window.HTMLElement,
+            Node: dom.window.Node,
+            Event: dom.window.Event,
+            CustomEvent: dom.window.CustomEvent,
+          });
+          globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+
+          let walletPayload = null;
+          const grantCalls = [];
+          const revokeCalls = [];
+          let grantImpl = null;
+          let revokeImpl = null;
+
+          mock.module("next/link", () => ({
+            default: ({ href, children, ...rest }) => createElement("a", { href, ...rest }, children),
+          }));
+          mock.module("next/navigation", () => ({
+            useSearchParams: () => new URLSearchParams(),
+            usePathname: () => "/dashboard/billing",
+            useRouter: () => ({ push: () => {}, replace: () => {}, refresh: () => {} }),
+          }));
+          mock.module("@/hooks/use-auth", () => ({
+            useAuth: () => ({
+              authenticated: true,
+              account: { id: "u1", roles: ["user"] },
+              openSignIn: () => {},
+              logout: async () => {},
+            }),
+          }));
+          const actualApi = await import("./src/lib/api.ts");
+          mock.module("@/lib/api", () => ({
+            ...actualApi,
+            deleteMyAccount: async () => {},
+          }));
+          mock.module("@/lib/analytics", () => ({
+            clearDeletedAccountAnalytics: () => {},
+          }));
+          const actualBillingApi = await import("./src/lib/billing-api.ts");
+          mock.module("@/lib/billing-api", () => ({
+            ...actualBillingApi,
+            getPublicBillingCatalog: async () => ({
+              stripeConfigured: true,
+              checkoutConfigured: true,
+              stripeMode: "test",
+              items: [
+                {
+                  id: "test:price_gm",
+                  catalogKey: "game_master_monthly",
+                  kind: "subscription",
+                  planId: "game_master",
+                  name: "Game Master Pass",
+                  description: "Pass",
+                  unitAmountCents: 1900,
+                  currency: "usd",
+                  creditsGranted: 1900,
+                  rolloverCapMultiplier: 2,
+                  sortOrder: 10,
+                },
+              ],
+            }),
+            getUserBillingWallet: async () => walletPayload,
+            grantAdminCompPass: async (input) => {
+              grantCalls.push(input);
+              return grantImpl(input);
+            },
+            revokeAdminCompPass: async (input) => {
+              revokeCalls.push(input);
+              return revokeImpl(input);
+            },
+          }));
+
+          const { cleanup, fireEvent, render, waitFor } = await import("@testing-library/react");
+          const { PricingContent } = await import("./src/app/(site)/pricing/pricing-content.tsx");
+          const { BillingContent } = await import("./src/app/dashboard/billing/billing-content.tsx");
+          const { DeleteAccountSection } = await import("./src/app/dashboard/profile/delete-account-section.tsx");
+          const { AdminAccountBillingSection } = await import("./src/app/admin/admin-account-billing-section.tsx");
+
+          // 1. F-002: PricingContent for Comp Pass (perks-only & upfront credits) never promises recurring monthly credits or Stripe cancellation
+          walletPayload = {
+            stripeConfigured: true,
+            checkoutConfigured: true,
+            stripeMode: "test",
+            hasBillingCustomer: true,
+            entitlements: { gameMasterActive: true, planId: "game_master", source: "comp" },
+            rosterQuota: { activeCount: 1, limit: 10, remaining: 9, canCreate: true, unlimited: false, planId: "game_master", grandfatheredOverLimit: false },
+            subscription: {
+              stripeSubscriptionId: "sub_old",
+              planId: "game_master",
+              status: "canceled",
+              currentPeriodStart: "2026-01-01T00:00:00Z",
+              currentPeriodEnd: "2026-02-01T00:00:00Z",
+              cancelAt: null,
+              cancelAtPeriodEnd: false,
+              canceledAt: "2026-02-01T00:00:00Z",
+              lastSyncedAt: "2026-02-01T00:00:00Z",
+              unitAmountCents: 1900,
+              currency: "usd",
+            },
+            compPass: {
+              planId: "game_master",
+              months: 3,
+              creditsGranted: 0,
+              startsAt: "2026-12-24T00:00:00Z",
+              expiresAt: "2027-03-24T00:00:00Z",
+            },
+            wallet: { monthlyBalance: 0, purchasedGrant: 0, totalCredits: 0, monthlyAllowanceCap: 0, updatedAt: null, recentEntries: [] },
+            catalog: [],
+            recentCheckouts: [],
+          };
+
+          const pricingView = render(createElement(PricingContent));
+          await waitFor(() => assert.ok(pricingView.queryByText(/Complimentary Pass perks active/i)));
+          assert.equal(pricingView.queryByText(/House Credits every month/i), null);
+          assert.equal(pricingView.queryByText(/Cancel anytime at period end via Stripe Customer Portal/i), null);
+          assert.ok(pricingView.queryByText(/View Complimentary Pass/i));
+          cleanup();
+
+          // 2. F-003: BillingContent with canceled Stripe sub + active Comp Pass hides $19/mo and uses "Billing & Invoices"
+          const billingView = render(createElement(BillingContent));
+          await waitFor(() => assert.ok(billingView.queryByText(/Complimentary Pass/i)));
+          assert.equal(billingView.queryByText(/\\$19\\/mo/i), null);
+          assert.equal(billingView.queryByText(/Manage Subscription & Invoices/i), null);
+          assert.ok(billingView.queryByText(/Billing & Invoices/i));
+          cleanup();
+
+          // 3. F-007: DeleteAccountSection with Comp Pass + past_due Stripe sub warns about BOTH
+          walletPayload = {
+            ...walletPayload,
+            subscription: { ...walletPayload.subscription, status: "past_due", canceledAt: null },
+          };
+          const delView = render(createElement(DeleteAccountSection));
+          fireEvent.click(delView.getByRole("button", { name: /Delete my account/i }));
+          await waitFor(() =>
+            assert.ok(
+              delView.queryByText(/complimentary Game Master Pass ends immediately, and automatic Stripe subscription cancellation is queued/i),
+            ),
+          );
+          cleanup();
+
+          // 4. F-004 & F-005: AdminAccountBillingSection clears pendingCompRef after revoke (new actionId) & blocks concurrent grant/revoke
+          let resolveGrant;
+          grantImpl = () =>
+            new Promise((resolve) => {
+              resolveGrant = resolve;
+            });
+          revokeImpl = async () => ({ revokedCount: 1, revokedAt: "2026-12-24T12:00:00Z" });
+
+          const adminSummary = {
+            ...walletPayload,
+            activeCompPassId: "comp-pass:first",
+            adminCompPasses: [],
+          };
+          const adminView = render(
+            createElement(AdminAccountBillingSection, {
+              userId: "u1",
+              summary: adminSummary,
+              loading: false,
+              error: "",
+              canGrant: true,
+              onRefresh: async () => {},
+            }),
+          );
+
+          // Simulate ambiguous grant failure -> retains pendingCompRef
+          grantImpl = async () => { throw new Error("network dropped"); };
+          fireEvent.change(adminView.getByLabelText(/Internal comp pass audit reason/i), {
+            target: { value: "Creator grant" },
+          });
+          fireEvent.click(adminView.getByRole("button", { name: /Extend Comp Pass/i }));
+          await waitFor(() => assert.equal(grantCalls.length, 1));
+          const firstActionId = grantCalls[0].actionId;
+
+          // Revoke clears pendingCompRef & passes expectedCompPassId
+          fireEvent.click(adminView.getByRole("button", { name: /Revoke Comp Pass/i }));
+          fireEvent.change(adminView.getByLabelText(/Internal comp pass revoke reason/i), {
+            target: { value: "Revoked first" },
+          });
+          fireEvent.click(adminView.getByRole("button", { name: /Confirm revoke/i }));
+          await waitFor(() => assert.equal(revokeCalls.length, 1));
+          assert.equal(revokeCalls[0].expectedCompPassId, "comp-pass:first");
+
+          // Resubmit identical grant inputs -> MUST receive a fresh actionId (F-004), and while pending, Revoke button is disabled (F-005)
+          grantImpl = () =>
+            new Promise((resolve) => {
+              resolveGrant = resolve;
+            });
+          fireEvent.click(adminView.getByRole("button", { name: /Extend Comp Pass/i }));
+          await waitFor(() => assert.equal(grantCalls.length, 2));
+          assert.notEqual(grantCalls[1].actionId, firstActionId);
+          const revokeBtnWhileGranting = adminView.getByRole("button", { name: /Revoke Comp Pass/i });
+          assert.equal(revokeBtnWhileGranting.disabled, true);
+
+          resolveGrant({
+            applied: false,
+            compPass: { planId: "game_master", months: 1, creditsGranted: 1900, startsAt: "2026-12-24T00:00:00Z", expiresAt: "2027-01-24T00:00:00Z" },
+            adminCompPass: { id: "comp-pass:revoked", userId: "u1", planId: "game_master", months: 1, creditsGranted: 1900, startsAt: "2026-12-24T00:00:00Z", expiresAt: "2027-01-24T00:00:00Z", grantedByUserId: "a1", reason: "Creator grant", revokedAt: "2026-12-24T12:00:00Z", revokedByUserId: "a1", revokedReason: "Revoked", createdAt: "2026-12-24T00:00:00Z" },
+            wallet: { monthlyBalance: 0, purchasedGrant: 1900, totalCredits: 1900, monthlyAllowanceCap: 0 },
+          });
+          await waitFor(() => assert.ok(adminView.queryByText(/already applied and later revoked/i)));
+          const statusNotice = adminView.getByRole("status").textContent ?? "";
+          assert.doesNotMatch(statusNotice, /active through/i);
+          cleanup();
+        `,
+      ],
+      { cwd: resolve(import.meta.dir, "../.."), stderr: "pipe", stdout: "pipe" },
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(
+        `Comp Pass UI regression subprocess failed:\nSTDOUT:\n${result.stdout.toString()}\nSTDERR:\n${result.stderr.toString()}`,
+      );
+    }
+    expect(result.exitCode).toBe(0);
+  });
 });

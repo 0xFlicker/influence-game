@@ -6718,8 +6718,10 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     });
     expect(missingUserRes.status).toBe(404);
 
-    // 3. Grant 3-month Comp Pass + 5,700 upfront purchased credits
+    // 3. Grant 3-month Comp Pass + 5,700 upfront purchased credits (using a distinctive ticket-like actionId
+    //    to verify F-008: caller-supplied actionId must NEVER leak into recipient wallet JSON)
     const secretAuditReason = "VIP creator promo code SECRET-INTERNAL-99";
+    const secretActionId = "TICKET-SECRET-4488";
     const grantRes = await app.request("/api/admin/billing/comp-passes", {
       method: "POST",
       headers: {
@@ -6727,7 +6729,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        actionId: "comp-grant-3mo",
+        actionId: secretActionId,
         userId: player.id,
         months: 3,
         credits: 5700,
@@ -6755,18 +6757,20 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const quota = await resolveUserAgentRosterQuota(db, player.id, "test");
     expect(quota).toMatchObject({ limit: 10, planId: "game_master", canCreate: true });
 
-    // Recipient /api/billing/wallet sees Comp Pass WITHOUT internal audit reason or adminCompPasses
+    // Recipient /api/billing/wallet sees Comp Pass WITHOUT internal audit reason, actionId (F-008), or adminCompPasses
     const walletRes = await app.request("/api/billing/wallet", {
       headers: { Authorization: `Bearer ${playerToken}` },
     });
     expect(walletRes.status).toBe(200);
     const walletText = await walletRes.text();
     expect(walletText).not.toContain(secretAuditReason);
+    expect(walletText).not.toContain(secretActionId);
     expect(walletText).not.toContain("adminCompPasses");
+    expect(walletText).not.toContain("activeCompPassId");
     const walletJson = JSON.parse(walletText) as {
       entitlements: { gameMasterActive: boolean; planId: string; source: string };
       compPass: { planId: string; months: number; expiresAt: string } | null;
-      wallet: { purchasedGrant: number; recentEntries: Array<{ description: string }> };
+      wallet: { purchasedGrant: number; recentEntries: Array<{ id: string; referenceId: string | null; description: string }> };
     };
     expect(walletJson.entitlements).toEqual({
       gameMasterActive: true,
@@ -6777,18 +6781,21 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(walletJson.wallet.recentEntries[0]?.description).toBe(
       "Complimentary Game Master Pass credits",
     );
+    expect(walletJson.wallet.recentEntries[0]?.referenceId).toBeNull();
 
-    // Admin /api/admin/billing/accounts/:userId DOES see full audit history
+    // Admin /api/admin/billing/accounts/:userId DOES see activeCompPassId and full audit history
     const adminAcctRes = await app.request(`/api/admin/billing/accounts/${player.id}`, {
       headers: { Authorization: `Bearer ${adminToken}` },
     });
     expect(adminAcctRes.status).toBe(200);
     const adminAcctJson = (await adminAcctRes.json()) as {
+      activeCompPassId?: string | null;
       adminCompPasses?: Array<{ id: string; reason: string; grantedByUserId: string }>;
     };
+    expect(adminAcctJson.activeCompPassId).toBe(`comp-pass:${secretActionId}`);
     expect(adminAcctJson.adminCompPasses).toHaveLength(1);
     expect(adminAcctJson.adminCompPasses?.[0]).toMatchObject({
-      id: "comp-pass:comp-grant-3mo",
+      id: `comp-pass:${secretActionId}`,
       reason: secretAuditReason,
       grantedByUserId: admin.id,
     });
@@ -6812,7 +6819,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         "Content-Type": "application/json",
       },
       body: JSON.stringify({
-        actionId: "comp-grant-3mo",
+        actionId: secretActionId,
         userId: player.id,
         months: 3,
         credits: 5700,
@@ -6830,9 +6837,9 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(replayBody.wallet.purchasedGrant).toBe(5700);
 
     for (const conflictBody of [
-      { actionId: "comp-grant-3mo", userId: otherPlayer.id, months: 3, credits: 5700, reason: "other" },
-      { actionId: "comp-grant-3mo", userId: player.id, months: 6, credits: 5700, reason: "diff months" },
-      { actionId: "comp-grant-3mo", userId: player.id, months: 3, credits: 0, reason: "diff credits" },
+      { actionId: secretActionId, userId: otherPlayer.id, months: 3, credits: 5700, reason: "other" },
+      { actionId: secretActionId, userId: player.id, months: 6, credits: 5700, reason: "diff months" },
+      { actionId: secretActionId, userId: player.id, months: 3, credits: 0, reason: "diff credits" },
     ]) {
       const conflictRes = await app.request("/api/admin/billing/comp-passes", {
         method: "POST",
@@ -6872,7 +6879,23 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       addCalendarMonthsUtc(new Date(grantBody.compPass.expiresAt), 2).toISOString(),
     );
 
-    // 6. Revoking immediately removes Pass perks (revoking both stacked grants) while preserving purchased credits
+    // 6. Revoking requires expectedCompPassId (F-001): stale expectedCompPassId returns 409;
+    //    matching latest ID immediately removes Pass perks (revoking both stacked grants) while preserving credits
+    const staleRevokeRes = await app.request("/api/admin/billing/comp-passes/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        userId: player.id,
+        expectedCompPassId: `comp-pass:${secretActionId}`,
+        reason: "Stale tab revoke before extension",
+      }),
+    });
+    expect(staleRevokeRes.status).toBe(409);
+    expect(await hasActiveGameMasterSubscription(db, player.id, "test")).toBe(true);
+
     const revokeRes = await app.request("/api/admin/billing/comp-passes/revoke", {
       method: "POST",
       headers: {
@@ -6881,6 +6904,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       },
       body: JSON.stringify({
         userId: player.id,
+        expectedCompPassId: "comp-pass:comp-extend-2mo",
         reason: "Promo concluded early",
       }),
     });
@@ -6892,17 +6916,93 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect((await resolveUserAgentRosterQuota(db, player.id, "test")).limit).toBe(2);
     expect((await readHouseCreditWallet(db, player.id)).purchasedGrant).toBe(5700);
 
-    // Second revoke is an idempotent no-op
+    // Second revoke of the already-revoked ID is an idempotent no-op when no replacement exists
     const revokeAgainRes = await app.request("/api/admin/billing/comp-passes/revoke", {
       method: "POST",
       headers: {
         Authorization: `Bearer ${adminToken}`,
         "Content-Type": "application/json",
       },
-      body: JSON.stringify({ userId: player.id, reason: "already revoked" }),
+      body: JSON.stringify({
+        userId: player.id,
+        expectedCompPassId: "comp-pass:comp-extend-2mo",
+        reason: "already revoked",
+      }),
     });
     expect(revokeAgainRes.status).toBe(200);
     expect(((await revokeAgainRes.json()) as { revokedCount: number }).revokedCount).toBe(0);
+
+    // F-001 replacement protection: Grant B after Revoke A, then retry Revoke A -> MUST 409 and leave B active!
+    const grantBRes = await app.request("/api/admin/billing/comp-passes", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        actionId: "comp-replacement-b",
+        userId: player.id,
+        months: 1,
+        credits: 0,
+        reason: "Replacement pass B",
+      }),
+    });
+    expect(grantBRes.status).toBe(200);
+    const staleRetryAfterB = await app.request("/api/admin/billing/comp-passes/revoke", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${adminToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        userId: player.id,
+        expectedCompPassId: "comp-pass:comp-extend-2mo",
+        reason: "Delayed retry of revoke A",
+      }),
+    });
+    expect(staleRetryAfterB.status).toBe(409);
+    expect(await hasActiveGameMasterSubscription(db, player.id, "test")).toBe(true);
+
+    // F-006: Reciprocal concurrent admin grants (Admin A -> Admin B and Admin B -> Admin A) succeed without deadlock
+    const adminB = await seedUser("comp-admin-b");
+    await db.insert(schema.userRoles).values({
+      userId: adminB.id,
+      roleId: adminRole!.id,
+      grantedBy: admin.id,
+    });
+    const adminBToken = await createSessionToken(adminB.id);
+    const [recipA, recipB] = await Promise.all([
+      app.request("/api/admin/billing/comp-passes", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          actionId: "comp-recip-a-to-b",
+          userId: adminB.id,
+          months: 1,
+          credits: 0,
+          reason: "Reciprocal A -> B",
+        }),
+      }),
+      app.request("/api/admin/billing/comp-passes", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${adminBToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          actionId: "comp-recip-b-to-a",
+          userId: admin.id,
+          months: 1,
+          credits: 0,
+          reason: "Reciprocal B -> A",
+        }),
+      }),
+    ]);
+    expect(recipA.status).toBe(200);
+    expect(recipB.status).toBe(200);
 
     // 7. Banning an account immediately revokes its active Comp Pass, and banned users cannot receive a new Comp Pass
     const grantForBanRes = await app.request("/api/admin/billing/comp-passes", {

@@ -582,7 +582,11 @@ function mapLedgerRowForWallet(row: LedgerRowWithContext) {
 
   const batchedCount = row.batchedCount ?? 1;
   const isCoalescedBatch = batchedCount > 1;
-  const baseId = row.idempotencyKey ?? row.id;
+  const isAdminGrant =
+    row.operationKind === "admin_grant" || row.pricingSource === "admin_grant";
+  // F-008: Never expose operator-supplied actionIds / internal comp-pass IDs in recipient-facing
+  // ledger entry IDs or referenceId; use the opaque row UUID instead.
+  const baseId = isAdminGrant ? row.id : (row.idempotencyKey ?? row.id);
 
   return {
     id: isCoalescedBatch ? `batch:${baseId}:${batchedCount}` : baseId,
@@ -617,7 +621,7 @@ function mapLedgerRowForWallet(row: LedgerRowWithContext) {
         : 0,
     grantBalanceAfterMillicredits,
     purchasedBalanceAfterMillicredits,
-    referenceId: isCoalescedBatch ? null : row.targetId,
+    referenceId: isCoalescedBatch || isAdminGrant ? null : row.targetId,
     ...(isCoalescedBatch ? { batchedCount } : {}),
     description: describeUnifiedLedgerEntry(row),
     createdAt: row.createdAt.toISOString(),

@@ -74,21 +74,40 @@ export function DeleteAccountSection() {
       <div role="note" className="rounded-lg border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-sm text-amber-100 space-y-1">
         {billingPreviewStatus === "loaded" ? (
           <>
-            {hasActivePass ? (
-              billingSummary?.entitlements?.source === "comp" ? (
+            {(() => {
+              const hasCompPass = Boolean(billingSummary?.compPass);
+              const hasOpenStripeSub = Boolean(
+                billingSummary?.subscription &&
+                  billingSummary.subscription.status !== "canceled" &&
+                  billingSummary.subscription.status !== "incomplete_expired",
+              );
+              if (hasCompPass && hasOpenStripeSub) {
+                return (
+                  <p className="font-medium">
+                    Your complimentary Game Master Pass ends immediately, and automatic Stripe subscription cancellation is queued in the background.
+                  </p>
+                );
+              }
+              if (hasCompPass) {
+                return (
+                  <p className="font-medium">
+                    Your complimentary Game Master Pass benefits end immediately.
+                  </p>
+                );
+              }
+              if (hasActivePass) {
+                return (
+                  <p className="font-medium">
+                    Your Game Master Pass benefits end immediately, and automatic Stripe subscription cancellation is queued in the background.
+                  </p>
+                );
+              }
+              return (
                 <p className="font-medium">
-                  Your complimentary Game Master Pass benefits end immediately.
+                  Any open subscription linked to this account is queued for automatic Stripe cancellation in the background.
                 </p>
-              ) : (
-                <p className="font-medium">
-                  Your Game Master Pass benefits end immediately, and automatic Stripe subscription cancellation is queued in the background.
-                </p>
-              )
-            ) : (
-              <p className="font-medium">
-                Any open subscription linked to this account is queued for automatic Stripe cancellation in the background.
-              </p>
-            )}
+              );
+            })()}
             {remainingCredits > 0 ? (
               <p className="text-amber-100/90">
                 Your remaining {remainingCredits.toLocaleString()} House {remainingCredits === 1 ? "credit" : "credits"} will be forfeited permanently when your account closes.

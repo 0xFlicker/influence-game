@@ -116,6 +116,7 @@ export interface UserBillingSummary {
   rosterQuota: AgentRosterQuota;
   subscription: BillingSubscriptionSummary | null;
   compPass?: BillingCompPassSummary | null;
+  activeCompPassId?: string | null;
   adminCompPasses?: AdminCompPassRecord[];
   wallet: {
     monthlyBalance: number;
@@ -653,6 +654,7 @@ export async function grantAdminCompPass(input: {
 
 export async function revokeAdminCompPass(input: {
   userId: string;
+  expectedCompPassId: string;
   reason: string;
 }): Promise<{
   revokedCount: number;

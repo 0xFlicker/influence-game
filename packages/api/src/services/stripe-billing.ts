@@ -412,7 +412,8 @@ export async function grantAdminCompPass(
   const nowIso = now.toISOString();
 
   return db.transaction(async (tx) => {
-    // Lock target user first (matching ban/delete lock order: users -> billing_comp_passes -> credit_accounts).
+    // Lock target user with FOR NO KEY UPDATE so concurrent grants/revokes/bans for the same
+    // recipient serialize cleanly while reciprocal admin grants never deadlock on actor FKs (F-006).
     const [targetUser] = await tx
       .select({
         id: schema.users.id,
@@ -421,7 +422,7 @@ export async function grantAdminCompPass(
       })
       .from(schema.users)
       .where(eq(schema.users.id, userId))
-      .for("update");
+      .for("no key update");
 
     if (!targetUser) {
       throw new BillingError("user_not_found", "Target user was not found.", 404);
@@ -535,6 +536,7 @@ export async function revokeAdminCompPass(
   input: {
     userId: string;
     actorId: string;
+    expectedCompPassId: string;
     reason: string;
     now?: Date;
   },
@@ -544,10 +546,18 @@ export async function revokeAdminCompPass(
 }> {
   const userId = input.userId.trim();
   const actorId = input.actorId.trim();
+  const expectedCompPassId = input.expectedCompPassId.trim();
   const reason = input.reason.trim();
 
   if (!userId) {
     throw new BillingError("invalid_user_id", "Target userId is required.", 400);
+  }
+  if (!expectedCompPassId || expectedCompPassId.length > 160) {
+    throw new BillingError(
+      "invalid_comp_pass_id",
+      "The active compPassId being revoked is required.",
+      400,
+    );
   }
   if (!reason || reason.length > 500) {
     throw new BillingError(
@@ -564,10 +574,42 @@ export async function revokeAdminCompPass(
       .select({ id: schema.users.id })
       .from(schema.users)
       .where(eq(schema.users.id, userId))
-      .for("update");
+      .for("no key update");
 
     if (!targetUser) {
       throw new BillingError("user_not_found", "Target user was not found.", 404);
+    }
+
+    // F-001: Compare the observed latest active comp pass under the user lock so a stale
+    // retry or outdated admin tab can NEVER revoke a newer replacement pass.
+    const latestActive = await readActiveCompPass(tx, userId, nowIso);
+    if (!latestActive) {
+      const [observed] = await tx
+        .select({ id: schema.billingCompPasses.id })
+        .from(schema.billingCompPasses)
+        .where(
+          and(
+            eq(schema.billingCompPasses.id, expectedCompPassId),
+            eq(schema.billingCompPasses.userId, userId),
+          ),
+        )
+        .limit(1);
+      if (!observed) {
+        throw new BillingError(
+          "comp_pass_not_found",
+          "The specified complimentary pass was not found for this account.",
+          404,
+        );
+      }
+      return { revokedCount: 0, revokedAt: null };
+    }
+
+    if (latestActive.id !== expectedCompPassId) {
+      throw new BillingError(
+        "comp_pass_changed",
+        "A newer complimentary pass is active for this account. Refresh and confirm before revoking.",
+        409,
+      );
     }
 
     const revoked = await tx
@@ -3195,6 +3237,7 @@ export async function readUserBillingSummary(
     compPass: activeCompPass ? mapSafeCompPass(activeCompPass) : null,
     ...(options?.includeAdminDetails
       ? {
+          activeCompPassId: activeCompPass?.id ?? null,
           adminCompPasses: (adminCompPassRows ?? []).map(mapAdminCompPassRecord),
         }
       : {}),

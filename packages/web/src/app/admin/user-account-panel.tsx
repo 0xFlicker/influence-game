@@ -1238,18 +1238,26 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   const [billingSummary, setBillingSummary] = useState<UserBillingSummary | null>(null);
   const [billingLoading, setBillingLoading] = useState(false);
   const [billingError, setBillingError] = useState("");
+  const billingRequestSeqRef = useRef(0);
   const path = accountPath(publicId);
 
   const loadBilling = useCallback(async (userId: string, signal?: AbortSignal) => {
+    const reqSeq = ++billingRequestSeqRef.current;
     setBillingLoading(true);
     setBillingError("");
     try {
       const next = await getAdminAccountBilling(userId, signal);
-      if (!signal?.aborted) setBillingSummary(next);
+      if (!signal?.aborted && reqSeq === billingRequestSeqRef.current) {
+        setBillingSummary(next);
+      }
     } catch (failure) {
-      if (!signal?.aborted) setBillingError(message(failure));
+      if (!signal?.aborted && reqSeq === billingRequestSeqRef.current) {
+        setBillingError(message(failure));
+      }
     } finally {
-      if (!signal?.aborted) setBillingLoading(false);
+      if (!signal?.aborted && reqSeq === billingRequestSeqRef.current) {
+        setBillingLoading(false);
+      }
     }
   }, []);
 
@@ -1674,27 +1682,41 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
         ) : (
           <div className="space-y-3 rounded-lg border border-red-400/40 bg-black/30 p-3">
             <div role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 space-y-1">
-              {billingSummary?.entitlements.gameMasterActive ? (
-                billingSummary.entitlements.source === "comp" ? (
-                  <p>
-                    <strong>Complimentary Game Master Pass:</strong> banning immediately revokes their complimentary Pass benefits.
-                  </p>
-                ) : (
-                  <p>
-                    <strong>Active Game Master Pass:</strong> banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
-                  </p>
-                )
-              ) : billingSummary?.subscription &&
-                billingSummary.subscription.status !== "canceled" &&
-                billingSummary.subscription.status !== "incomplete_expired" ? (
-                <p>
-                  <strong>Open subscription ({billingSummary.subscription.status}):</strong> banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
-                </p>
-              ) : !billingSummary ? (
-                <p>
-                  <strong>Billing preview unavailable:</strong> check their subscription status after ban if needed.
-                </p>
-              ) : null}
+              {(() => {
+                const openStripeSub =
+                  billingSummary?.subscription &&
+                  billingSummary.subscription.status !== "canceled" &&
+                  billingSummary.subscription.status !== "incomplete_expired"
+                    ? billingSummary.subscription
+                    : null;
+                const hasCompPass = Boolean(billingSummary?.compPass);
+                if (!billingSummary) {
+                  return (
+                    <p>
+                      <strong>Billing preview unavailable:</strong> check their subscription status after ban if needed.
+                    </p>
+                  );
+                }
+                return (
+                  <>
+                    {hasCompPass && (
+                      <p>
+                        <strong>Complimentary Game Master Pass:</strong> banning immediately revokes their complimentary Pass benefits.
+                      </p>
+                    )}
+                    {openStripeSub && (
+                      <p>
+                        <strong>
+                          {billingSummary.entitlements.source === "stripe"
+                            ? "Active Game Master Pass:"
+                            : `Open subscription (${openStripeSub.status}):`}
+                        </strong>{" "}
+                        banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
               <p>
                 Banning immediately revokes local benefits and queues automatic cancellation for any non-canceled Stripe subscription (retrying in the background until Stripe confirms), pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
               </p>

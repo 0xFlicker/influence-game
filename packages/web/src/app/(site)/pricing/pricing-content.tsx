@@ -585,20 +585,35 @@ export function PricingContent() {
             </div>
 
             <div className="rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3 flex items-center justify-between gap-3">
-              <div>
-                <p className="text-sm font-semibold text-text-primary">
-                  {subscriptionItem.creditsGranted.toLocaleString()} House
-                  Credits every month
-                </p>
-                <p className="influence-copy-muted text-xs">
-                  {subscriberHasDifferentRate
-                    ? "Current public offer includes "
-                    : "Unused monthly credits roll over up to "}
-                  {subscriberHasDifferentRate
-                    ? `${subscriptionItem.creditsGranted.toLocaleString()} monthly credits (${subscriptionItem.rolloverCapMultiplier}× rollover cap). Check Billing & Credits for your active plan allowance.`
-                    : `${(subscriptionItem.creditsGranted * subscriptionItem.rolloverCapMultiplier).toLocaleString()} credits (${subscriptionItem.rolloverCapMultiplier}× cap) while subscribed.`}
-                </p>
-              </div>
+              {isCompPassOnly ? (
+                <div>
+                  <p className="text-sm font-semibold text-text-primary">
+                    {(activeWalletSummary?.compPass?.creditsGranted ?? 0) > 0
+                      ? `${activeWalletSummary!.compPass!.creditsGranted.toLocaleString()} House Credits granted upfront`
+                      : "Complimentary Pass perks active"}
+                  </p>
+                  <p className="influence-copy-muted text-xs">
+                    {(activeWalletSummary?.compPass?.creditsGranted ?? 0) > 0
+                      ? "Included credits were added to your non-expiring purchased balance. Complimentary passes do not auto-renew or grant recurring monthly credits."
+                      : "Full Game Master Pass perks are active with no recurring billing. Buy standalone Credit Packs anytime — complimentary passes do not auto-renew."}
+                  </p>
+                </div>
+              ) : (
+                <div>
+                  <p className="text-sm font-semibold text-text-primary">
+                    {subscriptionItem.creditsGranted.toLocaleString()} House
+                    Credits every month
+                  </p>
+                  <p className="influence-copy-muted text-xs">
+                    {subscriberHasDifferentRate
+                      ? "Current public offer includes "
+                      : "Unused monthly credits roll over up to "}
+                    {subscriberHasDifferentRate
+                      ? `${subscriptionItem.creditsGranted.toLocaleString()} monthly credits (${subscriptionItem.rolloverCapMultiplier}× rollover cap). Check Billing & Credits for your active plan allowance.`
+                      : `${(subscriptionItem.creditsGranted * subscriptionItem.rolloverCapMultiplier).toLocaleString()} credits (${subscriptionItem.rolloverCapMultiplier}× cap) while subscribed.`}
+                  </p>
+                </div>
+              )}
               <span className="font-mono text-xs text-accent shrink-0">
                 100 cr = $1
               </span>
@@ -636,8 +651,9 @@ export function PricingContent() {
               <li className="flex items-start gap-2.5">
                 <span className="text-accent font-semibold mt-0.5" aria-hidden="true">✓</span>
                 <span>
-                  Host custom games, run Frontier seats, and upgrade coaching reviews
-                  from your monthly allowance
+                  {isCompPassOnly
+                    ? "Host custom games, run Frontier seats, and upgrade coaching reviews with your House Credits"
+                    : "Host custom games, run Frontier seats, and upgrade coaching reviews from your monthly allowance"}
                 </span>
               </li>
             </ul>
@@ -677,7 +693,9 @@ export function PricingContent() {
               </button>
             )}
             <p className="influence-copy-muted text-xs text-center">
-              Cancel anytime at period end via Stripe Customer Portal.
+              {isCompPassOnly
+                ? "Complimentary access expires automatically — no Stripe billing or cancellation needed."
+                : "Cancel anytime at period end via Stripe Customer Portal."}
             </p>
           </div>
         </article>

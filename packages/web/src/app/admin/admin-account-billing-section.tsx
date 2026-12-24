@@ -1,6 +1,7 @@
 "use client";
 
 import { useRef, useState } from "react";
+import { ApiError } from "@/lib/api";
 import {
   formatLedgerBalanceAfter,
   formatLedgerSplitDeltas,
@@ -117,19 +118,21 @@ export function AdminAccountBillingSection({
   const [compMonths, setCompMonths] = useState("1");
   const [compIncludeCredits, setCompIncludeCredits] = useState(true);
   const [compReason, setCompReason] = useState("");
-  const [compBusy, setCompBusy] = useState(false);
+  const [compAction, setCompAction] = useState<"grant" | "revoke" | null>(null);
   const [compError, setCompError] = useState("");
   const [compNotice, setCompNotice] = useState("");
   const pendingCompRef = useRef<{ signature: string; actionId: string } | null>(null);
+  const compMutationRef = useRef(false);
 
   const [revokeOpen, setRevokeOpen] = useState(false);
   const [revokeReason, setRevokeReason] = useState("");
-  const [revokeBusy, setRevokeBusy] = useState(false);
   const [revokeError, setRevokeError] = useState("");
+
+  const compLocked = compAction !== null || loading;
 
   async function handleGrantCompPass(event: React.FormEvent) {
     event.preventDefault();
-    if (compBusy) return;
+    if (compMutationRef.current || compLocked) return;
     const months = parseCompMonths(compMonths);
     const reason = compReason.trim();
     if (months === null) {
@@ -143,8 +146,10 @@ export function AdminAccountBillingSection({
       return;
     }
     const credits = compIncludeCredits ? months * DEFAULT_COMP_MONTHLY_CREDITS : 0;
-    setCompBusy(true);
+    compMutationRef.current = true;
+    setCompAction("grant");
     setCompError("");
+    setRevokeError("");
     setCompNotice("");
     const signature = `${userId}:${months}:${credits}:${reason}`;
     let actionId: string;
@@ -169,36 +174,71 @@ export function AdminAccountBillingSection({
       setCompReason("");
       const creditNote =
         credits > 0 ? ` + ${credits.toLocaleString()} purchased cr` : " (perks only)";
-      setCompNotice(
-        res.applied
-          ? `Granted ${months}-month Complimentary Pass${creditNote} — active through ${formatShortDate(res.compPass.expiresAt)}.`
-          : `Complimentary Pass grant was already applied (active through ${formatShortDate(res.compPass.expiresAt)}).`,
-      );
+      if (res.applied) {
+        setCompNotice(
+          `Granted ${months}-month Complimentary Pass${creditNote} — active through ${formatShortDate(res.compPass.expiresAt)}.`,
+        );
+      } else if (res.adminCompPass?.revokedAt) {
+        setCompNotice(
+          `That previous grant request was already applied and later revoked on ${formatShortDate(res.adminCompPass.revokedAt)}. Submit again to create a new grant.`,
+        );
+      } else if (Date.parse(res.compPass.expiresAt) <= Date.now()) {
+        setCompNotice(
+          `That previous grant request was already applied and expired on ${formatShortDate(res.compPass.expiresAt)}. Submit again to create a new grant.`,
+        );
+      } else {
+        setCompNotice(
+          `Complimentary Pass grant was already applied (active through ${formatShortDate(res.compPass.expiresAt)}).`,
+        );
+      }
       await onRefresh();
     } catch (cause) {
-      setCompError(
-        cause instanceof Error
-          ? `${cause.message} Retrying with the same inputs will safely reuse this request ID.`
-          : "Could not grant complimentary pass. Retrying with the same inputs will safely reuse this request ID.",
-      );
+      if (
+        cause instanceof ApiError &&
+        (cause.status === 400 || cause.status === 404 || cause.status === 409)
+      ) {
+        pendingCompRef.current = null;
+        setCompError(cause.message);
+      } else {
+        setCompError(
+          cause instanceof Error
+            ? `${cause.message} Retrying with the same inputs will safely reuse this request ID.`
+            : "Could not grant complimentary pass. Retrying with the same inputs will safely reuse this request ID.",
+        );
+      }
     } finally {
-      setCompBusy(false);
+      compMutationRef.current = false;
+      setCompAction(null);
     }
   }
 
   async function handleRevokeCompPass(event: React.FormEvent) {
     event.preventDefault();
-    if (revokeBusy) return;
+    if (compMutationRef.current || compLocked) return;
+    const expectedCompPassId = summary?.activeCompPassId ?? null;
+    if (!expectedCompPassId) {
+      setRevokeError("Refresh billing state before revoking the complimentary pass.");
+      return;
+    }
     const reason = revokeReason.trim();
     if (!reason) {
       setRevokeError("Enter an internal audit reason to revoke the complimentary pass.");
       return;
     }
-    setRevokeBusy(true);
+    compMutationRef.current = true;
+    setCompAction("revoke");
     setRevokeError("");
+    setCompError("");
     setCompNotice("");
     try {
-      const res = await revokeAdminCompPass({ userId, reason });
+      const res = await revokeAdminCompPass({
+        userId,
+        expectedCompPassId,
+        reason,
+      });
+      // F-004: Clear any retained ambiguous grant key after revocation so a deliberate
+      // replacement grant with identical inputs always receives a fresh action ID.
+      pendingCompRef.current = null;
       setRevokeOpen(false);
       setRevokeReason("");
       setCompNotice(
@@ -211,8 +251,12 @@ export function AdminAccountBillingSection({
       setRevokeError(
         cause instanceof Error ? cause.message : "Could not revoke complimentary pass.",
       );
+      if (cause instanceof ApiError && cause.status === 409) {
+        await onRefresh();
+      }
     } finally {
-      setRevokeBusy(false);
+      compMutationRef.current = false;
+      setCompAction(null);
     }
   }
 
@@ -298,8 +342,11 @@ export function AdminAccountBillingSection({
         </div>
         <button
           type="button"
-          onClick={() => void onRefresh()}
-          disabled={loading}
+          onClick={() => {
+            pendingCompRef.current = null;
+            void onRefresh();
+          }}
+          disabled={loading || compAction !== null}
           className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/80 hover:bg-white/10 disabled:opacity-50"
         >
           {loading ? "Refreshing…" : "Refresh"}
@@ -357,7 +404,7 @@ export function AdminAccountBillingSection({
                 {(displayWallet?.heldCredits ?? summary.wallet.heldCredits ?? 0).toLocaleString()} cr
               </div>
               <div className="text-[11px] text-white/45">
-                {summary.subscription?.currentPeriodEnd
+                {summary.entitlements.source === "stripe" && summary.subscription?.currentPeriodEnd
                   ? `Renews/ends ${formatShortDate(summary.subscription.currentPeriodEnd)}`
                   : summary.compPass?.expiresAt
                     ? `Comp until ${formatShortDate(summary.compPass.expiresAt)}`
@@ -430,14 +477,15 @@ export function AdminAccountBillingSection({
                     Unlocks 10 agent slots, Pro models, unlimited coaching reviews, and Agent Brain. Stacks onto any active comp pass end date.
                   </p>
                 </div>
-                {summary.compPass && !revokeOpen && (
+                {summary.compPass && summary.activeCompPassId && !revokeOpen && (
                   <button
                     type="button"
+                    disabled={compLocked}
                     onClick={() => {
                       setRevokeOpen(true);
                       setRevokeError("");
                     }}
-                    className="rounded-lg border border-red-400/35 bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20"
+                    className="rounded-lg border border-red-400/35 bg-red-500/10 px-2.5 py-1 text-xs font-medium text-red-200 hover:bg-red-500/20 disabled:opacity-40"
                   >
                     Revoke Comp Pass
                   </button>
@@ -475,24 +523,24 @@ export function AdminAccountBillingSection({
                       placeholder="Internal audit reason for revoking"
                       value={revokeReason}
                       onChange={(e) => setRevokeReason(e.target.value)}
-                      disabled={revokeBusy}
+                      disabled={compLocked}
                       className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-black/30 px-3 py-1.5 text-xs text-white placeholder:text-white/35 focus:border-white/40 focus:outline-none"
                     />
                     <button
                       type="submit"
-                      disabled={revokeBusy || !revokeReason.trim()}
+                      disabled={compLocked || !revokeReason.trim()}
                       className="rounded-lg border border-red-400/40 bg-red-500/20 px-3 py-1.5 text-xs font-medium text-red-100 hover:bg-red-500/30 disabled:opacity-40"
                     >
-                      {revokeBusy ? "Revoking…" : "Confirm revoke"}
+                      {compAction === "revoke" ? "Revoking…" : "Confirm revoke"}
                     </button>
                     <button
                       type="button"
-                      disabled={revokeBusy}
+                      disabled={compLocked}
                       onClick={() => {
                         setRevokeOpen(false);
                         setRevokeError("");
                       }}
-                      className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/75 hover:bg-white/10"
+                      className="rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs text-white/75 hover:bg-white/10 disabled:opacity-40"
                     >
                       Cancel
                     </button>
@@ -516,7 +564,7 @@ export function AdminAccountBillingSection({
                       placeholder="Months"
                       value={compMonths}
                       onChange={(e) => setCompMonths(e.target.value)}
-                      disabled={compBusy}
+                      disabled={compLocked}
                       className="w-20 rounded-lg border border-white/15 bg-black/30 px-2.5 py-1.5 text-sm font-mono text-white placeholder:text-white/35 focus:border-white/40 focus:outline-none"
                     />
                     <span className="text-xs text-white/55 pr-1">mo</span>
@@ -524,7 +572,7 @@ export function AdminAccountBillingSection({
                       <button
                         key={preset}
                         type="button"
-                        disabled={compBusy}
+                        disabled={compLocked}
                         onClick={() => setCompMonths(String(preset))}
                         className={`rounded-md border px-2 py-1 text-[11px] font-mono transition-colors ${
                           compMonths.trim() === String(preset)
@@ -543,15 +591,15 @@ export function AdminAccountBillingSection({
                     placeholder="Internal audit reason (e.g. creator promo, beta tester)"
                     value={compReason}
                     onChange={(e) => setCompReason(e.target.value)}
-                    disabled={compBusy}
+                    disabled={compLocked}
                     className="min-w-[200px] flex-1 rounded-lg border border-white/15 bg-black/30 px-3 py-1.5 text-sm text-white placeholder:text-white/35 focus:border-white/40 focus:outline-none"
                   />
                   <button
                     type="submit"
-                    disabled={compBusy || parseCompMonths(compMonths) === null || !compReason.trim()}
+                    disabled={compLocked || parseCompMonths(compMonths) === null || !compReason.trim()}
                     className="rounded-lg border border-indigo-400/45 bg-indigo-500/20 px-3.5 py-1.5 text-xs font-medium text-indigo-100 hover:bg-indigo-500/30 disabled:opacity-40"
                   >
-                    {compBusy
+                    {compAction === "grant"
                       ? "Granting…"
                       : summary.compPass
                         ? "Extend Comp Pass"
@@ -564,7 +612,7 @@ export function AdminAccountBillingSection({
                     type="checkbox"
                     checked={compIncludeCredits}
                     onChange={(e) => setCompIncludeCredits(e.target.checked)}
-                    disabled={compBusy}
+                    disabled={compLocked}
                     className="h-3.5 w-3.5 rounded border-white/30 bg-black/40 accent-indigo-400"
                   />
                   <span>

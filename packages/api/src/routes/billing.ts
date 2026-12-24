@@ -468,11 +468,16 @@ export function createBillingRoutes(
     const body = await parseJsonObject(c);
     const targetUserId =
       typeof body.userId === "string" ? body.userId.trim() : "";
+    const expectedCompPassId =
+      typeof body.expectedCompPassId === "string"
+        ? body.expectedCompPassId.trim()
+        : "";
     const reason = typeof body.reason === "string" ? body.reason.trim() : "";
 
     const result = await revokeAdminCompPass(db, {
       userId: targetUserId,
       actorId,
+      expectedCompPassId,
       reason,
     });
 
