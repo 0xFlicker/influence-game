@@ -296,6 +296,26 @@ export function createLambdaSqsEventRoutes(
         }
       }
 
+      // Piggyback the 24-hour expired suspended-game credit reclaim sweep onto this
+      // single daily 09:05 UTC maintenance window (zero separate billing wakeup cron).
+      let reclaimedSuspendedCredits: Awaited<
+        ReturnType<typeof reclaimExpiredSuspendedGameCredits>
+      >;
+      try {
+        if (!dbTouched && isServerlessDatabaseWakeEnabled()) {
+          await waitForDatabaseReady(db);
+        }
+        reclaimedSuspendedCredits = await reclaimExpiredSuspendedGameCredits(db);
+      } catch (error) {
+        if (isTransientDatabaseWakeError(error)) {
+          return c.json(
+            { error: "Database is waking up; retry daily maintenance sweep." },
+            503,
+          );
+        }
+        throw error;
+      }
+
       return c.json({
         ok: true,
         flushedGames,
@@ -309,6 +329,7 @@ export function createLambdaSqsEventRoutes(
         nextCursor: result.nextCursor,
         dbTouched,
         continuationQueued,
+        reclaimedSuspendedCredits,
       });
     }
 

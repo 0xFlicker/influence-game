@@ -244,9 +244,13 @@ function createMockStripeClient() {
 }
 
 describe("Phase 0 billing migration policy", () => {
-  test("0221, 0226, and 0227 migrations pass additive release migration checks", () => {
+  test("0221 through 0227 migrations pass additive release migration checks", () => {
     const migrations = [
       path.resolve(import.meta.dir, "../../drizzle/0221_stripe_billing_and_credits.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0222_agent_memory_notebooks.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0223_agent_memory_v2_and_public_quotes.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0224_agent_memory_public_quote_opponents.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0225_agent_memory_v2_writer_fence.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0226_account_deletion_stripe_tasks.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0227_billing_and_memory_indexes.sql"),
     ];
@@ -2014,16 +2018,19 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     process.env.HOUSE_RUNTIME_PLATFORM = "aws-lambda";
     try {
       const lambdaApp = createLambdaSqsEventRoutes(db, { apiRuntimeRole: "job-worker" });
+      // Piggybacks on the single daily 09:05 UTC `house.watch-state-flush` maintenance window
       const lambdaRes = await lambdaApp.request("/api/internal/lambda-sqs-events", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ source: "house.suspended-credit-reclaim" }),
+        body: JSON.stringify({ source: "house.watch-state-flush" }),
       });
       expect(lambdaRes.status).toBe(200);
       expect(await lambdaRes.json()).toMatchObject({
         ok: true,
-        skippedWithinGraceCount: 1,
-        totalRefundedCredits: 150,
+        reclaimedSuspendedCredits: {
+          skippedWithinGraceCount: 1,
+          totalRefundedCredits: 150,
+        },
       });
     } finally {
       if (prevPlatform === undefined) delete process.env.HOUSE_RUNTIME_PLATFORM;

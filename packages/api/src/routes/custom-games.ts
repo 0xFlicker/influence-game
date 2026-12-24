@@ -43,6 +43,11 @@ export function createCustomGameRoutes(db: DrizzleDB) {
     if (!Number.isInteger(playerCount)) {
       return c.json({ error: "playerCount must be an integer." }, 400);
     }
+    try {
+      await reclaimExpiredSuspendedGameCredits(db, { userId: c.get("user").id });
+    } catch (error) {
+      console.warn("[custom-games] Best-effort suspended credit reclaim failed on quote:", error);
+    }
     const quote = await quoteSelfServeCustomGame(db, c.get("user").id, {
       gameKind,
       playerCount,
@@ -55,6 +60,11 @@ export function createCustomGameRoutes(db: DrizzleDB) {
     const body = await parseJsonBody(c, "POST /api/custom-games");
     if (!body || typeof body !== "object" || Array.isArray(body)) {
       return c.json({ error: "Invalid JSON body." }, 400);
+    }
+    try {
+      await reclaimExpiredSuspendedGameCredits(db, { userId: c.get("user").id });
+    } catch (error) {
+      console.warn("[custom-games] Best-effort suspended credit reclaim failed on create:", error);
     }
     const created = await createSelfServeCustomGame(
       db,
@@ -84,6 +94,11 @@ export function createCustomGameRoutes(db: DrizzleDB) {
   });
 
   app.post("/api/custom-games/:id/start", requireAuth(db), async (c) => {
+    try {
+      await reclaimExpiredSuspendedGameCredits(db, { userId: c.get("user").id });
+    } catch (error) {
+      console.warn("[custom-games] Best-effort suspended credit reclaim failed on start:", error);
+    }
     const result = await startSelfServeCustomGame(
       db,
       c.get("user").id,
