@@ -6054,6 +6054,160 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     });
     expect(f030AttemptAfterCancel.status).toBe(200);
 
+    // 6. F-028 concurrent stale snapshot protection: a late `incomplete` webhook/reconcile CANNOT
+    //    overwrite an already-persisted `incomplete_expired` row or enqueue unnecessary cancellation work.
+    mock.subscriptionsById.set("sub_r3_f028_failed", {
+      ...f028SubBase,
+      status: "incomplete",
+    } as unknown as Stripe.Subscription);
+    const staleIncompleteEvt = await mock.signWebhook({
+      id: `evt_r5_stale_inc_${randomUUID()}`,
+      type: "customer.subscription.updated",
+      livemode: false,
+      data: { object: { id: "sub_r3_f028_failed" } },
+    });
+    expect(
+      (
+        await app.request("http://localhost/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": staleIncompleteEvt.signature },
+          body: staleIncompleteEvt.payload,
+        })
+      ).status,
+    ).toBe(200);
+    const [f028SubStillTerminal] = await db
+      .select({ status: schema.billingSubscriptions.status })
+      .from(schema.billingSubscriptions)
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_r3_f028_failed"));
+    expect(f028SubStillTerminal?.status).toBe("incomplete_expired");
+    const spuriousCancelTasks = await db
+      .select()
+      .from(schema.accountDeletionTasks)
+      .where(
+        and(
+          eq(schema.accountDeletionTasks.userId, f028User.id),
+          eq(schema.accountDeletionTasks.target, "test:sub_r3_f028_failed"),
+        ),
+      );
+    expect(spuriousCancelTasks).toHaveLength(0);
+
+    // 7. F-031: Direct durable cancellation recovery when NO pending cancellation task exists
+    //    (both paid+active and unpaid+incomplete cases): creates exactly one pending task for the
+    //    live remote sub, leaves remoteExpiredAt unset, creates no replacement checkout, and unblocks
+    //    once remote cancellation finishes and Stripe confirms terminal status.
+    for (const variant of ["paid_active", "unpaid_incomplete"] as const) {
+      const recUser = await seedUser(`r5-f031-${variant}`);
+      const recStart = await app.request("http://localhost/api/billing/checkout/subscription", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${recUser.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          catalogKey: "game_master_monthly",
+          idempotencyKey: `r5-f031-start-${variant}`,
+        }),
+      });
+      expect(recStart.status).toBe(200);
+      const recSessionId = ((await recStart.json()) as { sessionId: string }).sessionId;
+      const recSession = mock.sessionsById.get(recSessionId)!;
+      const recSubId = `sub_r5_f031_${variant}`;
+      await db.insert(schema.billingSubscriptions).values({
+        stripeSubscriptionId: recSubId,
+        userId: recUser.id,
+        stripeMode: "test",
+        stripeCustomerId: String(recSession.customer),
+        stripeProductId: gmCatalog!.stripeProductId,
+        stripePriceId: gmCatalog!.stripePriceId,
+        planId: "game_master",
+        status: "canceled",
+        cancelAtPeriodEnd: false,
+      });
+      // Mark checkout locally expired with needsRemoteExpire=true and ZERO pending account_deletion_tasks
+      await db
+        .update(schema.billingCheckoutOperations)
+        .set({
+          status: "expired",
+          requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{needsRemoteExpire}', 'true'::jsonb, true)`,
+        })
+        .where(eq(schema.billingCheckoutOperations.stripeSessionId, recSessionId));
+      mock.sessionsById.set(recSessionId, {
+        ...recSession,
+        status: "complete",
+        payment_status: variant === "paid_active" ? "paid" : "unpaid",
+        amount_subtotal: gmCatalog!.unitAmountCents,
+        currency: "usd",
+        subscription: recSubId,
+      } as unknown as Stripe.Checkout.Session);
+      mock.subscriptionsById.set(recSubId, {
+        id: recSubId,
+        object: "subscription",
+        customer: recSession.customer,
+        status: variant === "paid_active" ? "active" : "incomplete",
+        cancel_at_period_end: false,
+        cancel_at: null,
+        canceled_at: null,
+        metadata: { userId: recUser.id },
+        items: {
+          object: "list",
+          data: [
+            {
+              current_period_start: Math.floor(Date.now() / 1000),
+              current_period_end: Math.floor(Date.now() / 1000) + 2_592_000,
+              price: { id: gmCatalog!.stripePriceId, product: gmCatalog!.stripeProductId },
+            },
+          ],
+        },
+      } as unknown as Stripe.Subscription);
+
+      const callsBefore = mock.createdCheckoutCalls.length;
+      const recoveryRes = await app.request("http://localhost/api/billing/checkout/subscription", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${recUser.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          catalogKey: "game_master_monthly",
+          idempotencyKey: `r5-f031-recover-${variant}`,
+        }),
+      });
+      expect(recoveryRes.status).toBe(409);
+      expect(mock.createdCheckoutCalls.length).toBe(callsBefore);
+      // Verify recovery created exactly one pending cancellation task for `test:${recSubId}`
+      const createdTasks = await db
+        .select()
+        .from(schema.accountDeletionTasks)
+        .where(
+          and(
+            eq(schema.accountDeletionTasks.userId, recUser.id),
+            eq(schema.accountDeletionTasks.provider, "stripe_subscription"),
+            eq(schema.accountDeletionTasks.target, `test:${recSubId}`),
+          ),
+        );
+      expect(createdTasks).toHaveLength(1);
+      expect(createdTasks[0]?.completedAt).toBeNull();
+      // Verify remoteExpiredAt remains unset while remote sub is still live
+      const [opAfterRecover] = await db
+        .select({ requestParams: schema.billingCheckoutOperations.requestParams })
+        .from(schema.billingCheckoutOperations)
+        .where(eq(schema.billingCheckoutOperations.stripeSessionId, recSessionId));
+      expect(opAfterRecover?.requestParams.remoteExpiredAt).toBeUndefined();
+
+      // Complete remote cancellation & confirm terminal status -> replacement checkout succeeds!
+      await db
+        .update(schema.accountDeletionTasks)
+        .set({ completedAt: new Date() })
+        .where(eq(schema.accountDeletionTasks.id, createdTasks[0]!.id));
+      mock.subscriptionsById.set(recSubId, {
+        ...(mock.subscriptionsById.get(recSubId)!),
+        status: "canceled",
+      } as unknown as Stripe.Subscription);
+      const afterTermRes = await app.request("http://localhost/api/billing/checkout/subscription", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${recUser.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          catalogKey: "game_master_monthly",
+          idempotencyKey: `r5-f031-admit-${variant}`,
+        }),
+      });
+      expect(afterTermRes.status).toBe(200);
+    }
+
     const refundOutcome = await db.transaction(async (tx) =>
       refundHouseCredits(tx, {
         reservationId: "r2-f017-res-full",

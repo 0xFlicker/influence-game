@@ -1246,7 +1246,7 @@ export async function createBillingCheckout(
             remoteSubscription,
           );
           const skippedLiveLocallyCanceled =
-            remoteSubLive && Boolean(applied?.subSync?.staleSkipped);
+            remoteSubLive && applied?.subSync?.staleSkippedReason === "canceled";
           if (skippedLiveLocallyCanceled && remoteSubscription) {
             // F-030: Remote subscription is still billable at Stripe while local row is already
             // `canceled` (monotonic guard skipped sync). Keep `remoteExpiredAt` unset AND ensure
@@ -1315,7 +1315,7 @@ export async function createBillingCheckout(
         if (remoteSubscription) {
           await db.transaction(async (tx) => {
             const subSync = await syncFreshSubscriptionInTx(tx, input.mode, remoteSubscription!);
-            if (subSync?.staleSkipped) {
+            if (subSync?.staleSkippedReason === "canceled") {
               await enqueueStripeSubscriptionCancellationInTransaction(tx, {
                 userId: input.userId,
                 mode: input.mode,
@@ -1819,7 +1819,26 @@ async function syncFreshSubscriptionInTx(
     }
 
     if (lockedTracked.status === "canceled" && subscription.status !== "canceled") {
-      return { userId, catalogItem: null, subscription, staleSkipped: true };
+      return {
+        userId,
+        catalogItem: null,
+        subscription,
+        staleSkipped: true,
+        staleSkippedReason: "canceled" as const,
+      };
+    }
+    if (
+      lockedTracked.status === "incomplete_expired" &&
+      subscription.status !== "incomplete_expired" &&
+      subscription.status !== "canceled"
+    ) {
+      return {
+        userId,
+        catalogItem: null,
+        subscription,
+        staleSkipped: true,
+        staleSkippedReason: "incomplete_expired" as const,
+      };
     }
 
     await tx
@@ -1958,11 +1977,17 @@ async function syncFreshSubscriptionInTx(
           updatedAt: now,
         },
       });
-    return { userId, catalogItem: catalogItem ?? null, subscription, staleSkipped: true };
+    return {
+      userId,
+      catalogItem: catalogItem ?? null,
+      subscription,
+      staleSkipped: true,
+      staleSkippedReason: "canceled" as const,
+    };
   }
 
   // Lock existing subscription row to enforce monotonic terminal-state safety:
-  // a Stripe subscription in terminal `canceled` state can never revert to active/trialing.
+  // terminal `canceled` and `incomplete_expired` subscriptions can never revert to nonterminal states (F-028).
   const [existingSub] = await tx
     .select()
     .from(schema.billingSubscriptions)
@@ -1970,7 +1995,27 @@ async function syncFreshSubscriptionInTx(
     .for("update");
 
   if (existingSub && existingSub.status === "canceled" && subscription.status !== "canceled") {
-    return { userId, catalogItem: catalogItem ?? null, subscription, staleSkipped: true };
+    return {
+      userId,
+      catalogItem: catalogItem ?? null,
+      subscription,
+      staleSkipped: true,
+      staleSkippedReason: "canceled" as const,
+    };
+  }
+  if (
+    existingSub &&
+    existingSub.status === "incomplete_expired" &&
+    subscription.status !== "incomplete_expired" &&
+    subscription.status !== "canceled"
+  ) {
+    return {
+      userId,
+      catalogItem: catalogItem ?? null,
+      subscription,
+      staleSkipped: true,
+      staleSkippedReason: "incomplete_expired" as const,
+    };
   }
 
   await tx
@@ -2428,7 +2473,7 @@ async function applyFreshCheckoutSessionInTx(
     subscription &&
       subscription.status !== "canceled" &&
       subscription.status !== "incomplete_expired" &&
-      subSync?.staleSkipped,
+      subSync?.staleSkippedReason === "canceled",
   );
   if (skippedLiveLocallyCanceledSub && subscription) {
     await enqueueStripeSubscriptionCancellationInTransaction(tx, {
