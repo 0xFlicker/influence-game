@@ -50,7 +50,10 @@ export function resolveStripeRuntimeConfig(
 ): StripeRuntimeConfig {
   const secretKey = env.STRIPE_SECRET_KEY?.trim() || null;
   const webhookSecret = env.STRIPE_WEBHOOK_SECRET?.trim() || null;
-  const mode: StripeMode = secretKey?.startsWith("sk_live_") ? "live" : "test";
+  const mode: StripeMode =
+    secretKey?.startsWith("sk_live_") || secretKey?.startsWith("rk_live_")
+      ? "live"
+      : "test";
   return {
     configured: Boolean(secretKey),
     webhookConfigured: Boolean(secretKey && webhookSecret),
