@@ -1355,4 +1355,306 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     expect(beat?.thinking?.endsWith("…")).toBe(false);
     expect(beat?.speech.endsWith("…")).toBe(false);
   });
+
+  test("resolves frozen full-body cutouts and headRectangle for user-created Werewolf agents via werewolfReferenceMetadata", async () => {
+    const gameId = "ww-user-agents-fullbody-1";
+    const slug = "silence-favors-fault-lines";
+    await db.insert(schema.users).values({ id: "owner-ww-1" });
+    const bodyBytes = await storeBinary(
+      await sharp({ create: { width: 16, height: 24, channels: 4, background: { r: 20, g: 30, b: 40, alpha: 1 } } })
+        .png()
+        .toBuffer(),
+    );
+    const portraitBytes = await storeBinary(
+      await sharp({ create: { width: 16, height: 16, channels: 4, background: { r: 60, g: 40, b: 80, alpha: 1 } } })
+        .png()
+        .toBuffer(),
+    );
+    const bodyHashTransparent = "a".repeat(64);
+    const bodyHashRaw = "b".repeat(64);
+    const portraitHash1 = "c".repeat(64);
+    const portraitHash2 = "d".repeat(64);
+    const portraitHash3 = "e".repeat(64);
+
+    await db.insert(schema.agentContentAssets).values([
+      {
+        hash: bodyHashTransparent,
+        bytes: bodyBytes,
+        transparentUrl: "/api/uploads/local?key=transparent-insaf.png",
+      },
+      { hash: bodyHashRaw, bytes: bodyBytes, transparentUrl: null },
+      { hash: portraitHash1, bytes: portraitBytes },
+      { hash: portraitHash2, bytes: portraitBytes },
+      { hash: portraitHash3, bytes: portraitBytes },
+    ]);
+
+    await db.insert(schema.agentProfiles).values([
+      { id: "agent-insaf", userId: "owner-ww-1", name: "Insaf Aloui", personality: "Sharp investigator" },
+      { id: "agent-iole", userId: "owner-ww-1", name: "Iole", personality: "Calm observer" },
+      { id: "agent-bust", userId: "owner-ww-1", name: "Portrait Only", personality: "Legacy headshot" },
+    ]);
+
+    const headRectInsaf = { x: 0.34, y: 0.04, width: 0.3, height: 0.16 };
+    const headRectIole = { x: 0.36, y: 0.05, width: 0.26, height: 0.15 };
+    await db.insert(schema.agentContentRevisions).values([
+      {
+        id: "rev-insaf",
+        agentProfileId: "agent-insaf",
+        userId: "owner-ww-1",
+        fingerprint: "fp-insaf",
+        snapshot: await storeJson({
+          name: "Insaf Aloui",
+          avatarUrl: "/api/uploads/local?key=insaf-head.png",
+          fullBodyReferenceUrl: "/api/uploads/local?key=insaf-body.png",
+          headPosition: {
+            rect: headRectInsaf,
+            sourceUrl: "/api/uploads/local?key=insaf-body.png",
+            sourceHash: bodyHashTransparent,
+            confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+          },
+          assets: {
+            "/api/uploads/local?key=insaf-body.png": bodyHashTransparent,
+            "/api/uploads/local?key=insaf-head.png": portraitHash1,
+          },
+        }),
+      },
+      {
+        id: "rev-iole",
+        agentProfileId: "agent-iole",
+        userId: "owner-ww-1",
+        fingerprint: "fp-iole",
+        snapshot: await storeJson({
+          name: "Iole",
+          avatarUrl: "/api/uploads/local?key=iole-head.png",
+          fullBodyReferenceUrl: "/api/uploads/local?key=iole-body.png",
+          headPosition: {
+            rect: headRectIole,
+            sourceUrl: "/api/uploads/local?key=iole-body.png",
+            sourceHash: bodyHashRaw,
+            confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+          },
+          assets: {
+            "/api/uploads/local?key=iole-body.png": bodyHashRaw,
+            "/api/uploads/local?key=iole-head.png": portraitHash2,
+          },
+        }),
+      },
+      {
+        id: "rev-bust",
+        agentProfileId: "agent-bust",
+        userId: "owner-ww-1",
+        fingerprint: "fp-bust",
+        snapshot: await storeJson({
+          name: "Portrait Only",
+          avatarUrl: "/api/uploads/local?key=bust-head.png",
+          fullBodyReferenceUrl: null,
+          assets: {
+            "/api/uploads/local?key=bust-head.png": portraitHash3,
+          },
+        }),
+      },
+    ]);
+
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug,
+      gameKind: "werewolf",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-22T10:00:00.000Z",
+      startedAt: "2026-12-22T10:01:00.000Z",
+      endedAt: "2026-12-22T10:30:00.000Z",
+    });
+
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId,
+      title: "Silence, Favors, and Fault Lines",
+      description: "Tension rises in the hall.",
+      status: "ready",
+    });
+
+    // Mirror real non-championship Werewolf games (werewolf-games.ts): user-created agents record
+    // agentProfileId + contentRevisionId + avatarUrl on werewolf.started, WITHOUT fullBodyReferenceUrl.
+    const rawEvents = cutWerewolfFixture().map((event) => ({ ...event, gameId }));
+    const started = rawEvents.find((event) => event.type === "werewolf.started");
+    if (!started || started.type !== "werewolf.started") throw new Error("Missing started fixture");
+    const source = werewolfCutSource(rawEvents, slug, "mystery");
+    const dialogueEntries = source.evidence
+      .filter((entry) => entry.content.kind === "dialogue")
+      .slice(0, 2);
+    const participantIds = [
+      ...new Set(dialogueEntries.flatMap((entry) => entry.participantIds)),
+    ];
+    expect(participantIds.length).toBeGreaterThanOrEqual(2);
+    const pTransparentId = participantIds[0]!;
+    const pRawBodyId = participantIds[1]!;
+    const pBustId = started.payload.players.find(
+      (p) => p.id !== pTransparentId && p.id !== pRawBodyId,
+    )!.id;
+
+    const patchedPlayers = started.payload.players.map((p) => {
+      if (p.id === pTransparentId) {
+        const { fullBodyReferenceUrl: _drop, ...rest } = p;
+        return {
+          ...rest,
+          agentProfileId: "agent-insaf",
+          contentRevisionId: "rev-insaf",
+          avatarUrl: "/api/uploads/local?key=insaf-head.png",
+        };
+      }
+      if (p.id === pRawBodyId) {
+        const { fullBodyReferenceUrl: _drop, ...rest } = p;
+        return {
+          ...rest,
+          agentProfileId: "agent-iole",
+          contentRevisionId: "rev-iole",
+          avatarUrl: "/api/uploads/local?key=iole-head.png",
+        };
+      }
+      if (p.id === pBustId) {
+        const { fullBodyReferenceUrl: _drop, ...rest } = p;
+        return {
+          ...rest,
+          agentProfileId: "agent-bust",
+          contentRevisionId: "rev-bust",
+          avatarUrl: "/api/uploads/local?key=bust-head.png",
+        };
+      }
+      return p;
+    });
+    const patchedEvents = rawEvents.map((event) =>
+      event.type === "werewolf.started"
+        ? { ...event, payload: { ...event.payload, players: patchedPlayers } }
+        : event,
+    );
+    await db.insert(schema.werewolfEvents).values(
+      patchedEvents.map((event) => ({ gameId, sequence: event.sequence, event })),
+    );
+
+    const cutParticipants = [pTransparentId, pRawBodyId, pBustId]
+      .map((id) => source.cast.find((c) => c.id === id))
+      .filter((c): c is NonNullable<typeof c> => Boolean(c));
+    const publication: HouseCutsPublication = {
+      version: "wolf-v1",
+      audience: "mystery",
+      cuts: [
+        {
+          id: "wcut-user-agents",
+          title: "Ledger reckoning",
+          context: "Day 1",
+          angle: "Who silenced the note-taker?",
+          payoff: null,
+          participants: cutParticipants,
+          sourceRefs: dialogueEntries.map((entry) => entry.id),
+          replayHref: dialogueEntries.at(-1)?.replayHref ?? `/games/${slug}/replay?mode=mystery`,
+          quotes: dialogueEntries.map((entry) => ({
+            name: "Villager",
+            text: entry.content.kind === "dialogue" ? entry.content.text : "",
+            sourceRef: entry.id,
+          })),
+        },
+      ],
+    };
+    await db.insert(schema.houseCutJobs).values(
+      await storeFields(
+        [
+          {
+            gameId,
+            audience: "mystery" as const,
+            status: "ready" as const,
+            publication,
+          },
+        ],
+        {
+          source: "json-gzip",
+          journal: "json-gzip",
+          publication: "json-gzip",
+        },
+      ),
+    );
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(snap.data.werewolf).toHaveLength(1);
+    const actors = snap.data.werewolf[0]!.actors;
+    const insaf = actors.find((a) => a.playerId === pTransparentId);
+    const iole = actors.find((a) => a.playerId === pRawBodyId);
+    const bust = actors.find((a) => a.playerId === pBustId);
+
+    // User agent with derived transparent cutout gets direct transparent cutoutUrl + confirmed headRectangle
+    expect(insaf?.cutoutUrl).toBe("/api/uploads/local?key=transparent-insaf.png");
+    expect(insaf?.headRectangle).toEqual(headRectInsaf);
+    // User agent with frozen full-body reference (no transparentUrl yet) gets Werewolf ?image=body endpoint + headRectangle
+    expect(iole?.cutoutUrl).toBe(
+      `/api/werewolf/${encodeURIComponent(gameId)}/characters/${encodeURIComponent(pRawBodyId)}?audience=mystery&cursor=1&image=body`,
+    );
+    expect(iole?.headRectangle).toEqual(headRectIole);
+    // Portrait-only agent falls back to its Werewolf portrait avatarUrl with headRectangle: null
+    expect(bust?.cutoutUrl).toBe(bust?.avatarUrl);
+    expect(bust?.cutoutUrl).not.toContain("image=body");
+    expect(bust?.headRectangle).toBeNull();
+  });
+
+  test("resolves Influence full-body artwork from frozen contentRevisionId when persona.fullBodyReferenceUrl is absent", async () => {
+    const gameId = "inf-revision-fallback-1";
+    await seedInfluenceGameWithCut({
+      id: gameId,
+      slug: "frozen-revision-art",
+      endedAt: "2026-12-22T12:00:00.000Z",
+    });
+    await db.insert(schema.users).values({ id: "owner-inf-1" });
+    const bodyHash = "f".repeat(64);
+    await db.insert(schema.agentContentAssets).values({
+      hash: bodyHash,
+      bytes: await storeBinary(Buffer.from("png")),
+      transparentUrl: "/api/uploads/local?key=transparent-inf-body.png",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: "agent-inf-1",
+      userId: "owner-inf-1",
+      name: "P1",
+      personality: "Calculated",
+    });
+    const expectedHead = { x: 0.38, y: 0.04, width: 0.24, height: 0.14 };
+    await db.insert(schema.agentContentRevisions).values({
+      id: "rev-inf-1",
+      agentProfileId: "agent-inf-1",
+      userId: "owner-inf-1",
+      fingerprint: "fp-inf-1",
+      snapshot: await storeJson({
+        name: "P1",
+        avatarUrl: "/api/uploads/local?key=inf-head.png",
+        fullBodyReferenceUrl: "/api/uploads/local?key=inf-body.png",
+        headPosition: {
+          rect: expectedHead,
+          sourceUrl: "/api/uploads/local?key=inf-body.png",
+          sourceHash: bodyHash,
+          confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+        },
+        assets: {
+          "/api/uploads/local?key=inf-body.png": bodyHash,
+        },
+      }),
+    });
+
+    const players = await db
+      .select()
+      .from(schema.gamePlayers)
+      .where(eq(schema.gamePlayers.gameId, gameId));
+    const targetPlayer = players[0]!;
+    const parsed = JSON.parse(targetPlayer.persona) as Record<string, unknown>;
+    delete parsed.fullBodyReferenceUrl;
+    parsed.contentRevisionId = "rev-inf-1";
+    await db
+      .update(schema.gamePlayers)
+      .set({
+        agentProfileId: "agent-inf-1",
+        persona: JSON.stringify(parsed),
+      })
+      .where(eq(schema.gamePlayers.id, targetPlayer.id));
+
+    const snap = await readPublicHomepageScenesSnapshot(db, { store });
+    const actor = snap.data.influence[0]?.actors.find((a) => a.playerId === targetPlayer.id);
+    expect(actor?.cutoutUrl).toBe("/api/uploads/local?key=transparent-inf-body.png");
+    expect(actor?.headRectangle).toEqual(expectedHead);
+  });
 });

@@ -17,6 +17,7 @@ import { readEpisodePresentations, type EpisodeCast } from "./episode-presentati
 import { publicGameFilter } from "./game-visibility.js";
 import { loadHouseCutSource } from "./house-cut-source.js";
 import { loadPayloads } from "./payload-storage.js";
+import { werewolfReferenceMetadata } from "./werewolf-production.js";
 
 const MAX_GAMES_PER_KIND = 12;
 const MAX_SCENES_PER_KIND = 12;
@@ -619,40 +620,61 @@ async function hydrateWerewolfGameScenes(
   const selectedCuts = selectCutsForGame(row.cuts);
   if (selectedCuts.length === 0) return [];
 
-  const [eventRows, artworkRows, audioTrack] = await Promise.all([
+  const [eventRows, audioTrack] = await Promise.all([
     db
       .select({ sequence: schema.werewolfEvents.sequence, event: schema.werewolfEvents.event })
       .from(schema.werewolfEvents)
       .where(eq(schema.werewolfEvents.gameId, row.gameId))
       .orderBy(asc(schema.werewolfEvents.sequence)),
-    readCharacterArtwork(db, row.gameId).catch(() => []),
     readAudioPublication(db, row.gameId, "mystery", false).catch(() => null),
   ]);
 
   const events = eventRows.map((r) => r.event);
   if (events.length === 0) return [];
 
-  const artworkByPlayerId = new Map(artworkRows.map((a) => [a.id, a] as const));
   const startedEvent = events.find((e) => e.type === "werewolf.started");
-  const fullBodyPlayerIds = new Set(
+  const startedPlayers =
     startedEvent && startedEvent.type === "werewolf.started"
-      ? startedEvent.payload.players.filter((p) => Boolean(p.fullBodyReferenceUrl)).map((p) => p.id)
-      : [],
+      ? startedEvent.payload.players
+      : [];
+  let references: Awaited<ReturnType<typeof werewolfReferenceMetadata>> | null = null;
+  if (startedPlayers.length > 0) {
+    try {
+      references = await werewolfReferenceMetadata(db, row.gameId, startedPlayers);
+    } catch {
+      references = null;
+    }
+  }
+  const referenceByPlayerId = new Map(
+    (references ?? []).map((ref) => [ref.profile.id, ref] as const),
   );
+  const startedFullBodyIds =
+    references === null
+      ? new Set(startedPlayers.filter((p) => Boolean(p.fullBodyReferenceUrl)).map((p) => p.id))
+      : null;
 
   const actorById = new Map<string, HomepageSceneActor>();
   for (const member of episodeCast) {
-    const cutoutUrl = fullBodyPlayerIds.has(member.id)
-      ? `/api/werewolf/${encodeURIComponent(row.gameId)}/characters/${encodeURIComponent(member.id)}?audience=mystery&cursor=1&image=body`
+    const reference = referenceByPlayerId.get(member.id);
+    const hasFullBody =
+      references !== null
+        ? reference?.kind === "full_body"
+        : Boolean(startedFullBodyIds?.has(member.id));
+    const resolvedTransparentBody =
+      hasFullBody && reference?.transparentUrl
+        ? resolveOptionalPublicObjectDeliveryUrl(reference.transparentUrl)
+        : null;
+    const cutoutUrl = hasFullBody
+      ? (resolvedTransparentBody
+        ?? `/api/werewolf/${encodeURIComponent(row.gameId)}/characters/${encodeURIComponent(member.id)}?audience=mystery&cursor=1&image=body`)
       : member.avatarUrl ?? null;
-    const art = artworkByPlayerId.get(member.id);
     actorById.set(member.id, {
       playerId: member.id,
       name: member.name,
       avatarUrl: member.avatarUrl ?? null,
       cutoutUrl,
       personaKey: member.personaKey ?? null,
-      headRectangle: fullBodyPlayerIds.has(member.id) ? (art?.headRectangle ?? null) : null,
+      headRectangle: hasFullBody ? (reference?.profile.headPosition?.rect ?? null) : null,
     });
   }
 

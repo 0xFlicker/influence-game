@@ -11,22 +11,30 @@ export async function readCharacterArtworkWithMeta(db: Pick<DrizzleDB, "select">
     fullBodyReferenceUrl?: string; contentRevisionId?: string; headPosition?: CharacterHeadPosition;
   } }));
   const revisionIds = personas.flatMap(({ persona }) => persona.contentRevisionId ? [persona.contentRevisionId] : []);
-  const revisions = revisionIds.length ? await loadPayloads(db.select({ id: schema.agentContentRevisions.id, snapshot: schema.agentContentRevisions.snapshot })
+  const revisions = revisionIds.length ? await loadPayloads(db.select({ id: schema.agentContentRevisions.id, agentProfileId: schema.agentContentRevisions.agentProfileId, snapshot: schema.agentContentRevisions.snapshot })
     .from(schema.agentContentRevisions).where(inArray(schema.agentContentRevisions.id, revisionIds))) : [];
   const artifactIds = prepared?.cast.map(member => member.referenceArtifactId) ?? [];
   const artifacts = artifactIds.length ? await db.select({ id: schema.visualArtifacts.id, image: schema.visualArtifacts.image }).from(schema.visualArtifacts)
     .where(inArray(schema.visualArtifacts.id, artifactIds)) : [];
   const originals = personas.map(({ player, persona }) => {
     const member = prepared?.cast.find(member => member.id === player.id && !member.portraitFallback);
-    const snapshot = revisions.find(revision => revision.id === persona.contentRevisionId)?.snapshot;
+    const snapshot = revisions.find(
+      revision => revision.id === persona.contentRevisionId && (!player.agentProfileId || revision.agentProfileId === player.agentProfileId),
+    )?.snapshot;
     const hashes = snapshot?.assets as Record<string, string> | undefined;
-    const url = member ? artifactUrl(member.referenceArtifactId) : persona.fullBodyReferenceUrl ?? null;
-    const headPosition = !member ? persona.headPosition ?? null : null;
+    const snapshotFullBody =
+      typeof snapshot?.fullBodyReferenceUrl === "string" && snapshot.fullBodyReferenceUrl.trim().length > 0
+        ? snapshot.fullBodyReferenceUrl
+        : null;
+    const frozenFullBody = persona.fullBodyReferenceUrl ?? snapshotFullBody;
+    const url = member ? artifactUrl(member.referenceArtifactId) : frozenFullBody;
+    const snapshotHead = snapshot?.headPosition as CharacterHeadPosition | undefined;
+    const headPosition = !member ? (persona.headPosition ?? snapshotHead ?? null) : null;
     const confirmedHead = headPosition?.confirmation && headPosition.sourceUrl === url && validHeadRectangle(headPosition.rect);
     // Older frozen personas retain the approved source identity with their head box.
     const confirmedHash = confirmedHead && /^[a-f0-9]{64}$/.test(headPosition.sourceHash) ? headPosition.sourceHash : undefined;
     const hash = member ? artifacts.find(artifact => artifact.id === member.referenceArtifactId)?.image.sha256
-      : (persona.fullBodyReferenceUrl ? hashes?.[persona.fullBodyReferenceUrl] ?? confirmedHash : undefined);
+      : (frozenFullBody ? hashes?.[frozenFullBody] ?? confirmedHash : undefined);
     const headRectangle = member?.headRectangle ?? (confirmedHead ? headPosition.rect : undefined);
     return { id: player.id, fullBodyReferenceUrl: url, headPosition, headRectangle, hash, sourceArtifactId: member?.referenceArtifactId };
   });
