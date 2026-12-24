@@ -5084,4 +5084,96 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(finalWallet.paused).toBe(true);
     expect(finalWallet.purchasedGrant).toBe(500);
   });
+
+  test("POST /api/webhooks/stripe verifies signature and livemode before waking serverless Aurora and returns 503 on transient wake errors", async () => {
+    let wakeCalls = 0;
+    let wakeFailureCalls = 0;
+    let shouldFailWake = false;
+
+    const wakeAwareApp = createBillingRoutes(db, {
+      stripeClient: mock.client,
+      resolveConfig: () => ({
+        configured: true,
+        webhookConfigured: true,
+        secretKey: "sk_test_mock",
+        webhookSecret: TEST_WEBHOOK_SECRET,
+        mode: "test",
+      }),
+      resolveWebBaseUrl: () => "http://localhost:3001",
+      ensureDatabaseReady: async () => {
+        wakeCalls += 1;
+        if (shouldFailWake) {
+          const err = new Error("connect ECONNREFUSED 127.0.0.1:5432") as Error & { code?: string };
+          err.code = "ECONNREFUSED";
+          throw err;
+        }
+        return "woken";
+      },
+      onDatabaseWakeFailure: () => {
+        wakeFailureCalls += 1;
+      },
+    });
+
+    // 1. Missing signature -> 400 with zero DB wake
+    const missingSigRes = await wakeAwareApp.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      body: JSON.stringify({ id: "evt_missing_sig" }),
+    });
+    expect(missingSigRes.status).toBe(400);
+    expect(wakeCalls).toBe(0);
+
+    // 2. Forged signature -> 400 with zero DB wake
+    const forgedSigRes = await wakeAwareApp.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": "t=1700000000,v1=deadbeef" },
+      body: JSON.stringify({ id: "evt_forged_sig" }),
+    });
+    expect(forgedSigRes.status).toBe(400);
+    expect(wakeCalls).toBe(0);
+
+    // 3. Valid signature but wrong livemode -> 400 with zero DB wake
+    const wrongMode = await mock.signWebhook({
+      id: `evt_wrong_mode_${randomUUID()}`,
+      type: "customer.created",
+      livemode: true,
+      data: { object: { id: "cus_live_123" } },
+    });
+    const wrongModeRes = await wakeAwareApp.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": wrongMode.signature },
+      body: wrongMode.payload,
+    });
+    expect(wrongModeRes.status).toBe(400);
+    expect(wakeCalls).toBe(0);
+
+    // 4. Valid signature + matching mode during Aurora cold-start -> 503 database_waking so Stripe retries
+    shouldFailWake = true;
+    const validEvent = await mock.signWebhook({
+      id: `evt_valid_wake_${randomUUID()}`,
+      type: "customer.created",
+      livemode: false,
+      data: { object: { id: "cus_test_123" } },
+    });
+    const wakingRes = await wakeAwareApp.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": validEvent.signature },
+      body: validEvent.payload,
+    });
+    expect(wakingRes.status).toBe(503);
+    expect(wakeCalls).toBe(1);
+    expect(wakeFailureCalls).toBe(1);
+    const wakingBody = (await wakingRes.json()) as { code?: string };
+    expect(wakingBody.code).toBe("database_waking");
+
+    // 5. Valid signature + matching mode once Aurora wakes -> 200 with X-House-Db-State header
+    shouldFailWake = false;
+    const okRes = await wakeAwareApp.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": validEvent.signature },
+      body: validEvent.payload,
+    });
+    expect(okRes.status).toBe(200);
+    expect(wakeCalls).toBe(2);
+    expect(okRes.headers.get("X-House-Db-State")).toBe("woken");
+  });
 });

@@ -931,7 +931,7 @@ app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));
 app.route("/", createModerationRoutes(db));
 app.route("/", createAccountInferenceRoutes(db));
-app.route("/", createBillingRoutes(db));
+app.route("/", createBillingRoutes(db, wakeRouteOptions));
 app.route("/", createCustomGameRoutes(db));
 app.route("/", createAgentMemoryRoutes(db));
 app.route("/", createModelPolicyRoutes(db));

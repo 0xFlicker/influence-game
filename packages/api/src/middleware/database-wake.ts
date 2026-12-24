@@ -110,6 +110,11 @@ export function isDeferredDatabaseWakePath(
   ) {
     return true;
   }
+  // Stripe webhooks verify HMAC Stripe-Signature and livemode at 0 ACU before
+  // lazily waking Aurora so forged or wrong-mode probes never wake a 0-ACU cluster.
+  if (method === "POST" && path === "/api/webhooks/stripe") {
+    return true;
+  }
   // Auth signup/login entry points validate provider JWTs, Turnstile human
   // verification, DynamoDB campaign sessions, and S3 signup projections before
   // touching PostgreSQL so unverified probes/bots or campaign landings never wake Aurora.

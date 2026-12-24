@@ -1513,6 +1513,7 @@ export interface HandleStripeWebhookInput {
   signature: string | undefined;
   webhookSecret: string;
   mode: StripeMode;
+  beforeDatabaseAccess?: () => Promise<void>;
 }
 
 /**
@@ -1556,6 +1557,9 @@ export async function handleStripeWebhook(
       400,
     );
   }
+
+  // Wake serverless Aurora only after cryptographic signature and mode checks succeed.
+  await input.beforeDatabaseAccess?.();
 
   // Fast-path idempotency check before issuing fresh Stripe API reads.
   const [alreadyProcessed] = await db

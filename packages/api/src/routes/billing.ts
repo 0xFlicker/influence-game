@@ -1,7 +1,11 @@
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
+import {
+  DATABASE_STATE_HEADER,
+  databaseWakingResponse,
+} from "../middleware/database-wake.js";
 import { requireAccountAdmin } from "../services/account-spending.js";
 import { GenerationAdmissionError } from "../services/generation-admission-error.js";
 import {
@@ -31,6 +35,8 @@ export interface BillingRoutesOptions {
   stripeClient?: StripeBillingClient;
   resolveConfig?: () => StripeRuntimeConfig;
   resolveWebBaseUrl?: () => string;
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
 }
 
 function defaultResolveWebBaseUrl(
@@ -132,6 +138,10 @@ export function createBillingRoutes(
     }
     if (error instanceof GenerationAdmissionError) {
       return c.json({ error: error.message, code: error.code }, error.status);
+    }
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
     }
     console.error("[billing]", error);
     return c.json({ error: "Billing request failed." }, 500);
@@ -304,6 +314,12 @@ export function createBillingRoutes(
       signature,
       webhookSecret: config.webhookSecret,
       mode: config.mode,
+      beforeDatabaseAccess: options.ensureDatabaseReady
+        ? async () => {
+            const dbState = await options.ensureDatabaseReady!();
+            c.header(DATABASE_STATE_HEADER, dbState);
+          }
+        : undefined,
     });
     return c.json({ received: true, ...result });
   });
