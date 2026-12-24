@@ -2027,6 +2027,8 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       expect(lambdaRes.status).toBe(200);
       expect(await lambdaRes.json()).toMatchObject({
         ok: true,
+        dbTouched: true,
+        watchStateDbTouched: false,
         reclaimedSuspendedCredits: {
           skippedWithinGraceCount: 1,
           totalRefundedCredits: 150,

@@ -185,9 +185,7 @@ ALTER TABLE credit_ledger_entries ADD CONSTRAINT credit_ledger_entries_operation
     'early_exit_rebate',
     'admin_grant'
   )
-) NOT VALID;
---> statement-breakpoint
-ALTER TABLE credit_ledger_entries VALIDATE CONSTRAINT credit_ledger_entries_operation_kind_check;
+);
 --> statement-breakpoint
 
 -- Persist explicit Frontier seat price authorization on agent profiles and admitted

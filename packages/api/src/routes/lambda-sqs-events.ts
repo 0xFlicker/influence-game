@@ -233,79 +233,94 @@ export function createLambdaSqsEventRoutes(
     }
 
     if (payload.source === "house.watch-state-flush") {
-      let flushedGames = 0;
-      let flushedReactions = 0;
-      let skippedMissingGames = 0;
-      let clearedGames = 0;
-      let unclearedGames = 0;
-      let failedGames = 0;
-      let dbTouched = false;
-      let continuationQueued = false;
-      let result = await flushDirtyWatchStateToPostgres(db);
-
-      const accumulate = (batch: typeof result) => {
-        flushedGames += batch.flushedGames;
-        flushedReactions += batch.flushedReactions;
-        skippedMissingGames += batch.skippedMissingGames;
-        clearedGames += batch.clearedGames;
-        unclearedGames += batch.unclearedGames;
-        failedGames += batch.failedGames;
-        dbTouched ||= batch.dbTouched;
-      };
-
-      accumulate(result);
-      if (result.hasMore) {
-        const advancingCursor = result.nextCursor !== null;
-        // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
-        // so persistent late-stage failures cannot reset stall tracking across traversals.
-        const batchMadeProgress = result.clearedGames > 0 || result.clearedReactions > 0;
-        const retainedInBatch = result.failedGames > 0 || result.unclearedGames > 0;
-        continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
-          delaySeconds: batchMadeProgress ? 2 : advancingCursor ? 5 : 15,
-          payload: {
-            ...(result.nextCursor ? { afterGameId: result.nextCursor } : {}),
-            ...(retainedInBatch && result.nextCursor ? { wrapRequired: true } : {}),
-            ...(advancingCursor && batchMadeProgress ? { passProgress: true } : {}),
-            stalledAttempts: advancingCursor || batchMadeProgress ? 0 : 1,
-          },
-        });
-        // When no async SQS queue is configured (e.g. standalone/local runtime),
-        // drain bounded batches inline while advancing cursor or making progress.
-        let cursor = result.nextCursor;
-        let wrapRequired = retainedInBatch && cursor !== null;
-        let passProgress = batchMadeProgress;
-        for (let pass = 1; !continuationQueued && pass < 20; pass++) {
-          const canAdvance = cursor !== null;
-          const shouldWrap = !canAdvance && (result.hasMore || wrapRequired) && passProgress;
-          if (!canAdvance && !shouldWrap) break;
-          if (shouldWrap) {
-            wrapRequired = false;
-            passProgress = false;
-          }
-          result = await flushDirtyWatchStateToPostgres(db, { afterGameId: cursor });
-          accumulate(result);
-          const stepProgress = result.clearedGames > 0 || result.clearedReactions > 0;
-          passProgress ||= stepProgress;
-          const stepRetained = result.failedGames > 0 || result.unclearedGames > 0;
-          cursor = result.nextCursor;
-          if (cursor !== null) {
-            wrapRequired ||= stepRetained;
-          } else if (!stepRetained && !wrapRequired) {
-            break;
-          }
-        }
-      }
-
-      // Piggyback the 24-hour expired suspended-game credit reclaim sweep onto this
-      // single daily 09:05 UTC maintenance window (zero separate billing wakeup cron).
-      let reclaimedSuspendedCredits: Awaited<
-        ReturnType<typeof reclaimExpiredSuspendedGameCredits>
-      >;
+      // Single daily 09:05 UTC maintenance window (handles dirty watch-state flush AND
+      // 24-hour expired suspended-game credit reclaim). Probe Aurora readiness upfront so
+      // both dirty watch-state batches and the credit sweep survive cold-paused Aurora (F-002).
       try {
-        if (!dbTouched && isServerlessDatabaseWakeEnabled()) {
+        if (isServerlessDatabaseWakeEnabled()) {
           await waitForDatabaseReady(db);
         }
-        reclaimedSuspendedCredits = await reclaimExpiredSuspendedGameCredits(db);
+        let flushedGames = 0;
+        let flushedReactions = 0;
+        let skippedMissingGames = 0;
+        let clearedGames = 0;
+        let unclearedGames = 0;
+        let failedGames = 0;
+        let watchStateDbTouched = false;
+        let continuationQueued = false;
+        let result = await flushDirtyWatchStateToPostgres(db);
+
+        const accumulate = (batch: typeof result) => {
+          flushedGames += batch.flushedGames;
+          flushedReactions += batch.flushedReactions;
+          skippedMissingGames += batch.skippedMissingGames;
+          clearedGames += batch.clearedGames;
+          unclearedGames += batch.unclearedGames;
+          failedGames += batch.failedGames;
+          watchStateDbTouched ||= batch.dbTouched;
+        };
+
+        accumulate(result);
+        if (result.hasMore) {
+          const advancingCursor = result.nextCursor !== null;
+          // Count only actual backlog reduction (cleared game markers or acknowledged reaction deltas)
+          // so persistent late-stage failures cannot reset stall tracking across traversals.
+          const batchMadeProgress = result.clearedGames > 0 || result.clearedReactions > 0;
+          const retainedInBatch = result.failedGames > 0 || result.unclearedGames > 0;
+          continuationQueued = await enqueueAsyncJobIfConfigured("watch_state_flush", "backlog", {
+            delaySeconds: batchMadeProgress ? 2 : advancingCursor ? 5 : 15,
+            payload: {
+              ...(result.nextCursor ? { afterGameId: result.nextCursor } : {}),
+              ...(retainedInBatch && result.nextCursor ? { wrapRequired: true } : {}),
+              ...(advancingCursor && batchMadeProgress ? { passProgress: true } : {}),
+              stalledAttempts: advancingCursor || batchMadeProgress ? 0 : 1,
+            },
+          });
+          // When no async SQS queue is configured (e.g. standalone/local runtime),
+          // drain bounded batches inline while advancing cursor or making progress.
+          let cursor = result.nextCursor;
+          let wrapRequired = retainedInBatch && cursor !== null;
+          let passProgress = batchMadeProgress;
+          for (let pass = 1; !continuationQueued && pass < 20; pass++) {
+            const canAdvance = cursor !== null;
+            const shouldWrap = !canAdvance && (result.hasMore || wrapRequired) && passProgress;
+            if (!canAdvance && !shouldWrap) break;
+            if (shouldWrap) {
+              wrapRequired = false;
+              passProgress = false;
+            }
+            result = await flushDirtyWatchStateToPostgres(db, { afterGameId: cursor });
+            accumulate(result);
+            const stepProgress = result.clearedGames > 0 || result.clearedReactions > 0;
+            passProgress ||= stepProgress;
+            const stepRetained = result.failedGames > 0 || result.unclearedGames > 0;
+            cursor = result.nextCursor;
+            if (cursor !== null) {
+              wrapRequired ||= stepRetained;
+            } else if (!stepRetained && !wrapRequired) {
+              break;
+            }
+          }
+        }
+
+        const reclaimedSuspendedCredits = await reclaimExpiredSuspendedGameCredits(db);
+
+        return c.json({
+          ok: true,
+          flushedGames,
+          flushedReactions,
+          skippedMissingGames,
+          clearedGames,
+          unclearedGames,
+          failedGames,
+          remainingDirty: result.remainingDirty,
+          hasMore: result.hasMore,
+          nextCursor: result.nextCursor,
+          dbTouched: true,
+          watchStateDbTouched,
+          continuationQueued,
+          reclaimedSuspendedCredits,
+        });
       } catch (error) {
         if (isTransientDatabaseWakeError(error)) {
           return c.json(
@@ -315,22 +330,6 @@ export function createLambdaSqsEventRoutes(
         }
         throw error;
       }
-
-      return c.json({
-        ok: true,
-        flushedGames,
-        flushedReactions,
-        skippedMissingGames,
-        clearedGames,
-        unclearedGames,
-        failedGames,
-        remainingDirty: result.remainingDirty,
-        hasMore: result.hasMore,
-        nextCursor: result.nextCursor,
-        dbTouched,
-        continuationQueued,
-        reclaimedSuspendedCredits,
-      });
     }
 
     if (payload.source === "house.free-game-draw") {
