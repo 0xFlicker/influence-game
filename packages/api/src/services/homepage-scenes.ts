@@ -17,7 +17,7 @@ import { readEpisodePresentations, type EpisodeCast } from "./episode-presentati
 import { publicGameFilter } from "./game-visibility.js";
 import { loadHouseCutSource } from "./house-cut-source.js";
 import { loadPayloads } from "./payload-storage.js";
-import { werewolfReferenceMetadata } from "./werewolf-production.js";
+import { WerewolfReferenceError, werewolfReferenceMetadata } from "./werewolf-production.js";
 
 const MAX_GAMES_PER_KIND = 12;
 const MAX_SCENES_PER_KIND = 12;
@@ -188,7 +188,7 @@ export interface HomepageCuratedScene {
 }
 
 export interface PublicHomepageScenesSnapshot {
-  schemaVersion: 1;
+  schemaVersion: 2;
   generatedAt: string;
   influence: HomepageCuratedScene[];
   werewolf: HomepageCuratedScene[];
@@ -250,7 +250,7 @@ function isHomepageCuratedScene(value: unknown): value is HomepageCuratedScene {
 export function isHomepageScenesSnapshot(value: unknown): value is PublicHomepageScenesSnapshot {
   if (!isObjectRecord(value)) return false;
   return (
-    value.schemaVersion === 1
+    value.schemaVersion === 2
     && typeof value.generatedAt === "string"
     && Array.isArray(value.influence)
     && value.influence.every((scene) => isHomepageCuratedScene(scene) && scene.gameKind === "influence")
@@ -641,7 +641,8 @@ async function hydrateWerewolfGameScenes(
   if (startedPlayers.length > 0) {
     try {
       references = await werewolfReferenceMetadata(db, row.gameId, startedPlayers);
-    } catch {
+    } catch (error) {
+      if (!(error instanceof WerewolfReferenceError)) throw error;
       references = null;
     }
   }
@@ -809,7 +810,7 @@ export async function buildPublicHomepageScenesSnapshot(
   const allGameRows = [...influenceRows, ...werewolfRows];
   if (allGameRows.length === 0) {
     return {
-      schemaVersion: 1,
+      schemaVersion: 2,
       generatedAt: now.toISOString(),
       influence: [],
       werewolf: [],
@@ -860,7 +861,7 @@ export async function buildPublicHomepageScenesSnapshot(
   }
 
   return {
-    schemaVersion: 1,
+    schemaVersion: 2,
     generatedAt: now.toISOString(),
     influence: influenceScenes,
     werewolf: werewolfScenes,

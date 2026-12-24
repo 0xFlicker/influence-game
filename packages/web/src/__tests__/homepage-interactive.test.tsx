@@ -43,7 +43,7 @@ const BASE_RUNTIME_CONFIG = {
 };
 
 const SAMPLE_SCENES: PublicHomepageScenesSnapshot = {
-  schemaVersion: 1,
+  schemaVersion: 2,
   generatedAt: "2026-12-06T12:00:00.000Z",
   influence: [
     {
@@ -2581,7 +2581,7 @@ describe("HomepageBroadcastStage", () => {
 
   test("shows clean empty stage with zero hardcoded dev characters when env has no ready cuts", () => {
     const emptySnapshot: PublicHomepageScenesSnapshot = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       generatedAt: "2026-12-06T12:00:00.000Z",
       influence: [],
       werewolf: [],
@@ -2653,7 +2653,7 @@ describe("HomepageBroadcastStage", () => {
       <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
         <HomepageHero
           initialScenes={{
-            schemaVersion: 1,
+            schemaVersion: 2,
             generatedAt: "2026-12-06T12:00:00.000Z",
             influence: [],
             werewolf: [],

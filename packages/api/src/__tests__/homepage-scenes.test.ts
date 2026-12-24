@@ -30,10 +30,12 @@ import {
   isHomepageScenesSnapshot,
   resolveInfluenceHomepageBackdrop,
 } from "../services/homepage-scenes.js";
+import { readCharacterArtwork } from "../services/character-art.js";
 import { audioRecipe, audioSourceHash, type AudioSourceManifest } from "../services/audio-source.js";
 import { storeBinary, storeFields, storeJson } from "../services/payload-storage.js";
 import { readViewerMedia } from "../services/visual-media-viewer.js";
 import { storeVisualArtifact } from "../services/visual-scene-store.js";
+import { readWerewolfCharacter, resolvePublicWerewolfCharacter } from "../services/werewolf-presentation.js";
 import {
   PROJECTION_KEYS,
   createMemoryPublicProjectionStore,
@@ -363,7 +365,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     const rawFirst = await first.text();
     expect(rawFirst).not.toContain("SECRET_PACK_TARGET_MARKER");
     const payload = JSON.parse(rawFirst) as PublicHomepageScenesSnapshot;
-    expect(payload.schemaVersion).toBe(1);
+    expect(payload.schemaVersion).toBe(2);
     expect(payload.influence).toHaveLength(1);
     expect(payload.influence[0]?.gameSlug).toBe("abacus-spill");
     expect(payload.influence[0]?.beats).toHaveLength(2);
@@ -636,7 +638,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
       ],
     };
     const makeSnap = (headRectangle: unknown) => ({
-      schemaVersion: 1,
+      schemaVersion: 2,
       generatedAt: "2026-12-06T12:00:00.000Z",
       influence: [
         {
@@ -666,6 +668,8 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     const legacyNoThinkingAudio = makeSnap(null);
     delete (legacyNoThinkingAudio.influence[0]!.beats[0] as Record<string, unknown>).thinkingAudioUrl;
     expect(isHomepageScenesSnapshot(legacyNoThinkingAudio)).toBe(false);
+    // Legacy schemaVersion 1 snapshots must be rejected so cached portrait-only Werewolf scenes rebuild
+    expect(isHomepageScenesSnapshot({ ...makeSnap(null), schemaVersion: 1 })).toBe(false);
   });
 
   test("hydrates historical Influence cuts with null stored replayHref via canonical source anchors", async () => {
@@ -999,7 +1003,7 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
 
     // Seed a stale S3 snapshot containing that Visual Mode artifact URL (pre-fix format).
     const staleSnapshot: PublicHomepageScenesSnapshot = {
-      schemaVersion: 1,
+      schemaVersion: 2,
       generatedAt: "2026-12-06T12:00:00.000Z",
       influence: [
         {
@@ -1656,5 +1660,672 @@ describe("homepage broadcast scenes projection & House Cuts backfill", () => {
     const actor = snap.data.influence[0]?.actors.find((a) => a.playerId === targetPlayer.id);
     expect(actor?.cutoutUrl).toBe("/api/uploads/local?key=transparent-inf-body.png");
     expect(actor?.headRectangle).toEqual(expectedHead);
+  });
+
+  test("readCharacterArtwork requires matching non-null agentProfileId for revision snapshots and preserves independent persona art (F-001)", async () => {
+    const gameId = "inf-revision-ownership";
+    await insertGame(db, { id: gameId, slug: "inf-revision-ownership", status: "completed" });
+    await db.insert(schema.users).values({ id: "owner-own-1" });
+    await db.insert(schema.agentProfiles).values([
+      { id: "agent-owner-a", userId: "owner-own-1", name: "Owner A", personality: "Sharp" },
+      { id: "agent-owner-b", userId: "owner-own-1", name: "Owner B", personality: "Calm" },
+    ]);
+    const revHash = "a".repeat(64);
+    const independentHash = "b".repeat(64);
+    await db.insert(schema.agentContentAssets).values([
+      { hash: revHash, bytes: await storeBinary(Buffer.from("png")), transparentUrl: "/api/uploads/local?key=owner-a-transparent.png" },
+      { hash: independentHash, bytes: await storeBinary(Buffer.from("png")), transparentUrl: "/api/uploads/local?key=indep-transparent.png" },
+    ]);
+    const revHead = { x: 0.35, y: 0.04, width: 0.28, height: 0.16 };
+    const indepHead = { x: 0.4, y: 0.06, width: 0.22, height: 0.14 };
+    await db.insert(schema.agentContentRevisions).values({
+      id: "rev-owner-a",
+      agentProfileId: "agent-owner-a",
+      userId: "owner-own-1",
+      fingerprint: "fp-owner-a",
+      snapshot: await storeJson({
+        name: "Owner A",
+        fullBodyReferenceUrl: "/api/uploads/local?key=owner-a-body.png",
+        headPosition: {
+          rect: revHead,
+          sourceUrl: "/api/uploads/local?key=owner-a-body.png",
+          sourceHash: revHash,
+          confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+        },
+        assets: { "/api/uploads/local?key=owner-a-body.png": revHash },
+      }),
+    });
+
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "seat-null-profile",
+        gameId,
+        agentProfileId: null,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Null Profile", contentRevisionId: "rev-owner-a" }),
+      },
+      {
+        id: "seat-mismatched-profile",
+        gameId,
+        agentProfileId: "agent-owner-b",
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Wrong Profile", contentRevisionId: "rev-owner-a" }),
+      },
+      {
+        id: "seat-independent-null",
+        gameId,
+        agentProfileId: null,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Legacy Bot",
+          contentRevisionId: "rev-owner-a",
+          fullBodyReferenceUrl: "/api/uploads/local?key=indep-body.png",
+          headPosition: {
+            rect: indepHead,
+            sourceUrl: "/api/uploads/local?key=indep-body.png",
+            sourceHash: independentHash,
+            confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+          },
+        }),
+      },
+    ]);
+
+    const artwork = await readCharacterArtwork(db, gameId);
+    const nullSeat = artwork.find((a) => a.id === "seat-null-profile");
+    const wrongSeat = artwork.find((a) => a.id === "seat-mismatched-profile");
+    const indepSeat = artwork.find((a) => a.id === "seat-independent-null");
+
+    expect(nullSeat?.fullBodyReferenceUrl).toBeNull();
+    expect(nullSeat?.headPosition).toBeNull();
+    expect(nullSeat?.headRectangle).toBeUndefined();
+
+    expect(wrongSeat?.fullBodyReferenceUrl).toBeNull();
+    expect(wrongSeat?.headPosition).toBeNull();
+    expect(wrongSeat?.headRectangle).toBeUndefined();
+
+    expect(indepSeat?.fullBodyReferenceUrl).toBe("/api/uploads/local?key=indep-transparent.png");
+    expect(indepSeat?.headRectangle).toEqual(indepHead);
+    expect(indepSeat?.headPosition?.sourceHash).toBe(independentHash);
+  });
+
+  test("readCharacterArtwork excludes stale sourceHash, mismatched sourceUrl, and unconfirmed headPosition (F-002)", async () => {
+    const gameId = "inf-head-integrity";
+    await insertGame(db, { id: gameId, slug: "inf-head-integrity", status: "completed" });
+    await db.insert(schema.users).values({ id: "owner-head-1" });
+    await db.insert(schema.agentProfiles).values({
+      id: "agent-head-1",
+      userId: "owner-head-1",
+      name: "Head Tester",
+      personality: "Methodical",
+    });
+    const currentHash = "c".repeat(64);
+    const staleHash = "d".repeat(64);
+    await db.insert(schema.agentContentAssets).values({
+      hash: currentHash,
+      bytes: await storeBinary(Buffer.from("png")),
+      transparentUrl: "/api/uploads/local?key=head-current-transparent.png",
+    });
+    const rect = { x: 0.35, y: 0.04, width: 0.26, height: 0.16 };
+    await db.insert(schema.agentContentRevisions).values([
+      {
+        id: "rev-stale-hash",
+        agentProfileId: "agent-head-1",
+        userId: "owner-head-1",
+        fingerprint: "fp-stale-hash",
+        snapshot: await storeJson({
+          name: "Stale Hash",
+          fullBodyReferenceUrl: "/api/uploads/local?key=head-body.png",
+          headPosition: {
+            rect,
+            sourceUrl: "/api/uploads/local?key=head-body.png",
+            sourceHash: staleHash,
+            confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+          },
+          assets: { "/api/uploads/local?key=head-body.png": currentHash },
+        }),
+      },
+      {
+        id: "rev-wrong-url",
+        agentProfileId: "agent-head-1",
+        userId: "owner-head-1",
+        fingerprint: "fp-wrong-url",
+        snapshot: await storeJson({
+          name: "Wrong URL",
+          fullBodyReferenceUrl: "/api/uploads/local?key=head-body.png",
+          headPosition: {
+            rect,
+            sourceUrl: "/api/uploads/local?key=other-body.png",
+            sourceHash: currentHash,
+            confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+          },
+          assets: { "/api/uploads/local?key=head-body.png": currentHash },
+        }),
+      },
+      {
+        id: "rev-unconfirmed",
+        agentProfileId: "agent-head-1",
+        userId: "owner-head-1",
+        fingerprint: "fp-unconfirmed",
+        snapshot: await storeJson({
+          name: "Unconfirmed",
+          fullBodyReferenceUrl: "/api/uploads/local?key=head-body.png",
+          headPosition: {
+            rect,
+            sourceUrl: "/api/uploads/local?key=head-body.png",
+            sourceHash: currentHash,
+          },
+          assets: { "/api/uploads/local?key=head-body.png": currentHash },
+        }),
+      },
+    ]);
+
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "p-stale-hash",
+        gameId,
+        agentProfileId: "agent-head-1",
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Stale Hash", contentRevisionId: "rev-stale-hash" }),
+      },
+      {
+        id: "p-wrong-url",
+        gameId,
+        agentProfileId: "agent-head-1",
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Wrong URL", contentRevisionId: "rev-wrong-url" }),
+      },
+      {
+        id: "p-unconfirmed",
+        gameId,
+        agentProfileId: "agent-head-1",
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Unconfirmed", contentRevisionId: "rev-unconfirmed" }),
+      },
+    ]);
+
+    const artwork = await readCharacterArtwork(db, gameId);
+    for (const id of ["p-stale-hash", "p-wrong-url", "p-unconfirmed"]) {
+      const row = artwork.find((a) => a.id === id);
+      expect(row?.fullBodyReferenceUrl).toBe("/api/uploads/local?key=head-current-transparent.png");
+      expect(row?.headPosition).toBeNull();
+      expect(row?.headRectangle).toBeUndefined();
+    }
+  });
+
+  test("rejected versioned AWS S3 transparentUrl falls back cleanly through homepage and Werewolf body character delivery (F-003)", async () => {
+    const gameId = "ww-versioned-s3-fallback";
+    const slug = "ww-versioned-s3-fallback";
+    await db.insert(schema.users).values({ id: "owner-ww-s3" });
+    const bodyHash = "9".repeat(64);
+    const portraitHash = "8".repeat(64);
+    const bodyRawBytes = await sharp({
+      create: { width: 8, height: 12, channels: 4, background: { r: 40, g: 120, b: 200, alpha: 1 } },
+    }).png().toBuffer();
+    const portraitRawBytes = await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 200, g: 80, b: 40, alpha: 1 } },
+    }).png().toBuffer();
+
+    const versionedS3Url =
+      "https://house-public-test.s3.us-west-1.amazonaws.com/characters/" + bodyHash + ".png?versionId=legacy-v1";
+    await db.insert(schema.agentContentAssets).values([
+      { hash: bodyHash, bytes: await storeBinary(bodyRawBytes), transparentUrl: versionedS3Url },
+      { hash: portraitHash, bytes: await storeBinary(portraitRawBytes), transparentUrl: null },
+    ]);
+    await db.insert(schema.agentProfiles).values({
+      id: "agent-ww-s3",
+      userId: "owner-ww-s3",
+      name: "Insaf S3",
+      personality: "Sharp",
+    });
+    const headRect = { x: 0.34, y: 0.04, width: 0.28, height: 0.16 };
+    await db.insert(schema.agentContentRevisions).values({
+      id: "rev-ww-s3",
+      agentProfileId: "agent-ww-s3",
+      userId: "owner-ww-s3",
+      fingerprint: "fp-ww-s3",
+      snapshot: await storeJson({
+        name: "Insaf S3",
+        avatarUrl: "https://house-public-test.s3.us-west-1.amazonaws.com/avatars/insaf-head.png",
+        fullBodyReferenceUrl: "https://house-public-test.s3.us-west-1.amazonaws.com/avatars/insaf-body.png",
+        headPosition: {
+          rect: headRect,
+          sourceUrl: "https://house-public-test.s3.us-west-1.amazonaws.com/avatars/insaf-body.png",
+          sourceHash: bodyHash,
+          confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+        },
+        assets: {
+          "https://house-public-test.s3.us-west-1.amazonaws.com/avatars/insaf-body.png": bodyHash,
+          "https://house-public-test.s3.us-west-1.amazonaws.com/avatars/insaf-head.png": portraitHash,
+        },
+      }),
+    });
+
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug,
+      gameKind: "werewolf",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-22T10:00:00.000Z",
+      startedAt: "2026-12-22T10:01:00.000Z",
+      endedAt: "2026-12-22T10:30:00.000Z",
+    });
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId,
+      title: "S3 Versioned Fallback",
+      description: "Testing versioned S3 fallback.",
+      status: "ready",
+    });
+
+    const rawEvents = cutWerewolfFixture().map((event) => ({ ...event, gameId }));
+    const started = rawEvents.find((event) => event.type === "werewolf.started");
+    if (!started || started.type !== "werewolf.started") throw new Error("Missing started fixture");
+    const source = werewolfCutSource(rawEvents, slug, "mystery");
+    const dialogueEntries = source.evidence
+      .filter((entry) => entry.content.kind === "dialogue")
+      .slice(0, 2);
+    const targetId = dialogueEntries[0]!.participantIds[0]!;
+    const patchedPlayers = started.payload.players.map((p) => {
+      if (p.id !== targetId) return p;
+      const { fullBodyReferenceUrl: _drop, ...rest } = p;
+      return {
+        ...rest,
+        agentProfileId: "agent-ww-s3",
+        contentRevisionId: "rev-ww-s3",
+        avatarUrl: "https://house-public-test.s3.us-west-1.amazonaws.com/avatars/insaf-head.png",
+      };
+    });
+    await db.insert(schema.werewolfEvents).values(
+      rawEvents.map((event) => ({
+        gameId,
+        sequence: event.sequence,
+        event: event.type === "werewolf.started"
+          ? { ...event, payload: { ...event.payload, players: patchedPlayers } }
+          : event,
+      })),
+    );
+    const publication: HouseCutsPublication = {
+      version: "wolf-v1",
+      audience: "mystery",
+      cuts: [
+        {
+          id: "wcut-s3",
+          title: "Versioned fallback cut",
+          context: "Day 1",
+          angle: "S3 fallback",
+          payoff: null,
+          participants: source.cast.filter((c) => dialogueEntries[0]!.participantIds.includes(c.id)),
+          sourceRefs: dialogueEntries.map((entry) => entry.id),
+          replayHref: dialogueEntries.at(-1)?.replayHref ?? `/games/${slug}/replay?mode=mystery`,
+          quotes: dialogueEntries.map((entry) => ({
+            name: "Villager",
+            text: entry.content.kind === "dialogue" ? entry.content.text : "",
+            sourceRef: entry.id,
+          })),
+        },
+      ],
+    };
+    await db.insert(schema.houseCutJobs).values(
+      await storeFields(
+        [{ gameId, audience: "mystery" as const, status: "ready" as const, publication }],
+        { source: "json-gzip", journal: "json-gzip", publication: "json-gzip" },
+      ),
+    );
+
+    const envKeys = [
+      "HOUSE_OBJECT_STORAGE_PROVIDER",
+      "HOUSE_OBJECT_STORAGE_REGION",
+      "HOUSE_PUBLIC_BUCKET",
+      "HOUSE_DATA_BUCKET",
+      "HOUSE_EVIDENCE_BUCKET",
+      "HOUSE_PUBLIC_BASE_URL",
+      "INFLUENCE_STORAGE_BACKEND",
+      "HOUSE_LOCAL_OBJECT_STORAGE",
+    ] as const;
+    const savedEnv = Object.fromEntries(envKeys.map((key) => [key, process.env[key]]));
+    try {
+      delete process.env.INFLUENCE_STORAGE_BACKEND;
+      delete process.env.HOUSE_LOCAL_OBJECT_STORAGE;
+      process.env.HOUSE_OBJECT_STORAGE_PROVIDER = "aws";
+      process.env.HOUSE_OBJECT_STORAGE_REGION = "us-west-1";
+      process.env.HOUSE_PUBLIC_BUCKET = "house-public-test";
+      process.env.HOUSE_DATA_BUCKET = "house-data-test";
+      process.env.HOUSE_EVIDENCE_BUCKET = "house-evidence-test";
+      process.env.HOUSE_PUBLIC_BASE_URL = "https://cdn.house.example";
+
+      const snap = await readPublicHomepageScenesSnapshot(db, { store });
+      const actor = snap.data.werewolf[0]?.actors.find((a) => a.playerId === targetId);
+      expect(actor?.cutoutUrl).toBe(
+        `/api/werewolf/${encodeURIComponent(gameId)}/characters/${encodeURIComponent(targetId)}?audience=mystery&cursor=1&image=body`,
+      );
+      expect(actor?.headRectangle).toEqual(headRect);
+
+      // The emitted Werewolf character body endpoint must skip the unusable versioned derivative
+      // and deliver the frozen body payload cleanly without throwing.
+      const resolved = await resolvePublicWerewolfCharacter(db, gameId, targetId, "body");
+      expect(resolved).toBeTruthy();
+      expect(resolved && "key" in resolved).toBe(true);
+      const deliveredBytes = await readWerewolfCharacter(db, gameId, targetId, "body");
+      expect(deliveredBytes).toEqual(bodyRawBytes);
+    } finally {
+      for (const key of envKeys) {
+        const prev = savedEnv[key];
+        if (prev === undefined) delete process.env[key];
+        else process.env[key] = prev;
+      }
+    }
+  });
+
+  test("transient Werewolf metadata errors propagate instead of persisting degraded portrait snapshots, and recover on retry (F-004)", async () => {
+    const gameId = "ww-transient-metadata-failure";
+    const slug = "ww-transient-metadata-failure";
+    await db.insert(schema.users).values({ id: "owner-ww-fail" });
+    const bodyHash = "7".repeat(64);
+    await db.insert(schema.agentContentAssets).values({
+      hash: bodyHash,
+      bytes: await storeBinary(Buffer.from("png")),
+      transparentUrl: "/api/uploads/local?key=ww-recovered-body.png",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: "agent-ww-fail",
+      userId: "owner-ww-fail",
+      name: "Recoverable Agent",
+      personality: "Steady",
+    });
+    await db.insert(schema.agentContentRevisions).values({
+      id: "rev-ww-fail",
+      agentProfileId: "agent-ww-fail",
+      userId: "owner-ww-fail",
+      fingerprint: "fp-ww-fail",
+      snapshot: await storeJson({
+        name: "Recoverable Agent",
+        avatarUrl: "/api/uploads/local?key=ww-fail-head.png",
+        fullBodyReferenceUrl: "/api/uploads/local?key=ww-fail-body.png",
+        assets: { "/api/uploads/local?key=ww-fail-body.png": bodyHash },
+      }),
+    });
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug,
+      gameKind: "werewolf",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-22T10:00:00.000Z",
+      startedAt: "2026-12-22T10:01:00.000Z",
+      endedAt: "2026-12-22T10:30:00.000Z",
+    });
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId,
+      title: "Transient Failure Recovery",
+      description: "Testing retry durability.",
+      status: "ready",
+    });
+
+    const rawEvents = cutWerewolfFixture().map((event) => ({ ...event, gameId }));
+    const started = rawEvents.find((event) => event.type === "werewolf.started");
+    if (!started || started.type !== "werewolf.started") throw new Error("Missing started fixture");
+    const source = werewolfCutSource(rawEvents, slug, "mystery");
+    const dialogueEntries = source.evidence
+      .filter((entry) => entry.content.kind === "dialogue")
+      .slice(0, 2);
+    const targetId = dialogueEntries[0]!.participantIds[0]!;
+    const patchedPlayers = started.payload.players.map((p) => {
+      if (p.id !== targetId) return p;
+      const { fullBodyReferenceUrl: _drop, ...rest } = p;
+      return {
+        ...rest,
+        agentProfileId: "agent-ww-fail",
+        contentRevisionId: "rev-ww-fail",
+        avatarUrl: "/api/uploads/local?key=ww-fail-head.png",
+      };
+    });
+    await db.insert(schema.werewolfEvents).values(
+      rawEvents.map((event) => ({
+        gameId,
+        sequence: event.sequence,
+        event: event.type === "werewolf.started"
+          ? { ...event, payload: { ...event.payload, players: patchedPlayers } }
+          : event,
+      })),
+    );
+    const publication: HouseCutsPublication = {
+      version: "wolf-v1",
+      audience: "mystery",
+      cuts: [
+        {
+          id: "wcut-transient",
+          title: "Transient test",
+          context: "Day 1",
+          angle: "Retry safety",
+          payoff: null,
+          participants: source.cast.filter((c) => dialogueEntries[0]!.participantIds.includes(c.id)),
+          sourceRefs: dialogueEntries.map((entry) => entry.id),
+          replayHref: dialogueEntries.at(-1)?.replayHref ?? `/games/${slug}/replay?mode=mystery`,
+          quotes: dialogueEntries.map((entry) => ({
+            name: "Villager",
+            text: entry.content.kind === "dialogue" ? entry.content.text : "",
+            sourceRef: entry.id,
+          })),
+        },
+      ],
+    };
+    await db.insert(schema.houseCutJobs).values(
+      await storeFields(
+        [{ gameId, audience: "mystery" as const, status: "ready" as const, publication }],
+        { source: "json-gzip", journal: "json-gzip", publication: "json-gzip" },
+      ),
+    );
+
+    // Inject a transient DB error specifically when werewolfReferenceMetadata queries agentContentRevisions.
+    let failOnce = true;
+    const wrapSelect = <T extends Pick<DrizzleDB, "select">>(target: T): T =>
+      new Proxy(target, {
+        get(obj, prop, receiver) {
+          if (prop === "select") {
+            return (...args: Parameters<DrizzleDB["select"]>) => {
+              const builder = obj.select(...args);
+              return new Proxy(builder, {
+                get(bObj, bProp, bReceiver) {
+                  if (bProp === "from") {
+                    return (table: unknown) => {
+                      if (failOnce && table === schema.agentContentRevisions) {
+                        failOnce = false;
+                        throw new Error("Simulated transient revision read failure");
+                      }
+                      return bObj.from(table as Parameters<typeof bObj.from>[0]);
+                    };
+                  }
+                  return Reflect.get(bObj, bProp, bReceiver);
+                },
+              });
+            };
+          }
+          if (prop === "transaction") {
+            return (callback: (tx: DrizzleDB) => Promise<unknown>) =>
+              (obj as unknown as DrizzleDB).transaction((tx) =>
+                callback(wrapSelect(tx as unknown as DrizzleDB)),
+              );
+          }
+          return Reflect.get(obj, prop, receiver);
+        },
+      });
+
+    await expect(
+      readPublicHomepageScenesSnapshot(wrapSelect(db), { store }),
+    ).rejects.toThrow("Simulated transient revision read failure");
+    // No degraded portrait-only snapshot was persisted to S3.
+    expect(await store.get(PROJECTION_KEYS.homepageScenes)).toBeNull();
+
+    // Once the transient error clears, retry builds and persists the full-body snapshot.
+    const recovered = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(recovered.source).toBe("miss");
+    const actor = recovered.data.werewolf[0]?.actors.find((a) => a.playerId === targetId);
+    expect(actor?.cutoutUrl).toBe("/api/uploads/local?key=ww-recovered-body.png");
+    expect(await store.get(PROJECTION_KEYS.homepageScenes)).not.toBeNull();
+  });
+
+  test("invalidates pre-fix schemaVersion 1 cached portrait-only Werewolf snapshots and rebuilds with full-body cutouts (F-005)", async () => {
+    const gameId = "ww-stale-v1-cache";
+    const slug = "ww-stale-v1-cache";
+    await db.insert(schema.users).values({ id: "owner-ww-v1" });
+    const bodyHash = "6".repeat(64);
+    await db.insert(schema.agentContentAssets).values({
+      hash: bodyHash,
+      bytes: await storeBinary(Buffer.from("png")),
+      transparentUrl: "/api/uploads/local?key=ww-v2-fullbody.png",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: "agent-ww-v1",
+      userId: "owner-ww-v1",
+      name: "Insaf Cached",
+      personality: "Sharp",
+    });
+    const headRect = { x: 0.35, y: 0.04, width: 0.28, height: 0.16 };
+    await db.insert(schema.agentContentRevisions).values({
+      id: "rev-ww-v1",
+      agentProfileId: "agent-ww-v1",
+      userId: "owner-ww-v1",
+      fingerprint: "fp-ww-v1",
+      snapshot: await storeJson({
+        name: "Insaf Cached",
+        avatarUrl: "/api/uploads/local?key=ww-v1-head.png",
+        fullBodyReferenceUrl: "/api/uploads/local?key=ww-v1-body.png",
+        headPosition: {
+          rect: headRect,
+          sourceUrl: "/api/uploads/local?key=ww-v1-body.png",
+          sourceHash: bodyHash,
+          confirmation: { mode: "user", confirmedAt: "2026-12-20T00:00:00.000Z" },
+        },
+        assets: { "/api/uploads/local?key=ww-v1-body.png": bodyHash },
+      }),
+    });
+    await db.insert(schema.games).values({
+      id: gameId,
+      slug,
+      gameKind: "werewolf",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-22T10:00:00.000Z",
+      startedAt: "2026-12-22T10:01:00.000Z",
+      endedAt: "2026-12-22T10:30:00.000Z",
+    });
+    await db.insert(schema.gameEpisodePresentations).values({
+      gameId,
+      title: "Legacy Cached Snapshot",
+      description: "Stale v1 portrait cache test.",
+      status: "ready",
+    });
+
+    const rawEvents = cutWerewolfFixture().map((event) => ({ ...event, gameId }));
+    const started = rawEvents.find((event) => event.type === "werewolf.started");
+    if (!started || started.type !== "werewolf.started") throw new Error("Missing started fixture");
+    const source = werewolfCutSource(rawEvents, slug, "mystery");
+    const dialogueEntries = source.evidence
+      .filter((entry) => entry.content.kind === "dialogue")
+      .slice(0, 2);
+    const targetId = dialogueEntries[0]!.participantIds[0]!;
+    const patchedPlayers = started.payload.players.map((p) => {
+      if (p.id !== targetId) return p;
+      const { fullBodyReferenceUrl: _drop, ...rest } = p;
+      return {
+        ...rest,
+        agentProfileId: "agent-ww-v1",
+        contentRevisionId: "rev-ww-v1",
+        avatarUrl: "/api/uploads/local?key=ww-v1-head.png",
+      };
+    });
+    await db.insert(schema.werewolfEvents).values(
+      rawEvents.map((event) => ({
+        gameId,
+        sequence: event.sequence,
+        event: event.type === "werewolf.started"
+          ? { ...event, payload: { ...event.payload, players: patchedPlayers } }
+          : event,
+      })),
+    );
+    const publication: HouseCutsPublication = {
+      version: "wolf-v1",
+      audience: "mystery",
+      cuts: [
+        {
+          id: "wcut-v1",
+          title: "Stale cache cut",
+          context: "Day 1",
+          angle: "Cache invalidation",
+          payoff: null,
+          participants: source.cast.filter((c) => dialogueEntries[0]!.participantIds.includes(c.id)),
+          sourceRefs: dialogueEntries.map((entry) => entry.id),
+          replayHref: dialogueEntries.at(-1)?.replayHref ?? `/games/${slug}/replay?mode=mystery`,
+          quotes: dialogueEntries.map((entry) => ({
+            name: "Villager",
+            text: entry.content.kind === "dialogue" ? entry.content.text : "",
+            sourceRef: entry.id,
+          })),
+        },
+      ],
+    };
+    await db.insert(schema.houseCutJobs).values(
+      await storeFields(
+        [{ gameId, audience: "mystery" as const, status: "ready" as const, publication }],
+        { source: "json-gzip", journal: "json-gzip", publication: "json-gzip" },
+      ),
+    );
+
+    // Seed a pre-fix schemaVersion 1 cached projection with square portrait fallback URLs.
+    const staleV1Snapshot = {
+      schemaVersion: 1,
+      generatedAt: "2026-12-22T11:00:00.000Z",
+      influence: [],
+      werewolf: [
+        {
+          id: `${gameId}:wcut-v1`,
+          gameId,
+          gameSlug: slug,
+          gameKind: "werewolf",
+          gameTitle: "Legacy Cached Snapshot",
+          cutTitle: "Stale cache cut",
+          phaseLabel: "Day 1 · Village",
+          replayHref: `/games/${slug}/replay?mode=mystery`,
+          completedAt: "2026-12-22T10:30:00.000Z",
+          backdropUrl: "/visual/werewolf/rooms-v1/village-hall.webp",
+          actors: [
+            {
+              playerId: targetId,
+              name: "Insaf Cached",
+              avatarUrl: `/api/werewolf/${gameId}/characters/${targetId}?audience=mystery&cursor=1`,
+              cutoutUrl: `/api/werewolf/${gameId}/characters/${targetId}?audience=mystery&cursor=1`,
+              personaKey: null,
+              headRectangle: null,
+            },
+          ],
+          beats: [
+            {
+              id: "w:1",
+              speakerId: targetId,
+              speakerName: "Insaf Cached",
+              thinking: null,
+              speech: "Legacy portrait beat.",
+              audioUrl: null,
+              thinkingAudioUrl: null,
+            },
+          ],
+        },
+      ],
+    };
+    expect(isHomepageScenesSnapshot(staleV1Snapshot)).toBe(false);
+    await store.put(PROJECTION_KEYS.homepageScenes, JSON.stringify(staleV1Snapshot));
+
+    // First read invalidates the v1 portrait snapshot and rebuilds with v2 full-body cutouts.
+    const rebuilt = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(rebuilt.source).toBe("miss");
+    expect(rebuilt.data.schemaVersion).toBe(2);
+    const actor = rebuilt.data.werewolf[0]?.actors.find((a) => a.playerId === targetId);
+    expect(actor?.cutoutUrl).toBe("/api/uploads/local?key=ww-v2-fullbody.png");
+    expect(actor?.headRectangle).toEqual(headRect);
+
+    // Subsequent read is a cache hit serving the refreshed v2 snapshot.
+    const cached = await readPublicHomepageScenesSnapshot(db, { store });
+    expect(cached.source).toBe("hit");
+    expect(cached.data.schemaVersion).toBe(2);
   });
 });
