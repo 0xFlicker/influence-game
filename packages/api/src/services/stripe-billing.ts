@@ -721,6 +721,60 @@ export async function createBillingCheckout(
         await tx.execute(
           sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_checkout:' || ${input.mode} || ':' || ${input.userId}))`,
         );
+
+        // F-030: Block replacement subscription admission while any remote Stripe
+        // subscription cancellation from a prior ban/closure is still pending.
+        const [pendingRemoteCancel] = await tx
+          .select({ id: schema.accountDeletionTasks.id })
+          .from(schema.accountDeletionTasks)
+          .where(
+            and(
+              eq(schema.accountDeletionTasks.userId, input.userId),
+              eq(schema.accountDeletionTasks.provider, "stripe_subscription"),
+              isNull(schema.accountDeletionTasks.completedAt),
+              sql`${schema.accountDeletionTasks.target} LIKE ${`${input.mode}:%`}`,
+              sql`${schema.accountDeletionTasks.target} NOT LIKE 'checkout_expire:%'`,
+            ),
+          )
+          .limit(1);
+        if (pendingRemoteCancel) {
+          throw new BillingError(
+            "subscription_cancellation_pending",
+            "Your previous Game Master Pass cancellation is still finishing with Stripe. Please try again in a moment.",
+            409,
+          );
+        }
+
+        // F-028: Reconcile any locally-expired subscription checkout (`needsRemoteExpire`)
+        // BEFORE rejecting on its associated local non-terminal subscription so an `incomplete`
+        // subscription that later became `incomplete_expired` at Stripe (with a missed webhook)
+        // can reconcile and unblock checkout instead of wedging permanently.
+        const [unconfirmedExpired] = await tx
+          .select()
+          .from(schema.billingCheckoutOperations)
+          .where(
+            and(
+              eq(schema.billingCheckoutOperations.userId, input.userId),
+              eq(schema.billingCheckoutOperations.stripeMode, input.mode),
+              eq(schema.billingCheckoutOperations.kind, "subscription"),
+              eq(schema.billingCheckoutOperations.status, "expired"),
+              sql`${schema.billingCheckoutOperations.stripeSessionId} IS NOT NULL`,
+              sql`(${schema.billingCheckoutOperations.requestParams}->>'needsRemoteExpire') = 'true'`,
+              sql`(${schema.billingCheckoutOperations.requestParams}->>'remoteExpiredAt') IS NULL`,
+            ),
+          )
+          .orderBy(desc(schema.billingCheckoutOperations.createdAt))
+          .limit(1)
+          .for("update");
+        if (unconfirmedExpired) {
+          return {
+            reconcileOpenOperation: null,
+            reconcileExpiredOperation: unconfirmedExpired,
+            reusedRedirect: null,
+            operation: null,
+          };
+        }
+
         const [nonTerminalSub] = await tx
           .select()
           .from(schema.billingSubscriptions)
@@ -1054,35 +1108,6 @@ export async function createBillingCheckout(
         }
       }
 
-      // F-016: Also check any locally-expired subscription checkout (e.g. from a ban/unban cycle)
-      // whose remote Stripe Checkout Session has not yet been confirmed expired. Reconcile and
-      // remotely expire it before admitting a replacement subscription session.
-      const [unconfirmedExpired] = await tx
-        .select()
-        .from(schema.billingCheckoutOperations)
-        .where(
-          and(
-            eq(schema.billingCheckoutOperations.userId, input.userId),
-            eq(schema.billingCheckoutOperations.stripeMode, input.mode),
-            eq(schema.billingCheckoutOperations.kind, "subscription"),
-            eq(schema.billingCheckoutOperations.status, "expired"),
-            sql`${schema.billingCheckoutOperations.stripeSessionId} IS NOT NULL`,
-            sql`(${schema.billingCheckoutOperations.requestParams}->>'needsRemoteExpire') = 'true'`,
-            sql`(${schema.billingCheckoutOperations.requestParams}->>'remoteExpiredAt') IS NULL`,
-          ),
-        )
-        .orderBy(desc(schema.billingCheckoutOperations.createdAt))
-        .limit(1)
-        .for("update");
-      if (unconfirmedExpired) {
-        return {
-          reconcileOpenOperation: null,
-          reconcileExpiredOperation: unconfirmedExpired,
-          reusedRedirect: null,
-          operation: null,
-        };
-      }
-
       // If `existing` is still present here, it is a valid within-TTL `pending` subscription
       // operation whose `stripeSessionId` is null; refresh its dispatch timestamp and resume it.
       if (existing) {
@@ -1207,14 +1232,34 @@ export async function createBillingCheckout(
           remoteSession.payment_status === "no_payment_required")
       ) {
         const confirmedAt = new Date().toISOString();
-        await db.transaction(async (tx) => {
-          await applyFreshCheckoutSessionInTx(
+        const remoteSubLive = Boolean(
+          remoteSubscription &&
+            remoteSubscription.status !== "canceled" &&
+            remoteSubscription.status !== "incomplete_expired",
+        );
+        const reconcileResult = await db.transaction(async (tx) => {
+          const applied = await applyFreshCheckoutSessionInTx(
             tx,
             input.mode,
             "checkout.session.completed",
             remoteSession!,
             remoteSubscription,
           );
+          const skippedLiveLocallyCanceled =
+            remoteSubLive && Boolean(applied?.subSync?.staleSkipped);
+          if (skippedLiveLocallyCanceled && remoteSubscription) {
+            // F-030: Remote subscription is still billable at Stripe while local row is already
+            // `canceled` (monotonic guard skipped sync). Keep `remoteExpiredAt` unset AND ensure
+            // remote Stripe cancellation is durably queued so replacement checkout stays blocked
+            // until Stripe confirms termination.
+            await enqueueStripeSubscriptionCancellationInTransaction(tx, {
+              userId: input.userId,
+              mode: input.mode,
+              stripeSubscriptionId: remoteSubscription.id,
+            });
+            fireAndForgetAsyncJob("account_deletion", input.userId, { delaySeconds: 2 });
+            return { skippedLiveLocallyCanceled: true };
+          }
           await tx
             .update(schema.billingCheckoutOperations)
             .set({
@@ -1222,7 +1267,19 @@ export async function createBillingCheckout(
               requestParams: sql`jsonb_set(${schema.billingCheckoutOperations.requestParams}, '{remoteExpiredAt}', to_jsonb(${confirmedAt}::text), true)`,
             })
             .where(eq(schema.billingCheckoutOperations.id, expiredTarget.id));
+          return { skippedLiveLocallyCanceled: false };
         });
+        if (reconcileResult.skippedLiveLocallyCanceled) {
+          throw new BillingError(
+            "subscription_cancellation_pending",
+            "Your previous Game Master Pass cancellation is still finishing with Stripe. Please try again in a moment.",
+            409,
+          );
+        }
+        if (remoteSubscription && !remoteSubLive) {
+          admission = await runAdmission();
+          continue;
+        }
         throw new BillingError(
           "subscription_already_active",
           "Your prior Game Master Pass checkout completed. Refresh billing to view your subscription.",
@@ -1257,7 +1314,15 @@ export async function createBillingCheckout(
         }
         if (remoteSubscription) {
           await db.transaction(async (tx) => {
-            await syncFreshSubscriptionInTx(tx, input.mode, remoteSubscription!);
+            const subSync = await syncFreshSubscriptionInTx(tx, input.mode, remoteSubscription!);
+            if (subSync?.staleSkipped) {
+              await enqueueStripeSubscriptionCancellationInTransaction(tx, {
+                userId: input.userId,
+                mode: input.mode,
+                stripeSubscriptionId: remoteSubscription!.id,
+              });
+              fireAndForgetAsyncJob("account_deletion", input.userId, { delaySeconds: 2 });
+            }
           });
         }
         throw new BillingError(
@@ -1791,10 +1856,28 @@ async function syncFreshSubscriptionInTx(
         ),
       );
     if (otherActive.length === 0) {
+      // F-029: Bind unknown-price allowance revocation to the user's latest `subscription_grant`
+      // ledger entry ID so duplicate webhooks for the same transition stay idempotent while a
+      // later return -> renewal grant -> switch back to the same unknown price expires cleanly.
+      const [latestGrant] = await tx
+        .select({ id: schema.creditLedgerEntries.id })
+        .from(schema.creditLedgerEntries)
+        .where(
+          and(
+            eq(schema.creditLedgerEntries.userId, userId),
+            eq(schema.creditLedgerEntries.operationKind, "subscription_grant"),
+          ),
+        )
+        .orderBy(
+          desc(schema.creditLedgerEntries.createdAt),
+          desc(schema.creditLedgerEntries.id),
+        )
+        .limit(1);
+      const grantEpoch = latestGrant?.id ?? "initial";
       const expireKey =
         subscription.status === "canceled" || subscription.status === "incomplete_expired"
           ? `sub-cancel-expire:${subscription.id}`
-          : `sub-unrecognized-expire:${subscription.id}:${period.priceId ?? "none"}`;
+          : `sub-unrecognized-expire:${subscription.id}:${grantEpoch}:${period.priceId ?? "none"}`;
       await expireMonthlyAllowanceOnCancellation(tx, {
         ledgerId: expireKey,
         userId,
@@ -2336,9 +2419,30 @@ async function applyFreshCheckoutSessionInTx(
     nextStatus,
   );
 
+  // Sync subscription state first so `staleSkipped` is known before deciding whether
+  // it is safe to mark `remoteExpiredAt` (F-030).
+  const subSync = subscription
+    ? await syncFreshSubscriptionInTx(tx, mode, subscription)
+    : null;
+  const skippedLiveLocallyCanceledSub = Boolean(
+    subscription &&
+      subscription.status !== "canceled" &&
+      subscription.status !== "incomplete_expired" &&
+      subSync?.staleSkipped,
+  );
+  if (skippedLiveLocallyCanceledSub && subscription) {
+    await enqueueStripeSubscriptionCancellationInTransaction(tx, {
+      userId: operation.userId,
+      mode,
+      stripeSubscriptionId: subscription.id,
+    });
+    fireAndForgetAsyncJob("account_deletion", operation.userId, { delaySeconds: 2 });
+  }
+
   const markRemoteReconciled =
     Boolean(operation.requestParams.needsRemoteExpire) &&
     !operation.requestParams.remoteExpiredAt &&
+    !skippedLiveLocallyCanceledSub &&
     (nextStatus === "completed" || nextStatus === "failed" || nextStatus === "expired");
 
   await tx
@@ -2377,11 +2481,7 @@ async function applyFreshCheckoutSessionInTx(
     });
   }
 
-  // Sync subscription state immediately if present; monthly credits are granted
-  // by the authoritative `invoice.paid` webhook (idempotent on `invoice.id`).
-  if (subscription) {
-    await syncFreshSubscriptionInTx(tx, mode, subscription);
-  }
+  return { subSync };
 }
 
 const QUALIFYING_SUBSCRIPTION_INVOICE_REASONS = new Set<string>([

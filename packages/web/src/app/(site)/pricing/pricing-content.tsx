@@ -124,7 +124,7 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
     label: "Frontier model seat (Opus, Astra, Fable, Neon, Sonnet)",
     estimate: "10 – 230 cr",
     detail:
-      "Flat seat fee scaled by model tier and cast size. Winning never costs extra, and Round-1 / Night-1 exits receive a 50% Early-Exit Rebate (purchased portion returns in full; active monthly Pass portion returns up to your 2× rollover cap).",
+      "Flat seat fee scaled by model tier and cast size. Winning never costs extra, and Round-1 / Night-1 exits receive a 50% Early-Exit Rebate (the purchased-credit share of the 50% rebate returns to your purchased balance; any monthly Pass share returns up to your active 2× rollover cap).",
   },
   {
     label: "Upgraded & extra Owner Learning Reviews",

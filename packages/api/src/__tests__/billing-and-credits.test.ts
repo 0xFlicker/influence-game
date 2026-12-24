@@ -5753,6 +5753,55 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     });
     expect(((await f002SummaryRestored.json()) as { entitlements: { gameMasterActive: boolean } }).entitlements.gameMasterActive).toBe(true);
 
+    // F-029: After returning to recognized plan, receiving a new monthly grant, and switching back
+    // to the SAME unknown price a second time, the newly granted monthly credits MUST expire again!
+    await db.transaction(async (tx) => {
+      await grantSubscriptionMonthlyCredits(tx, {
+        ledgerId: "sub-period:sub_r2_switched:2",
+        userId: f002User.id,
+        monthlyGrant: 1900,
+        rolloverCapMultiplier: 2,
+        description: "Second Pass allowance after restoration",
+      });
+    });
+    expect((await readHouseCreditWallet(db, f002User.id)).monthlyBalance).toBe(1900);
+    mock.subscriptionsById.set("sub_r2_switched", {
+      id: "sub_r2_switched",
+      object: "subscription",
+      customer: "cus_r2_f002",
+      status: "active",
+      cancel_at_period_end: false,
+      cancel_at: null,
+      canceled_at: null,
+      metadata: { userId: f002User.id },
+      items: {
+        object: "list",
+        data: [
+          {
+            current_period_start: Math.floor(Date.now() / 1000),
+            current_period_end: Math.floor(Date.now() / 1000) + 2_592_000,
+            price: { id: "price_unknown_other_app", product: "prod_unknown_other_app" },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription);
+    const secondSwitchEvt = await mock.signWebhook({
+      id: `evt_r4_switch2_${randomUUID()}`,
+      type: "customer.subscription.updated",
+      livemode: false,
+      data: { object: { id: "sub_r2_switched" } },
+    });
+    expect(
+      (
+        await app.request("http://localhost/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": secondSwitchEvt.signature },
+          body: secondSwitchEvt.payload,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await readHouseCreditWallet(db, f002User.id)).monthlyBalance).toBe(0);
+
     // 2. F-016: Ban expires open checkout locally with needsRemoteExpire; after unban, new subscription checkout remotely expires the old open Stripe session first
     const f016User = await seedUser("r2-f016");
     const subStartRes = await app.request("http://localhost/api/billing/checkout/subscription", {
@@ -5845,7 +5894,8 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     const walletAfterResub = await readHouseCreditWallet(db, f017User.id);
     expect(walletAfterResub.monthlyBalance).toBe(100);
 
-    // 4. F-028: Complete-but-unpaid session whose async payment failed (incomplete_expired) unblocks after unban
+    // 4. F-028: First post-unban retry observes complete-but-unpaid session with `incomplete` sub (returns 409);
+    //    then Stripe transitions sub to `incomplete_expired` WITHOUT delivering a webhook; second retry reconciles and succeeds!
     const f028User = await seedUser("r3-f028");
     const f028Start = await app.request("http://localhost/api/billing/checkout/subscription", {
       method: "POST",
@@ -5861,7 +5911,6 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         removeWaitingGuestSeats: true,
       });
     });
-    // Simulate delayed-payment checkout completed unpaid and subscription failed as incomplete_expired
     const origSession = mock.sessionsById.get(f028SessionId)!;
     mock.sessionsById.set(f028SessionId, {
       ...origSession,
@@ -5869,11 +5918,10 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       payment_status: "unpaid",
       subscription: "sub_r3_f028_failed",
     } as unknown as Stripe.Checkout.Session);
-    mock.subscriptionsById.set("sub_r3_f028_failed", {
+    const f028SubBase = {
       id: "sub_r3_f028_failed",
       object: "subscription",
       customer: origSession.customer,
-      status: "incomplete_expired",
       cancel_at_period_end: false,
       cancel_at: null,
       canceled_at: null,
@@ -5888,16 +5936,123 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
           },
         ],
       },
+    };
+    mock.subscriptionsById.set("sub_r3_f028_failed", {
+      ...f028SubBase,
+      status: "incomplete",
     } as unknown as Stripe.Subscription);
     await db.transaction(async (tx) => {
       await restoreAccountBillingOnUnbanInTransaction(tx, f028User.id);
     });
-    const f028Retry = await app.request("http://localhost/api/billing/checkout/subscription", {
+    // First retry while Stripe still reports `incomplete` -> 409 (persists local `incomplete` sub)
+    const f028RetryWhileIncomplete = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${f028User.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "game_master_monthly", idempotencyKey: "r3-f028-while-incomplete" }),
+    });
+    expect(f028RetryWhileIncomplete.status).toBe(409);
+    // Now Stripe transitions the sub to `incomplete_expired` with NO webhook delivered:
+    mock.subscriptionsById.set("sub_r3_f028_failed", {
+      ...f028SubBase,
+      status: "incomplete_expired",
+    } as unknown as Stripe.Subscription);
+    const f028RetryAfterExpired = await app.request("http://localhost/api/billing/checkout/subscription", {
       method: "POST",
       headers: { Authorization: `Bearer ${f028User.token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ catalogKey: "game_master_monthly", idempotencyKey: "r3-f028-after-unban" }),
     });
-    expect(f028Retry.status).toBe(200);
+    expect(f028RetryAfterExpired.status).toBe(200);
+
+    // 5. F-030: Delayed remote cancellation after ban keeps replacement checkout blocked across multiple
+    //    post-unban retries while remote Stripe sub is still active, then admits once remote cancellation finishes.
+    const f030User = await seedUser("r4-f030");
+    const f030Start = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${f030User.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "game_master_monthly", idempotencyKey: "r4-f030-start" }),
+    });
+    expect(f030Start.status).toBe(200);
+    const f030SessionId = ((await f030Start.json()) as { sessionId: string }).sessionId;
+    const f030Session = mock.sessionsById.get(f030SessionId)!;
+    // Subscription webhook arrived before checkout completion webhook
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_r4_f030_live",
+      userId: f030User.id,
+      stripeMode: "test",
+      stripeCustomerId: String(f030Session.customer),
+      stripeProductId: gmCatalog!.stripeProductId,
+      stripePriceId: gmCatalog!.stripePriceId,
+      planId: "game_master",
+      status: "active",
+      cancelAtPeriodEnd: false,
+    });
+    mock.sessionsById.set(f030SessionId, {
+      ...f030Session,
+      status: "complete",
+      payment_status: "paid",
+      amount_subtotal: gmCatalog!.unitAmountCents,
+      currency: "usd",
+      subscription: "sub_r4_f030_live",
+    } as unknown as Stripe.Checkout.Session);
+    mock.subscriptionsById.set("sub_r4_f030_live", {
+      id: "sub_r4_f030_live",
+      object: "subscription",
+      customer: f030Session.customer,
+      status: "active",
+      cancel_at_period_end: false,
+      cancel_at: null,
+      canceled_at: null,
+      metadata: { userId: f030User.id },
+      items: {
+        object: "list",
+        data: [
+          {
+            current_period_start: Math.floor(Date.now() / 1000),
+            current_period_end: Math.floor(Date.now() / 1000) + 2_592_000,
+            price: { id: gmCatalog!.stripePriceId, product: gmCatalog!.stripeProductId },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription);
+    // Ban locally cancels sub, queues remote cancellation, and marks checkout expired with needsRemoteExpire
+    await db.transaction(async (tx) => {
+      await teardownAccountBillingInTransaction(tx, {
+        userId: f030User.id,
+        reason: "account_banned",
+        removeWaitingGuestSeats: true,
+      });
+    });
+    await db.transaction(async (tx) => {
+      await restoreAccountBillingOnUnbanInTransaction(tx, f030User.id);
+    });
+    // Both first AND second post-unban attempts MUST stay blocked (409) while remote cancellation is pending
+    const f030Attempt1 = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${f030User.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "game_master_monthly", idempotencyKey: "r4-f030-retry-1" }),
+    });
+    expect(f030Attempt1.status).toBe(409);
+    const f030Attempt2 = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${f030User.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "game_master_monthly", idempotencyKey: "r4-f030-retry-2" }),
+    });
+    expect(f030Attempt2.status).toBe(409);
+    // Simulate remote cancellation worker completing and Stripe marking subscription canceled
+    await db
+      .update(schema.accountDeletionTasks)
+      .set({ completedAt: new Date() })
+      .where(eq(schema.accountDeletionTasks.userId, f030User.id));
+    mock.subscriptionsById.set("sub_r4_f030_live", {
+      ...(mock.subscriptionsById.get("sub_r4_f030_live")!),
+      status: "canceled",
+    } as unknown as Stripe.Subscription);
+    const f030AttemptAfterCancel = await app.request("http://localhost/api/billing/checkout/subscription", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${f030User.token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "game_master_monthly", idempotencyKey: "r4-f030-after-cancel" }),
+    });
+    expect(f030AttemptAfterCancel.status).toBe(200);
 
     const refundOutcome = await db.transaction(async (tx) =>
       refundHouseCredits(tx, {
