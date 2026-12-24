@@ -218,6 +218,11 @@ const AUTH_REQUIRED_EXACT_PATHS = new Set([
   "/api/provider-models",
   "/api/game-assets/capabilities",
   "/api/agent-profiles",
+  "/api/agent-memory/badges",
+  "/api/billing/wallet",
+  "/api/billing/portal",
+  "/api/billing/production-tasks",
+  "/api/custom-games",
   "/api/discord/connection",
   "/mcp",
 ]);
@@ -227,6 +232,8 @@ const AUTH_REQUIRED_PREFIXES = [
   "/api/player/",
   "/api/profile/",
   "/api/agent-learning/",
+  "/api/billing/checkout/",
+  "/api/custom-games/",
   "/api/moderation/",
   "/api/model-routing/",
   "/api/discord/",
@@ -278,6 +285,7 @@ export function isUnauthenticatedCredentialRequiredRequest(c: Context): boolean 
   if (
     /^\/api\/games\/[^/]+\/cognitive-artifacts(?:\/[^/]+)?$/.test(path)
     || /^\/api\/games\/[^/]+\/cuts\/diagnostics$/.test(path)
+    || /^\/api\/games\/[^/]+\/production-upgrade(?:\/quote)?$/.test(path)
     || /^\/api\/seasons\/[^/]+\/(?:agents\/[^/]+|export)$/.test(path)
   ) {
     return true;

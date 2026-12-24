@@ -710,7 +710,7 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(1);
   });
 
-  test("defers proactive Aurora wake for exact POST /api/webhooks/stripe only", () => {
+  test("defers proactive Aurora wake for exact POST /api/webhooks/stripe only and gates unauthenticated billing/monetization routes", () => {
     expect(isDeferredDatabaseWakePath("/api/webhooks/stripe", null, "POST")).toBe(true);
     expect(isDeferredDatabaseWakePath("/api/webhooks/stripe", null, "GET")).toBe(false);
     expect(isDeferredDatabaseWakePath("/api/webhooks/stripe", null, "HEAD")).toBe(false);

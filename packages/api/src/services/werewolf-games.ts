@@ -7,6 +7,7 @@ import { creationModelRouting, sealRosterModelRouting } from "./game-model-routi
 import { settleFrontierSeatsOnGameCompleted } from "./frontier-seat-billing.js";
 import {
   buildFrozenCrossGameMemoryBySeat,
+  dispatchAgentMemoryCompactionWakeups,
   enqueueAgentMemoryCompactionsInTransaction,
 } from "./agent-memory.js";
 import { readJson, loadPayloads } from "./payload-storage.js";
@@ -320,10 +321,11 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
         ...(werewolfExecutionFinished(next) && !deferCompletion ? { status: "closed" as const, closedAt: new Date().toISOString() } : {}) }).where(eq(schema.gameRunOwners.id, owner.id));
       let completed = false;
       let completedOwnerUserIds: string[] = [];
+      let compactionJobIds: string[] = [];
       if (werewolfExecutionFinished(next) && !deferCompletion) {
         await tx.update(schema.games).set({ status: "completed", endedAt: new Date().toISOString() }).where(eq(schema.games.id, gameId));
         await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "werewolf" });
-        await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "werewolf" });
+        compactionJobIds = await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "werewolf" });
         await purgeGameMemoryIndex(tx, gameId);
         await enqueueDiscordAnnouncement(tx, gameId, "finish");
         const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
@@ -336,9 +338,12 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
         await ensureWaitingPostgameMediaRow(tx, gameId);
         completed = true;
       }
-      return { completed, completedOwnerUserIds };
-    }).then(async ({ completed, completedOwnerUserIds }) => {
+      return { completed, completedOwnerUserIds, compactionJobIds };
+    }).then(async ({ completed, completedOwnerUserIds, compactionJobIds }) => {
       if (completed) {
+        if (compactionJobIds.length > 0) {
+          dispatchAgentMemoryCompactionWakeups(compactionJobIds);
+        }
         await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
         if (completedOwnerUserIds.length > 0) {
           await maybeEnqueueThreeGameReviewReminders(db, {
@@ -354,7 +359,7 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
 
 /** Completion follows the final required audio boundary, including process recovery. */
 export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,ownerEpoch:string) {
-  const completedOwnerUserIds = await db.transaction(async tx => {
+  const { completedOwnerUserIds, compactionJobIds } = await db.transaction(async tx => {
     const owner = await lockWerewolfOwner(tx,gameId,ownerEpoch);
     const state = replayWerewolf(await readWerewolfEvents(tx,gameId));
     const [track] = await tx.select().from(schema.gameAudioTracks).where(and(eq(schema.gameAudioTracks.gameId,gameId),eq(schema.gameAudioTracks.mode,"live"),eq(schema.gameAudioTracks.active,true))).for("update");
@@ -363,7 +368,7 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     await tx.update(schema.gameRunOwners).set({status:"closed",closedAt:now}).where(eq(schema.gameRunOwners.id,owner.id));
     await tx.update(schema.games).set({status:"completed",endedAt:now}).where(eq(schema.games.id,gameId));
     await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "werewolf" });
-    await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "werewolf" });
+    const jobIds = await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "werewolf" });
     await purgeGameMemoryIndex(tx,gameId);
     await enqueueDiscordAnnouncement(tx, gameId, "finish");
     const notificationHook = await enqueueWerewolfCompletionNotificationsInTransaction(tx, {
@@ -373,8 +378,11 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     });
     await queueHouseCuts(tx,gameId);
     await ensureWaitingPostgameMediaRow(tx,gameId);
-    return notificationHook.ownerUserIds;
+    return { completedOwnerUserIds: notificationHook.ownerUserIds, compactionJobIds: jobIds };
   });
+  if (compactionJobIds.length > 0) {
+    dispatchAgentMemoryCompactionWakeups(compactionJobIds);
+  }
   await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
   if (completedOwnerUserIds.length > 0) {
     await maybeEnqueueThreeGameReviewReminders(db, {

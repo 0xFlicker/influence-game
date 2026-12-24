@@ -225,10 +225,11 @@ function createMockStripeClient() {
 }
 
 describe("Phase 0 billing migration policy", () => {
-  test("0221_stripe_billing_and_credits.sql and 0226_account_deletion_stripe_tasks.sql pass additive release migration checks", () => {
+  test("0221, 0226, and 0227 migrations pass additive release migration checks", () => {
     const migrations = [
       path.resolve(import.meta.dir, "../../drizzle/0221_stripe_billing_and_credits.sql"),
       path.resolve(import.meta.dir, "../../drizzle/0226_account_deletion_stripe_tasks.sql"),
+      path.resolve(import.meta.dir, "../../drizzle/0227_billing_and_memory_indexes.sql"),
     ];
     expect(inspectReleaseMigrationFiles(migrations)).toEqual([]);
   });
@@ -1416,7 +1417,12 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         tx,
         { modelRouting: gameModelPolicy({}) },
         [
-          { id: "ww-seat-free", agentProfileId: freeAgent.profile.id, modelPreference: { catalogId: "anthropic:claude-sonnet-5-5" } },
+          {
+            id: "ww-seat-free",
+            agentProfileId: freeAgent.profile.id,
+            modelPreference: { catalogId: "anthropic:claude-sonnet-5-5" },
+            authorizedFrontierCredits: 20,
+          },
           ...Array.from({ length: 7 }, (_, i) => ({ id: `ww-bot-${i}`, agentProfileId: null, modelPreference: "default" as const })),
         ],
         false,
@@ -2742,23 +2748,30 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(adminSettled.ledgerEntry.billedMillicredits).toBe(50_000); // full 50 cr cost still visible!
   });
 
-  test("F-001: full refunds and early-exit rebates overflow into purchased credits when subscription expired or rollover cap is full", async () => {
+  test("G-LED-001: monthly refunds and rebates never launder into purchased credits, open reservations count toward 2x rollover cap, and purchased refunds always return 100%", async () => {
     const expiredUser = await seedUser("f001-expired");
     const cappedUser = await seedUser("f001-capped");
 
-    // Case A: Reservation funded from monthly credits, subscription expires before cancellation
+    // Case A: Split reservation (80 cr monthly + 40 cr purchased); subscription expires before cancellation.
+    // Purchased 40 cr MUST return 100%; expired monthly 80 cr MUST NOT revive or convert to purchased.
     await db.transaction(async (tx) => {
       await grantSubscriptionMonthlyCredits(tx, {
         ledgerId: "f001-exp-grant",
         userId: expiredUser.id,
-        monthlyGrant: 200,
+        monthlyGrant: 80,
         rolloverCapMultiplier: 2,
         description: "Monthly pass",
+      });
+      await grantPurchasedCredits(tx, {
+        ledgerId: "f001-exp-pack",
+        userId: expiredUser.id,
+        credits: 40,
+        description: "Purchased pack",
       });
       await reserveHouseCredits(tx, {
         reservationId: "f001-exp-res",
         userId: expiredUser.id,
-        amount: 80,
+        amount: 120,
         reason: "frontier_seat",
       });
       await expireMonthlyAllowanceOnCancellation(tx, {
@@ -2782,10 +2795,11 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
 
     const afterRefund = await readHouseCreditWallet(db, expiredUser.id);
     expect(afterRefund.monthlyBalance).toBe(0);
-    expect(afterRefund.purchasedGrant).toBe(80);
-    expect(afterRefund.totalCredits).toBe(80);
+    expect(afterRefund.purchasedGrant).toBe(40);
+    expect(afterRefund.totalCredits).toBe(40);
 
-    // Case B: Reservation funded from monthly credits, renewal fills rollover cap before 50% early-exit rebate
+    // Case B: Parked monthly reservation counts against the 2x rollover cap (3,800 cr) on renewal,
+    // so parking monthly credits in waiting lobbies cannot bypass the cap or launder into purchased.
     await db.transaction(async (tx) => {
       await grantSubscriptionMonthlyCredits(tx, {
         ledgerId: "f001-cap-grant-1",
@@ -2800,7 +2814,8 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         amount: 100,
         reason: "frontier_seat",
       });
-      // Renew twice so monthly balance sits at full 3,800 cap
+      // Renew twice: active (1,800) + reserved (100) = 1,900 -> Month 2 grants 1,900 (active=3,700, total w/ reserved=3,800)
+      // Month 3 sees active (3,700) + reserved (100) = 3,800 cap -> grants 0!
       await grantSubscriptionMonthlyCredits(tx, {
         ledgerId: "f001-cap-grant-2",
         userId: cappedUser.id,
@@ -2816,7 +2831,7 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
         description: "Month 3",
       });
     });
-    expect((await readHouseCreditWallet(db, cappedUser.id)).monthlyBalance).toBe(3800);
+    expect((await readHouseCreditWallet(db, cappedUser.id)).monthlyBalance).toBe(3700);
 
     await db.transaction(async (tx) => {
       await settleHouseCredits(tx, {
@@ -2827,9 +2842,9 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       });
     });
     const afterRebate = await readHouseCreditWallet(db, cappedUser.id);
-    expect(afterRebate.monthlyBalance).toBe(3800);
-    expect(afterRebate.purchasedGrant).toBe(50);
-    expect(afterRebate.totalCredits).toBe(3850);
+    expect(afterRebate.monthlyBalance).toBe(3750);
+    expect(afterRebate.purchasedGrant).toBe(0);
+    expect(afterRebate.totalCredits).toBe(3750);
   });
 
   test("F-002: subscription expiration preserves grant funds backing active Studio holds and sweeps leftovers when holds close", async () => {
@@ -5276,5 +5291,312 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       webhookConfigured: false,
       mode: "test",
     });
+  });
+
+  test("PR Preflight regressions: F-001 past_due block, F-002 unrecognized sub ignored, F-003 webhookConfigured gate, F-008 interval/currency sync, F-014/F-015 wallet fields, G-SEC-003 stale open reconcile, G-SEC-007 grant conflict", async () => {
+    const user = await seedUser("preflight-reg");
+    const otherUser = await seedUser("preflight-other");
+    const token = user.token;
+
+    // Seed active + historical grandfathered subscription catalog rows (replacing default beforeEach seed)
+    await db.delete(schema.billingCatalogItems);
+    await db.insert(schema.billingCatalogItems).values([
+      {
+        id: "test:price_gm_old",
+        catalogKey: "game_master_monthly",
+        stripeMode: "test",
+        kind: "subscription",
+        planId: "game_master",
+        name: "Game Master Pass (Grandfathered)",
+        description: "Legacy $15/mo rate",
+        stripeProductId: "prod_gm_house",
+        stripePriceId: "price_gm_old",
+        unitAmountCents: 1500,
+        currency: "usd",
+        creditsGranted: 1900,
+        rolloverCapMultiplier: 2,
+        activeForCheckout: false,
+        sortOrder: 10,
+      },
+      {
+        id: "test:price_gm_new",
+        catalogKey: "game_master_monthly",
+        stripeMode: "test",
+        kind: "subscription",
+        planId: "game_master",
+        name: "Game Master Pass",
+        description: "Current $19/mo rate",
+        stripeProductId: "prod_gm_house",
+        stripePriceId: "price_gm_new",
+        unitAmountCents: 1900,
+        currency: "usd",
+        creditsGranted: 1900,
+        rolloverCapMultiplier: 2,
+        activeForCheckout: true,
+        sortOrder: 10,
+      },
+    ]);
+
+    // F-003: Checkout rejects with 503 when webhookSecret is missing, while portal remains accessible
+    const noWebhookApp = createBillingRoutes(db, {
+      stripeClient: mock.client,
+      resolveConfig: () => ({
+        configured: true,
+        webhookConfigured: false,
+        secretKey: "sk_test_mock",
+        webhookSecret: null,
+        mode: "test",
+      }),
+      resolveWebBaseUrl: () => "http://localhost:3001",
+    });
+    const catalogRes = await noWebhookApp.request("http://localhost/api/billing/catalog");
+    expect(catalogRes.status).toBe(200);
+    expect(await catalogRes.json()).toMatchObject({
+      stripeConfigured: true,
+      checkoutConfigured: false,
+    });
+    const blockedSubRes = await noWebhookApp.request(
+      "http://localhost/api/billing/checkout/subscription",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ catalogKey: "game_master_monthly" }),
+      },
+    );
+    expect(blockedSubRes.status).toBe(503);
+    expect(mock.createdCheckoutCalls).toHaveLength(0);
+
+    // F-008: Catalog sync rejects non-USD, yearly, and multi-month subscription prices
+    mock.setActiveProducts([
+      {
+        id: "prod_eur",
+        object: "product",
+        active: true,
+        livemode: false,
+        name: "EUR Pack",
+        description: "Non-USD",
+        metadata: { app: "the-house", catalog_key: "credit_pack_eur", kind: "credit_pack", credits: "500" },
+        default_price: {
+          id: "price_eur",
+          object: "price",
+          active: true,
+          currency: "eur",
+          unit_amount: 500,
+          recurring: null,
+        },
+      } as unknown as Stripe.Product,
+      {
+        id: "prod_yearly",
+        object: "product",
+        active: true,
+        livemode: false,
+        name: "Yearly Pass",
+        description: "Wrong interval",
+        metadata: { app: "the-house", catalog_key: "gm_yearly", kind: "subscription", credits: "1900" },
+        default_price: {
+          id: "price_yearly",
+          object: "price",
+          active: true,
+          currency: "usd",
+          unit_amount: 19000,
+          recurring: { interval: "year", interval_count: 1 },
+        },
+      } as unknown as Stripe.Product,
+      {
+        id: "prod_gm_house",
+        object: "product",
+        active: true,
+        livemode: false,
+        name: "Game Master Pass",
+        description: "Monthly USD",
+        metadata: { app: "the-house", catalog_key: "game_master_monthly", kind: "subscription", credits: "1900" },
+        default_price: {
+          id: "price_gm_new",
+          object: "price",
+          active: true,
+          currency: "usd",
+          unit_amount: 1900,
+          recurring: { interval: "month", interval_count: 1 },
+        },
+      } as unknown as Stripe.Product,
+    ]);
+    const syncRes = await syncBillingCatalogFromStripe(db, mock.client, "test");
+    expect(syncRes.syncedCount).toBe(1);
+    expect(syncRes.skippedProducts.length).toBe(2);
+
+    // F-002: Unrecognized Stripe subscription product on a mapped customer does NOT grant entitlement
+    await db.insert(schema.billingCustomers).values({
+      userId: user.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_mapped_preflight",
+    });
+    const unrelatedSubId = "sub_unrelated_product";
+    mock.subscriptionsById.set(unrelatedSubId, {
+      id: unrelatedSubId,
+      object: "subscription",
+      customer: "cus_mapped_preflight",
+      status: "active",
+      cancel_at_period_end: false,
+      cancel_at: null,
+      canceled_at: null,
+      metadata: { app: "other-product", userId: user.id },
+      items: {
+        object: "list",
+        data: [
+          {
+            current_period_start: Math.floor(Date.now() / 1000),
+            current_period_end: Math.floor(Date.now() / 1000) + 2_592_000,
+            price: { id: "price_unrelated_999", product: "prod_unrelated_999" },
+          },
+        ],
+      },
+    } as unknown as Stripe.Subscription);
+    const unrelatedEvent = await mock.signWebhook({
+      id: `evt_unrelated_${randomUUID()}`,
+      type: "customer.subscription.created",
+      livemode: false,
+      data: { object: { id: unrelatedSubId } },
+    });
+    const unrelatedRes = await app.request("http://localhost/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": unrelatedEvent.signature },
+      body: unrelatedEvent.payload,
+    });
+    expect(unrelatedRes.status).toBe(200);
+    const walletAfterUnrelated = await app.request("http://localhost/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const walletJson = (await walletAfterUnrelated.json()) as {
+      entitlements: { gameMasterActive: boolean };
+      subscription: Record<string, unknown> | null;
+    };
+    expect(walletJson.entitlements.gameMasterActive).toBe(false);
+    expect(walletJson.subscription).toBeNull();
+
+    // F-015 & G-SEC-011: Grandfathered subscription exposes its actual historical rate ($15) and hides customerId/userId
+    await db.insert(schema.billingSubscriptions).values({
+      stripeSubscriptionId: "sub_grandfathered_15",
+      userId: user.id,
+      stripeMode: "test",
+      stripeCustomerId: "cus_mapped_preflight",
+      stripeProductId: "prod_gm_house",
+      stripePriceId: "price_gm_old",
+      planId: "game_master",
+      status: "active",
+      cancelAtPeriodEnd: false,
+    });
+    const gfWalletRes = await app.request("http://localhost/api/billing/wallet", {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const gfWallet = (await gfWalletRes.json()) as {
+      subscription: Record<string, unknown> | null;
+    };
+    expect(gfWallet.subscription?.unitAmountCents).toBe(1500);
+    expect(gfWallet.subscription?.currency).toBe("usd");
+    expect(gfWallet.subscription?.stripeCustomerId).toBeUndefined();
+    expect(gfWallet.subscription?.userId).toBeUndefined();
+
+    // F-001: past_due subscription blocks purchasing a second recurring subscription
+    await db
+      .update(schema.billingSubscriptions)
+      .set({ status: "past_due" })
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_grandfathered_15"));
+    const pastDueCheckoutRes = await app.request(
+      "http://localhost/api/billing/checkout/subscription",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ catalogKey: "game_master_monthly" }),
+      },
+    );
+    expect(pastDueCheckoutRes.status).toBe(409);
+
+    // G-SEC-003: Stale past-TTL open subscription checkout reconciles against Stripe & unblocks user
+    await db
+      .update(schema.billingSubscriptions)
+      .set({ status: "canceled" })
+      .where(eq(schema.billingSubscriptions.stripeSubscriptionId, "sub_grandfathered_15"));
+    const staleOpenSessionId = "cs_test_stale_open_1";
+    const pastExpiryIso = new Date(Date.now() - 60_000).toISOString();
+    mock.sessionsById.set(staleOpenSessionId, {
+      id: staleOpenSessionId,
+      object: "checkout.session",
+      status: "expired",
+      payment_status: "unpaid",
+      customer: "cus_mapped_preflight",
+    } as unknown as Stripe.Checkout.Session);
+    await db.insert(schema.billingCheckoutOperations).values({
+      id: randomUUID(),
+      userId: user.id,
+      stripeMode: "test",
+      idempotencyKey: "stale-open-sub-key",
+      catalogItemId: "test:price_gm_new",
+      kind: "subscription",
+      expectedAmountCents: 1900,
+      expectedCurrency: "usd",
+      creditsGranted: 1900,
+      requestParams: {
+        catalogItemId: "test:price_gm_new",
+        catalogKey: "game_master_monthly",
+        kind: "subscription",
+        stripePriceId: "price_gm_new",
+        stripeCustomerId: "cus_mapped_preflight",
+        successUrl: "http://localhost:3001/billing?checkout=success",
+        cancelUrl: "http://localhost:3001/billing?checkout=canceled",
+        integrationIdentifier: STRIPE_INTEGRATION_IDENTIFIER,
+        managedPaymentsEnabled: true,
+        stripeSessionExpiresAt: pastExpiryIso,
+      },
+      status: "open",
+      stripeSessionId: staleOpenSessionId,
+      stripeSessionUrl: "https://checkout.stripe.com/stale",
+      createdAt: new Date(Date.now() - 25 * 3_600_000).toISOString(),
+      updatedAt: new Date(Date.now() - 25 * 3_600_000).toISOString(),
+    });
+    const recoveredCheckoutRes = await app.request(
+      "http://localhost/api/billing/checkout/subscription",
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          catalogKey: "game_master_monthly",
+          idempotencyKey: "fresh-sub-after-stale",
+        }),
+      },
+    );
+    expect(recoveredCheckoutRes.status).toBe(200);
+
+    // G-SEC-007: Reusing grant idempotency key for a different user or credit amount throws 409
+    await db.transaction(async (tx) => {
+      await grantPurchasedCredits(tx, {
+        ledgerId: "admin-grant:shared-ticket-1",
+        userId: user.id,
+        credits: 100,
+        entryType: "admin_grant",
+        description: "Support grant",
+      });
+    });
+    await expect(
+      db.transaction(async (tx) => {
+        await grantPurchasedCredits(tx, {
+          ledgerId: "admin-grant:shared-ticket-1",
+          userId: otherUser.id,
+          credits: 100,
+          entryType: "admin_grant",
+          description: "Support grant",
+        });
+      }),
+    ).rejects.toThrow("idempotency key was reused");
+    await expect(
+      db.transaction(async (tx) => {
+        await grantPurchasedCredits(tx, {
+          ledgerId: "admin-grant:shared-ticket-1",
+          userId: user.id,
+          credits: 250,
+          entryType: "admin_grant",
+          description: "Support grant",
+        });
+      }),
+    ).rejects.toThrow("idempotency key was reused");
   });
 });

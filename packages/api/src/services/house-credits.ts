@@ -679,14 +679,28 @@ export async function grantSubscriptionMonthlyCredits(
   const capMc = grantMc * input.rolloverCapMultiplier;
   // Keep any previously-expired grant millicredits that are solely backing active Studio holds
   // strictly separated from the new subscription rollover allowance so resubscription can never
-  // revive expired credits into spendable balance.
+  // revive expired credits into spendable balance. Also count open monthly credit reservations
+  // against the 2x rollover cap so parking monthly credits in waiting lobbies can never bypass it.
   const protectedExpiredMc = Math.min(
     wallet.grantMillicredits,
     Math.max(0, wallet.protectedExpiredGrantMillicredits),
   );
   const activeGrantMc = wallet.grantMillicredits - protectedExpiredMc;
-  const nextActiveGrantMc = Math.min(activeGrantMc + grantMc, capMc);
-  const deltaMc = nextActiveGrantMc - activeGrantMc;
+  const [reservedMonthlyRow] = await tx
+    .select({
+      reservedMonthlyMc: sql<number>`coalesce(sum(${schema.creditReservations.monthlyDebitedMillicredits}), 0)::bigint`,
+    })
+    .from(schema.creditReservations)
+    .where(
+      and(
+        eq(schema.creditReservations.userId, input.userId),
+        eq(schema.creditReservations.state, "reserved"),
+      ),
+    );
+  const reservedMonthlyMc = Math.max(0, Number(reservedMonthlyRow?.reservedMonthlyMc ?? 0));
+  const headroomForCapMc = Math.max(0, capMc - (activeGrantMc + reservedMonthlyMc));
+  const deltaMc = Math.min(grantMc, headroomForCapMc);
+  const nextActiveGrantMc = activeGrantMc + deltaMc;
   const nextGrantMc = protectedExpiredMc + nextActiveGrantMc;
   const now = new Date();
   const nextTier: CreditTier = wallet.tier === "free" ? "pro_viewer" : wallet.tier;
@@ -758,18 +772,30 @@ export async function grantPurchasedCredits(
 ) {
   assertPositiveInt(input.credits, "Credit grant");
   const wallet = await lockCreditWallet(tx, input.userId);
+  const creditsMc = input.credits * MILLICREDITS_PER_CREDIT;
+  const isAdminGrant = input.entryType === "admin_grant";
+  const expectedOperationKind = isAdminGrant ? "admin_grant" : "pack_purchase";
   const [existing] = await tx
     .select()
     .from(schema.creditLedgerEntries)
     .where(eq(schema.creditLedgerEntries.idempotencyKey, input.ledgerId));
   if (existing) {
+    if (
+      existing.userId !== input.userId ||
+      existing.billedMillicredits !== creditsMc ||
+      existing.operationKind !== expectedOperationKind
+    ) {
+      throw new HouseCreditsError(
+        "idempotency_conflict",
+        "Grant idempotency key was reused with different recipient, amount, or grant type.",
+        409,
+      );
+    }
     return { wallet, entry: mapLedgerRowForWallet(existing), applied: false };
   }
 
-  const creditsMc = input.credits * MILLICREDITS_PER_CREDIT;
   const nextPurchasedMc = wallet.purchasedMillicredits + creditsMc;
   const now = new Date();
-  const isAdminGrant = input.entryType === "admin_grant";
 
   const [updated] = await tx
     .update(schema.creditAccounts)
@@ -1121,9 +1147,11 @@ export async function settleHouseCredits(
     remainingRebateMc,
     grantHeadroomMc,
   );
-  // Never underpay a player's Early-Exit Rebate if their subscription ended or rollover cap is full.
-  const overflowToPurchasedMc = remainingRebateMc - actualGrantDeltaMc;
-  const totalPurchasedCreditMc = restorePurchasedMc + overflowToPurchasedMc;
+  // Purchased credits always return 100% to `purchased_millicredits`. Monthly grant credits
+  // restore only into `grant_millicredits` up to the active subscription's rollover headroom
+  // and NEVER convert into permanent purchased credits (matching Terms of Use and preventing
+  // rollover-cap / cancellation laundering via waiting lobbies).
+  const totalPurchasedCreditMc = restorePurchasedMc;
   const nextGrantMc = wallet.grantMillicredits + actualGrantDeltaMc;
 
   const [updatedAccount] = await tx
@@ -1138,13 +1166,20 @@ export async function settleHouseCredits(
     .returning();
 
   const isFull = rebate === reservation.totalCredits;
+  // Allocate whole-credit columns so `restorePurchasedWhole + restoreMonthlyWhole === rebate`
+  // even when a reservation was split across fractional millicredits (G-LED-005).
   const restorePurchasedWhole = Math.min(
     reservation.purchasedDebited,
-    Math.floor(restorePurchasedMc / MILLICREDITS_PER_CREDIT),
+    Math.ceil(restorePurchasedMc / MILLICREDITS_PER_CREDIT),
+    rebate,
   );
   const restoreMonthlyWhole = Math.min(
     reservation.monthlyDebited,
-    Math.floor(remainingRebateMc / MILLICREDITS_PER_CREDIT),
+    Math.max(0, rebate - restorePurchasedWhole),
+  );
+  const adjustedPurchasedWhole = Math.min(
+    reservation.purchasedDebited,
+    Math.max(restorePurchasedWhole, rebate - restoreMonthlyWhole),
   );
 
   const [settled] = await tx
@@ -1152,7 +1187,7 @@ export async function settleHouseCredits(
     .set({
       state: isFull ? "refunded" : "partially_refunded",
       refundedMonthly: restoreMonthlyWhole,
-      refundedPurchased: restorePurchasedWhole,
+      refundedPurchased: adjustedPurchasedWhole,
       refundedMonthlyMillicredits: Math.min(
         reservation.monthlyDebitedMillicredits,
         remainingRebateMc,
@@ -1245,9 +1280,10 @@ export async function refundHouseCredits(
     ? Math.max(0, wallet.monthlyAllowanceMillicredits - activeGrantForCapMc)
     : 0;
   const grantDeltaMc = Math.min(remainingGrantMc, grantHeadroomMc);
-  // Never underpay a full cancellation/failure refund if the subscription expired or rollover cap is full.
-  const overflowGrantToPurchasedMc = remainingGrantMc - grantDeltaMc;
-  const totalPurchasedRefundMc = remainingPurchasedMc + overflowGrantToPurchasedMc;
+  // Purchased credits always return 100% to `purchased_millicredits`. Monthly grant credits
+  // restore only into `grant_millicredits` up to active subscription rollover headroom and
+  // NEVER overflow into permanent `purchased_millicredits` (preventing rollover/expiration laundering).
+  const totalPurchasedRefundMc = remainingPurchasedMc;
   const nextGrantMc = wallet.grantMillicredits + grantDeltaMc;
   const now = new Date();
   const nowIso = now.toISOString();
@@ -1290,8 +1326,8 @@ export async function refundHouseCredits(
       input.description ?? `Refunded credits for ${reservation.reason}`,
     metadata: {
       ...(input.metadata ?? {}),
-      ...(overflowGrantToPurchasedMc > 0
-        ? { overflowGrantToPurchasedMillicredits: overflowGrantToPurchasedMc }
+      ...(remainingGrantMc > grantDeltaMc
+        ? { unrevivedExpiredOrCappedGrantMillicredits: remainingGrantMc - grantDeltaMc }
         : {}),
     },
     monthlyDeltaMillicredits: grantDeltaMc,

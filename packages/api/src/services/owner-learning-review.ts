@@ -466,7 +466,7 @@ export async function startOwnerLearningReview(
       agentProfileId: input.agentProfileId,
       reviewId,
       analysisTrack: paidAnalysisTrack,
-      creditConsumed: eligibleInputs.credit.mode === "metered",
+      creditConsumed: eligibleInputs.credit.mode === "metered" && creditQuote.consumesEarnedCredit,
     });
     return {
       status: "started" as const,

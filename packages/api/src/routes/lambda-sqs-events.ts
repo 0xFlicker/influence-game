@@ -2,6 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { Hono, type MiddlewareHandler } from "hono";
 import {
   isServerlessDatabaseWakeEnabled,
+  isTransientDatabaseWakeError,
   waitForDatabaseReady,
   type DrizzleDB,
 } from "../db/index.js";
@@ -214,8 +215,21 @@ export function createLambdaSqsEventRoutes(
     }
 
     if (payload.source === "house.suspended-credit-reclaim") {
-      const reclaimed = await reclaimExpiredSuspendedGameCredits(db);
-      return c.json({ ok: true, ...reclaimed });
+      try {
+        if (isServerlessDatabaseWakeEnabled()) {
+          await waitForDatabaseReady(db);
+        }
+        const reclaimed = await reclaimExpiredSuspendedGameCredits(db);
+        return c.json({ ok: true, ...reclaimed });
+      } catch (error) {
+        if (isTransientDatabaseWakeError(error)) {
+          return c.json(
+            { error: "Database is waking up; retry suspended credit reclaim." },
+            503,
+          );
+        }
+        throw error;
+      }
     }
 
     if (payload.source === "house.watch-state-flush") {

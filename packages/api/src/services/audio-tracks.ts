@@ -1754,6 +1754,9 @@ export async function runAudioTrack(
             provider: attemptProvider,
             serviceTier: attemptTier,
             evidence: requestEvidence,
+            ...(activeTrackHold
+              ? { createdAt: sql`GREATEST(NOW(), ${activeTrackHold.createdAt.toISOString()}::timestamptz)` }
+              : {}),
           }).returning({ id: schema.gameAudioAttempts.id });
           return row!.id;
         });
@@ -2125,6 +2128,9 @@ export async function runAudioTrack(
                 provider: "gemini",
                 serviceTier: "batch",
                 evidence: requestEvidence,
+                ...(activeTrackHold
+                  ? { createdAt: sql`GREATEST(NOW(), ${activeTrackHold.createdAt.toISOString()}::timestamptz)` }
+                  : {}),
               }).returning({ id: schema.gameAudioAttempts.id });
               attemptIdsByClipId[clip.id] = row!.id;
             }

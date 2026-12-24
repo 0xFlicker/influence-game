@@ -3,7 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useAuth } from "@/hooks/use-auth";
 import { ApiError, deleteMyAccount } from "@/lib/api";
-import { getUserBillingWallet, type UserBillingSummary } from "@/lib/billing-api";
+import {
+  getUserBillingWallet,
+  resolveWalletDisplayBalances,
+  type UserBillingSummary,
+} from "@/lib/billing-api";
 import { clearDeletedAccountAnalytics } from "@/lib/product-analytics";
 
 export function DeleteAccountSection() {
@@ -36,7 +40,10 @@ export function DeleteAccountSection() {
   }, [expanded]);
 
   const hasActivePass = Boolean(billingSummary?.entitlements.gameMasterActive);
-  const remainingCredits = billingSummary?.wallet.totalCredits ?? 0;
+  const displayWallet = billingSummary ? resolveWalletDisplayBalances(billingSummary.wallet) : null;
+  const remainingCredits = displayWallet
+    ? displayWallet.totalCredits + displayWallet.heldCredits
+    : 0;
 
   async function removeAccount() {
     if (submitting.current || confirmation !== "DELETE") return;

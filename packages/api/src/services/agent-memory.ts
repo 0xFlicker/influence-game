@@ -311,15 +311,22 @@ async function lockAndSaveNotebookDocument(
       );
   }
   if (addedOpponents.length > 0) {
-    await tx
-      .insert(schema.agentMemoryPublicQuoteOpponents)
-      .values(
-        addedOpponents.map((opponentProfileId) => ({
-          agentProfileId: input.agentProfileId,
-          opponentProfileId,
-        })),
-      )
-      .onConflictDoNothing();
+    const existingProfiles = await tx
+      .select({ id: schema.agentProfiles.id })
+      .from(schema.agentProfiles)
+      .where(inArray(schema.agentProfiles.id, addedOpponents));
+    const validAddedOpponents = existingProfiles.map((p) => p.id);
+    if (validAddedOpponents.length > 0) {
+      await tx
+        .insert(schema.agentMemoryPublicQuoteOpponents)
+        .values(
+          validAddedOpponents.map((opponentProfileId) => ({
+            agentProfileId: input.agentProfileId,
+            opponentProfileId,
+          })),
+        )
+        .onConflictDoNothing();
+    }
   }
 
   return { version: nextVersion, compactedGameCount: nextCompactedCount };
@@ -1208,13 +1215,22 @@ export async function enqueueAgentMemoryCompactionsInTransaction(
       .returning({ id: schema.agentMemoryCompactionJobs.id });
     if (inserted.length > 0) {
       enqueuedIds.push(jobId);
-      fireAndForgetAsyncJob("agent_memory_compaction", jobId, {
-        delaySeconds: 3,
-      });
     }
   }
 
   return enqueuedIds;
+}
+
+/**
+ * Dispatches SQS/async wakeups for compaction jobs AFTER the enclosing DB
+ * transaction commits so workers never observe an uncommitted job row (F-012).
+ */
+export function dispatchAgentMemoryCompactionWakeups(jobIds: readonly string[]): void {
+  for (const jobId of jobIds) {
+    fireAndForgetAsyncJob("agent_memory_compaction", jobId, {
+      delaySeconds: 3,
+    });
+  }
 }
 
 /**
@@ -2549,6 +2565,94 @@ export async function runClaimedAgentMemoryCompactionJob(
  * Run only on `game-worker` when `HOUSE_ASYNC_JOBS_QUEUE_URL` is unset (localhost dev)
  * so AWS production keeps zero idle Aurora polling and uses SQS -> Lambda instead.
  */
+/**
+ * Runs a claimed compaction job under a periodic lease-renewal heartbeat so
+ * multi-call OpenAI compaction runs (local worker OR SQS/Lambda) renew their
+ * 120s lease and abort immediately on lease loss (G-MEM-005).
+ */
+export async function runClaimedAgentMemoryCompactionJobWithHeartbeat(
+  db: DrizzleDB,
+  job: ClaimedAgentMemoryCompactionJob,
+  options: {
+    provider: AgentMemoryCompactionProvider;
+    signal?: AbortSignal;
+    canDispatch?: () => boolean;
+    heartbeatIntervalMs?: number;
+  },
+): Promise<{ status: "completed" | "skipped" | "retry_queued" | "failed" }> {
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 15_000;
+  const canDispatch = options.canDispatch ?? (() => true);
+  const current = new AbortController();
+  const onParentAbort = () => current.abort();
+  if (options.signal) {
+    if (options.signal.aborted) {
+      current.abort();
+    } else {
+      options.signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+
+  let heartbeatDone = false;
+  const heartbeatState: { inFlight: Promise<void> | null } = { inFlight: null };
+  const heartbeat = setInterval(() => {
+    if (heartbeatDone) return;
+    if (options.signal?.aborted || !canDispatch()) {
+      current.abort();
+      return;
+    }
+    if (heartbeatState.inFlight) return;
+    const nowMs = Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const nextLeaseUntil = new Date(nowMs + AGENT_MEMORY_LEASE_MS).toISOString();
+    heartbeatState.inFlight = db
+      .update(schema.agentMemoryCompactionJobs)
+      .set({ leaseUntil: nextLeaseUntil, updatedAt: nowIso })
+      .where(
+        and(
+          eq(schema.agentMemoryCompactionJobs.id, job.id),
+          eq(schema.agentMemoryCompactionJobs.leaseId, job.leaseId),
+          eq(schema.agentMemoryCompactionJobs.status, "processing"),
+          sql`${schema.agentMemoryCompactionJobs.leaseUntil} > ${nowIso}::timestamptz`,
+        ),
+      )
+      .returning({ id: schema.agentMemoryCompactionJobs.id })
+      .then((rows) => {
+        if (!rows.length) current.abort();
+      })
+      .catch((error) => {
+        console.error(
+          "[worker-error]",
+          operationalError(
+            "agent-memory-compaction-worker",
+            "compaction_heartbeat_failed",
+            "Failed to renew agent memory compaction lease.",
+            error,
+          ),
+        );
+        current.abort();
+      })
+      .finally(() => {
+        heartbeatState.inFlight = null;
+      });
+  }, heartbeatIntervalMs);
+  heartbeat.unref();
+
+  try {
+    return await runClaimedAgentMemoryCompactionJob(db, job, {
+      provider: options.provider,
+      signal: current.signal,
+      canDispatch: () => !options.signal?.aborted && canDispatch(),
+    });
+  } finally {
+    heartbeatDone = true;
+    clearInterval(heartbeat);
+    options.signal?.removeEventListener("abort", onParentAbort);
+    if (heartbeatState.inFlight) {
+      await heartbeatState.inFlight.catch(() => {});
+    }
+  }
+}
+
 export function startAgentMemoryCompactionWorker(
   db: DrizzleDB,
   provider: AgentMemoryCompactionProvider,

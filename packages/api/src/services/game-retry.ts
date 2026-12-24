@@ -49,6 +49,24 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
       if (currentMatch?.gameId !== old.id) throw new ChampionshipError("This championship attempt has already been replaced; use the current match", 409);
     }
     if (!["suspended", "cancelled"].includes(old.status)) throw new ChampionshipError("Only failed or void games can be retried", 409);
+    if (!match && old.status === "cancelled") {
+      const refundedReservations = await tx
+        .select({ id: schema.creditReservations.id })
+        .from(schema.creditReservations)
+        .where(
+          and(
+            eq(schema.creditReservations.state, "refunded"),
+            sql`coalesce(${schema.creditReservations.metadata}->>'activeGameId', ${schema.creditReservations.metadata}->>'gameId') = ${old.id}`,
+          ),
+        )
+        .limit(1);
+      if (refundedReservations.length > 0) {
+        throw new ChampionshipError(
+          "This cancelled game's House Credits were already refunded; create a new game instead of retrying.",
+          409,
+        );
+      }
+    }
     const [sealed] = await tx.select().from(schema.gameCompletionSettlements).where(eq(schema.gameCompletionSettlements.gameId, old.id));
     const [result] = await tx.select().from(schema.gameResults).where(eq(schema.gameResults.gameId, old.id));
     if (sealed || result) throw new ChampionshipError("Gameplay already has a result. Retry settlement instead of replaying gameplay.", 409);

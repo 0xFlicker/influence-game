@@ -11,6 +11,7 @@ import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { readGameVisualImageModel } from "./visual-policy.js";
 import {
   computeFixedVisualSceneMillicredits,
   estimateVisualSceneQuote,
@@ -302,6 +303,9 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
         }
         if (plan.direction) renderContext = { ...plan.direction, ...(renderContext.imageModel ? { imageModel: renderContext.imageModel } : {}) };
         if ("imageModel" in input && input.imageModel) renderContext = { ...renderContext, imageModel: input.imageModel };
+        if (!renderContext.imageModel) {
+          renderContext = { ...renderContext, imageModel: await readGameVisualImageModel(tx, gameId) };
+        }
         if (options.leaseFence) {
           const [leaseRow] = await tx
             .select({ key: schema.appSettings.key })

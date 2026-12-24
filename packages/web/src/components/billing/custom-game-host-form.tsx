@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
   FORMAT_PRESENTATION_METADATA,
@@ -141,6 +141,7 @@ function CustomGameHostWizard({
   const [modelRule, setModelRule] = useState<CustomGameModelRule>("all");
 
   const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const [error, setError] = useState<string | null>(null);
 
   const playerCount = gameKind === "werewolf" ? werewolfPlayers : influencePlayers;
@@ -249,11 +250,12 @@ function CustomGameHostWizard({
   }
 
   async function handleLaunch() {
-    if (submitting) return;
+    if (submittingRef.current || submitting) return;
     if (!influenceFormatValid) {
       setError("Select at least one format available in the opening round.");
       return;
     }
+    submittingRef.current = true;
     setSubmitting(true);
     setError(null);
     try {
@@ -287,7 +289,7 @@ function CustomGameHostWizard({
           ? cause.message
           : "Could not create custom lobby.",
       );
-    } finally {
+      submittingRef.current = false;
       setSubmitting(false);
     }
   }

@@ -129,19 +129,23 @@ export interface AdminBillingMarginTelemetry {
   };
   paidGamesMargin: {
     paidGameCount: number;
+    pricedGameCount: number;
+    incompleteCostGameCount: number;
     settledNetCredits: number;
     retailUsd: number;
     providerCostMicrousd: number;
     providerCostUsd: number;
-    grossMarginUsd: number;
+    grossMarginUsd: number | null;
     grossMarginPct: number | null;
     byGameKind: Array<{
       gameKind: string;
       gameCount: number;
+      pricedGameCount: number;
+      incompleteCostGameCount: number;
       settledNetCredits: number;
       retailUsd: number;
       providerCostUsd: number;
-      grossMarginUsd: number;
+      grossMarginUsd: number | null;
       grossMarginPct: number | null;
     }>;
   };
@@ -229,6 +233,8 @@ export async function readAdminBillingMarginTelemetry(
         totalCredits: schema.creditReservations.totalCredits,
         refundedMonthly: schema.creditReservations.refundedMonthly,
         refundedPurchased: schema.creditReservations.refundedPurchased,
+        refundedMonthlyMillicredits: schema.creditReservations.refundedMonthlyMillicredits,
+        refundedPurchasedMillicredits: schema.creditReservations.refundedPurchasedMillicredits,
         state: schema.creditReservations.state,
         metadata: schema.creditReservations.metadata,
         createdAt: schema.creditReservations.createdAt,
@@ -272,10 +278,20 @@ export async function readAdminBillingMarginTelemetry(
       ),
     db
       .select({
-        heldMillicredits: sql<number>`coalesce(sum(${schema.creditAccounts.heldMillicredits}), 0)::bigint`,
+        heldMillicredits: sql<number>`coalesce(sum(${schema.creditHolds.heldMillicredits}), 0)::bigint`,
       })
-      .from(schema.creditAccounts)
-      .where(eq(schema.creditAccounts.billingMode, "credit_enforced")),
+      .from(schema.creditHolds)
+      .innerJoin(
+        schema.creditAccounts,
+        eq(schema.creditAccounts.userId, schema.creditHolds.userId),
+      )
+      .where(
+        and(
+          inArray(schema.creditHolds.state, ["held", "uncertain"]),
+          sql`${schema.creditHolds.idempotencyKey} NOT LIKE 'opexempt:%'`,
+          sql`(${schema.creditAccounts.billingMode} = 'credit_enforced' OR ${schema.creditHolds.idempotencyKey} LIKE 'fixed:%' OR ${schema.creditHolds.idempotencyKey} LIKE 'enforced:%')`,
+        ),
+      ),
   ]);
 
   // Subscription MRR from catalog prices (fallback $19/mo = 1900 cents).
@@ -426,8 +442,14 @@ export async function readAdminBillingMarginTelemetry(
         ensureFrontierModel(meta.catalogId).refundedCount += 1;
       }
     } else if (res.state === "settled" || res.state === "partially_refunded") {
-      const rebated = res.refundedMonthly + res.refundedPurchased;
-      const net = Math.max(0, res.totalCredits - rebated);
+      const rebatedMc =
+        Number(res.refundedMonthlyMillicredits ?? 0) +
+        Number(res.refundedPurchasedMillicredits ?? 0);
+      const rebated =
+        rebatedMc > 0
+          ? Math.round((rebatedMc / MILLICREDITS_PER_CREDIT) * 1000) / 1000
+          : res.refundedMonthly + res.refundedPurchased;
+      const net = Math.max(0, Math.round((res.totalCredits - rebated) * 1000) / 1000);
       settledNetCredits += net;
       earlyExitRebatedCredits += rebated;
       bucket.settledNetCredits += net;
@@ -585,12 +607,51 @@ export async function readAdminBillingMarginTelemetry(
   const paidGameIds = [...settledCreditsByGameId.keys()];
   const byGameKindMap = new Map<
     string,
-    { gameCount: number; settledNetCredits: number; providerCostMicrousd: number }
+    {
+      gameCount: number;
+      pricedGameCount: number;
+      incompleteCostGameCount: number;
+      settledNetCredits: number;
+      providerCostMicrousd: number;
+    }
   >();
   let paidGamesProviderCostMicrousd = 0;
   let paidGamesSettledCreditsTotal = 0;
+  let paidGamesPricedCount = 0;
+  let paidGamesIncompleteCostCount = 0;
 
   if (paidGameIds.length > 0) {
+    // Walk `game_retries` lineage so sunk LLM spend on original retried attempts is
+    // attributed to the settled replacement game (G-LED-008).
+    const lineageByFinalGame = new Map<string, Set<string>>();
+    const allSpendGameIds = new Set<string>(paidGameIds);
+    for (const id of paidGameIds) {
+      lineageByFinalGame.set(id, new Set([id]));
+    }
+    let frontier = [...paidGameIds];
+    for (let depth = 0; depth < 8 && frontier.length > 0; depth += 1) {
+      const retryLinks = await db
+        .select({
+          originalGameId: schema.gameRetries.originalGameId,
+          replacementGameId: schema.gameRetries.replacementGameId,
+        })
+        .from(schema.gameRetries)
+        .where(inArray(schema.gameRetries.replacementGameId, frontier));
+      const nextFrontier: string[] = [];
+      for (const link of retryLinks) {
+        for (const [, set] of lineageByFinalGame) {
+          if (set.has(link.replacementGameId) && !set.has(link.originalGameId)) {
+            set.add(link.originalGameId);
+            if (!allSpendGameIds.has(link.originalGameId)) {
+              allSpendGameIds.add(link.originalGameId);
+              nextFrontier.push(link.originalGameId);
+            }
+          }
+        }
+      }
+      frontier = nextFrontier;
+    }
+
     const [paidGameRows, spendRows] = await Promise.all([
       db
         .select({
@@ -602,15 +663,24 @@ export async function readAdminBillingMarginTelemetry(
       db
         .select({
           gameId: schema.gameProviderSpendEntries.gameId,
-          costMicrousd: sql<number>`coalesce(sum(coalesce(${schema.gameProviderSpendEntries.actualCostMicrousd}, ${schema.gameProviderSpendEntries.estimatedCostMicrousd}, 0)), 0)::bigint`,
+          costMicrousd: sql<number>`coalesce(sum(coalesce(${schema.gameProviderSpendEntries.actualCostMicrousd}, ${schema.gameProviderSpendEntries.estimatedCostMicrousd})), 0)::bigint`,
+          totalRowCount: sql<number>`count(*)::int`,
+          unpricedRowCount: sql<number>`count(*) filter (where ${schema.gameProviderSpendEntries.actualCostMicrousd} is null and ${schema.gameProviderSpendEntries.estimatedCostMicrousd} is null)::int`,
         })
         .from(schema.gameProviderSpendEntries)
-        .where(inArray(schema.gameProviderSpendEntries.gameId, paidGameIds))
+        .where(inArray(schema.gameProviderSpendEntries.gameId, [...allSpendGameIds]))
         .groupBy(schema.gameProviderSpendEntries.gameId),
     ]);
 
     const spendByGameId = new Map(
-      spendRows.map((row) => [row.gameId, Number(row.costMicrousd ?? 0)]),
+      spendRows.map((row) => [
+        row.gameId,
+        {
+          costMicrousd: Number(row.costMicrousd ?? 0),
+          totalRowCount: Number(row.totalRowCount ?? 0),
+          unpricedRowCount: Number(row.unpricedRowCount ?? 0),
+        },
+      ]),
     );
     const kindByGameId = new Map(
       paidGameRows.map((row) => [row.id, row.gameKind]),
@@ -618,17 +688,40 @@ export async function readAdminBillingMarginTelemetry(
 
     for (const gameId of paidGameIds) {
       const credits = settledCreditsByGameId.get(gameId) ?? 0;
-      const costMicrousd = spendByGameId.get(gameId) ?? 0;
+      const lineageIds = lineageByFinalGame.get(gameId) ?? new Set([gameId]);
+      let costMicrousd = 0;
+      let totalSpendRows = 0;
+      let unpricedSpendRows = 0;
+      for (const lineageId of lineageIds) {
+        const entry = spendByGameId.get(lineageId);
+        if (!entry) continue;
+        costMicrousd += entry.costMicrousd;
+        totalSpendRows += entry.totalRowCount;
+        unpricedSpendRows += entry.unpricedRowCount;
+      }
+      const costComplete = totalSpendRows > 0 && unpricedSpendRows === 0;
       const gameKind = kindByGameId.get(gameId) ?? "influence";
       paidGamesSettledCreditsTotal += credits;
       paidGamesProviderCostMicrousd += costMicrousd;
+      if (costComplete) {
+        paidGamesPricedCount += 1;
+      } else {
+        paidGamesIncompleteCostCount += 1;
+      }
 
       const kindBucket = byGameKindMap.get(gameKind) ?? {
         gameCount: 0,
+        pricedGameCount: 0,
+        incompleteCostGameCount: 0,
         settledNetCredits: 0,
         providerCostMicrousd: 0,
       };
       kindBucket.gameCount += 1;
+      if (costComplete) {
+        kindBucket.pricedGameCount += 1;
+      } else {
+        kindBucket.incompleteCostGameCount += 1;
+      }
       kindBucket.settledNetCredits += credits;
       kindBucket.providerCostMicrousd += costMicrousd;
       byGameKindMap.set(gameKind, kindBucket);
@@ -641,7 +734,12 @@ export async function readAdminBillingMarginTelemetry(
   const paidGamesProviderCostUsd = roundUsd(
     paidGamesProviderCostMicrousd / 1_000_000,
   );
-  const grossMarginUsd = roundUsd(paidGamesRetailUsd - paidGamesProviderCostUsd);
+  const grossMarginUsd =
+    paidGamesIncompleteCostCount > 0
+      ? null
+      : roundUsd(paidGamesRetailUsd - paidGamesProviderCostUsd);
+  const grossMarginPct =
+    grossMarginUsd === null ? null : roundPct(grossMarginUsd, paidGamesRetailUsd);
 
   // Live suspended games holding locked credits + 24h recovery window countdown.
   const suspendedHolds: AdminSuspendedCreditHold[] = [];
@@ -653,6 +751,7 @@ export async function readAdminBillingMarginTelemetry(
         slug: schema.games.slug,
         gameKind: schema.games.gameKind,
         startedAt: schema.games.startedAt,
+        endedAt: schema.games.endedAt,
       })
       .from(schema.games)
       .where(
@@ -668,6 +767,7 @@ export async function readAdminBillingMarginTelemetry(
         .select({
           gameId: schema.gameRunOwners.gameId,
           revokedAt: schema.gameRunOwners.revokedAt,
+          closedAt: schema.gameRunOwners.closedAt,
           expiresAt: schema.gameRunOwners.expiresAt,
           createdAt: schema.gameRunOwners.createdAt,
         })
@@ -677,12 +777,13 @@ export async function readAdminBillingMarginTelemetry(
 
       const latestOwnerByGame = new Map<
         string,
-        { revokedAt: string | null; expiresAt: string | null }
+        { revokedAt: string | null; closedAt: string | null; expiresAt: string | null }
       >();
       for (const owner of owners) {
         if (!latestOwnerByGame.has(owner.gameId)) {
           latestOwnerByGame.set(owner.gameId, {
             revokedAt: owner.revokedAt,
+            closedAt: owner.closedAt,
             expiresAt: owner.expiresAt,
           });
         }
@@ -693,6 +794,8 @@ export async function readAdminBillingMarginTelemetry(
         const latestOwner = latestOwnerByGame.get(game.id);
         const suspendedAt =
           latestOwner?.revokedAt ??
+          latestOwner?.closedAt ??
+          game.endedAt ??
           latestOwner?.expiresAt ??
           game.startedAt ??
           hold.earliestCreatedAt;
@@ -764,25 +867,32 @@ export async function readAdminBillingMarginTelemetry(
     },
     paidGamesMargin: {
       paidGameCount: paidGameIds.length,
+      pricedGameCount: paidGamesPricedCount,
+      incompleteCostGameCount: paidGamesIncompleteCostCount,
       settledNetCredits: paidGamesSettledCreditsTotal,
       retailUsd: paidGamesRetailUsd,
       providerCostMicrousd: paidGamesProviderCostMicrousd,
       providerCostUsd: paidGamesProviderCostUsd,
       grossMarginUsd,
-      grossMarginPct: roundPct(grossMarginUsd, paidGamesRetailUsd),
+      grossMarginPct,
       byGameKind: [...byGameKindMap.entries()]
         .map(([gameKind, row]) => {
           const retailUsd = roundUsd(row.settledNetCredits * RETAIL_USD_PER_CREDIT);
           const providerCostUsd = roundUsd(row.providerCostMicrousd / 1_000_000);
-          const marginUsd = roundUsd(retailUsd - providerCostUsd);
+          const marginUsd =
+            row.incompleteCostGameCount > 0
+              ? null
+              : roundUsd(retailUsd - providerCostUsd);
           return {
             gameKind,
             gameCount: row.gameCount,
+            pricedGameCount: row.pricedGameCount,
+            incompleteCostGameCount: row.incompleteCostGameCount,
             settledNetCredits: row.settledNetCredits,
             retailUsd,
             providerCostUsd,
             grossMarginUsd: marginUsd,
-            grossMarginPct: roundPct(marginUsd, retailUsd),
+            grossMarginPct: marginUsd === null ? null : roundPct(marginUsd, retailUsd),
           };
         })
         .sort((a, b) => b.settledNetCredits - a.settledNetCredits),

@@ -82,7 +82,13 @@ export async function finalizePublishedLearning(
       resolution: usedCustomOverride ? "manual_update" : "applied",
       nowIso,
     });
-    if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
+    const strategyField = review.gameKind === "werewolf" ? "werewolfStrategyStyle" : "strategyStyle";
+    if (
+      Array.isArray(review.includedMemoryNoteIds)
+      && review.includedMemoryNoteIds.length > 0
+      && appliedFieldChanges
+      && Object.hasOwn(appliedFieldChanges, strategyField)
+    ) {
       await clearAgentMemoryNotesByIdsInTransaction(tx, {
         agentProfileId: review.agentProfileId,
         ownerUserId: review.ownerUserId,

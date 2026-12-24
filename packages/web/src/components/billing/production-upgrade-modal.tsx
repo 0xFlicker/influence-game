@@ -89,7 +89,19 @@ export function ProductionUpgradeModal({
     audioError?: string;
   } | null>(null);
   const initializedSelectionRef = useRef(false);
-  const requestIdRef = useRef<string>(generateRequestId());
+  const requestIdRef = useRef<{ selectionKey: string; requestId: string }>({
+    selectionKey: "",
+    requestId: generateRequestId(),
+  });
+  const getSelectionRequestId = (selectionKey: string): string => {
+    if (requestIdRef.current.selectionKey !== selectionKey) {
+      requestIdRef.current = { selectionKey, requestId: generateRequestId() };
+    }
+    return requestIdRef.current.requestId;
+  };
+  const resetSelectionRequestId = () => {
+    requestIdRef.current = { selectionKey: "", requestId: generateRequestId() };
+  };
   const loadEpochRef = useRef(0);
   const refreshTokenSeqRef = useRef(0);
   const inflightRefreshTokenRef = useRef<number | null>(null);
@@ -325,12 +337,14 @@ export function ProductionUpgradeModal({
     setSubmitting(true);
     setSubmitError(null);
     setStaleNotice(null);
+    const selectionKey = `${effectiveAudio ? 1 : 0}:${effectiveVisuals ? 1 : 0}`;
+    const submitRequestId = getSelectionRequestId(selectionKey);
     try {
       const response = await enqueueProductionUpgrade(quote.gameId, {
         includeAudio: effectiveAudio,
         includeVisuals: effectiveVisuals,
         planHash: quote.planHash,
-        requestId: requestIdRef.current,
+        requestId: submitRequestId,
       });
       // Guard against unmount or account replacement while the request was in flight
       if (!mountedRef.current || currentOwnerIdRef.current !== ownerAtSubmit || hasOwnerDrift()) {
@@ -349,7 +363,7 @@ export function ProductionUpgradeModal({
       });
       setAwaitingFirstActiveRefresh(true);
       awaitingFirstActiveRefreshRef.current = true;
-      requestIdRef.current = generateRequestId();
+      resetSelectionRequestId();
       dispatchHouseProductionUpgradeChanged({
         gameId: response.gameId,
         gameSlug: response.gameSlug,
@@ -370,11 +384,16 @@ export function ProductionUpgradeModal({
               : err.message || "Production is already running for this game.";
           setQuote(null);
           setStaleNotice(null);
-          requestIdRef.current = generateRequestId();
+          resetSelectionRequestId();
           const refreshed = await loadQuote();
           if (refreshed && mountedRef.current) {
             setStaleNotice(messageAfterRefresh);
           }
+          return;
+        }
+        if (err.code === "request_conflict") {
+          resetSelectionRequestId();
+          setSubmitError(err.message);
           return;
         }
         if (err.code === "insufficient_credits") {

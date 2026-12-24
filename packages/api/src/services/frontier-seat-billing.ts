@@ -14,6 +14,7 @@ import { userHasAnyRole } from "../db/rbac.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
 import { purgeGameMemoryIndex } from "./game-memory-index.js";
 import { getPersistedGameProjection } from "./game-projection-read-model.js";
+import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
 import {
   HouseCreditsError,
   lockCreditWallet,
@@ -21,6 +22,7 @@ import {
   reserveHouseCredits,
   settleHouseCredits,
 } from "./house-credits.js";
+import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { hasActiveGameMasterSubscription } from "./stripe-billing.js";
 import { readModelPolicy } from "./model-policy-settings.js";
 
@@ -467,14 +469,22 @@ export async function reserveCustomGameHostCreditsInTransaction(
     billing: CustomHostBillingMetadata;
   },
 ): Promise<{ reserved: boolean; reservationId: string | null; credits: number }> {
-  if (input.billing.operatorExempt || input.billing.quotedCredits <= 0) {
-    return { reserved: false, reservationId: null, credits: 0 };
-  }
   const privileged = await userHasAnyRole(tx, input.billing.hostUserId, [
     "admin",
     "sysop",
   ]);
   if (privileged) {
+    return { reserved: false, reservationId: null, credits: 0 };
+  }
+  if (input.billing.operatorExempt) {
+    // Fail closed if an operator created an exempt waiting lobby and later lost privileges.
+    throw new FrontierSeatBillingError(
+      "Operator hosting exemption is no longer active for this account; create a new custom lobby.",
+      403,
+      "operator_exemption_revoked",
+    );
+  }
+  if (input.billing.quotedCredits <= 0) {
     return { reserved: false, reservationId: null, credits: 0 };
   }
 
@@ -500,7 +510,10 @@ export async function reserveCustomGameHostCreditsInTransaction(
     };
   } catch (error) {
     if (error instanceof HouseCreditsError && error.code === "insufficient_credits") {
-      throw new FrontierSeatBillingError(error.message, 402);
+      throw new FrontierSeatBillingError(error.message, 402, "insufficient_credits");
+    }
+    if (error instanceof HouseCreditsError && error.code === "credit_account_paused") {
+      throw new FrontierSeatBillingError(error.message, 403, "credit_account_paused");
     }
     throw error;
   }
@@ -868,7 +881,7 @@ export async function reserveFrontierSeatsInTransaction(
         : 0
       : typeof seat.authorizedFrontierCredits === "number"
         ? seat.authorizedFrontierCredits
-        : profileAuthorizedForLive
+        : profileMatchesPreference && profileAuthorizedForLive
           ? credits
           : 0;
 
@@ -1342,6 +1355,7 @@ export async function reclaimExpiredSuspendedGameCredits(
       const [latestOwner] = await tx
         .select({
           revokedAt: schema.gameRunOwners.revokedAt,
+          closedAt: schema.gameRunOwners.closedAt,
           expiresAt: schema.gameRunOwners.expiresAt,
         })
         .from(schema.gameRunOwners)
@@ -1351,6 +1365,8 @@ export async function reclaimExpiredSuspendedGameCredits(
 
       const suspendedAtRaw =
         latestOwner?.revokedAt ??
+        latestOwner?.closedAt ??
+        game.endedAt ??
         latestOwner?.expiresAt ??
         game.startedAt ??
         earliestReservationByGame.get(gameId) ??
@@ -1360,7 +1376,17 @@ export async function reclaimExpiredSuspendedGameCredits(
         return { action: "within_grace" as const };
       }
 
-      // Never cancel a game that already reached a canonical outcome (waiting only on retrospective/media).
+      // Never cancel a game that already has a sealed completion settlement or canonical outcome,
+      // and NEVER destructively cancel/refund/purge memory when canonical history is unreadable (F-007).
+      const [settlementRow] = await tx
+        .select({ gameId: schema.gameCompletionSettlements.gameId })
+        .from(schema.gameCompletionSettlements)
+        .where(eq(schema.gameCompletionSettlements.gameId, gameId))
+        .limit(1);
+      if (settlementRow) {
+        return { action: "has_outcome" as const };
+      }
+
       if (game.gameKind === "werewolf") {
         const rows = await tx
           .select({ event: schema.werewolfEvents.event })
@@ -1372,17 +1398,31 @@ export async function reclaimExpiredSuspendedGameCredits(
             if (replayWerewolf(rows.map((r) => r.event)).outcome) {
               return { action: "has_outcome" as const };
             }
-          } catch {
-            // Corrupt history without outcome still falls through to cancel & refund.
+          } catch (error) {
+            console.error("[frontier-seat-billing] Skipping automatic credit reclaim for Werewolf game with unreadable history", {
+              gameId,
+              error: error instanceof Error ? error.message : String(error),
+            });
+            return { action: "unreadable_history" as const };
           }
         }
       } else {
         const persisted = await getPersistedGameEvents(tx, gameId);
-        if (persisted.status !== "invalid") {
-          const projection = getPersistedGameProjection(persisted);
-          if (projection.status !== "failed" && projection.summary?.retrospective.outcome) {
-            return { action: "has_outcome" as const };
-          }
+        if (persisted.status === "invalid") {
+          console.error("[frontier-seat-billing] Skipping automatic credit reclaim for Influence game with invalid history", {
+            gameId,
+          });
+          return { action: "unreadable_history" as const };
+        }
+        const projection = getPersistedGameProjection(persisted);
+        if (projection.status === "failed") {
+          console.error("[frontier-seat-billing] Skipping automatic credit reclaim for Influence game with failed projection", {
+            gameId,
+          });
+          return { action: "unreadable_history" as const };
+        }
+        if (projection.summary?.retrospective.outcome) {
+          return { action: "has_outcome" as const };
         }
       }
 
@@ -1414,6 +1454,7 @@ export async function reclaimExpiredSuspendedGameCredits(
 
       return {
         action: "reclaimed" as const,
+        slug: game.slug,
         suspendedAt: suspendedAtRaw,
         ...refunded,
       };
@@ -1421,9 +1462,15 @@ export async function reclaimExpiredSuspendedGameCredits(
 
     if (outcome.action === "within_grace") {
       skippedWithinGraceCount += 1;
-    } else if (outcome.action === "has_outcome") {
+    } else if (outcome.action === "has_outcome" || outcome.action === "unreadable_history") {
       skippedWithOutcomeCount += 1;
     } else if (outcome.action === "reclaimed") {
+      await tryRefreshGameWatchStateSummary(db, gameId, "game_cancelled");
+      await refreshPublicProjectionsBestEffort(db, {
+        kind: "game_changed",
+        gameId,
+        gameSlug: outcome.slug,
+      });
       reclaimedGames.push({
         gameId,
         refundedCount: outcome.refundedCount,

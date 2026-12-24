@@ -1,4 +1,5 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
+import { isModelRetired } from "@influence/engine/model-route-metadata";
 import {
   DEFAULT_GAME_FALLBACKS,
   DEFAULT_MODEL_CATALOG_ID,
@@ -29,7 +30,6 @@ import { schema } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import {
   MODEL_LIFECYCLE_KEY,
-  lifecycleDefaultManifest,
   readModelLifecycle,
 } from "./model-lifecycle-settings.js";
 
@@ -142,6 +142,21 @@ function parseStoredPolicy(raw: string | undefined): StoredModelPolicySettings {
   }
 }
 
+function safeNormalizeStoredManifest(
+  raw: unknown,
+  label: string,
+): GameProviderManifest | null {
+  if (!raw) return null;
+  try {
+    return normalizeProviderManifest(raw);
+  } catch (error) {
+    console.warn(`[model-policy] Ignoring invalid stored ${label}; falling back to default`, {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return null;
+  }
+}
+
 export async function readModelPolicy(db: SelectDb): Promise<ResolvedModelPolicy> {
   const [lifecycle, rows] = await Promise.all([
     readModelLifecycle(db),
@@ -153,21 +168,25 @@ export async function readModelPolicy(db: SelectDb): Promise<ResolvedModelPolicy
   ]);
 
   const stored = parseStoredPolicy(rows[0]?.value);
-  const globalDefault = stored.defaultManifest
-    ? normalizeProviderManifest(stored.defaultManifest)
-    : lifecycleDefaultManifest(lifecycle);
-  const influenceDefault = stored.influenceManifest
-    ? normalizeProviderManifest(stored.influenceManifest)
-    : globalDefault;
-  const influenceHouse = stored.influenceHouseManifest
-    ? normalizeProviderManifest(stored.influenceHouseManifest)
-    : influenceDefault;
-  const werewolfDefault = stored.werewolfManifest
-    ? normalizeProviderManifest(stored.werewolfManifest)
-    : globalDefault;
-  const werewolfHouse = stored.werewolfHouseManifest
-    ? normalizeProviderManifest(stored.werewolfHouseManifest)
-    : werewolfDefault;
+  const overrideDefault = safeNormalizeStoredManifest(stored.defaultManifest, "defaultManifest");
+  const overrideInfluence = safeNormalizeStoredManifest(stored.influenceManifest, "influenceManifest");
+  const overrideInfluenceHouse = safeNormalizeStoredManifest(
+    stored.influenceHouseManifest,
+    "influenceHouseManifest",
+  );
+  const overrideWerewolf = safeNormalizeStoredManifest(stored.werewolfManifest, "werewolfManifest");
+  const overrideWerewolfHouse = safeNormalizeStoredManifest(
+    stored.werewolfHouseManifest,
+    "werewolfHouseManifest",
+  );
+  const fallbackGlobal =
+    safeNormalizeStoredManifest(lifecycle.defaultManifest, "lifecycle.defaultManifest")
+    ?? codeDefaultManifest();
+  const globalDefault = overrideDefault ?? fallbackGlobal;
+  const influenceDefault = overrideInfluence ?? globalDefault;
+  const influenceHouse = overrideInfluenceHouse ?? influenceDefault;
+  const werewolfDefault = overrideWerewolf ?? globalDefault;
+  const werewolfHouse = overrideWerewolfHouse ?? werewolfDefault;
 
   return {
     globalDefault,
@@ -176,21 +195,11 @@ export async function readModelPolicy(db: SelectDb): Promise<ResolvedModelPolicy
     werewolfDefault,
     werewolfHouse,
     overrides: {
-      defaultManifest: stored.defaultManifest
-        ? normalizeProviderManifest(stored.defaultManifest)
-        : null,
-      influenceManifest: stored.influenceManifest
-        ? normalizeProviderManifest(stored.influenceManifest)
-        : null,
-      influenceHouseManifest: stored.influenceHouseManifest
-        ? normalizeProviderManifest(stored.influenceHouseManifest)
-        : null,
-      werewolfManifest: stored.werewolfManifest
-        ? normalizeProviderManifest(stored.werewolfManifest)
-        : null,
-      werewolfHouseManifest: stored.werewolfHouseManifest
-        ? normalizeProviderManifest(stored.werewolfHouseManifest)
-        : null,
+      defaultManifest: overrideDefault,
+      influenceManifest: overrideInfluence,
+      influenceHouseManifest: overrideInfluenceHouse,
+      werewolfManifest: overrideWerewolf,
+      werewolfHouseManifest: overrideWerewolfHouse,
     },
     tierOverrides: stored.tierOverrides,
     updatedAt: stored.updatedAt ?? null,
@@ -372,9 +381,21 @@ function validateTierOverrides(raw: unknown): Record<string, ModelTierOverride> 
   }
   const result: Record<string, ModelTierOverride> = {};
   for (const [catalogId, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (
+      catalogId.startsWith("katana:gpt-6-luna")
+      || isKatanaGrokSelection(catalogId)
+      || preferredClaudeCatalogId(catalogId) !== catalogId
+    ) {
+      throw new ModelPolicyError(`Unsupported or non-canonical model "${catalogId}".`, 400);
+    }
     const model = modelCatalogEntryById(catalogId);
-    if (!model || !model.capabilities.supportsStructuredOutput) {
-      throw new ModelPolicyError(`Unknown or unsupported model "${catalogId}".`, 400);
+    if (
+      !model
+      || !model.capabilities.supportsStructuredOutput
+      || !model.metadata.documented
+      || isModelRetired(model.metadata.documented)
+    ) {
+      throw new ModelPolicyError(`Unknown, retired, or unsupported model "${catalogId}".`, 400);
     }
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new ModelPolicyError(`Invalid tier override for "${catalogId}".`, 400);
@@ -435,32 +456,6 @@ export async function updateAdminModelPolicy(
 ): Promise<AdminModelPolicyView> {
   await requireModelPolicyAdmin(db, actorUserId);
 
-  const lifecycle = await readModelLifecycle(db);
-  const validatedDefault = validateOptionalManifest(
-    input.defaultManifest,
-    "Global default route",
-    lifecycle.cutoffs,
-  );
-  const validatedInfluence = validateOptionalManifest(
-    input.influenceManifest,
-    "Influence default route",
-    lifecycle.cutoffs,
-  );
-  const validatedInfluenceHouse = validateOptionalManifest(
-    input.influenceHouseManifest,
-    "Influence House route",
-    lifecycle.cutoffs,
-  );
-  const validatedWerewolf = validateOptionalManifest(
-    input.werewolfManifest,
-    "Werewolf default route",
-    lifecycle.cutoffs,
-  );
-  const validatedWerewolfHouse = validateOptionalManifest(
-    input.werewolfHouseManifest,
-    "Werewolf House route",
-    lifecycle.cutoffs,
-  );
   const validatedTiers =
     input.tierOverrides !== undefined
       ? validateTierOverrides(input.tierOverrides)
@@ -469,6 +464,35 @@ export async function updateAdminModelPolicy(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${MODEL_LIFECYCLE_KEY}))`);
+    await requireModelPolicyAdmin(tx, actorUserId);
+    const lifecycle = await readModelLifecycle(tx);
+    const validatedDefault = validateOptionalManifest(
+      input.defaultManifest,
+      "Global default route",
+      lifecycle.cutoffs,
+    );
+    const validatedInfluence = validateOptionalManifest(
+      input.influenceManifest,
+      "Influence default route",
+      lifecycle.cutoffs,
+    );
+    const validatedInfluenceHouse = validateOptionalManifest(
+      input.influenceHouseManifest,
+      "Influence House route",
+      lifecycle.cutoffs,
+    );
+    const validatedWerewolf = validateOptionalManifest(
+      input.werewolfManifest,
+      "Werewolf default route",
+      lifecycle.cutoffs,
+    );
+    const validatedWerewolfHouse = validateOptionalManifest(
+      input.werewolfHouseManifest,
+      "Werewolf House route",
+      lifecycle.cutoffs,
+    );
+
     const [existingRow] = await tx
       .select({ value: schema.appSettings.value })
       .from(schema.appSettings)
@@ -520,9 +544,8 @@ export async function updateAdminModelPolicy(
 
     // Keep model_lifecycle.defaultManifest synced when Global Default is explicitly edited
     if (validatedDefault !== undefined) {
-      const currentLifecycle = await readModelLifecycle(tx);
       const updatedLifecycle = {
-        ...currentLifecycle,
+        ...lifecycle,
         ...(validatedDefault ? { defaultManifest: validatedDefault } : { defaultManifest: undefined }),
       };
       await tx
@@ -542,6 +565,77 @@ export async function updateAdminModelPolicy(
   return readAdminModelPolicyView(db, actorUserId);
 }
 
+/**
+ * Rewrites any stored `model_policy` override manifests referencing a cut-off source
+ * model inside the `applyModelMigration` transaction so overrides stay aligned with
+ * `model_lifecycle` cutoffs and never break new game creation (G-MEM-004).
+ */
+export async function migrateModelPolicyManifestsInTransaction(
+  tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0],
+  input: {
+    sourceCatalogId: string;
+    replaceManifest: (manifest: GameProviderManifest) => GameProviderManifest;
+    updatedAt: string;
+    updatedBy: string;
+  },
+): Promise<boolean> {
+  const [existingRow] = await tx
+    .select({ value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(eq(schema.appSettings.key, MODEL_POLICY_SETTINGS_KEY))
+    .limit(1);
+  if (!existingRow) return false;
+
+  const prev = parseStoredPolicy(existingRow.value);
+  let changed = false;
+  const migrateField = (
+    raw: GameProviderManifest | null | undefined,
+  ): GameProviderManifest | undefined => {
+    if (!raw) return undefined;
+    const normalized = safeNormalizeStoredManifest(raw, "migration_manifest");
+    if (!normalized) {
+      changed = true;
+      return undefined;
+    }
+    if (!normalized.some((entry) => entry.catalogId === input.sourceCatalogId)) {
+      return normalized;
+    }
+    changed = true;
+    return input.replaceManifest(normalized);
+  };
+
+  const nextDefault = migrateField(prev.defaultManifest);
+  const nextInfluence = migrateField(prev.influenceManifest);
+  const nextInfluenceHouse = migrateField(prev.influenceHouseManifest);
+  const nextWerewolf = migrateField(prev.werewolfManifest);
+  const nextWerewolfHouse = migrateField(prev.werewolfHouseManifest);
+  if (!changed) return false;
+
+  const next: StoredModelPolicySettings = {
+    ...(nextDefault ? { defaultManifest: nextDefault } : {}),
+    ...(nextInfluence ? { influenceManifest: nextInfluence } : {}),
+    ...(nextInfluenceHouse ? { influenceHouseManifest: nextInfluenceHouse } : {}),
+    ...(nextWerewolf ? { werewolfManifest: nextWerewolf } : {}),
+    ...(nextWerewolfHouse ? { werewolfHouseManifest: nextWerewolfHouse } : {}),
+    tierOverrides: prev.tierOverrides,
+    updatedAt: input.updatedAt,
+    updatedBy: input.updatedBy,
+  };
+
+  await tx
+    .insert(schema.appSettings)
+    .values({
+      key: MODEL_POLICY_SETTINGS_KEY,
+      value: JSON.stringify(next),
+      updatedAt: input.updatedAt,
+    })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value: JSON.stringify(next), updatedAt: input.updatedAt },
+    });
+  return true;
+}
+
 export async function resetAdminModelPolicy(
   db: DrizzleDB,
   actorUserId: string,
@@ -551,6 +645,8 @@ export async function resetAdminModelPolicy(
   const nowIso = new Date().toISOString();
 
   await db.transaction(async (tx) => {
+    await tx.execute(sql`select pg_advisory_xact_lock(hashtext(${MODEL_LIFECYCLE_KEY}))`);
+    await requireModelPolicyAdmin(tx, actorUserId);
     const [existingRow] = await tx
       .select({ value: schema.appSettings.value })
       .from(schema.appSettings)

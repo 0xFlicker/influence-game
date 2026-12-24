@@ -22,7 +22,6 @@ import type {
   StudioMediaPlanSceneStatus,
 } from "@influence/engine/production-studio-contracts";
 import {
-  DEFAULT_VISUAL_IMAGE_MODEL,
   visualRoomForPhase,
   type VisualImageModelId,
 } from "@influence/engine/visual-mode";
@@ -33,6 +32,7 @@ import { audioRecipe, audioSourceHash, readAudioSource, type AudioSourceLine } f
 import { AudioTrackConflict, preflightSparseAudioGenerate, queueSparseAudioGenerate } from "./audio-tracks.js";
 import { previewGameVoices } from "./audio-voices.js";
 import {
+  assertOperatorCreditHeadroom,
   combineCreditQuotes,
   computeFixedAudioUpgradeMillicredits,
   computeFixedPlayerUpgradeCredits,
@@ -65,6 +65,7 @@ import {
   ReplayVisualError,
 } from "./visual-replay-production.js";
 import { readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
+import { readGameVisualImageModel } from "./visual-policy.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
 import { WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 
@@ -683,7 +684,8 @@ export async function planStudioMedia(
     throw new StudioInputError(error instanceof Error ? error.message : "Invalid moment selection");
   }
 
-  const effectiveImageModel: VisualImageModelId = request.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
+  const effectiveImageModel: VisualImageModelId =
+    request.imageModel ?? await readGameVisualImageModel(db, game.id);
 
   const missingScenes: StudioMediaPlanSceneItem[] = [];
   const staleScenes: StudioMediaPlanSceneItem[] = [];
@@ -990,46 +992,6 @@ function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number 
   return rawHoldMillicredits > 0
     ? Math.max(rawHoldMillicredits, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
     : 0;
-}
-
-async function assertOperatorCreditHeadroom(
-  db: DrizzleDB,
-  operatorId: string,
-  requiredMillicredits: number,
-  options: { isProducer?: boolean; bypassCreditEnforcement?: boolean; forceCreditEnforcement?: boolean },
-): Promise<void> {
-  if (options.bypassCreditEnforcement) return;
-  if (requiredMillicredits <= 0) return;
-  const [account] = await db
-    .select()
-    .from(schema.creditAccounts)
-    .where(eq(schema.creditAccounts.userId, operatorId))
-    .limit(1);
-  if (!account) {
-    // Match reserveCreditHold's provisioning policy without mutating credit_accounts on rejection:
-    // non-producers without an account default to credit_enforced with 0 available millicredits.
-    if (options.isProducer === false || options.forceCreditEnforcement) {
-      throw new InsufficientCreditsError(
-        `Insufficient credits: 0 mCr available, ${requiredMillicredits} mCr required`,
-        { availableMillicredits: 0, requiredMillicredits },
-      );
-    }
-    return;
-  }
-  const enforceCredits =
-    account.billingMode === "credit_enforced"
-    || (Boolean(options.forceCreditEnforcement) && account.billingMode === "admin_metered");
-  if (!enforceCredits) return;
-  if (account.paused) {
-    throw new CreditAccountPausedError();
-  }
-  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
-  if (available < requiredMillicredits) {
-    throw new InsufficientCreditsError(
-      `Insufficient credits: ${available} mCr available, ${requiredMillicredits} mCr required`,
-      { availableMillicredits: available, requiredMillicredits },
-    );
-  }
 }
 
 /**

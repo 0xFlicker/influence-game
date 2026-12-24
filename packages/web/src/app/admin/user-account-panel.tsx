@@ -1255,6 +1255,8 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
 
   useEffect(() => {
     const userId = account?.userId;
+    setBillingSummary(null);
+    setBillingError("");
     if (!userId) return;
     const controller = new AbortController();
     void loadBilling(userId, controller.signal);
@@ -1334,6 +1336,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
     });
     setAccount(current => current && { ...current, deletedAt: result.deletedAt, canDelete: false, canBan: false, canUnban: false, canManageRoles: false, providers: [], roles: [], handle: null, name: null });
     setConfirm(false);
+    if (account?.userId) await loadBilling(account.userId);
   }
 
   async function banAccount() {
@@ -1454,6 +1457,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
     </div>
     {account.userId && (
       <AdminAccountBillingSection
+        key={account.userId}
         userId={account.userId}
         summary={billingSummary}
         loading={billingLoading}

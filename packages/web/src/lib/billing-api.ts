@@ -1,3 +1,4 @@
+import { allocateRoundedSplitCredits } from "@influence/engine/credit-metering";
 import { apiFetch } from "./api";
 
 export type StripeMode = "test" | "live";
@@ -38,6 +39,8 @@ export interface BillingSubscriptionSummary {
   cancelAtPeriodEnd: boolean;
   canceledAt: string | null;
   lastSyncedAt: string;
+  unitAmountCents?: number | null;
+  currency?: string | null;
 }
 
 export interface CreditLedgerEntry {
@@ -67,6 +70,7 @@ export interface BillingCheckoutSummary {
   creditsGranted: number;
   status: BillingCheckoutStatus;
   fulfilledAt: string | null;
+  allowanceFulfilled?: boolean;
   createdAt: string;
 }
 
@@ -82,6 +86,7 @@ export interface AgentRosterQuota {
 
 export interface UserBillingSummary {
   stripeConfigured: boolean;
+  checkoutConfigured?: boolean;
   stripeMode: StripeMode;
   hasBillingCustomer: boolean;
   entitlements: {
@@ -171,6 +176,81 @@ export function resolveWalletDisplayBalances(wallet: UserBillingSummary["wallet"
   };
 }
 
+export function formatExactMillicredits(millicredits: number): string {
+  const whole = Math.round(Math.abs(millicredits) / 1_000);
+  return `${whole.toLocaleString()} cr`;
+}
+
+export function formatLedgerSignedDelta(
+  millicredits: number | null | undefined,
+  fallbackWholeCredits: number,
+): string {
+  if (millicredits === null) return "—";
+  if (typeof millicredits === "number") {
+    if (millicredits === 0) return "—";
+    const sign = millicredits > 0 ? "+" : "-";
+    const whole = Math.max(1, Math.round(Math.abs(millicredits) / 1_000));
+    return `${sign}${whole.toLocaleString()} cr`;
+  }
+  if (fallbackWholeCredits === 0) return "—";
+  return `${fallbackWholeCredits > 0 ? "+" : ""}${fallbackWholeCredits.toLocaleString()} cr`;
+}
+
+function formatWholeSignedCredits(wholeCredits: number): string {
+  if (wholeCredits === 0) return "—";
+  return `${wholeCredits > 0 ? "+" : "-"}${Math.abs(wholeCredits).toLocaleString()} cr`;
+}
+
+export function formatLedgerSplitDeltas(entry: CreditLedgerEntry): {
+  monthly: string;
+  purchased: string;
+} {
+  if (
+    entry.monthlyDeltaMillicredits === null
+    && entry.purchasedDeltaMillicredits === null
+  ) {
+    return { monthly: "—", purchased: "—" };
+  }
+  if (
+    typeof entry.monthlyDeltaMillicredits === "number"
+    && typeof entry.purchasedDeltaMillicredits === "number"
+  ) {
+    const split = allocateRoundedSplitCredits(
+      entry.monthlyDeltaMillicredits,
+      entry.purchasedDeltaMillicredits,
+    );
+    return {
+      monthly: formatWholeSignedCredits(split.monthly),
+      purchased: formatWholeSignedCredits(split.purchased),
+    };
+  }
+  return {
+    monthly: formatLedgerSignedDelta(entry.monthlyDeltaMillicredits, entry.monthlyDelta),
+    purchased: formatLedgerSignedDelta(entry.purchasedDeltaMillicredits, entry.purchasedDelta),
+  };
+}
+
+export function formatLedgerBalanceAfter(entry: CreditLedgerEntry): string {
+  if (entry.entryType === "admin_telemetry") {
+    return "Admin metered";
+  }
+  if (
+    entry.grantBalanceAfterMillicredits === null ||
+    entry.purchasedBalanceAfterMillicredits === null
+  ) {
+    return "—";
+  }
+  if (
+    typeof entry.grantBalanceAfterMillicredits === "number" &&
+    typeof entry.purchasedBalanceAfterMillicredits === "number"
+  ) {
+    return formatExactMillicredits(
+      entry.grantBalanceAfterMillicredits + entry.purchasedBalanceAfterMillicredits,
+    );
+  }
+  return `${(entry.monthlyBalanceAfter + entry.purchasedGrantAfter).toLocaleString()} cr`;
+}
+
 export interface BillingCheckoutRedirect {
   operationId: string;
   sessionId: string;
@@ -181,6 +261,7 @@ export interface BillingCheckoutRedirect {
 
 export interface PublicBillingCatalogResponse {
   stripeConfigured: boolean;
+  checkoutConfigured?: boolean;
   stripeMode: StripeMode;
   items: BillingCatalogItem[];
 }
@@ -447,19 +528,23 @@ export interface AdminBillingMarginTelemetry {
   };
   paidGamesMargin: {
     paidGameCount: number;
+    pricedGameCount?: number;
+    incompleteCostGameCount?: number;
     settledNetCredits: number;
     retailUsd: number;
     providerCostMicrousd: number;
     providerCostUsd: number;
-    grossMarginUsd: number;
+    grossMarginUsd: number | null;
     grossMarginPct: number | null;
     byGameKind: Array<{
       gameKind: string;
       gameCount: number;
+      pricedGameCount?: number;
+      incompleteCostGameCount?: number;
       settledNetCredits: number;
       retailUsd: number;
       providerCostUsd: number;
-      grossMarginUsd: number;
+      grossMarginUsd: number | null;
       grossMarginPct: number | null;
     }>;
   };
@@ -481,7 +566,7 @@ export async function syncAdminBillingCatalog(): Promise<{
   stripeMode: "test" | "live";
   syncedCount: number;
   deactivatedCount: number;
-  skippedProducts: string[];
+  skippedProducts: Array<{ productId: string; reason: string }>;
 }> {
   return apiFetch("/api/admin/billing/sync-catalog", {
     method: "POST",

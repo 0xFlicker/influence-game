@@ -13,6 +13,10 @@ import { gameOwnerClaimErrorBody } from "../lib/game-owner-claim-response.js";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { enqueueSeasonalDrawNotificationsInTransaction } from "./browser-notifications.js";
 import { dailyFreeModelRouting } from "./daily-provider-manifest.js";
+import {
+  prelockGameCreditWalletsInTransaction,
+  refundFrontierSeatsOnGameCancelled,
+} from "./frontier-seat-billing.js";
 import { validateGameStartReadiness } from "./game-lifecycle.js";
 import { requestGameStart } from "./game-ownership.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
@@ -230,7 +234,7 @@ export async function executeFreeGameDraw(
           eq(schema.gameCompletionSettlements.state, "completed"),
         ),
       ));
-    const supersededGameIds = suspendedGames.map((game) => game.id);
+    const supersededGameIds = [...new Set(suspendedGames.map((game) => game.id))].sort();
     if (supersededGameIds.length > 0) {
       const supersededAt = new Date().toISOString();
       await tx.update(schema.gameRunOwners)
@@ -244,13 +248,40 @@ export async function executeFreeGameDraw(
           inArray(schema.gameRunOwners.gameId, supersededGameIds),
           eq(schema.gameRunOwners.status, "active"),
         ));
-      await tx.update(schema.games)
+      const cancelledGames = await tx.update(schema.games)
         .set({ status: "cancelled", endedAt: supersededAt })
         .where(and(
           inArray(schema.games.id, supersededGameIds),
           eq(schema.games.status, "suspended"),
-        ));
-      supersededGameCount = supersededGameIds.length;
+        ))
+        .returning({ id: schema.games.id });
+      const cancelledIds = cancelledGames.map((g) => g.id).sort();
+      if (cancelledIds.length > 0) {
+        const openReservationOwners = await tx
+          .select({ userId: schema.creditReservations.userId })
+          .from(schema.creditReservations)
+          .where(
+            and(
+              eq(schema.creditReservations.state, "reserved"),
+              inArray(
+                sql<string>`coalesce(${schema.creditReservations.metadata}->>'activeGameId', ${schema.creditReservations.metadata}->>'gameId')`,
+                cancelledIds,
+              ),
+            ),
+          );
+        if (openReservationOwners.length > 0) {
+          await prelockGameCreditWalletsInTransaction(tx, {
+            userIds: openReservationOwners.map((row) => row.userId),
+          });
+        }
+        for (const cancelledId of cancelledIds) {
+          await refundFrontierSeatsOnGameCancelled(tx, {
+            gameId: cancelledId,
+            reason: "superseded_by_new_draw",
+          });
+        }
+      }
+      supersededGameCount = cancelledIds.length;
     }
     await tx.insert(schema.games).values({
       id: gameId,

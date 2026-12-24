@@ -257,9 +257,11 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     const [current] = tx ? await query.for("update") : await query;
     if (!current) throw new Error("Media job lease lost");
   };
+  let resolvedImageModel = job.renderContext.imageModel;
   try {
     await guard();
     const imageModel = job.renderContext.imageModel ?? await readGameVisualImageModel(db, job.gameId);
+    resolvedImageModel = imageModel;
     // Player-funded fixed-price/exempt upgrades atomically reconcile and advance any abandoned
     // crashed generation BEFORE resolving character variants or dispatching any further work,
     // and enforce ownership + retry eligibility up front.
@@ -586,7 +588,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
     const withinRetryWindow = !Number.isFinite(startedAtMs) || Date.now() - startedAtMs < 15 * 60_000;
     if (autoRecoverable && !isPermanentStructuralError && withinRetryWindow && job.owner) {
       const conservativeCostMicrousd = estimateVisualSceneQuote({
-        imageModel: job.renderContext.imageModel,
+        imageModel: resolvedImageModel,
         sceneCount: 1,
         panelCount: visualScenePanelCount(job.plan.cast.length),
         uncachedWolfForms: job.plan.cast.filter(member => Boolean(member.variant && !member.variant.resolved)).length,

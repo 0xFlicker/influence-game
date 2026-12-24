@@ -875,24 +875,57 @@ export async function operatorReleaseSuspendedGameCredits(
       );
     }
 
+    const [settlementRow] = await tx
+      .select({ gameId: schema.gameCompletionSettlements.gameId })
+      .from(schema.gameCompletionSettlements)
+      .where(eq(schema.gameCompletionSettlements.gameId, locked.id))
+      .limit(1);
+    if (settlementRow) {
+      throw new CustomGameHostingError(
+        "This game already has a completion settlement; recover completion instead of refunding.",
+        409,
+      );
+    }
+
     if (locked.gameKind === "werewolf") {
       const events = await readWerewolfEvents(tx, locked.id);
-      if (events.length > 0 && replayWerewolf(events).outcome) {
-        throw new CustomGameHostingError(
-          "This game already has a canonical outcome; recover completion instead of refunding.",
-          409,
-        );
-      }
-    } else {
-      const persisted = await getPersistedGameEvents(tx, locked.id);
-      if (persisted.status !== "invalid") {
-        const projection = getPersistedGameProjection(persisted);
-        if (projection.status !== "failed" && projection.summary?.retrospective.outcome) {
+      if (events.length > 0) {
+        let replayed: ReturnType<typeof replayWerewolf>;
+        try {
+          replayed = replayWerewolf(events);
+        } catch {
+          throw new CustomGameHostingError(
+            "Canonical Werewolf history could not be validated; inspect/repair history before releasing credits.",
+            409,
+          );
+        }
+        if (replayed.outcome) {
           throw new CustomGameHostingError(
             "This game already has a canonical outcome; recover completion instead of refunding.",
             409,
           );
         }
+      }
+    } else {
+      const persisted = await getPersistedGameEvents(tx, locked.id);
+      if (persisted.status === "invalid") {
+        throw new CustomGameHostingError(
+          "Canonical Influence history is invalid; inspect/repair history before releasing credits.",
+          409,
+        );
+      }
+      const projection = getPersistedGameProjection(persisted);
+      if (projection.status === "failed") {
+        throw new CustomGameHostingError(
+          "Canonical Influence projection failed; inspect/repair history before releasing credits.",
+          409,
+        );
+      }
+      if (projection.summary?.retrospective.outcome) {
+        throw new CustomGameHostingError(
+          "This game already has a canonical outcome; recover completion instead of refunding.",
+          409,
+        );
       }
     }
 

@@ -49,18 +49,29 @@ export function createModelPolicyRoutes(db: DrizzleDB) {
 
   app.post("/api/admin/model-policy/reset", async (c) => {
     let scope: "all" | "chains" | "tiers" = "all";
-    try {
-      const parsed = (await c.req.json()) as Record<string, unknown> | null;
-      if (parsed && typeof parsed.scope === "string") {
-        if (parsed.scope === "all" || parsed.scope === "chains" || parsed.scope === "tiers") {
-          scope = parsed.scope;
+    const rawBody = (await c.req.text()).trim();
+    if (rawBody.length > 0) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(rawBody);
+      } catch {
+        throw new ModelPolicyError("Request body must be valid JSON.", 400);
+      }
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new ModelPolicyError("Request body must be a JSON object.", 400);
+      }
+      const rec = parsed as Record<string, unknown>;
+      const unknownKeys = Object.keys(rec).filter((k) => k !== "scope");
+      if (unknownKeys.length > 0) {
+        throw new ModelPolicyError(`Unexpected reset field(s): ${unknownKeys.join(", ")}.`, 400);
+      }
+      if (rec.scope !== undefined) {
+        if (rec.scope === "all" || rec.scope === "chains" || rec.scope === "tiers") {
+          scope = rec.scope;
         } else {
           throw new ModelPolicyError("scope must be all, chains, or tiers.", 400);
         }
       }
-    } catch (error) {
-      if (error instanceof ModelPolicyError) throw error;
-      // Empty body defaults to "all".
     }
     const view = await resetAdminModelPolicy(db, c.get("user").id, scope);
     return c.json(view);

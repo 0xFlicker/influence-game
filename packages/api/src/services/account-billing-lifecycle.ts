@@ -4,11 +4,16 @@ import type { StripeMode } from "../db/billing-schema.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import {
   parseCustomHostBilling,
+  prelockGameCreditWalletsInTransaction,
   refundFrontierSeatOnLeaveInTransaction,
   refundFrontierSeatsOnGameCancelled,
 } from "./frontier-seat-billing.js";
 import { stripSeatModelOverrideFromConfig } from "./game-model-routing.js";
-import { expireMonthlyAllowanceOnCancellation } from "./house-credits.js";
+import {
+  expireMonthlyAllowanceOnCancellation,
+  refundHouseCredits,
+} from "./house-credits.js";
+import { ownerLearningReviewReservationId } from "./owner-learning-models.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
@@ -209,6 +214,27 @@ export async function applyLockedWaitingGamesTeardownInTransaction(
   const cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
   let refundedGuestSeatsCount = 0;
 
+  // Pre-lock all involved credit wallets (every guest with an open reservation in the
+  // locked waiting games plus the target user) in globally sorted ascending userId order
+  // BEFORE any per-game refund or wallet expiration so multi-wallet lock order can never
+  // invert against concurrent game starts/settlements (G-SEC-002).
+  const lockedGameIds = lockedGames.map((g) => g.id);
+  const openReservationOwners = await tx
+    .select({ userId: schema.creditReservations.userId })
+    .from(schema.creditReservations)
+    .where(
+      and(
+        eq(schema.creditReservations.state, "reserved"),
+        inArray(
+          sql<string>`coalesce(${schema.creditReservations.metadata}->>'activeGameId', ${schema.creditReservations.metadata}->>'gameId')`,
+          lockedGameIds,
+        ),
+      ),
+    );
+  await prelockGameCreditWalletsInTransaction(tx, {
+    userIds: [input.userId, ...openReservationOwners.map((row) => row.userId)],
+  });
+
   for (const game of lockedGames) {
     // Re-verify under lock: never mutate a game that crossed its start boundary concurrently.
     if (game.status !== "waiting" || game.startedAt !== null) {
@@ -329,6 +355,22 @@ export async function teardownAccountWaitingGamesInTransaction(
     includeGuestSeats: input.removeWaitingGuestSeats,
   });
   const lockedGames = await lockAccountWaitingGamesInTransaction(tx, candidateIds);
+  // Acquire owned `agent_profiles` locks in ascending id order BEFORE any `credit_accounts`
+  // locks to preserve the global `games -> agent_profiles -> credit_accounts` lock order (G-SEC-001).
+  if (input.reason === "account_deleted") {
+    const ownedProfiles = await tx
+      .select({ id: schema.agentProfiles.id })
+      .from(schema.agentProfiles)
+      .where(eq(schema.agentProfiles.userId, input.userId))
+      .orderBy(asc(schema.agentProfiles.id))
+      .for("update");
+    if (ownedProfiles.length > 0) {
+      await tx
+        .update(schema.agentProfiles)
+        .set({ publicImpressionsEnabled: false })
+        .where(inArray(schema.agentProfiles.id, ownedProfiles.map((p) => p.id)));
+    }
+  }
   return applyLockedWaitingGamesTeardownInTransaction(tx, lockedGames, input);
 }
 
@@ -389,6 +431,68 @@ export async function teardownAccountSubscriptionsAndWalletInTransaction(
     enqueuedSubscriptionCancellations.push(sub.stripeSubscriptionId);
   }
 
+  // 1b. Expire any pending/open checkout operations so unbanned users are never stuck on
+  //     pre-ban open subscription checkouts (G-SEC-003).
+  await tx
+    .update(schema.billingCheckoutOperations)
+    .set({ status: "expired", updatedAt: now })
+    .where(
+      and(
+        eq(schema.billingCheckoutOperations.userId, input.userId),
+        inArray(schema.billingCheckoutOperations.status, ["pending", "open"]),
+      ),
+    );
+
+  // 1c. Supersede any unresolved Owner Learning Reviews (queued/retry_queued/running/failed)
+  //     so workers stop burning LLM tokens and refund any open review reservations BEFORE
+  //     expiring monthly credits and pausing the wallet (G-MEM-006).
+  const openLearningReviews = await tx
+    .update(schema.agentLearningReviews)
+    .set({
+      resolution: "superseded",
+      resolvedAt: now,
+      retryable: false,
+      leaseTokenHash: null,
+      leaseExpiresAt: null,
+      capacitySubstatus: null,
+      updatedAt: now,
+    })
+    .where(
+      and(
+        eq(schema.agentLearningReviews.ownerUserId, input.userId),
+        isNull(schema.agentLearningReviews.resolvedAt),
+        inArray(schema.agentLearningReviews.analysisStatus, [
+          "queued",
+          "retry_queued",
+          "running",
+          "failed",
+        ]),
+      ),
+    )
+    .returning({ id: schema.agentLearningReviews.id });
+
+  for (const review of openLearningReviews) {
+    const reservationId = ownerLearningReviewReservationId(review.id);
+    const [reservation] = await tx
+      .select({ id: schema.creditReservations.id, state: schema.creditReservations.state })
+      .from(schema.creditReservations)
+      .where(
+        and(
+          eq(schema.creditReservations.id, reservationId),
+          eq(schema.creditReservations.userId, input.userId),
+        ),
+      )
+      .limit(1);
+    if (reservation?.state === "reserved") {
+      await refundHouseCredits(tx, {
+        reservationId,
+        userId: input.userId,
+        description: `100% refund for Owner Learning Review canceled by ${input.reason}`,
+        metadata: { reviewId: review.id, reason: input.reason },
+      });
+    }
+  }
+
   // 2. Expire monthly allowance (preserving purchased credits for unban) and pause wallet.
   const [existingWallet] = await tx
     .select({
@@ -445,14 +549,6 @@ export async function teardownAccountSubscriptionsAndWalletInTransaction(
       ),
     )
     .returning({ id: schema.agentMemoryCompactionJobs.id });
-
-  // 4. Disable public cast impressions on owned agents when deleted.
-  if (input.reason === "account_deleted") {
-    await tx
-      .update(schema.agentProfiles)
-      .set({ publicImpressionsEnabled: false })
-      .where(eq(schema.agentProfiles.userId, input.userId));
-  }
 
   if (enqueuedSubscriptionCancellations.length > 0) {
     fireAndForgetAsyncJob("account_deletion", input.userId, { delaySeconds: 2 });

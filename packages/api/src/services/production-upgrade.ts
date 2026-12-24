@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import type { GameMediaProductionFlags } from "@influence/engine/house-participation";
 import { MILLICREDITS_PER_CREDIT } from "@influence/engine/credit-metering";
+import { DEFAULT_VISUAL_IMAGE_MODEL } from "@influence/engine/visual-mode";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { AudioTrackConflict, preflightSparseAudioGenerate } from "./audio-tracks.js";
@@ -849,6 +850,7 @@ export async function quoteGameProductionUpgrade(
     thinking: true,
     visuals: true,
     audio: true,
+    imageModel: DEFAULT_VISUAL_IMAGE_MODEL,
     autoPublishVerified: true,
   });
 
@@ -1131,6 +1133,7 @@ export async function enqueueGameProductionUpgrade(
       thinking: true,
       visuals: true,
       audio: true,
+      imageModel: DEFAULT_VISUAL_IMAGE_MODEL,
       autoPublishVerified: true,
     });
     const expectedUpgradePlanHash = computeUpgradePlanHash(
@@ -1155,6 +1158,7 @@ export async function enqueueGameProductionUpgrade(
             thinking: true,
             visuals: input.includeVisuals,
             audio: input.includeAudio,
+            imageModel: DEFAULT_VISUAL_IMAGE_MODEL,
             autoPublishVerified: true,
           });
 
@@ -1306,6 +1310,7 @@ export async function enqueueGameProductionUpgrade(
           thinking: true,
           visuals: input.includeVisuals,
           audio: input.includeAudio,
+          imageModel: DEFAULT_VISUAL_IMAGE_MODEL,
           includeStaleVisuals: input.includeVisuals,
           autoPublishVerified: true,
         },

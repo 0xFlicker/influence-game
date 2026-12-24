@@ -114,6 +114,8 @@ export type GameOwnerClaimResult =
       | RosterFreezeErrorCode
       | "stale_owner"
       | "insufficient_credits"
+      | "credit_account_paused"
+      | "operator_exemption_revoked"
       | "deployment_admission_closed"
       | "deployment_admission_unavailable"
       | "provider_admission_closed"
@@ -832,11 +834,19 @@ async function transitionWaitingGameToInProgress(
     return claim;
   } catch (error) {
     if (error instanceof FrontierSeatBillingError) {
+      const mappedCode =
+        error.code === "credit_account_paused"
+        || error.code === "operator_exemption_revoked"
+        || error.code === "insufficient_credits"
+          ? error.code
+          : error.status === 402
+            ? "insufficient_credits"
+            : undefined;
       return {
         ok: false,
         error: error.message,
         statusCode: error.status,
-        code: error.status === 402 ? "insufficient_credits" : undefined,
+        code: mappedCode,
         retryable: false,
       };
     }

@@ -300,12 +300,16 @@ export function AdminBillingMarginPanel() {
             <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
               <div className="text-[11px] uppercase tracking-wider text-white/45">Gameplay Margin</div>
               <div className="mt-1.5 font-mono text-xl font-semibold text-emerald-300 tabular-nums">
-                {visibleData.paidGamesMargin.grossMarginPct !== null
-                  ? `${visibleData.paidGamesMargin.grossMarginPct}%`
-                  : "—"}
+                {(visibleData.paidGamesMargin.incompleteCostGameCount ?? 0) > 0
+                  ? "Incomplete"
+                  : visibleData.paidGamesMargin.grossMarginPct !== null
+                    ? `${visibleData.paidGamesMargin.grossMarginPct}%`
+                    : "—"}
               </div>
               <div className="text-xs font-mono text-white/45 mt-0.5">
-                {formatUsd(visibleData.paidGamesMargin.providerCostUsd)} COGS · {visibleData.paidGamesMargin.paidGameCount} game{visibleData.paidGamesMargin.paidGameCount === 1 ? "" : "s"}
+                {(visibleData.paidGamesMargin.incompleteCostGameCount ?? 0) > 0
+                  ? `${formatUsd(visibleData.paidGamesMargin.providerCostUsd)} known · ${visibleData.paidGamesMargin.incompleteCostGameCount} missing cost`
+                  : `${formatUsd(visibleData.paidGamesMargin.providerCostUsd)} COGS · ${visibleData.paidGamesMargin.paidGameCount} game${visibleData.paidGamesMargin.paidGameCount === 1 ? "" : "s"}`}
               </div>
             </div>
 

@@ -6,6 +6,7 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { lifecycleDefaultManifest, MODEL_LIFECYCLE_KEY, readModelLifecycle, type ModelLifecycleSettings } from "./model-lifecycle-settings.js";
+import { migrateModelPolicyManifestsInTransaction } from "./model-policy-settings.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
@@ -271,6 +272,21 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     const next = { cutoffs: { ...settings.cutoffs, [change.sourceCatalogId]: rule }, defaultManifest: plan.defaults.changed ? plan.defaults.after : settings.defaultManifest };
     await tx.insert(schema.appSettings).values({ key: MODEL_LIFECYCLE_KEY, value: JSON.stringify(next), updatedAt: approvedAt }).onConflictDoUpdate({
       target: schema.appSettings.key, set: { value: JSON.stringify(next), updatedAt: approvedAt },
+    });
+    await migrateModelPolicyManifestsInTransaction(tx, {
+      sourceCatalogId: change.sourceCatalogId,
+      replaceManifest: (entries) => {
+        const replaced: GameProviderManifestEntry[] = [];
+        for (const entry of entries) {
+          const catalogId = entry.catalogId === change.sourceCatalogId ? change.replacementCatalogId : entry.catalogId;
+          if (!replaced.some((item) => item.catalogId === catalogId)) {
+            replaced.push({ ...entry, catalogId });
+          }
+        }
+        return normalizeProviderManifest(replaced);
+      },
+      updatedAt: approvedAt,
+      updatedBy: userId,
     });
     return { rule, migratedLobbyIds };
   });

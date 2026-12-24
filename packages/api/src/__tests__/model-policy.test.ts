@@ -1692,4 +1692,73 @@ describe("Admin Model Policy Control Plane & Custom Wizard Rules", () => {
     expect(f10JoinRow?.state).toBe("refunded");
     expect(f10StartRow).toBeUndefined();
   });
+
+  test("PR Preflight regressions (F-013, G-MEM-003, G-MEM-008): reset rejects malformed/non-string scope, readModelPolicy survives removed catalog IDs, and tier overrides reject unsupported aliases", async () => {
+    const admin = await createUser({ admin: true });
+    const policyApp = createModelPolicyRoutes(db);
+
+    // G-MEM-008: katana:gpt-6-luna alias rejected in tier overrides
+    const badTierRes = await policyApp.request("/api/admin/model-policy", {
+      method: "PUT",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        tierOverrides: {
+          "katana:gpt-6-luna": { tier: "pro_included" },
+        },
+      }),
+    });
+    expect(badTierRes.status).toBe(400);
+
+    // F-013 / G-MEM-009: malformed JSON and non-string scope rejected with 400 (not silently resetting "all")
+    const badJsonReset = await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: '{"scope":"tiers',
+    });
+    expect(badJsonReset.status).toBe(400);
+
+    const badScopeReset = await policyApp.request("/api/admin/model-policy/reset", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ scope: ["tiers"] }),
+    });
+    expect(badScopeReset.status).toBe(400);
+
+    // G-MEM-003: corrupted/removed catalog ID in stored app_settings falls back safely instead of 500
+    await db
+      .insert(schema.appSettings)
+      .values({
+        key: "model_policy",
+        value: JSON.stringify({
+          influenceManifest: [{ catalogId: "removed-provider:deleted-model-99" }],
+          tierOverrides: {},
+        }),
+        updatedAt: new Date().toISOString(),
+      })
+      .onConflictDoUpdate({
+        target: schema.appSettings.key,
+        set: {
+          value: JSON.stringify({
+            influenceManifest: [{ catalogId: "removed-provider:deleted-model-99" }],
+            tierOverrides: {},
+          }),
+          updatedAt: new Date().toISOString(),
+        },
+      });
+    const viewRes = await policyApp.request("/api/admin/model-policy", {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    });
+    expect(viewRes.status).toBe(200);
+    const viewBody = (await viewRes.json()) as { effective: { influenceDefault: unknown[] } };
+    expect(viewBody.effective.influenceDefault.length).toBeGreaterThan(0);
+  });
 });

@@ -154,6 +154,7 @@ export function createBillingRoutes(
     const items = await listBillingCatalog(db, config.mode);
     return c.json({
       stripeConfigured: config.configured,
+      checkoutConfigured: config.webhookConfigured,
       stripeMode: config.mode,
       items,
     });
@@ -201,6 +202,13 @@ export function createBillingRoutes(
 
   app.post("/api/billing/checkout/subscription", async (c) => {
     const config = getConfig();
+    if (!config.webhookConfigured) {
+      throw new BillingError(
+        "stripe_webhook_not_configured",
+        "Stripe checkout is temporarily unavailable until webhook fulfillment is configured.",
+        503,
+      );
+    }
     const client = getStripeClient(config);
     const user = c.get("user");
     const body = await parseJsonObject(c);
@@ -238,6 +246,13 @@ export function createBillingRoutes(
 
   app.post("/api/billing/checkout/credit-pack", async (c) => {
     const config = getConfig();
+    if (!config.webhookConfigured) {
+      throw new BillingError(
+        "stripe_webhook_not_configured",
+        "Stripe checkout is temporarily unavailable until webhook fulfillment is configured.",
+        503,
+      );
+    }
     const client = getStripeClient(config);
     const user = c.get("user");
     const body = await parseJsonObject(c);

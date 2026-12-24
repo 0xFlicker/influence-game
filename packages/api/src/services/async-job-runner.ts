@@ -92,7 +92,7 @@ import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worke
 import {
   claimAgentMemoryCompactionJob,
   createOpenAIAgentMemoryCompactionProvider,
-  runClaimedAgentMemoryCompactionJob,
+  runClaimedAgentMemoryCompactionJobWithHeartbeat,
 } from "./agent-memory.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
@@ -1550,7 +1550,7 @@ export async function executeAsyncJob(
       if (!claim) {
         return { kind: envelope.kind, targetId: envelope.targetId, status: "idle" };
       }
-      const outcome = await runClaimedAgentMemoryCompactionJob(db, claim, {
+      const outcome = await runClaimedAgentMemoryCompactionJobWithHeartbeat(db, claim, {
         provider,
         signal,
       });

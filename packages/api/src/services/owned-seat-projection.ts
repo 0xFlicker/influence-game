@@ -304,20 +304,28 @@ export async function admitOwnedSeatInTransaction(
     gameId: game.id,
     agentId: input.agentProfileId,
   });
+  const shouldReserveOnJoin = input.reserveFrontierOnJoin ?? game.trackType !== "free";
   let modelPreference;
   try {
     modelPreference = input.useDefaultModel
       ? ("default" as const)
       : await authorizedModelPreference(tx, input.userId, projection.profile.modelPreference);
   } catch (error) {
-    throw projectionError(
-      error instanceof Error ? error.message : "Model access denied",
-      "rated_roster_invalid",
-      "model_incompatible",
-    );
+    // Scheduled Daily Free draws (where standing queue entries may outlive a Game Master Pass)
+    // gracefully downgrade entitlement-gated model preferences to "default" instead of rolling back
+    // the entire draw for every queued player (F-006). Interactive joins still fail fast.
+    if (!shouldReserveOnJoin && game.trackType === "free") {
+      modelPreference = "default" as const;
+    } else {
+      throw projectionError(
+        error instanceof Error ? error.message : "Model access denied",
+        "rated_roster_invalid",
+        "model_incompatible",
+      );
+    }
   }
   const seatId = input.playerId ?? randomUUID();
-  let authorizedFrontierCredits = input.useDefaultModel
+  let authorizedFrontierCredits = input.useDefaultModel || modelPreference === "default"
     ? 0
     : await resolveSeatAuthorizedFrontierCredits(tx, {
         modelPreference,
@@ -327,7 +335,6 @@ export async function admitOwnedSeatInTransaction(
         acceptedMaxFrontierCredits: input.acceptedMaxFrontierCredits,
       });
 
-  const shouldReserveOnJoin = input.reserveFrontierOnJoin ?? game.trackType !== "free";
   if (shouldReserveOnJoin) {
     const parsedConfig = (() => {
       try {

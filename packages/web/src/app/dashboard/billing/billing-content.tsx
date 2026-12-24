@@ -3,101 +3,26 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import { allocateRoundedSplitCredits } from "@influence/engine/credit-metering";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { ApiError } from "@/lib/api";
 import {
+  formatExactMillicredits,
+  formatLedgerBalanceAfter,
+  formatLedgerSignedDelta,
+  formatLedgerSplitDeltas,
   getUserBillingWallet,
   openBillingPortal,
   resolveWalletDisplayBalances,
-  type CreditLedgerEntry,
   type UserBillingSummary,
 } from "@/lib/billing-api";
 
-export { resolveWalletDisplayBalances };
-
-/**
- * Formats a non-negative millicredit magnitude as the nearest whole credit
- * (e.g. `1_534_248 -> "1,534 cr"`, `73_512 -> "74 cr"`).
- */
-export function formatExactMillicredits(millicredits: number): string {
-  const whole = Math.round(Math.abs(millicredits) / 1_000);
-  return `${whole.toLocaleString()} cr`;
-}
-
-export function formatLedgerSignedDelta(
-  millicredits: number | null | undefined,
-  fallbackWholeCredits: number,
-): string {
-  if (millicredits === null) return "—";
-  if (typeof millicredits === "number") {
-    if (millicredits === 0) return "—";
-    const sign = millicredits > 0 ? "+" : "-";
-    const whole = Math.max(1, Math.round(Math.abs(millicredits) / 1_000));
-    return `${sign}${whole.toLocaleString()} cr`;
-  }
-  if (fallbackWholeCredits === 0) return "—";
-  return `${fallbackWholeCredits > 0 ? "+" : ""}${fallbackWholeCredits.toLocaleString()} cr`;
-}
-
-function formatWholeSignedCredits(wholeCredits: number): string {
-  if (wholeCredits === 0) return "—";
-  return `${wholeCredits > 0 ? "+" : "-"}${Math.abs(wholeCredits).toLocaleString()} cr`;
-}
-
-/**
- * Formats a ledger row's Monthly and Purchased delta columns together so split debits
- * (e.g. -500 mCr monthly + -500 mCr purchased = -1 cr) always sum to the exact rounded total.
- */
-export function formatLedgerSplitDeltas(entry: CreditLedgerEntry): {
-  monthly: string;
-  purchased: string;
-} {
-  if (
-    entry.monthlyDeltaMillicredits === null
-    && entry.purchasedDeltaMillicredits === null
-  ) {
-    return { monthly: "—", purchased: "—" };
-  }
-  if (
-    typeof entry.monthlyDeltaMillicredits === "number"
-    && typeof entry.purchasedDeltaMillicredits === "number"
-  ) {
-    const split = allocateRoundedSplitCredits(
-      entry.monthlyDeltaMillicredits,
-      entry.purchasedDeltaMillicredits,
-    );
-    return {
-      monthly: formatWholeSignedCredits(split.monthly),
-      purchased: formatWholeSignedCredits(split.purchased),
-    };
-  }
-  return {
-    monthly: formatLedgerSignedDelta(entry.monthlyDeltaMillicredits, entry.monthlyDelta),
-    purchased: formatLedgerSignedDelta(entry.purchasedDeltaMillicredits, entry.purchasedDelta),
-  };
-}
-
-export function formatLedgerBalanceAfter(entry: CreditLedgerEntry): string {
-  if (entry.entryType === "admin_telemetry") {
-    return "Admin metered";
-  }
-  if (
-    entry.grantBalanceAfterMillicredits === null ||
-    entry.purchasedBalanceAfterMillicredits === null
-  ) {
-    return "—";
-  }
-  if (
-    typeof entry.grantBalanceAfterMillicredits === "number" &&
-    typeof entry.purchasedBalanceAfterMillicredits === "number"
-  ) {
-    return formatExactMillicredits(
-      entry.grantBalanceAfterMillicredits + entry.purchasedBalanceAfterMillicredits,
-    );
-  }
-  return `${(entry.monthlyBalanceAfter + entry.purchasedGrantAfter).toLocaleString()} cr`;
-}
+export {
+  formatExactMillicredits,
+  formatLedgerBalanceAfter,
+  formatLedgerSignedDelta,
+  formatLedgerSplitDeltas,
+  resolveWalletDisplayBalances,
+};
 
 function formatUsd(cents: number): string {
   const dollars = cents / 100;
@@ -124,6 +49,7 @@ export function BillingContent() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const actionBusyRef = useRef(false);
   const [actionError, setActionError] = useState<string | null>(null);
   const pollAttemptsRef = useRef(0);
 
@@ -158,20 +84,25 @@ export function BillingContent() {
     );
   }, [summary, operationParam]);
 
+  const subscriptionGrantFulfilled =
+    returnedOperation?.kind === "subscription"
+      ? returnedOperation.allowanceFulfilled === true
+      : returnedOperation?.status === "completed";
+
   useEffect(() => {
     if (checkoutParam !== "success" || !summary) return;
-    const isConfirmed =
-      returnedOperation?.status === "completed" ||
+    const isTerminal =
+      (returnedOperation?.status === "completed" && subscriptionGrantFulfilled) ||
       returnedOperation?.status === "failed" ||
       returnedOperation?.status === "expired";
-    if (isConfirmed || pollAttemptsRef.current >= 8) return;
+    if (isTerminal || pollAttemptsRef.current >= 10) return;
 
     const timer = setTimeout(() => {
       pollAttemptsRef.current += 1;
       void loadWallet();
     }, 1500);
     return () => clearTimeout(timer);
-  }, [checkoutParam, summary, returnedOperation, loadWallet]);
+  }, [checkoutParam, summary, returnedOperation, subscriptionGrantFulfilled, loadWallet]);
 
   const subscriptionItem = useMemo(
     () => summary?.catalog.find((item) => item.kind === "subscription") ?? null,
@@ -179,6 +110,8 @@ export function BillingContent() {
   );
 
   async function handleManageBilling() {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionError(null);
     setActionBusy("portal");
     try {
@@ -190,6 +123,7 @@ export function BillingContent() {
           ? err.message
           : "Could not open Stripe billing portal.",
       );
+      actionBusyRef.current = false;
       setActionBusy(null);
     }
   }
@@ -280,10 +214,30 @@ export function BillingContent() {
           role="status"
           className="influence-panel rounded-xl border border-emerald-400/35 bg-emerald-950/20 p-4 text-sm"
         >
-          {returnedOperation?.status === "completed" ? (
+          {returnedOperation?.status === "completed" && subscriptionGrantFulfilled ? (
             <p className="text-emerald-200">
               Payment confirmed by Stripe. Your account and House Credits balance
               are up to date.
+            </p>
+          ) : returnedOperation?.status === "completed" &&
+            returnedOperation.kind === "subscription" ? (
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-emerald-100">
+                Subscription payment confirmed — finalizing your monthly House
+                Credits allowance with Stripe…
+              </p>
+              <button
+                type="button"
+                onClick={() => void loadWallet()}
+                className="influence-button-secondary px-3 py-1.5 rounded-lg text-xs"
+              >
+                Refresh status
+              </button>
+            </div>
+          ) : returnedOperation?.status === "expired" ? (
+            <p className="text-amber-200">
+              This checkout session expired before payment completed. No charges
+              were made.
             </p>
           ) : returnedOperation?.status === "failed" ? (
             <p className="text-red-300">
@@ -413,11 +367,12 @@ export function BillingContent() {
                   ? (subscriptionItem?.name ?? "Game Master Pass")
                   : "Free Contender"}
               </h2>
-              {entitlements.gameMasterActive && subscriptionItem && (
-                <span className="font-mono text-sm font-semibold text-accent">
-                  {formatUsd(subscriptionItem.unitAmountCents)}/mo
-                </span>
-              )}
+              {entitlements.gameMasterActive &&
+                typeof subscription?.unitAmountCents === "number" && (
+                  <span className="font-mono text-sm font-semibold text-accent">
+                    {formatUsd(subscription.unitAmountCents)}/mo
+                  </span>
+                )}
               {entitlements.gameMasterActive && (
                 <span className="rounded-full bg-emerald-500/15 border border-emerald-400/40 px-2.5 py-0.5 text-xs font-medium text-emerald-200">
                   Active

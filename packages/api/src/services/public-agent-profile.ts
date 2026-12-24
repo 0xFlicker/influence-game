@@ -189,7 +189,11 @@ export async function readPublicAgentImpressions(
       opponentName = preview.name;
       opponentAvatarUrl = preview.avatarUrl;
       opponentProfileHref = preview.profileHref;
-    } else if (q.opponentAvatarUrl && q.opponentAvatarUrl.startsWith("/")) {
+    } else if (
+      q.opponentAvatarUrl
+      && q.opponentAvatarUrl.startsWith("/")
+      && !q.opponentAvatarUrl.startsWith("//")
+    ) {
       opponentAvatarUrl = q.opponentAvatarUrl;
     }
 

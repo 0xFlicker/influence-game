@@ -620,19 +620,26 @@ export async function banProviderIdentity(
     };
   });
 
+  const postCommitTasks: Promise<unknown>[] = [];
   if (projectionTarget) {
     const target = projectionTarget as DeletedAccountProjectionTarget;
-    await syncUserAuthSnapshotToCloud(db, target.userId, {
-      revokedBeforeMs: Date.now(),
-      clearOwnerLearningMcp: true,
-    });
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "player_visibility_changed",
-      ...target,
-    });
-    await refreshCancelledWaitingLobbiesPostCommit(db, cancelledWaitingGames);
+    postCommitTasks.push(
+      syncUserAuthSnapshotToCloud(db, target.userId, {
+        revokedBeforeMs: Date.now(),
+        clearOwnerLearningMcp: true,
+      }),
+      refreshPublicProjectionsBestEffort(db, {
+        kind: "player_visibility_changed",
+        ...target,
+      }),
+      refreshCancelledWaitingLobbiesPostCommit(db, cancelledWaitingGames),
+    );
   }
-  await bestEffortRevokeClerkSessions(clerkSubjects);
+  postCommitTasks.push(bestEffortRevokeClerkSessions(clerkSubjects));
+  const settled = await Promise.allSettled(postCommitTasks);
+  if (projectionTarget && settled[0]?.status === "rejected") {
+    throw settled[0].reason;
+  }
 
   return outcome;
 }

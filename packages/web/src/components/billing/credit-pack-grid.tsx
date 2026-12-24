@@ -43,7 +43,7 @@ function packSubtitle(item: BillingCatalogItem): string {
     case "credit_pack_2600":
       return "Built for regular hosts and scene upgrades.";
     case "credit_pack_5500":
-      return "Maximum credit value for heavy hosts and video clips.";
+      return "Maximum credit value for heavy hosts and post-game scenes & voice audio.";
     default:
       return "One-time credit top-up.";
   }

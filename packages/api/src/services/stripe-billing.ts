@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import Stripe from "stripe";
-import { and, asc, desc, eq, inArray, isNull, ne, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasRole } from "../db/rbac.js";
 import type {
@@ -370,9 +370,28 @@ export async function syncBillingCatalogFromStripe(
       skippedProducts.push({ productId: product.id, reason: "default_price inactive or missing unit_amount" });
       continue;
     }
+    const normalizedCurrency = defaultPrice.currency.toLowerCase();
+    if (normalizedCurrency !== "usd") {
+      skippedProducts.push({
+        productId: product.id,
+        reason: `unsupported default_price currency=${normalizedCurrency} (expected usd)`,
+      });
+      continue;
+    }
     const isRecurring = Boolean(defaultPrice.recurring);
     if (rawKind === "subscription" && !isRecurring) {
       skippedProducts.push({ productId: product.id, reason: "subscription product requires recurring default_price" });
+      continue;
+    }
+    if (
+      rawKind === "subscription" &&
+      (defaultPrice.recurring?.interval !== "month" ||
+        (defaultPrice.recurring?.interval_count ?? 1) !== 1)
+    ) {
+      skippedProducts.push({
+        productId: product.id,
+        reason: `subscription default_price must bill monthly (interval=month, interval_count=1; got ${defaultPrice.recurring?.interval ?? "none"}/${String(defaultPrice.recurring?.interval_count ?? 1)})`,
+      });
       continue;
     }
     if (rawKind === "credit_pack" && isRecurring) {
@@ -395,7 +414,7 @@ export async function syncBillingCatalogFromStripe(
       stripeProductId: product.id,
       stripePriceId: defaultPrice.id,
       unitAmountCents: defaultPrice.unit_amount,
-      currency: defaultPrice.currency.toLowerCase(),
+      currency: normalizedCurrency,
       creditsGranted,
       rolloverCapMultiplier,
       activeForCheckout: true,
@@ -594,11 +613,59 @@ function sameRequestParams(
  * idempotency keys and exact stored parameters so retries are safe and duplicate
  * requests return the original session.
  */
+const NON_TERMINAL_SUBSCRIPTION_BLOCK_STATUSES = [
+  "active",
+  "trialing",
+  "past_due",
+  "unpaid",
+  "incomplete",
+  "paused",
+] as const;
+
+async function assertActiveBillingAccount(
+  dbOrTx: Pick<DrizzleDB, "select">,
+  userId: string,
+  options: { requireUnpausedWallet: boolean },
+): Promise<void> {
+  const [userRow] = await dbOrTx
+    .select({
+      id: schema.users.id,
+      deletedAt: schema.users.deletedAt,
+      bannedAt: schema.users.bannedAt,
+    })
+    .from(schema.users)
+    .where(eq(schema.users.id, userId))
+    .limit(1);
+  if (!userRow || userRow.deletedAt || userRow.bannedAt) {
+    throw new BillingError(
+      "account_unavailable",
+      "Billing is unavailable for this account.",
+      403,
+    );
+  }
+  if (options.requireUnpausedWallet) {
+    const [walletRow] = await dbOrTx
+      .select({ paused: schema.creditAccounts.paused })
+      .from(schema.creditAccounts)
+      .where(eq(schema.creditAccounts.userId, userId))
+      .limit(1);
+    if (walletRow?.paused) {
+      throw new BillingError(
+        "credit_account_paused",
+        "Your House Credits wallet is paused and cannot start a new checkout.",
+        403,
+      );
+    }
+  }
+}
+
 export async function createBillingCheckout(
   db: DrizzleDB,
   client: StripeBillingClient,
   input: CreateCheckoutOperationInput,
 ) {
+  await assertActiveBillingAccount(db, input.userId, { requireUnpausedWallet: true });
+
   const [catalogItem] = await db
     .select()
     .from(schema.billingCatalogItems)
@@ -634,33 +701,43 @@ export async function createBillingCheckout(
     name: input.userDisplayName,
   });
 
-  // Serialize subscription checkout admission per (userId, mode) so concurrent requests
-  // with distinct idempotency keys can never produce two payable recurring sessions.
-  const admission = await db.transaction(async (tx) => {
-    if (catalogItem.kind === "subscription") {
-      await tx.execute(
-        sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_checkout:' || ${input.mode} || ':' || ${input.userId}))`,
-      );
-      const [activeSub] = await tx
-        .select()
-        .from(schema.billingSubscriptions)
-        .where(
-          and(
-            eq(schema.billingSubscriptions.userId, input.userId),
-            eq(schema.billingSubscriptions.stripeMode, input.mode),
-            inArray(schema.billingSubscriptions.status, [
-              ...ACTIVE_SUBSCRIPTION_STATUSES,
-            ]),
-          ),
+  // Serialize subscription checkout admission per (userId, mode) and credit-pack admission per
+  // (userId, mode, idempotencyKey) so concurrent requests never create duplicate sessions or 23505s.
+  const runAdmission = async () =>
+    db.transaction(async (tx) => {
+      await assertActiveBillingAccount(tx, input.userId, { requireUnpausedWallet: true });
+
+      if (catalogItem.kind === "subscription") {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_checkout:' || ${input.mode} || ':' || ${input.userId}))`,
         );
-      if (activeSub) {
-        throw new BillingError(
-          "subscription_already_active",
-          "You already have an active Game Master Pass. Use Manage Billing to update or cancel.",
-          409,
+        const [nonTerminalSub] = await tx
+          .select()
+          .from(schema.billingSubscriptions)
+          .where(
+            and(
+              eq(schema.billingSubscriptions.userId, input.userId),
+              eq(schema.billingSubscriptions.stripeMode, input.mode),
+              inArray(schema.billingSubscriptions.status, [
+                ...NON_TERMINAL_SUBSCRIPTION_BLOCK_STATUSES,
+              ]),
+            ),
+          )
+          .limit(1);
+        if (nonTerminalSub) {
+          throw new BillingError(
+            "subscription_already_active",
+            isSubscriptionEntitled(nonTerminalSub.status)
+              ? "You already have an active Game Master Pass. Use Manage Billing to update or cancel."
+              : `Your existing Game Master Pass subscription is ${nonTerminalSub.status}. Use Manage Billing to resolve payment or cancel before starting a new subscription.`,
+            409,
+          );
+        }
+      } else {
+        await tx.execute(
+          sql`SELECT pg_advisory_xact_lock(hashtext('stripe_pack_checkout:' || ${input.mode} || ':' || ${input.userId} || ':' || ${idempotencyKey}))`,
         );
       }
-    }
 
     const nowMs = Date.now();
     const nowIso = new Date(nowMs).toISOString();
@@ -940,10 +1017,23 @@ export async function createBillingCheckout(
                 "This checkout session expired before completion. Please start a new checkout.",
                 409,
               ),
+              reconcileOpenOperation: null,
               reusedRedirect: null,
               operation: null,
             };
           }
+        } else if (
+          outstanding.status === "open" &&
+          outstanding.stripeSessionId &&
+          (!withinOpenSessionTtl || outstanding.catalogItemId !== catalogItem.id)
+        ) {
+          // Reconcile stale/past-TTL/rotated-price open sessions directly with Stripe outside
+          // this transaction so missed `checkout.session.expired` webhooks never lock a user out.
+          return {
+            reconcileOpenOperation: outstanding,
+            reusedRedirect: null,
+            operation: null,
+          };
         } else {
           throw new BillingError(
             "subscription_checkout_in_progress",
@@ -1011,8 +1101,77 @@ export async function createBillingCheckout(
       })
       .returning();
 
-    return { reusedRedirect: null, operation: inserted! };
+    return { reusedRedirect: null, operation: inserted!, reconcileOpenOperation: null };
   });
+
+  let admission = await runAdmission();
+
+  if ("reconcileOpenOperation" in admission && admission.reconcileOpenOperation) {
+    const staleOpen = admission.reconcileOpenOperation;
+    let remoteSession: Stripe.Checkout.Session | null = null;
+    let remoteSubscription: Stripe.Subscription | null = null;
+    let remoteMissing = false;
+    try {
+      remoteSession = await client.retrieveCheckoutSession(staleOpen.stripeSessionId!);
+      const subId = stripeIdOf(remoteSession.subscription);
+      if (subId) {
+        remoteSubscription = await client.retrieveSubscription(subId);
+      }
+    } catch (error) {
+      const statusCode =
+        error && typeof error === "object" && "statusCode" in error
+          ? (error as { statusCode?: number }).statusCode
+          : undefined;
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: string }).code
+          : undefined;
+      if (statusCode === 404 || code === "resource_missing") {
+        remoteMissing = true;
+      } else {
+        throw new BillingError(
+          "subscription_checkout_in_progress",
+          "A Game Master Pass checkout is already in progress. Finish or cancel your existing checkout session first.",
+          409,
+        );
+      }
+    }
+
+    if (remoteMissing || remoteSession?.status === "expired") {
+      const expireNow = new Date().toISOString();
+      await db
+        .update(schema.billingCheckoutOperations)
+        .set({ status: "expired", updatedAt: expireNow })
+        .where(
+          and(
+            eq(schema.billingCheckoutOperations.id, staleOpen.id),
+            eq(schema.billingCheckoutOperations.status, "open"),
+          ),
+        );
+      admission = await runAdmission();
+    } else if (remoteSession && (remoteSession.status === "complete" || remoteSession.payment_status === "paid")) {
+      await db.transaction(async (tx) => {
+        await applyFreshCheckoutSessionInTx(
+          tx,
+          input.mode,
+          "checkout.session.completed",
+          remoteSession!,
+          remoteSubscription,
+        );
+      });
+      throw new BillingError(
+        "subscription_already_active",
+        "Your Game Master Pass checkout has already completed. Refresh billing to view your subscription.",
+        409,
+      );
+    } else {
+      throw new BillingError(
+        "subscription_checkout_in_progress",
+        "A Game Master Pass checkout is already in progress. Finish or cancel your existing checkout session first.",
+        409,
+      );
+    }
+  }
 
   if ("terminalError" in admission && admission.terminalError) {
     throw admission.terminalError;
@@ -1266,6 +1425,8 @@ export async function createBillingPortalSession(
     mode: StripeMode;
   },
 ) {
+  await assertActiveBillingAccount(db, input.userId, { requireUnpausedWallet: false });
+
   const [customer] = await db
     .select()
     .from(schema.billingCustomers)
@@ -1362,11 +1523,17 @@ async function syncFreshSubscriptionInTx(
       and(
         eq(schema.billingCatalogItems.stripeMode, mode),
         eq(schema.billingCatalogItems.stripePriceId, period.priceId),
+        eq(schema.billingCatalogItems.stripeProductId, period.productId),
+        eq(schema.billingCatalogItems.kind, "subscription"),
       ),
     );
+  if (!catalogItem) {
+    // Ignore unrelated Stripe subscriptions whose product/price is not a recognized
+    // House subscription catalog entry (including historical grandfathered rows).
+    return null;
+  }
 
-  const planId =
-    catalogItem?.planId ?? subscription.metadata?.planId ?? "game_master";
+  const planId = catalogItem.planId ?? "game_master";
   const now = new Date().toISOString();
 
   // Acquire a conflicting row lock on `users` BEFORE checking account status and BEFORE
@@ -1840,12 +2007,25 @@ async function applyFreshCheckoutSessionInTx(
     );
   }
   if (
-    typeof session.amount_subtotal === "number" &&
-    session.amount_subtotal !== operation.expectedAmountCents
+    session.currency &&
+    session.currency.toLowerCase() !== operation.expectedCurrency.toLowerCase()
+  ) {
+    throw new BillingError(
+      "checkout_currency_mismatch",
+      `Checkout currency ${session.currency} does not match expected ${operation.expectedCurrency}.`,
+      400,
+    );
+  }
+  if (
+    (session.payment_status === "paid" &&
+      (typeof session.amount_subtotal !== "number" ||
+        session.amount_subtotal !== operation.expectedAmountCents)) ||
+    (typeof session.amount_subtotal === "number" &&
+      session.amount_subtotal !== operation.expectedAmountCents)
   ) {
     throw new BillingError(
       "checkout_amount_mismatch",
-      `Checkout subtotal ${session.amount_subtotal} does not match expected ${operation.expectedAmountCents}.`,
+      `Checkout subtotal ${String(session.amount_subtotal)} does not match expected ${operation.expectedAmountCents}.`,
       400,
     );
   }
@@ -2036,6 +2216,7 @@ export async function readUserBillingSummary(
           expectedCurrency: schema.billingCheckoutOperations.expectedCurrency,
           creditsGranted: schema.billingCheckoutOperations.creditsGranted,
           status: schema.billingCheckoutOperations.status,
+          stripeSubscriptionId: schema.billingCheckoutOperations.stripeSubscriptionId,
           fulfilledAt: schema.billingCheckoutOperations.fulfilledAt,
           createdAt: schema.billingCheckoutOperations.createdAt,
         })
@@ -2060,25 +2241,118 @@ export async function readUserBillingSummary(
       resolveUserAgentRosterQuota(db, userId, config.mode),
     ]);
 
-  const activeSubscription =
+  const activeSubscriptionRow =
     subscriptions.find((s) => isSubscriptionEntitled(s.status)) ??
     subscriptions[0] ??
     null;
 
+  // Resolve the subscriber's actual recurring rate from `billing_catalog_items` (including
+  // historical inactive prices) so grandfathered subscribers see their true renewal price.
+  let subscriptionPriceMeta: { unitAmountCents: number; currency: string } | null = null;
+  if (activeSubscriptionRow?.stripePriceId) {
+    const [subCatalogRow] = await db
+      .select({
+        unitAmountCents: schema.billingCatalogItems.unitAmountCents,
+        currency: schema.billingCatalogItems.currency,
+      })
+      .from(schema.billingCatalogItems)
+      .where(
+        and(
+          eq(schema.billingCatalogItems.stripeMode, config.mode),
+          eq(schema.billingCatalogItems.stripePriceId, activeSubscriptionRow.stripePriceId),
+        ),
+      )
+      .limit(1);
+    if (subCatalogRow) {
+      subscriptionPriceMeta = {
+        unitAmountCents: subCatalogRow.unitAmountCents,
+        currency: subCatalogRow.currency,
+      };
+    }
+  }
+
+  // Determine whether each recent subscription checkout has received its monthly credit
+  // allowance (`invoice.paid` -> `sub-period:<subId>:...`), distinct from checkout completion.
+  const recentSubIds = [
+    ...new Set(
+      recentCheckouts
+        .filter((op) => op.kind === "subscription" && op.stripeSubscriptionId)
+        .map((op) => op.stripeSubscriptionId!),
+    ),
+  ];
+  const grantedSubIds = new Set<string>();
+  if (recentSubIds.length > 0) {
+    const grantRows = await db
+      .select({ idempotencyKey: schema.creditLedgerEntries.idempotencyKey })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.userId, userId),
+          eq(schema.creditLedgerEntries.operationKind, "subscription_grant"),
+          or(
+            ...recentSubIds.map(
+              (subId) => sql`${schema.creditLedgerEntries.idempotencyKey} LIKE ${`sub-period:${subId}:%`}`,
+            ),
+          ),
+        ),
+      );
+    for (const row of grantRows) {
+      if (!row.idempotencyKey) continue;
+      for (const subId of recentSubIds) {
+        if (row.idempotencyKey.startsWith(`sub-period:${subId}:`)) {
+          grantedSubIds.add(subId);
+        }
+      }
+    }
+  }
+
+  const safeSubscription = activeSubscriptionRow
+    ? {
+        stripeSubscriptionId: activeSubscriptionRow.stripeSubscriptionId,
+        planId: activeSubscriptionRow.planId,
+        status: activeSubscriptionRow.status,
+        currentPeriodStart: activeSubscriptionRow.currentPeriodStart,
+        currentPeriodEnd: activeSubscriptionRow.currentPeriodEnd,
+        cancelAt: activeSubscriptionRow.cancelAt,
+        cancelAtPeriodEnd: activeSubscriptionRow.cancelAtPeriodEnd,
+        canceledAt: activeSubscriptionRow.canceledAt,
+        lastSyncedAt: activeSubscriptionRow.lastSyncedAt,
+        unitAmountCents: subscriptionPriceMeta?.unitAmountCents ?? null,
+        currency: subscriptionPriceMeta?.currency ?? null,
+      }
+    : null;
+
+  const safeRecentCheckouts = recentCheckouts.map((op) => ({
+    id: op.id,
+    kind: op.kind,
+    catalogItemId: op.catalogItemId,
+    expectedAmountCents: op.expectedAmountCents,
+    expectedCurrency: op.expectedCurrency,
+    creditsGranted: op.creditsGranted,
+    status: op.status,
+    fulfilledAt: op.fulfilledAt,
+    allowanceFulfilled:
+      op.kind === "subscription"
+        ? Boolean(op.stripeSubscriptionId && grantedSubIds.has(op.stripeSubscriptionId))
+        : op.status === "completed",
+    createdAt: op.createdAt,
+  }));
+
   return {
     stripeConfigured: config.configured,
+    checkoutConfigured: config.webhookConfigured,
     stripeMode: config.mode,
     hasBillingCustomer: customer.length > 0,
     entitlements: {
-      gameMasterActive: isSubscriptionEntitled(activeSubscription?.status),
-      planId: isSubscriptionEntitled(activeSubscription?.status)
-        ? activeSubscription!.planId
+      gameMasterActive: isSubscriptionEntitled(activeSubscriptionRow?.status),
+      planId: isSubscriptionEntitled(activeSubscriptionRow?.status)
+        ? activeSubscriptionRow!.planId
         : "free",
     },
     rosterQuota,
-    subscription: activeSubscription,
+    subscription: safeSubscription,
     wallet,
     catalog,
-    recentCheckouts,
+    recentCheckouts: safeRecentCheckouts,
   };
 }

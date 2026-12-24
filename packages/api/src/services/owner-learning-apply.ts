@@ -214,7 +214,11 @@ export async function applyOwnedOwnerLearningReview(
           resolution: usedCustomOverride ? "manual_update" : "applied",
           nowIso,
         });
-        if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
+        if (
+          Array.isArray(review.includedMemoryNoteIds)
+          && review.includedMemoryNoteIds.length > 0
+          && Object.hasOwn(appliedFieldChanges, strategyField)
+        ) {
           clearedMemoryNoteCount = await clearAgentMemoryNotesByIdsInTransaction(tx, {
             agentProfileId: review.agentProfileId,
             ownerUserId: review.ownerUserId,

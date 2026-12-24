@@ -89,9 +89,20 @@ async function cancelStripeSubscriptionTask(target: string): Promise<void> {
       code === "resource_missing" ||
       message.includes("no such subscription") ||
       message.includes("already canceled") ||
-      message.includes("a canceled subscription")
+      message.includes("a canceled subscription") ||
+      message.includes("incomplete_expired")
     ) {
       return;
+    }
+    if (statusCode === 400) {
+      try {
+        const current = await client.retrieveSubscription(stripeSubscriptionId);
+        if (current.status === "canceled" || current.status === "incomplete_expired") {
+          return;
+        }
+      } catch {
+        // Fall through and rethrow the original cancellation error for bounded retry.
+      }
     }
     throw error;
   }

@@ -124,7 +124,7 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
   app.post("/api/agent-profiles/:id/memory/notes/:noteId/decision", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
-    const noteId = decodeURIComponent(c.req.param("noteId"));
+    const noteId = c.req.param("noteId");
     const body = await parseJsonBody(c.req);
     const gameKind = parseGameKind(body.gameKind);
     if (!gameKind) {
@@ -146,7 +146,7 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
   app.patch("/api/agent-profiles/:id/memory/notes/:noteId", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
-    const noteId = decodeURIComponent(c.req.param("noteId"));
+    const noteId = c.req.param("noteId");
     const body = await parseJsonBody(c.req);
     const gameKind = parseGameKind(body.gameKind);
     if (!gameKind) {
@@ -168,7 +168,7 @@ export function createAgentMemoryRoutes(db: DrizzleDB) {
   app.delete("/api/agent-profiles/:id/memory/quotes/:quoteId", async (c) => {
     const user = c.get("user");
     const agentProfileId = c.req.param("id");
-    const quoteId = decodeURIComponent(c.req.param("quoteId"));
+    const quoteId = c.req.param("quoteId");
     const view = await deleteAgentPublicQuote(db, {
       agentProfileId,
       actorUserId: user.id,

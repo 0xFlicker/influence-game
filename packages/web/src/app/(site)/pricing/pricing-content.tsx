@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { ApiError } from "@/lib/api";
 import {
@@ -122,7 +122,7 @@ const CREDIT_USE_GUIDE: ReadonlyArray<{
   },
   {
     label: "Frontier model seat (Opus, Astra, Fable, Neon, Sonnet)",
-    estimate: "15 – 230 cr",
+    estimate: "10 – 230 cr",
     detail:
       "Flat seat fee scaled by model tier and cast size. Winning never costs extra, and Round-1 / Night-1 exits auto-refund 50%.",
   },
@@ -238,14 +238,18 @@ export function PricingContent() {
   );
 
   const isGameMaster = Boolean(activeWalletSummary?.entitlements.gameMasterActive);
-  const stripeConfigured = catalogResponse?.stripeConfigured ?? true;
+  const stripeConfigured =
+    catalogResponse?.checkoutConfigured ?? catalogResponse?.stripeConfigured ?? true;
   const isSandboxMode = catalogResponse?.stripeMode === "test";
+  const actionBusyRef = useRef(false);
 
   async function handleSubscribe() {
     if (!authenticated) {
       openSignIn();
       return;
     }
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionError(null);
     setActionBusy(subscriptionItem.catalogKey);
     try {
@@ -260,6 +264,7 @@ export function PricingContent() {
           ? err.message
           : "Could not start subscription checkout.",
       );
+      actionBusyRef.current = false;
       setActionBusy(null);
     }
   }
@@ -269,6 +274,8 @@ export function PricingContent() {
       openSignIn();
       return;
     }
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionError(null);
     setActionBusy(pack.catalogKey);
     try {
@@ -283,11 +290,14 @@ export function PricingContent() {
           ? err.message
           : "Could not start credit pack checkout.",
       );
+      actionBusyRef.current = false;
       setActionBusy(null);
     }
   }
 
   async function handleManageBilling() {
+    if (actionBusyRef.current) return;
+    actionBusyRef.current = true;
     setActionError(null);
     setActionBusy("portal");
     try {
@@ -299,6 +309,7 @@ export function PricingContent() {
           ? err.message
           : "Could not open Stripe billing portal.",
       );
+      actionBusyRef.current = false;
       setActionBusy(null);
     }
   }
@@ -562,7 +573,7 @@ export function PricingContent() {
           <div>
             <h2 className="influence-section-title">Standalone Credit Packs</h2>
             <p className="influence-copy text-sm mt-1">
-              One-time top-ups for custom games, Frontier seats, reviews, artwork, and scene production —{" "}
+              One-time top-ups for custom games, Frontier seats, reviews, post-game voice audio, and illustrated scenes —{" "}
               <span className="text-text-primary font-medium">
                 no subscription required, and purchased credits never expire.
               </span>

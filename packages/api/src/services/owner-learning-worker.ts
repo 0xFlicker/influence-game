@@ -201,17 +201,21 @@ export async function claimOwnerLearningReview(
       id: schema.agentLearningReviews.id,
       status: schema.agentLearningReviews.analysisStatus,
       leaseExpiresAt: schema.agentLearningReviews.leaseExpiresAt,
-    }).from(schema.agentLearningReviews).where(and(
-      sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
-      or(
-        eq(schema.agentLearningReviews.analysisStatus, "queued"),
-        eq(schema.agentLearningReviews.analysisStatus, "retry_queued"),
-        and(
-          eq(schema.agentLearningReviews.analysisStatus, "running"),
-          lte(schema.agentLearningReviews.leaseExpiresAt, nowIso),
+    }).from(schema.agentLearningReviews)
+      .innerJoin(schema.users, eq(schema.users.id, schema.agentLearningReviews.ownerUserId))
+      .where(and(
+        sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
+        sql`${schema.users.deletedAt} IS NULL`,
+        sql`${schema.users.bannedAt} IS NULL`,
+        or(
+          eq(schema.agentLearningReviews.analysisStatus, "queued"),
+          eq(schema.agentLearningReviews.analysisStatus, "retry_queued"),
+          and(
+            eq(schema.agentLearningReviews.analysisStatus, "running"),
+            lte(schema.agentLearningReviews.leaseExpiresAt, nowIso),
+          ),
         ),
-      ),
-    )).orderBy(
+      )).orderBy(
       ...(options.targetReviewId
         ? [sql`CASE WHEN ${schema.agentLearningReviews.id} = ${options.targetReviewId} THEN 0 ELSE 1 END`]
         : []),
@@ -767,7 +771,7 @@ export async function persistOwnerLearningProviderResponse(
         && review.ownerRetryCount === 0
         && terminalRetryDisposition
       ) {
-        await tx.update(schema.agentLearningReviews).set({
+        const disabledRetry = await tx.update(schema.agentLearningReviews).set({
           retryable: false,
           updatedAt: nowIso,
         }).where(and(
@@ -775,7 +779,16 @@ export async function persistOwnerLearningProviderResponse(
           eq(schema.agentLearningReviews.analysisStatus, "failed"),
           eq(schema.agentLearningReviews.ownerRetryCount, 0),
           sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
-        ));
+        )).returning({ id: schema.agentLearningReviews.id });
+        if (disabledRetry.length === 1) {
+          await refundOwnerLearningReviewCredits(tx, {
+            reviewId: review.id,
+            ownerUserId: review.ownerUserId,
+            reason: recoveredTierMismatch
+              ? "provider_tier_mismatch"
+              : recoveredProviderError?.code ?? "late_terminal_provider_error",
+          });
+        }
       }
       if (
         (review.analysisStatus === "retry_queued" || review.analysisStatus === "running")

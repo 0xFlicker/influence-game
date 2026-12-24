@@ -2,6 +2,8 @@
 
 import { useRef, useState } from "react";
 import {
+  formatLedgerBalanceAfter,
+  formatLedgerSplitDeltas,
   grantAdminAccountCredits,
   resolveWalletDisplayBalances,
   type UserBillingSummary,
@@ -305,7 +307,7 @@ export function AdminAccountBillingSection({
                   </thead>
                   <tbody className="divide-y divide-white/5 text-white/80">
                     {summary.wallet.recentEntries.slice(0, 12).map((entry) => {
-                      const totalAfter = entry.monthlyBalanceAfter + entry.purchasedGrantAfter;
+                      const deltas = formatLedgerSplitDeltas(entry);
                       return (
                         <tr key={entry.id}>
                           <td className="py-1.5 pr-3 whitespace-nowrap text-white/55">
@@ -313,17 +315,13 @@ export function AdminAccountBillingSection({
                           </td>
                           <td className="py-1.5 pr-3">{entry.description}</td>
                           <td className="py-1.5 pr-3 text-right font-mono tabular-nums">
-                            {entry.monthlyDelta !== 0
-                              ? `${entry.monthlyDelta > 0 ? "+" : ""}${entry.monthlyDelta.toLocaleString()} cr`
-                              : "—"}
+                            {deltas.monthly}
                           </td>
                           <td className="py-1.5 pr-3 text-right font-mono tabular-nums">
-                            {entry.purchasedDelta !== 0
-                              ? `${entry.purchasedDelta > 0 ? "+" : ""}${entry.purchasedDelta.toLocaleString()} cr`
-                              : "—"}
+                            {deltas.purchased}
                           </td>
                           <td className="py-1.5 text-right font-mono tabular-nums text-white/70">
-                            {totalAfter.toLocaleString()} cr
+                            {formatLedgerBalanceAfter(entry)}
                           </td>
                         </tr>
                       );
