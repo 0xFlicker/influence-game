@@ -1757,8 +1757,15 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
       }
     }
 
+    const targetDeleteStatus = new Map<string, boolean>();
     if (targetPreDeleteKeys.size > 0) {
-      await Promise.allSettled([...targetPreDeleteKeys].map((key) => store.delete(key)));
+      const targetKeys = [...targetPreDeleteKeys];
+      const targetDeleteResults = await Promise.allSettled(
+        targetKeys.map((key) => store.delete(key)),
+      );
+      for (let i = 0; i < targetKeys.length; i += 1) {
+        targetDeleteStatus.set(targetKeys[i]!, targetDeleteResults[i]!.status === "fulfilled");
+      }
     }
     let canonicalWriteSucceeded = true;
     if (otherUnvalidatedKeys.size > 0) {
@@ -1793,11 +1800,25 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
         await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsDefaultBundle)]);
       }
     }
-    if (receiptTotalsKey && receiptTotals && canonicalWriteSucceeded) {
-      try {
-        await store.put(receiptTotalsKey, JSON.stringify(receiptTotals));
-      } catch {
-        await Promise.allSettled([store.delete(receiptTotalsKey)]);
+    if (receiptTotalsKey && canonicalWriteSucceeded) {
+      if (receiptTotals) {
+        try {
+          await store.put(receiptTotalsKey, JSON.stringify(receiptTotals));
+        } catch {
+          const preDeleteSucceeded = targetDeleteStatus.get(receiptTotalsKey) === true;
+          const cleanupDeleteResults = await Promise.allSettled([store.delete(receiptTotalsKey)]);
+          const cleanupDeleteSucceeded = cleanupDeleteResults[0]?.status === "fulfilled";
+          if (!preDeleteSucceeded && !cleanupDeleteSucceeded) {
+            // Stale receipt totals could not be overwritten or confirmed deleted;
+            // withhold seasons/index.json so stale points cannot become readable.
+            canonicalWriteSucceeded = false;
+          }
+        }
+      } else if (targetDeleteStatus.get(receiptTotalsKey) !== true) {
+        const cleanupDeleteResults = await Promise.allSettled([store.delete(receiptTotalsKey)]);
+        if (cleanupDeleteResults[0]?.status !== "fulfilled") {
+          canonicalWriteSucceeded = false;
+        }
       }
     }
     if (canonicalWriteSucceeded) {

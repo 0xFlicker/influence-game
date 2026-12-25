@@ -106,13 +106,16 @@ import {
   readPublicShareLinkProjection,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
+  refreshPublicSeasonBundleSnapshot,
   setPublicProjectionStoreForTests,
   tryReadPublicSeasonBundleByIdOrSlugFromStore,
   tryReadPublicSeasonBundleFromStore,
+  tryReadSeasonReceiptTotalsFromStore,
   writeCompletedGameViewProjection,
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
+import { tryZeroWakeReadSeasonGameReceipts } from "../game-mcp/zero-wake-reads.js";
 import { CognitiveArtifactReadModel } from "../services/cognitive-artifact-read-model.js";
 import { getGameCostDetail } from "../services/provider-cost-accounting";
 import { readGamePresentation } from "../services/game-presentation.js";
@@ -6785,6 +6788,54 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       },
     );
 
+    // F-030: Extend index-first ordering regression to tryReadSeasonReceiptTotalsFromStore so
+    // stale receipt totals cannot be fetched before seasons/index.json validation completes.
+    const s1TotalsKey = PROJECTION_KEYS.seasonReceiptTotalsBySlug("season-1-3588af22");
+    const staleTotalsBody = JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: "2026-12-03T00:00:00.000Z",
+      seasonId: s1Uuid,
+      seasonSlug: "season-1-3588af22",
+      totalsByAgent: { "stale-agent-id": 9999 },
+    });
+    await store.put(s1TotalsKey, staleTotalsBody);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const totalsGetOrder: string[] = [];
+    let totalsIndexDelayedOnce = false;
+    const totalsIndexGate = { entered: () => {}, release: () => {} };
+    const totalsIndexEntered = new Promise<void>((resolve) => {
+      totalsIndexGate.entered = resolve;
+    });
+    const totalsIndexReleased = new Promise<void>((resolve) => {
+      totalsIndexGate.release = resolve;
+    });
+    const totalsInterleavingStore: PublicProjectionStore = {
+      ...store,
+      async get(key: string) {
+        totalsGetOrder.push(key);
+        if (key === PROJECTION_KEYS.seasonsIndex && !totalsIndexDelayedOnce) {
+          totalsIndexDelayedOnce = true;
+          totalsIndexGate.entered();
+          await totalsIndexReleased;
+        }
+        return store.get(key);
+      },
+    };
+    const delayedTotalsPromise = tryReadSeasonReceiptTotalsFromStore("season-1-3588af22", {
+      store: totalsInterleavingStore,
+    });
+    await totalsIndexEntered;
+    try {
+      expect(totalsGetOrder).toEqual([PROJECTION_KEYS.seasonsIndex]);
+      await readPublicSeasonsIndexSnapshot(db, { store });
+      expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+      expect(await store.get(s1TotalsKey)).toBeNull();
+    } finally {
+      totalsIndexGate.release();
+    }
+    expect(await delayedTotalsPromise).toBeNull();
+    expect(totalsGetOrder[0]).toBe(PROJECTION_KEYS.seasonsIndex);
+
     // 6f. F-027: A queued independent index miss waiting behind a blocked canonical repair
     //     rechecks seasons/index.json under the "season-bundle" lock and reuses the fresh index
     //     without evicting the newly rebuilt canonical bundle.
@@ -6921,6 +6972,253 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       );
     }
 
+    // 6g-ii. F-031: Cover empty schema.seasons lookup (no-valid-slug branch) and throwing
+    //        resolveGameContext lookup for both game_hidden and game_completed fallbacks.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(s1TotalsKey)).not.toBeNull();
+    const emptySeasonsSelectDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: Parameters<DrizzleDB["select"]>) => {
+            const builder = target.select(...args);
+            return new Proxy(builder, {
+              get(bTarget, bProp, bReceiver) {
+                if (bProp === "from") {
+                  return (table: unknown) => {
+                    if (table === schema.seasons) {
+                      const emptyChain = {
+                        where: () => emptyChain,
+                        orderBy: () => emptyChain,
+                        limit: () => Promise.resolve([]),
+                        then: (
+                          onFulfilled?: (v: unknown[]) => unknown,
+                          onRejected?: (e: unknown) => unknown,
+                        ) => Promise.resolve([]).then(onFulfilled, onRejected),
+                      };
+                      return emptyChain;
+                    }
+                    return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
+                  };
+                }
+                return Reflect.get(bTarget, bProp, bReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const failingPutForFallbackStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("Simulated transition refresh failure");
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      emptySeasonsSelectDb,
+      {
+        kind: "game_completed",
+        gameId: hiddenSeasonGameId,
+        gameSlug: hiddenSeasonGameSlug,
+        seasonId: s1Uuid,
+      },
+      { store: failingPutForFallbackStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(s1TotalsKey)).toBeNull();
+
+    // Re-warm and exercise throwing resolveGameContext (schema.games select throws) on game_completed.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(s1TotalsKey)).not.toBeNull();
+    const throwingGameContextDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: Parameters<DrizzleDB["select"]>) => {
+            const builder = target.select(...args);
+            return new Proxy(builder, {
+              get(bTarget, bProp, bReceiver) {
+                if (bProp === "from") {
+                  return (table: unknown) => {
+                    if (table === schema.games) {
+                      throw new Error("Simulated resolveGameContext games lookup failure");
+                    }
+                    return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
+                  };
+                }
+                return Reflect.get(bTarget, bProp, bReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await refreshPublicProjectionsBestEffort(
+      throwingGameContextDb,
+      {
+        kind: "game_completed",
+        gameId: hiddenSeasonGameId,
+        gameSlug: hiddenSeasonGameSlug,
+      },
+      { store: failingPutForFallbackStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(s1TotalsKey)).toBeNull();
+
+    // 6h. F-028 & F-029: Active-season receipt misses restore the canonical season bundle,
+    //     receipt totals, and seasons/index.json so the second HTTP request and MCP zero-wake
+    //     read both hit S3 with 0 DB queries; AND if stale receipt totals cannot be overwritten
+    //     or confirmed deleted, seasons/index.json is withheld so stale points never become readable.
+    const receiptGameId = "66666666-6666-4666-8666-666666666661";
+    const receiptGameSlug = "active-season-receipt-recovery";
+    const receiptAgentId = "66666666-6666-4666-8666-666666666662";
+    const receiptRevId = "66666666-6666-4666-8666-666666666663";
+    await db.insert(schema.games).values({
+      id: receiptGameId,
+      slug: receiptGameSlug,
+      seasonId: s2Uuid,
+      gameKind: "influence",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-05T00:00:00.000Z",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: receiptAgentId,
+      userId: "admin-1",
+      name: "Receipt Agent",
+      personality: "Analytical",
+      personaKey: "strategic",
+    });
+    await db.insert(schema.agentRevisions).values({
+      id: receiptRevId,
+      agentProfileId: receiptAgentId,
+      ordinal: 1,
+      trigger: "profile_create",
+      magnitude: "initial",
+      fingerprint: "fp-active-season-receipt",
+      behaviorSnapshot: await storeJson({}),
+      effectiveRuntimeSnapshot: await storeJson({}),
+      revisionPolicyVersion: "v1",
+    });
+    await db.insert(schema.competitionReceipts).values({
+      id: "66666666-6666-4666-8666-666666666664",
+      seasonId: s2Uuid,
+      gameId: receiptGameId,
+      ownerId: "admin-1",
+      agentProfileId: receiptAgentId,
+      agentRevisionId: receiptRevId,
+      ownerDisplayNameSnapshot: "House Curator",
+      agentNameSnapshot: "Receipt Agent",
+      eligibilityStatus: "eligible",
+      lobbySize: 6,
+      placement: 1,
+      basePoints: 10,
+      fieldBonus: 2,
+      totalPoints: 12,
+      scoringPolicyVersion: "season-scoring-v1",
+      earnedAt: "2026-12-05T01:00:00.000Z",
+    });
+
+    // Warm receipt once, then invalidate seasons/index.json and the active season bundle.
+    const initialReceiptRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(initialReceiptRes.status).toBe(200);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    await store.delete(PROJECTION_KEYS.seasonBundleBySlug(s2Slug));
+
+    // F-028: First post-invalidation HTTP receipt request repairs bundle + totals + index;
+    // second HTTP request AND MCP zero-wake read both hit S3 with 0 DB queries!
+    const repairReceiptRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(repairReceiptRes.status).toBe(200);
+    expect(repairReceiptRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const hitReceiptRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(hitReceiptRes.status).toBe(200);
+    expect(hitReceiptRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitReceiptRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const hitReceiptBody = (await hitReceiptRes.json()) as {
+      receipts: Array<{ agentId: string; seasonTotalPoints: number }>;
+    };
+    expect(hitReceiptBody.receipts[0]).toMatchObject({
+      agentId: receiptAgentId,
+      seasonTotalPoints: 12,
+    });
+    const mcpZeroWakeReceipts = await tryZeroWakeReadSeasonGameReceipts(s2Slug, receiptGameSlug, {
+      store,
+    });
+    expect(mcpZeroWakeReceipts).not.toBeNull();
+    expect(mcpZeroWakeReceipts!.receipts[0]).toMatchObject({
+      agentId: receiptAgentId,
+      seasonTotalPoints: 12,
+    });
+
+    // F-029: Seed stale receipt totals with missing index and fail BOTH totals delete and totals
+    // PUT while allowing bundle writes. seasons/index.json MUST remain withheld so neither HTTP
+    // nor MCP receipt readers can serve stale points.
+    const s2TotalsKey = PROJECTION_KEYS.seasonReceiptTotalsBySlug(s2Slug);
+    await store.put(
+      s2TotalsKey,
+      JSON.stringify({
+        schemaVersion: 1,
+        generatedAt: "2026-12-05T00:00:00.000Z",
+        seasonId: s2Uuid,
+        seasonSlug: s2Slug,
+        totalsByAgent: { [receiptAgentId]: 9999 },
+      }),
+    );
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const failingTotalsStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s2TotalsKey) {
+          throw new Error("Simulated receipt totals PUT failure");
+        }
+        return store.put(key, body);
+      },
+      async delete(key: string) {
+        if (key === s2TotalsKey) {
+          throw new Error("Simulated receipt totals DELETE failure");
+        }
+        return store.delete(key);
+      },
+    };
+    await refreshPublicSeasonBundleSnapshot(db, s2Slug, { store: failingTotalsStore });
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadSeasonReceiptTotalsFromStore(s2Slug, { store })).toBeNull();
+    expect(await tryZeroWakeReadSeasonGameReceipts(s2Slug, receiptGameSlug, { store })).toBeNull();
+    const postFailedTotalsHttpRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(postFailedTotalsHttpRes.status).toBe(200);
+    expect(postFailedTotalsHttpRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const postFailedTotalsBody = (await postFailedTotalsHttpRes.json()) as {
+      receipts: Array<{ agentId: string; seasonTotalPoints: number }>;
+    };
+    expect(postFailedTotalsBody.receipts[0]).toMatchObject({
+      agentId: receiptAgentId,
+      seasonTotalPoints: 12,
+    });
+
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
     //    and resurrect an unpublished championship in public storage.
@@ -7025,7 +7323,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(20);
+    expect(wakes).toBe(23);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {

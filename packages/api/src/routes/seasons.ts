@@ -34,7 +34,6 @@ import {
   readPublicSeasonsIndexSnapshot,
   refreshPublicSeasonBundleSnapshot,
   refreshPublicProjectionsBestEffort,
-  refreshSeasonReceiptTotalsProjection,
   tryReadPublicSeasonBundleByIdOrSlugFromStore,
   tryReadPublicSeasonBundleFromStore,
   tryReadSeasonReceiptTotalsFromStore,
@@ -231,7 +230,13 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
           storeOptions,
         );
         if (built && !built.data.season.finalizedAt && isValidProjectionSlug(built.seasonSlug)) {
-          await refreshSeasonReceiptTotalsProjection(db, built.seasonId, built.seasonSlug, storeOptions);
+          // Restore the canonical season bundle, receipt totals, and seasons/index.json
+          // in one locked pass so subsequent HTTP and MCP active-season receipt reads
+          // satisfy the freshness gate and hit S3 with zero DB queries.
+          await refreshPublicSeasonBundleSnapshot(db, built.seasonSlug, {
+            ...storeOptions,
+            ...(options.now ? { now: options.now } : {}),
+          });
         }
         if (built && (built.seasonId === seasonIdOrSlug || built.seasonSlug === seasonIdOrSlug)) {
           return c.json({ schemaVersion: 2, ...built.data });
