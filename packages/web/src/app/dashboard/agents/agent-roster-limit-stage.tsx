@@ -201,7 +201,8 @@ export function AgentRosterLimitStage({
       ? "We couldn’t refresh your latest roster quota. Retry the quota check before archiving another agent."
       : null);
 
-  const archiveBlockedByQuota = Boolean(quotaRecoveryMessage) || quotaChecking;
+  const archiveBlockedByQuota =
+    Boolean(quotaRecoveryMessage) || quotaChecking || retryingQuotaRefresh;
 
   async function handleConfirmArchive() {
     if (!archiveTarget || archiving || archiveBlockedByQuota) return;
@@ -478,7 +479,7 @@ export function AgentRosterLimitStage({
                             title={
                               quotaRecoveryMessage
                                 ? "Refresh roster quota before archiving another agent"
-                                : quotaChecking
+                                : quotaChecking || retryingQuotaRefresh
                                   ? "Checking latest roster quota…"
                                   : archivesNeededToCreate === 1
                                     ? `Archive ${agent.name} to free a slot`
@@ -592,7 +593,7 @@ export function AgentRosterLimitStage({
           >
             Cancel
           </button>
-          {quotaRecoveryMessage ? (
+          {quotaRecoveryMessage || retryingQuotaRefresh ? (
             <button
               type="button"
               className={styles.confirmArchive}
@@ -609,7 +610,7 @@ export function AgentRosterLimitStage({
             <button
               type="button"
               className={styles.confirmArchive}
-              disabled={archiving || quotaChecking}
+              disabled={archiving || archiveBlockedByQuota}
               onClick={() => void handleConfirmArchive()}
             >
               {archiving

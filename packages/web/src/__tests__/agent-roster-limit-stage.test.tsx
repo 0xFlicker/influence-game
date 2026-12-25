@@ -108,6 +108,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
 
   let agentsFixture: SavedAgent[] = [];
   let shouldFailList = false;
+  let listAgentsOverride: (() => Promise<SavedAgent[]>) | null = null;
   let shouldFailQuota = false;
   let quotaFetcherOverride:
     | ((signal?: AbortSignal) => Promise<AgentRosterQuota>)
@@ -132,6 +133,9 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
   mock.module("@/lib/api", () => ({
     ...actualApi,
     listAgents: async () => {
+      if (listAgentsOverride) {
+        return listAgentsOverride();
+      }
       if (shouldFailList) {
         throw new Error("Network unavailable");
       }
@@ -694,15 +698,45 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     });
     expect(openConfirmDialog.textContent).not.toMatch(/Archive agent/);
 
-    // Clicking "Retry quota check" inside the dialog recovers and closes the stale modal
+    // F-009: Hold cast refetch pending after quota retry succeeds -> dialog MUST keep disabled "Checking quota…" (never expose enabled "Archive agent")
     shouldFailQuota = false;
+    deletedIds.length = 0;
+    let castRefetchStarted!: () => void;
+    const castRefetchStartedPromise = new Promise<void>((resolve) => {
+      castRefetchStarted = resolve;
+    });
+    let resolveCastRefetch!: (agents: SavedAgent[]) => void;
+    listAgentsOverride = () =>
+      new Promise<SavedAgent[]>((resolve) => {
+        castRefetchStarted();
+        resolveCastRefetch = resolve;
+      });
+
     const dialogRetryBtn = Array.from(openConfirmDialog.querySelectorAll("button")).find(
       (btn) => btn.textContent === "Retry quota check",
     )!;
     fireEvent.click(dialogRetryBtn);
+    await castRefetchStartedPromise;
+
+    await waitFor(() => {
+      expect(openConfirmDialog.textContent).toMatch(/Checking quota…/);
+    });
+    expect(openConfirmDialog.textContent).not.toMatch(/Archive agent/);
+    const checkingBtn = Array.from(openConfirmDialog.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Checking quota…",
+    ) as HTMLButtonElement | undefined;
+    expect(checkingBtn?.disabled).toBe(true);
+    expect(openConfirmDialog.getAttribute("closedby")).toBe("none");
+
+    // Once cast refetch settles, dialog closes cleanly without deleting any agent
+    listAgentsOverride = null;
+    await act(async () => {
+      resolveCastRefetch(agentsFixture);
+    });
     await waitFor(() => {
       expect(modalStaleView.queryByRole("dialog", { hidden: true })).toBeNull();
     });
+    expect(deletedIds).toEqual([]);
 
     await act(async () => {
       cleanup();
