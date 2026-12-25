@@ -6,7 +6,41 @@ import {
   SCREENING_MODERATION_MODEL,
   SCREENING_POLICY_VERSION,
 } from "./agent-screening-policy.js";
-import { screeningResponseMetadata } from "./agent-screening-provider.js";
+import { safeScreeningErrorCode, safeScreeningHttpStatus, screeningResponseMetadata } from "./agent-screening-provider.js";
+
+const LEGACY_OIDC_SUMMARY_RE = /^OpenAI OIDC token exchange failed \(HTTP (\d{3})(?:: ([A-Za-z0-9_.:-]{1,64}))?\)$/;
+
+function parseLegacyOidcSummary(raw: unknown): { httpStatus: number | null; providerCode: string | null } {
+  if (typeof raw !== "string") return { httpStatus: null, providerCode: null };
+  const match = LEGACY_OIDC_SUMMARY_RE.exec(raw.trim());
+  if (!match) return { httpStatus: null, providerCode: null };
+  return {
+    httpStatus: safeScreeningHttpStatus(Number(match[1])),
+    providerCode: safeScreeningErrorCode(match[2]),
+  };
+}
+
+const ATTEMPT_TERMINAL_FAILURE_CODES = new Set([
+  "provider_auth_failed",
+  "transport_uncertain",
+  "authentication",
+  "configuration",
+  "context_overflow",
+  "request_error",
+  "refusal",
+  "rate_limit",
+  "provider_timeout",
+  "transport_timeout",
+  "service_error",
+  "retries_exhausted",
+]);
+const RETRYABLE_ATTEMPT_FAILURE_CODES = new Set([
+  "rate_limit",
+  "provider_timeout",
+  "transport_timeout",
+  "service_error",
+  "retries_exhausted",
+]);
 
 /** Caller must authorize the exact review/route before reading its assessment. */
 export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
@@ -42,7 +76,13 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
         ? await readJson(attempt.response)
         : null;
       const evidence = envelope?.evidence as
-        | { status?: unknown; body?: unknown }
+        | {
+            status?: unknown;
+            body?: unknown;
+            transportError?: unknown;
+            errorStatus?: unknown;
+            errorCode?: unknown;
+          }
         | undefined;
       const metadata =
         typeof evidence?.status === "number" &&
@@ -51,7 +91,14 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
               status: evidence.status,
               body: evidence.body,
             })
-          : { httpStatus: null, providerCode: null, refusal: null };
+          : (() => {
+              const parsedLegacy = parseLegacyOidcSummary(evidence?.transportError);
+              return {
+                httpStatus: safeScreeningHttpStatus(evidence?.errorStatus) ?? parsedLegacy.httpStatus,
+                providerCode: safeScreeningErrorCode(evidence?.errorCode) ?? parsedLegacy.providerCode,
+                refusal: null,
+              };
+            })();
       return {
         stage: attempt.stage,
         ordinal: attempt.ordinal,
@@ -109,6 +156,33 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
       recordedModels.filter((model): model is string => model !== null),
     ),
   ];
+  const operationByAttemptId = new Map(
+    attempts.map((attempt, index) => [attempt.id, operations[index]!]),
+  );
+  let failureHttpStatus: number | null = null;
+  let failureProviderCode: string | null = null;
+  if (
+    job.status === "incomplete"
+    && job.failureCode !== null
+    && ATTEMPT_TERMINAL_FAILURE_CODES.has(job.failureCode)
+    && orderedAttempts.length > 0
+  ) {
+    const terminalOperation = operationByAttemptId.get(
+      orderedAttempts[orderedAttempts.length - 1]!.id,
+    );
+    const terminalMatchesFailure = terminalOperation !== undefined && (
+      terminalOperation.outcome === "failed"
+      || (
+        terminalOperation.outcome === "retryable"
+        && RETRYABLE_ATTEMPT_FAILURE_CODES.has(job.failureCode)
+        && terminalOperation.ordinal >= 3
+      )
+    );
+    if (terminalMatchesFailure) {
+      failureHttpStatus = terminalOperation.httpStatus;
+      failureProviderCode = terminalOperation.providerCode;
+    }
+  }
   return {
     id: job.id,
     mode:
@@ -127,6 +201,8 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
     result: job.result,
     safetySignals,
     failureCode: job.failureCode,
+    failureHttpStatus,
+    failureProviderCode,
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
     assessmentScope: operations.some(

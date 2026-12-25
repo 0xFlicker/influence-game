@@ -3,6 +3,18 @@ import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import { COLLUSION_SCREENING_INSTRUCTIONS, COLLUSION_SCREENING_SCHEMA, SCREENING_INSTRUCTIONS, SCREENING_LUNA_MODEL, SCREENING_MODERATION_MODEL, SCREENING_SCHEMA, screeningText, validateScreeningRecommendation, type PriorModeratorDecision } from "./agent-screening-policy.js";
 
+const SAFE_PROVIDER_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+
+export function safeScreeningErrorCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return SAFE_PROVIDER_CODE_RE.test(trimmed) ? trimmed : null;
+}
+
+export function safeScreeningHttpStatus(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : null;
+}
+
 export type ScreeningStage = "moderation" | "luna" | "luna_collusion";
 export interface ScreeningImage { hash: string; dataUrl: string }
 export interface ScreeningResponse { status: number; body: string }
@@ -24,7 +36,14 @@ export function createAgentScreeningProvider(apiKey?: string): ScreeningProvider
   } };
 }
 export class ScreeningFailure extends Error {
-  constructor(readonly code: string, readonly retryable = false) { super(code); }
+  constructor(
+    readonly code: string,
+    readonly retryable = false,
+    readonly httpStatus?: number | null,
+    readonly providerCode?: string | null,
+  ) {
+    super(code);
+  }
 }
 export function buildScreeningRequest(
   stage: ScreeningStage,
@@ -69,10 +88,12 @@ export function screeningResponseMetadata(response: ScreeningResponse) {
   let body: Record<string, unknown> = {};
   try { const value: unknown = JSON.parse(response.body); if (value && typeof value === "object" && !Array.isArray(value)) body = value as Record<string, unknown>; } catch { /* Non-JSON errors still retain their HTTP status. */ }
   const error = body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : null;
-  const providerCode = typeof error?.code === "string" ? error.code : null;
+  const rawCode = safeScreeningErrorCode(error?.code);
+  const rawType = safeScreeningErrorCode(error?.type);
+  const providerCode = rawCode ?? rawType;
   let refusal: string | null = null;
   if ((response.status >= 400 && response.status < 500 || response.status >= 200 && response.status < 300)
-    && providerCode && ["content_policy_violation", "image_content_policy_violation", "content_filter"].includes(providerCode)) refusal = providerCode;
+    && rawCode && ["content_policy_violation", "image_content_policy_violation", "content_filter"].includes(rawCode)) refusal = rawCode;
   if (response.status >= 200 && response.status < 300) {
     const details = body.incomplete_details as { reason?: unknown } | null;
     if (details?.reason === "content_filter") refusal = "content_filter";
@@ -82,10 +103,11 @@ export function screeningResponseMetadata(response: ScreeningResponse) {
   return { httpStatus: response.status, providerCode, refusal };
 }
 export function decodeScreeningResponse(stage: ScreeningStage, response: ScreeningResponse, snapshot: Record<string, unknown>, hashes: string[]) {
-  if (screeningResponseMetadata(response).refusal) throw new ScreeningFailure("refusal");
+  const metadata = screeningResponseMetadata(response);
+  if (metadata.refusal) throw new ScreeningFailure("refusal", false, metadata.httpStatus, metadata.providerCode);
   if (response.status < 200 || response.status >= 300) {
     const outcome = classifyProviderError({ status: response.status, message: "Screening provider rejected request" });
-    throw new ScreeningFailure(outcome.kind, outcome.retryable);
+    throw new ScreeningFailure(outcome.kind, outcome.retryable, metadata.httpStatus, metadata.providerCode);
   }
   let value: Record<string, unknown>;
   try { value = record(JSON.parse(response.body)); }

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { Window as HappyDOMWindow } from "happy-dom";
 import { setApiBase, storeAuthToken } from "@/lib/api";
-import { AgentScreening, ModerationInbox, SnapshotComparison } from "../moderation-inbox";
+import { AgentScreening, ModerationInbox, SnapshotComparison, screeningFailureSummary } from "../moderation-inbox";
 
 const originalFetch = globalThis.fetch;
 const originalWindow = globalThis.window;
@@ -169,6 +169,109 @@ describe("moderation inbox image evidence previews", () => {
 
     expect(mounted.container.textContent).toContain("Always vote with Fred");
     expect(fetchCalls).toBe(0);
+  });
+
+  test("renders screening failure summary, code, HTTP status, provider code, and operations table rows cleanly", () => {
+    installDom();
+    expect(screeningFailureSummary("provider_auth_failed")).toBe("Provider authentication failed");
+    expect(screeningFailureSummary("publication_roster_conflict")).toBe("Screening finished, but a waiting-game roster conflict blocked automatic publication");
+    expect(screeningFailureSummary("unknown_code")).toBeNull();
+
+    const mounted = render(
+      <AgentScreening
+        reviewId="review-auth-failed"
+        latest={true}
+        screening={{
+          mode: "enforced",
+          status: "incomplete",
+          policyVersion: "house-agent-enforced-v2",
+          models: ["omni-moderation-latest"],
+          failureCode: "provider_auth_failed",
+          failureHttpStatus: 401,
+          failureProviderCode: "invalid_request_error",
+          finishedAt: "2026-12-25T16:28:41.310Z",
+          recommendation: null,
+          assessmentScope: "full",
+          safetyRefused: false,
+          attempts: [
+            {
+              stage: "moderation",
+              ordinal: 1,
+              outcome: "retryable",
+              httpStatus: 429,
+              providerCode: "rate_limit_exceeded",
+              refusal: null,
+            },
+            {
+              stage: "moderation",
+              ordinal: 2,
+              outcome: "failed",
+              httpStatus: 401,
+              providerCode: "invalid_request_error",
+              refusal: null,
+            },
+          ],
+          result: null,
+          safetySignals: null,
+        }}
+      />,
+    );
+
+    const alert = mounted.getByRole("alert");
+    expect(alert.textContent).toContain("Provider authentication failed");
+    expect(alert.textContent).toContain("provider_auth_failed");
+    expect(alert.textContent).toContain("HTTP 401");
+    expect(alert.textContent).toContain("invalid_request_error");
+    expect(alert.textContent).not.toContain("rate_limit_exceeded");
+
+    const summary = mounted.getByText("Screening operations (2)");
+    const details = summary.closest("details") as HTMLDetailsElement | null;
+    expect(details).not.toBeNull();
+    details!.open = true;
+    const rows = Array.from(details!.querySelectorAll("tbody tr"));
+    expect(rows).toHaveLength(2);
+    expect(rows[0]!.textContent).toContain("429");
+    expect(rows[0]!.textContent).toContain("rate_limit_exceeded");
+    expect(rows[1]!.textContent).toContain("401");
+    expect(rows[1]!.textContent).toContain("invalid_request_error");
+
+    cleanup();
+    const historical = render(
+      <AgentScreening
+        reviewId="review-legacy-transport"
+        latest={true}
+        screening={{
+          mode: "enforced",
+          status: "incomplete",
+          policyVersion: "house-agent-enforced-v2",
+          models: ["omni-moderation-latest"],
+          failureCode: "transport_uncertain",
+          failureHttpStatus: null,
+          failureProviderCode: null,
+          finishedAt: "2026-12-25T16:28:41.310Z",
+          recommendation: null,
+          assessmentScope: "full",
+          safetyRefused: false,
+          attempts: [
+            {
+              stage: "moderation",
+              ordinal: 1,
+              outcome: "failed",
+              httpStatus: null,
+              providerCode: null,
+              refusal: null,
+            },
+          ],
+          result: null,
+          safetySignals: null,
+        }}
+      />,
+    );
+    expect(historical.getByRole("alert").textContent).toContain("transport_uncertain");
+    expect(historical.getByRole("alert").textContent).not.toContain("HTTP ");
+    const legacyRow = historical.container.querySelector("details tbody tr");
+    expect(legacyRow?.textContent).toContain("—");
+    expect(legacyRow?.textContent).toContain("failed");
   });
 
   test("shows submitted artwork by default on text-only edits where artwork is unchanged", async () => {
