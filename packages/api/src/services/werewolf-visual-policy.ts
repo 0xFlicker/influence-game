@@ -12,6 +12,7 @@ import { freezeWerewolfReferences } from "./werewolf-production.js";
 import { werewolfVariantCast, WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 import type { VisualTransaction } from "./visual-execution-boundary.js";
 import { fireAndForgetAsyncJob, withCloudGameLaunch } from "./cloud-job-dispatcher.js";
+import { syncUserProductionTasksBestEffort } from "./shell-state-sync.js";
 export type WerewolfVisualWork = {
   kind: "scene";
   descriptor: WerewolfSceneDescriptor;
@@ -167,6 +168,7 @@ export async function queueWerewolfFormRepair(db: DrizzleDB, gameId: string, ope
     if (active)
       throw new Error("A repair is already running for this game");
     await tx.insert(schema.visualRepairJobs).values(await storeFields({ id: requestId, gameId, sceneId: null, reusePrefix: pause.id, version: 1, operatorId, mode: "forms", plan, renderContext: { style: "", roomName: "Wolf form", roomDirection: "", ...(imageModel ? { imageModel } : {}) }, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+    await syncUserProductionTasksBestEffort(tx, operatorId);
     return { jobId: requestId, status: "queued" };
   }).then((result) => {
     if (result.status === "queued") fireAndForgetAsyncJob("visual_repair", result.jobId);

@@ -16,6 +16,7 @@ import {
 } from "./agent-profile-management.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { syncUserNextActionsBestEffort } from "./shell-state-sync.js";
 import { getActiveSeason } from "./seasons.js";
 import {
   admitOwnedSeatInTransaction,
@@ -346,6 +347,7 @@ export async function leaveQueue(
     if (season) {
       await upsertPromptSuppression(tx, context.userId, season.id, "left_queue", null);
     }
+    await syncUserNextActionsBestEffort(tx, context.userId);
     const agent = (await getOwnedAgent(tx, {
       userId: context.userId,
       publicBaseUrl: context.publicBaseUrl,
@@ -395,6 +397,7 @@ export async function deferDailyFreePrompt(
     await acquireDailyFreeLocks(tx);
     const season = await requireActiveFreeSeason(tx);
     await upsertPromptSuppression(tx, context.userId, season.id, "maybe_later", suppressedUntil);
+    await syncUserNextActionsBestEffort(tx, context.userId);
   });
   return { ok: true, suppressedUntil };
 }
@@ -409,6 +412,7 @@ export async function removeStandingDailyAgentByAdmin(
     const entry = await getDailyFreeQueueEntry(tx, userId);
     await tx.delete(schema.freeGameQueue).where(eq(schema.freeGameQueue.userId, userId));
     await upsertPromptSuppression(tx, userId, season.id, "admin_removed", null);
+    await syncUserNextActionsBestEffort(tx, userId);
     return { removed: Boolean(entry) };
   });
   if (outcome.removed) {
@@ -484,6 +488,7 @@ async function joinDailyFreeQueue(
         mcpClientId: context.mcpClientId ?? null,
         posthogSessionId: context.posthogSessionId,
       });
+      await syncUserNextActionsBestEffort(tx, context.userId);
       return { status: "switched" as const, entry: updated };
     }
     const inserted = (await tx.insert(schema.freeGameQueue).values({
@@ -501,6 +506,7 @@ async function joinDailyFreeQueue(
       mcpClientId: context.mcpClientId ?? null,
       posthogSessionId: context.posthogSessionId,
     });
+    await syncUserNextActionsBestEffort(tx, context.userId);
     return { status: "queued" as const, entry: inserted };
   });
   if (result.status !== "already-queued") {

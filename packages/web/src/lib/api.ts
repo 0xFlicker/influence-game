@@ -2314,6 +2314,14 @@ export interface AuthenticatedPublicIdentity {
   };
 }
 
+export interface AuthMeAnalyticsPreference {
+  analytics: boolean;
+  advertising: boolean;
+  version: string;
+  analyticsExplicit?: boolean;
+  advertisingExplicit?: boolean;
+}
+
 export interface AuthMe extends AuthenticatedPublicIdentity {
   id: string;
   walletAddress: string | null;
@@ -2331,6 +2339,7 @@ export interface AuthMe extends AuthenticatedPublicIdentity {
     accepted: boolean;
     acceptedAt: string | null;
   };
+  analyticsPreference?: AuthMeAnalyticsPreference | null;
 }
 
 export const PRESENTED_LEGAL_ACCEPTANCE = {

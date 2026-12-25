@@ -34,6 +34,7 @@ import { getDurableRunInspection } from "../services/game-durable-run.js";
 import { tryRefreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
 import { refreshPublicProjectionsBestEffort } from "../services/public-read-projections.js";
 import { syncUserAuthSnapshotToCloud } from "../services/auth-state-sync.js";
+import { syncUsersShellStateForGameBestEffort } from "../services/shell-state-sync.js";
 import {
   backfillGameCostAccounting,
   getGameCostSummaryMap,
@@ -2048,6 +2049,10 @@ export function createAdminRoutes(
       });
       await tryRefreshGameWatchStateSummary(db, newGameId, "admin_import");
       await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: newGameId, gameSlug: slug });
+      await syncUsersShellStateForGameBestEffort(db, newGameId, {
+        nextActions: true,
+        ownerLearning: true,
+      });
 
       return c.json({ id: newGameId, gameId: newGameId, slug }, 201);
     } catch (err) {

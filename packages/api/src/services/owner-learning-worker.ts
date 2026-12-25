@@ -23,6 +23,7 @@ import type {
   OwnerLearningTokenReceipt,
 } from "./owner-learning-contracts.js";
 import { enqueueReviewReadyNotificationInTransaction } from "./browser-notifications.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 import { loadNotebookDocumentForProfile } from "./agent-memory.js";
 import { normalizePlaybookNoteStatus } from "@influence/engine/agent-memory-contract";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
@@ -262,8 +263,14 @@ export async function claimOwnerLearningReview(
         leaseExpiresAt,
         claimedAt: nowIso,
         updatedAt: nowIso,
-      }).where(and(...conditions)).returning({ id: schema.agentLearningReviews.id });
-      if (updated.length === 1) return { reviewId: candidate.id, leaseToken, leaseExpiresAt };
+      }).where(and(...conditions)).returning({
+        id: schema.agentLearningReviews.id,
+        ownerUserId: schema.agentLearningReviews.ownerUserId,
+      });
+      if (updated.length === 1) {
+        await syncUserOwnerLearningBestEffort(tx, updated[0]!.ownerUserId);
+        return { reviewId: candidate.id, leaseToken, leaseExpiresAt };
+      }
     }
     return null;
   });
@@ -872,6 +879,7 @@ export async function persistOwnerLearningProviderResponse(
           ownerUserId: review.ownerUserId,
           reason: failureCode,
         });
+        await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
         cancelActiveRetry = review.analysisStatus === "running";
       }
     }
@@ -1557,6 +1565,7 @@ export async function finalizeOwnerLearningReview(
       agentProfileId: review.agentProfileId,
       noChange,
     });
+    await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     return true;
   });
 }
@@ -1641,6 +1650,7 @@ export async function retryOwnerLearningReview(
       sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
     )).returning({ id: schema.agentLearningReviews.id });
     if (updated.length !== 1) return false;
+    await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     const event = createOwnerLearningEvent("review_retried", {
       ownerUserId: review.ownerUserId,
       reviewId: review.id,
@@ -3659,6 +3669,7 @@ async function failReviewUnderLease(
       reason: failureCode,
     });
   }
+  await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
   const event = createOwnerLearningEvent("review_failed", {
     ownerUserId: review.ownerUserId,
     reviewId: review.id,

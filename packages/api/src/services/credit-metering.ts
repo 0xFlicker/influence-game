@@ -21,6 +21,10 @@ import {
   estimateAudioClipUsd,
   type GeminiAudioDeliveryMode,
 } from "./audio-provider.js";
+import {
+  syncUserOwnerLearningBestEffort,
+  syncUserProductionTasksBestEffort,
+} from "./shell-state-sync.js";
 
 export { STUDIO_SESSION_ID_HEADER };
 
@@ -606,6 +610,11 @@ export async function reserveCreditHold(
       .where(eq(schema.creditAccounts.userId, userId))
       .returning();
 
+    await syncUserOwnerLearningBestEffort(tx, userId);
+    if (input.operationKind === "visual_scene" || input.operationKind === "audio_track") {
+      await syncUserProductionTasksBestEffort(tx, userId);
+    }
+
     return {
       hold: hold!,
       account: updatedAccount!,
@@ -915,6 +924,11 @@ export async function settleCreditHold(
       });
     }
 
+    await syncUserOwnerLearningBestEffort(tx, hold.userId);
+    if (hold.operationKind === "visual_scene" || hold.operationKind === "audio_track") {
+      await syncUserProductionTasksBestEffort(tx, hold.userId);
+    }
+
     return {
       hold: updatedHold!,
       ledgerEntry: ledgerEntry!,
@@ -1027,6 +1041,11 @@ export async function releaseCreditHold(
       })
       .where(eq(schema.creditAccounts.userId, account.userId))
       .returning();
+
+    await syncUserOwnerLearningBestEffort(tx, hold.userId);
+    if (hold.operationKind === "visual_scene" || hold.operationKind === "audio_track") {
+      await syncUserProductionTasksBestEffort(tx, hold.userId);
+    }
 
     if (sweptExpiredGrantMc > 0) {
       await tx.insert(schema.creditLedgerEntries).values({
@@ -1428,6 +1447,7 @@ export async function recordDirectLedgerEntry(
         .where(eq(schema.creditAccounts.userId, userId))
         .returning();
       updatedAccount = row!;
+      await syncUserOwnerLearningBestEffort(tx, userId);
     }
 
     const [ledgerEntry] = await tx

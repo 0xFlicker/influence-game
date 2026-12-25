@@ -32,6 +32,10 @@ import {
 } from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
+  syncModerationPendingCountBestEffort,
+  syncUserShellAfterProfileMutationBestEffort,
+} from "./shell-state-sync.js";
+import {
   deriveTransparentAvatarForAcceptedProfile,
   refreshWaitingGamesForAgents,
 } from "./transparent-avatar-derivation.js";
@@ -205,6 +209,7 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
           updatedAt: new Date().toISOString(),
         })
         .where(eq(schema.agentProfiles.id, profile.id));
+      await syncModerationPendingCountBestEffort(tx);
       return;
     }
     const [conflict] = await tx
@@ -221,6 +226,7 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
         .update(schema.agentModerationReviews)
         .set({ flagged: true, version: review.version + 1 })
         .where(eq(schema.agentModerationReviews.id, review.id));
+      await syncModerationPendingCountBestEffort(tx);
       return;
     }
     await tx
@@ -355,6 +361,8 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
       revision.snapshot,
       receipt,
     );
+    await syncModerationPendingCountBestEffort(tx);
+    await syncUserShellAfterProfileMutationBestEffort(tx, profile.userId);
     return {
       profile: published!,
       receipt,

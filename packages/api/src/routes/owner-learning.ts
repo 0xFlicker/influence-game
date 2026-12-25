@@ -1,10 +1,11 @@
 import { Hono, type Context } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
 import { and, eq, gt, sql } from "drizzle-orm";
-import type { DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import {
   getCloudAuthStateTransport,
+  isDynamoAuthUnavailableError,
   lookupAcrossSeedBoundary,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
@@ -13,6 +14,10 @@ import {
 } from "../services/auth-state-sync.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
+import {
+  authStateUnavailableResponse,
+  databaseWakingResponse,
+} from "../middleware/database-wake.js";
 import {
   dismissOwnerLearningPrompt,
   OwnerLearningAnalyticsError,
@@ -30,9 +35,9 @@ import {
   parseOwnerLearningStartIdempotencyKey,
 } from "../services/owner-learning-contracts.js";
 import {
-  getOwnerLearningEligibleInputs,
   OwnerLearningEligibilityError,
 } from "../services/owner-learning-eligibility.js";
+import { readOwnerLearningEligibleInputsZeroWake } from "../services/shell-state-sync.js";
 import {
   getOwnedOwnerLearningReview,
   getOwnedOwnerLearningReviewStatus,
@@ -71,6 +76,8 @@ export function createOwnerLearningRoutes(
     generationEnabled?: boolean;
     projector?: OwnerLearningEvidenceProjector;
     now?: () => Date;
+    ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+    onDatabaseWakeFailure?: () => void;
   } = {},
 ) {
   const app = new Hono<AuthEnv>();
@@ -78,13 +85,35 @@ export function createOwnerLearningRoutes(
     ?? ownerLearningGenerationEnabled();
   const now = dependencies.now ?? (() => new Date());
 
-  app.get("/api/agent-learning/eligible-inputs", requireAuth(db), async (c) => {
+  app.onError((error, c) => {
+    if (isTransientDatabaseWakeError(error)) {
+      dependencies.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
+    }
+    throw error;
+  });
+
+  app.get("/api/agent-learning/eligible-inputs", requireAuth(db, {
+    ensureDatabaseReady: dependencies.ensureDatabaseReady,
+  }), async (c) => {
     const ownerUserId = c.get("user").id;
-    const eligible = await getOwnerLearningEligibleInputs(db, { ownerUserId, now: now() });
+    const currentNow = now();
+    const [eligible, connectionState] = await Promise.all([
+      readOwnerLearningEligibleInputsZeroWake(db, ownerUserId, {
+        now: currentNow,
+        ensureDatabaseReady: dependencies.ensureDatabaseReady,
+      }),
+      ownerMcpConnectionState(db, ownerUserId, currentNow, {
+        ensureDatabaseReady: dependencies.ensureDatabaseReady,
+      }),
+    ]);
     return c.json({
       ...eligible,
       mcp: {
-        connectionState: await ownerMcpConnectionState(db, ownerUserId, now()),
+        connectionState,
         requiredScopesVersion: OWNER_LEARNING_MCP_REQUIRED_SCOPES_VERSION,
       },
     });
@@ -350,6 +379,7 @@ async function ownerMcpConnectionState(
   db: DrizzleDB,
   ownerUserId: string,
   now: Date,
+  options: { ensureDatabaseReady?: () => Promise<unknown> } = {},
 ): Promise<"connected" | "not_connected"> {
   const nowMs = now.getTime();
   const transport = getCloudAuthStateTransport();
@@ -370,6 +400,7 @@ async function ownerMcpConnectionState(
     if (lookup.authoritativeMiss) return "not_connected";
   }
 
+  await options.ensureDatabaseReady?.();
   const tokens = await db
     .select({
       tokenHash: schema.mcpOauthAccessTokens.tokenHash,

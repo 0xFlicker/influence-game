@@ -1,5 +1,6 @@
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { syncUserShellAfterProfileMutationBestEffort } from "./shell-state-sync.js";
 import { recordAgentCreated, recordAgentReady } from "./campaign-conversions.js";
 import { parseAgentEntryIntent, saveAgentEntryIntent } from "./agent-entry-intents.js";
 import { authorizedModelPreference, GameModelRoutingError } from "./game-model-routing.js";
@@ -596,6 +597,7 @@ async function createAgentProfileInTransaction(
     effectiveRuntimeSnapshot: resolveFreeTrackEffectiveRuntimeSnapshot(profile),
     trigger: "profile_create",
   });
+  await syncUserShellAfterProfileMutationBestEffort(tx, profile.userId);
   return profileMutationRead(profile, revision, emptyMutationReceipt(profile.id, revision, "created"));
 }
 

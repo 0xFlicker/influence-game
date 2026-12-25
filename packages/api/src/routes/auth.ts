@@ -93,6 +93,7 @@ import {
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
   isSnapshotActiveHuman,
+  projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
   resolveUserAuthSnapshot,
   syncUserAuthSnapshotToCloud,
@@ -1115,11 +1116,35 @@ export function createAuthRoutes(
     const snapshot = c.get("authSnapshot");
     const roles = c.get("userRoles") ?? [];
     const permissions = c.get("userPermissions") ?? [];
-    const [loginMethods, legal] = snapshot
-      ? [snapshot.loginMethods, projectSnapshotLegalAcceptance(snapshot)]
+    const [loginMethods, legal, analyticsPreference] = snapshot
+      ? [
+        snapshot.loginMethods,
+        projectSnapshotLegalAcceptance(snapshot),
+        projectSnapshotAnalyticsPreference(snapshot),
+      ]
       : await Promise.all([
         projectLoginMethods(db, user.id),
         projectCurrentLegalAcceptance(db, user.id),
+        db
+          .select({
+            analytics: schema.userAnalyticsPreferences.analytics,
+            advertising: schema.userAnalyticsPreferences.advertising,
+            analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
+            advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
+            updatedAt: schema.userAnalyticsPreferences.updatedAt,
+          })
+          .from(schema.userAnalyticsPreferences)
+          .where(eq(schema.userAnalyticsPreferences.userId, user.id))
+          .limit(1)
+          .then(([pref]) => (pref
+            ? {
+              analytics: pref.analytics === true,
+              advertising: pref.advertising === true,
+              version: pref.updatedAt,
+              analyticsExplicit: pref.analyticsExplicit === true,
+              advertisingExplicit: pref.advertisingExplicit === true,
+            }
+            : null)),
       ]);
 
     const isAdmin =
@@ -1136,6 +1161,7 @@ export function createAuthRoutes(
       permissions,
       loginMethods,
       legal,
+      analyticsPreference,
     });
   });
 

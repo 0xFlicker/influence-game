@@ -88,6 +88,7 @@ import {
   removeOwnerLearningActiveMcpFamilyGrantsInCloud,
   syncUserAuthSnapshotToCloud,
 } from "./auth-state-sync.js";
+import { reconcileCloudShellStateJob } from "./shell-state-sync.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
 import {
   claimAgentMemoryCompactionJob,
@@ -122,6 +123,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "public_projection_refresh",
   "auth_state_snapshot_sync",
   "auth_state_owner_learning_sync",
+  "auth_state_shell_sync",
   "web_push_delivery",
   "agent_memory_compaction",
   "watch_state_flush",
@@ -1666,6 +1668,17 @@ export async function executeAsyncJob(
         kind: envelope.kind,
         targetId: envelope.targetId,
         status: `reconciled:${action || "noop"}`,
+      };
+    }
+
+    case "auth_state_shell_sync": {
+      const scope = typeof envelope.payload?.scope === "string" ? envelope.payload.scope : "";
+      const targetId = typeof envelope.payload?.targetId === "string" ? envelope.payload.targetId : "";
+      const status = await reconcileCloudShellStateJob(db, scope, targetId);
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status,
       };
     }
 

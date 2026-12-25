@@ -22,6 +22,7 @@ import {
   enqueueWerewolfCompletionNotificationsInTransaction,
   maybeEnqueueThreeGameReviewReminders,
 } from "./browser-notifications.js";
+import { syncUsersShellStateForGameBestEffort } from "./shell-state-sync.js";
 import { insertRetrospectiveInput } from "./game-retrospective-inputs.js";
 import { parseGameVisibility } from "@influence/engine/game-visibility";
 import { enabledGameKinds } from "@influence/engine/game-availability";
@@ -345,6 +346,11 @@ export function createWerewolfStore(db: DrizzleDB, gameId: string, ownerEpoch: s
           dispatchAgentMemoryCompactionWakeups(compactionJobIds);
         }
         await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
+        await syncUsersShellStateForGameBestEffort(db, gameId, {
+          nextActions: true,
+          ownerLearning: true,
+          ...(completedOwnerUserIds.length > 0 ? { knownOwnerUserIds: completedOwnerUserIds } : {}),
+        });
         if (completedOwnerUserIds.length > 0) {
           await maybeEnqueueThreeGameReviewReminders(db, {
             gameId,
@@ -384,6 +390,11 @@ export async function completeWerewolfAudioGame(db:DrizzleDB,gameId:string,owner
     dispatchAgentMemoryCompactionWakeups(compactionJobIds);
   }
   await refreshPublicProjectionsBestEffort(db, { kind: "game_completed", gameId });
+  await syncUsersShellStateForGameBestEffort(db, gameId, {
+    nextActions: true,
+    ownerLearning: true,
+    ...(completedOwnerUserIds.length > 0 ? { knownOwnerUserIds: completedOwnerUserIds } : {}),
+  });
   if (completedOwnerUserIds.length > 0) {
     await maybeEnqueueThreeGameReviewReminders(db, {
       gameId,

@@ -28,10 +28,11 @@ import { StudioInputError } from "./production-export-selection.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { VisualLeaseLostError } from "./visual-media-repair.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
+import { syncUserProductionTasksBestEffort } from "./shell-state-sync.js";
 
 const PRODUCTION_UPGRADE_LOCK_TTL_MS = 120_000;
 const PRODUCTION_UPGRADE_LOCK_HEARTBEAT_MS = 15_000;
-const PRODUCTION_TASKS_RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
+export const PRODUCTION_TASKS_RECENT_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_USER_PRODUCTION_TASK_GAMES = 20;
 
 export type ProductionUpgradeErrorCode =
@@ -435,6 +436,7 @@ async function tryRecoverPendingReceipt(
       } satisfies StoredFullAudioMarker);
     }
 
+    await syncUserProductionTasksBestEffort(tx, pending.userId);
     return recovered;
   });
 }
@@ -1404,6 +1406,7 @@ export async function enqueueGameProductionUpgrade(
           updatedAt: finalizedAtIso,
         } satisfies StoredFullAudioMarker);
       }
+      await syncUserProductionTasksBestEffort(tx, userId);
     });
 
     const updatedWallet = await readHouseCreditWallet(db, userId, { ledgerLimit: 0 });
@@ -1442,7 +1445,51 @@ interface VisualTaskAggregateRow {
   failed: number;
   reconciling: number;
   non_refunded_failed: number;
+  min_terminal_created_at: string | null;
+  max_terminal_created_at: string | null;
   updated_at: string;
+}
+
+export interface UserProductionTaskCacheEntry {
+  task: UserProductionTaskItem;
+  /** Non-null when this non-active task can be dropped cleanly at read time with 0 DB queries. */
+  simpleDropAtMs: number | null;
+  /** Non-null when partial modality expiry requires a single DB revalidation at/after this time. */
+  revalidateAtMs: number | null;
+}
+
+export interface UserProductionTasksCachedState {
+  entries: UserProductionTaskCacheEntry[];
+  activeCount: number;
+  hasOverflow: boolean;
+}
+
+export function projectUserProductionTasksAtTime(
+  cached: UserProductionTasksCachedState,
+  nowMs = Date.now(),
+): { hit: true; response: UserProductionTasksResponse } | { hit: false } {
+  let droppedAny = false;
+  const tasks: UserProductionTaskItem[] = [];
+  for (const entry of cached.entries) {
+    if (entry.revalidateAtMs !== null && nowMs >= entry.revalidateAtMs) {
+      return { hit: false };
+    }
+    if (entry.simpleDropAtMs !== null && nowMs >= entry.simpleDropAtMs) {
+      droppedAny = true;
+      continue;
+    }
+    tasks.push(entry.task);
+  }
+  if (droppedAny && cached.hasOverflow) {
+    return { hit: false };
+  }
+  return {
+    hit: true,
+    response: {
+      tasks,
+      activeCount: cached.activeCount,
+    },
+  };
 }
 
 interface AudioTaskRow {
@@ -1469,11 +1516,12 @@ interface AudioTaskRow {
  *   and concurrent-upsert races.
  * - Excludes hidden and invalid-visibility games while preserving valid unlisted games.
  */
-export async function readUserProductionTasks(
+export async function loadUserProductionTasksWithMeta(
   db: DrizzleDB,
   userId: string,
-): Promise<UserProductionTasksResponse> {
-  const cutoffDate = new Date(Date.now() - PRODUCTION_TASKS_RECENT_WINDOW_MS);
+  nowMs = Date.now(),
+): Promise<UserProductionTasksCachedState> {
+  const cutoffDate = new Date(nowMs - PRODUCTION_TASKS_RECENT_WINDOW_MS);
   const cutoffIso = cutoffDate.toISOString();
 
   const [visualAggResult, audioAggResult] = await Promise.all([
@@ -1520,6 +1568,8 @@ export async function readUserProductionTasks(
               OR COALESCE(lvh.idempotency_key, '') NOT LIKE 'fixed:%'
             )
         )::int AS non_refunded_failed,
+        MIN(lsj.created_at) FILTER (WHERE lsj.status NOT IN ('queued', 'rendering', 'verifying')) AS min_terminal_created_at,
+        MAX(lsj.created_at) FILTER (WHERE lsj.status NOT IN ('queued', 'rendering', 'verifying')) AS max_terminal_created_at,
         MAX(lsj.event_at) AS updated_at
       FROM latest_scene_jobs lsj
       INNER JOIN games g ON g.id = lsj.game_id
@@ -1586,6 +1636,9 @@ export async function readUserProductionTasks(
     audioFailedRefunded: boolean;
     visuals: { total: number; ready: number; active: number; failed: number } | null;
     audio: { status: "queued" | "running" | "ready" | "failed"; readyClips: number; totalClips: number } | null;
+    visualMinTerminalMs: number | null;
+    visualMaxTerminalMs: number | null;
+    audioTerminalMs: number | null;
     updatedAt: string;
   };
 
@@ -1599,6 +1652,8 @@ export async function readUserProductionTasks(
     }
     const failedCount = Number(row.failed);
     const nonRefundedFailed = Number(row.non_refunded_failed ?? 0);
+    const minTerminalMs = row.min_terminal_created_at ? Date.parse(row.min_terminal_created_at) : Number.NaN;
+    const maxTerminalMs = row.max_terminal_created_at ? Date.parse(row.max_terminal_created_at) : Number.NaN;
     buckets.set(row.game_id, {
       gameId: row.game_id,
       gameSlug: row.game_slug,
@@ -1616,6 +1671,9 @@ export async function readUserProductionTasks(
         failed: failedCount,
       },
       audio: null,
+      visualMinTerminalMs: Number.isFinite(minTerminalMs) ? minTerminalMs : null,
+      visualMaxTerminalMs: Number.isFinite(maxTerminalMs) ? maxTerminalMs : null,
+      audioTerminalMs: null,
       updatedAt: String(row.updated_at),
     });
   }
@@ -1630,6 +1688,7 @@ export async function readUserProductionTasks(
       row.updated_at instanceof Date
         ? row.updated_at.toISOString()
         : new Date(row.updated_at).toISOString();
+    const rowTimeMs = Date.parse(rowTime);
     const audioProgress = {
       status: row.status,
       readyClips: Number(row.ready_clips ?? 0),
@@ -1638,6 +1697,8 @@ export async function readUserProductionTasks(
     const audioFailedRefunded =
       row.status !== "failed"
       || (row.hold_state === "released" && (row.hold_key ?? "").startsWith("fixed:"));
+    const isAudioTerminal = row.status !== "queued" && row.status !== "running";
+    const audioTerminalMs = isAudioTerminal && Number.isFinite(rowTimeMs) ? rowTimeMs : null;
     let bucket = buckets.get(row.game_id);
     if (!bucket) {
       bucket = {
@@ -1652,18 +1713,22 @@ export async function readUserProductionTasks(
         audioFailedRefunded,
         visuals: null,
         audio: audioProgress,
+        visualMinTerminalMs: null,
+        visualMaxTerminalMs: null,
+        audioTerminalMs,
         updatedAt: rowTime,
       };
       buckets.set(row.game_id, bucket);
     } else if (!bucket.audio) {
       bucket.audio = audioProgress;
       bucket.audioFailedRefunded = audioFailedRefunded;
+      bucket.audioTerminalMs = audioTerminalMs;
     }
     if (rowTime > bucket.updatedAt) bucket.updatedAt = rowTime;
   }
 
   if (buckets.size === 0) {
-    return { tasks: [], activeCount: 0 };
+    return { entries: [], activeCount: 0, hasOverflow: false };
   }
 
   const allSortedBuckets = Array.from(buckets.values()).sort((a, b) => {
@@ -1687,6 +1752,7 @@ export async function readUserProductionTasks(
       bucket.audio?.status === "running",
   ).length;
 
+  const hasOverflow = allSortedBuckets.length > MAX_USER_PRODUCTION_TASK_GAMES;
   const displayedBuckets = allSortedBuckets.slice(0, MAX_USER_PRODUCTION_TASK_GAMES);
 
   const episodes = await readEpisodePresentations(
@@ -1702,7 +1768,7 @@ export async function readUserProductionTasks(
     { includeEpisodeNumbers: false },
   );
 
-  const tasks: UserProductionTaskItem[] = displayedBuckets.map((bucket) => {
+  const entries: UserProductionTaskCacheEntry[] = displayedBuckets.map((bucket) => {
     const isActive =
       (bucket.visuals?.active ?? 0) > 0 ||
       bucket.audio?.status === "queued" ||
@@ -1719,22 +1785,62 @@ export async function readUserProductionTasks(
       && !bucket.reconciling
       && bucket.visualFailedAllRefunded
       && bucket.audioFailedRefunded;
+
+    const terminalTimestamps: number[] = [];
+    if (bucket.visualMinTerminalMs !== null) terminalTimestamps.push(bucket.visualMinTerminalMs);
+    if (bucket.visualMaxTerminalMs !== null) terminalTimestamps.push(bucket.visualMaxTerminalMs);
+    if (bucket.audioTerminalMs !== null) terminalTimestamps.push(bucket.audioTerminalMs);
+
+    let simpleDropAtMs: number | null = null;
+    let revalidateAtMs: number | null = null;
+    if (!isActive) {
+      if (bucket.visuals && !bucket.audio && bucket.visualMinTerminalMs !== null) {
+        if (bucket.visualMinTerminalMs === bucket.visualMaxTerminalMs) {
+          simpleDropAtMs = bucket.visualMinTerminalMs + PRODUCTION_TASKS_RECENT_WINDOW_MS;
+        } else {
+          revalidateAtMs = bucket.visualMinTerminalMs + PRODUCTION_TASKS_RECENT_WINDOW_MS;
+        }
+      } else if (bucket.audio && !bucket.visuals && bucket.audioTerminalMs !== null) {
+        simpleDropAtMs = bucket.audioTerminalMs + PRODUCTION_TASKS_RECENT_WINDOW_MS;
+      } else if (terminalTimestamps.length > 0) {
+        revalidateAtMs = Math.min(...terminalTimestamps) + PRODUCTION_TASKS_RECENT_WINDOW_MS;
+      }
+    } else if (terminalTimestamps.length > 0) {
+      revalidateAtMs = Math.min(...terminalTimestamps) + PRODUCTION_TASKS_RECENT_WINDOW_MS;
+    }
+
     return {
-      gameId: bucket.gameId,
-      gameSlug: bucket.gameSlug,
-      gameKind: bucket.gameKind,
-      gameTitle: episodes.get(bucket.gameId)?.title ?? bucket.gameSlug,
-      status,
-      reconciling: bucket.reconciling,
-      ...(refundedAutomatically ? { refundedAutomatically: true } : {}),
-      visuals: bucket.visuals,
-      audio: bucket.audio,
-      updatedAt: bucket.updatedAt,
+      task: {
+        gameId: bucket.gameId,
+        gameSlug: bucket.gameSlug,
+        gameKind: bucket.gameKind,
+        gameTitle: episodes.get(bucket.gameId)?.title ?? bucket.gameSlug,
+        status,
+        reconciling: bucket.reconciling,
+        ...(refundedAutomatically ? { refundedAutomatically: true } : {}),
+        visuals: bucket.visuals,
+        audio: bucket.audio,
+        updatedAt: bucket.updatedAt,
+      },
+      simpleDropAtMs,
+      revalidateAtMs,
     };
   });
 
   return {
-    tasks,
+    entries,
     activeCount: totalActiveCount,
+    hasOverflow,
+  };
+}
+
+export async function readUserProductionTasks(
+  db: DrizzleDB,
+  userId: string,
+): Promise<UserProductionTasksResponse> {
+  const cached = await loadUserProductionTasksWithMeta(db, userId);
+  return {
+    tasks: cached.entries.map((entry) => entry.task),
+    activeCount: cached.activeCount,
   };
 }

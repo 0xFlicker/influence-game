@@ -15,9 +15,26 @@ import {
   suspendAnalytics,
 } from "@/lib/product-analytics";
 import { getAnalyticsConsent, loadAnalyticsConsent, setAccountAnalyticsAllowed, useAnalyticsConsent } from "@/lib/analytics-consent";
-import { bindCampaignAccount, clearCampaignAttribution, observeLandingCampaignTouch, retainCampaignTouch } from "@/lib/campaign-attribution";
+import {
+  bindCampaignAccount,
+  clearCampaignAttribution,
+  getStoredCampaignAttribution,
+  getSyncedCampaignAttributionKey,
+  observeLandingCampaignTouch,
+  retainCampaignTouch,
+  setSyncedCampaignAttributionKey,
+} from "@/lib/campaign-attribution";
 import { removeShareOpenTicket } from "@/lib/share-attribution";
 import { AnalyticsPreference } from "./analytics-preference";
+
+interface SyncedAccountAnalyticsPreference {
+  publicId: string;
+  analytics: boolean;
+  advertising: boolean;
+  version: string;
+  analyticsExplicit?: boolean;
+  advertisingExplicit?: boolean;
+}
 
 export function ProductAnalytics() {
   const pathname = usePathname();
@@ -26,6 +43,8 @@ export function ProductAnalytics() {
   const { ready, authenticated, account, tokenClaims = null, ensureHydrated, hydrationError = false } = useAuth();
   const ensureHydratedRef = useRef(ensureHydrated);
   ensureHydratedRef.current = ensureHydrated;
+  const accountAnalyticsPrefRef = useRef(account?.analyticsPreference ?? null);
+  accountAnalyticsPrefRef.current = account?.analyticsPreference ?? null;
   const deferredAuthenticated = authenticated && !account;
   const roles = account?.roles ?? (authenticated ? tokenClaims?.roles : undefined) ?? [];
   const internal = Boolean(
@@ -46,6 +65,9 @@ export function ProductAnalytics() {
   const hydratedChoiceRevisionAttempt = useRef<number | null>(null);
   const lastHydrationRetryAttempt = useRef(-1);
   const accountPreferenceVersion = useRef<string | undefined>(undefined);
+  const syncedAccountPref = useRef<SyncedAccountAnalyticsPreference | null>(null);
+  const lastSyncedTouchKey = useRef<string | null>(null);
+  const lastRetainedUrl = useRef<string | null>(null);
   const lastPageCapture = useRef<string | null>(null);
   useEffect(() => {
     const keepBufferedExceptions = !internal && !privateRoute && !deferredAuthenticated && (!consent.ready || consent.analytics || consent.cookieless);
@@ -76,6 +98,9 @@ export function ProductAnalytics() {
       bindCampaignAccount(publicId, false);
       lastAccount.current = publicId;
       accountPreferenceVersion.current = undefined;
+      syncedAccountPref.current = null;
+      lastSyncedTouchKey.current = getSyncedCampaignAttributionKey();
+      lastRetainedUrl.current = null;
       setAccountAnalyticsAllowed(null);
       if (!hasPendingDeferredChoice) {
         lastChoiceRevision.current = consent.choiceRevision;
@@ -110,24 +135,121 @@ export function ProductAnalytics() {
         return;
       }
       if (ready && publicId && token) {
-        let expectedVersion = accountPreferenceVersion.current;
-        const browserConsent = getAnalyticsConsent();
-        if (explicitChoice && !expectedVersion && (browserConsent.analytics || browserConsent.advertising)) {
-          // Resolve the current server preference version before submitting a deferred opt-in
-          // so a fresh explicit choice can lift an existing account-level denial.
-          const baseline = await api.retainCampaignAttribution(false, undefined);
-          if (!active || api.getAuthToken() !== token) return;
-          expectedVersion = baseline.version;
-          accountPreferenceVersion.current = baseline.version;
+        const accountPref = accountAnalyticsPrefRef.current;
+        if (
+          accountPref
+          && (
+            syncedAccountPref.current?.publicId !== publicId
+            || accountPref.version > syncedAccountPref.current.version
+          )
+        ) {
+          syncedAccountPref.current = {
+            publicId,
+            analytics: accountPref.analytics,
+            advertising: accountPref.advertising,
+            version: accountPref.version,
+            ...(accountPref.analyticsExplicit !== undefined
+              ? { analyticsExplicit: accountPref.analyticsExplicit }
+              : {}),
+            ...(accountPref.advertisingExplicit !== undefined
+              ? { advertisingExplicit: accountPref.advertisingExplicit }
+              : {}),
+          };
+          accountPreferenceVersion.current = accountPref.version;
         }
-        const result = await api.retainCampaignAttribution(explicitChoice, expectedVersion);
-        if (!active || api.getAuthToken() !== token) return;
-        accountPreferenceVersion.current = result.version;
-        lastChoiceRevision.current = consent.choiceRevision;
-        pendingDeferredChoiceRevision.current = null;
-        hydratedChoiceRevisionAttempt.current = null;
-        lastHydrationRetryAttempt.current = -1;
-        setAccountAnalyticsAllowed(result.analytics, result.advertising);
+
+        const knownPref =
+          syncedAccountPref.current?.publicId === publicId ? syncedAccountPref.current : null;
+        if (knownPref && !explicitChoice) {
+          setAccountAnalyticsAllowed(knownPref.analytics, knownPref.advertising);
+        }
+
+        const browserConsent = getAnalyticsConsent();
+        const browserAnalyticsRequested = browserConsent.ready && browserConsent.analytics;
+        const browserAdvertisingRequested = browserConsent.ready && browserConsent.advertising;
+        const browserAnalyticsExplicit = browserConsent.choice?.analytics === true;
+        const browserAdvertisingExplicit = browserConsent.choice?.advertising === true;
+
+        const storedBefore = getStoredCampaignAttribution();
+        const storedBeforeJson = JSON.stringify(storedBefore);
+        const hasStoredTouchBefore = Boolean(
+          storedBefore.firstTouch || storedBefore.lastNonDirectTouch,
+        );
+        const needsDowngrade = Boolean(
+          knownPref
+          && (
+            (knownPref.analytics && !browserAnalyticsRequested)
+            || (knownPref.advertising && !browserAdvertisingRequested)
+          ),
+        );
+        const needsExplicitUpgrade = Boolean(
+          knownPref
+          && (
+            (knownPref.analytics && browserAnalyticsExplicit && knownPref.analyticsExplicit === false)
+            || (knownPref.advertising && browserAdvertisingExplicit && knownPref.advertisingExplicit === false)
+          ),
+        );
+        const needsStoredTouchUpload = Boolean(
+          knownPref
+          && (knownPref.analytics || knownPref.advertising)
+          && (browserAnalyticsRequested || browserAdvertisingRequested)
+          && hasStoredTouchBefore
+          && lastSyncedTouchKey.current !== `${publicId}:${storedBeforeJson}`,
+        );
+        const needsServerSync =
+          explicitChoice
+          || !knownPref
+          || needsDowngrade
+          || needsExplicitUpgrade
+          || needsStoredTouchUpload;
+
+        if (needsServerSync) {
+          let expectedVersion = accountPreferenceVersion.current;
+          if (explicitChoice && !expectedVersion && (browserConsent.analytics || browserConsent.advertising)) {
+            // Resolve the current server preference version before submitting a deferred opt-in
+            // so a fresh explicit choice can lift an existing account-level denial.
+            const baseline = await api.retainCampaignAttribution(false, undefined);
+            if (!active || api.getAuthToken() !== token) return;
+            expectedVersion = baseline.version;
+            accountPreferenceVersion.current = baseline.version;
+          }
+          const result = await api.retainCampaignAttribution(explicitChoice, expectedVersion);
+          if (!active || api.getAuthToken() !== token) return;
+          accountPreferenceVersion.current = result.version;
+          syncedAccountPref.current = {
+            publicId,
+            analytics: result.analytics,
+            advertising: result.advertising,
+            version: result.version,
+            analyticsExplicit: result.analytics
+              ? (knownPref?.analyticsExplicit === true
+                || (browserAnalyticsExplicit && (!knownPref || expectedVersion === result.version)))
+              : false,
+            advertisingExplicit: result.advertising
+              ? (knownPref?.advertisingExplicit === true
+                || (browserAdvertisingExplicit && (!knownPref || expectedVersion === result.version)))
+              : false,
+          };
+          if (!result.analytics && !result.advertising) {
+            lastSyncedTouchKey.current = null;
+            lastRetainedUrl.current = null;
+            setSyncedCampaignAttributionKey(null);
+          } else if (expectedVersion === result.version && hasStoredTouchBefore) {
+            const syncedKey = `${publicId}:${storedBeforeJson}`;
+            lastSyncedTouchKey.current = syncedKey;
+            setSyncedCampaignAttributionKey(syncedKey);
+          }
+          lastChoiceRevision.current = consent.choiceRevision;
+          pendingDeferredChoiceRevision.current = null;
+          hydratedChoiceRevisionAttempt.current = null;
+          lastHydrationRetryAttempt.current = -1;
+          setAccountAnalyticsAllowed(result.analytics, result.advertising);
+        } else {
+          lastChoiceRevision.current = consent.choiceRevision;
+          pendingDeferredChoiceRevision.current = null;
+          hydratedChoiceRevisionAttempt.current = null;
+          lastHydrationRetryAttempt.current = -1;
+        }
       }
       if ((!publicId || token) && !internal && !privateRoute) {
         await api.recordCurrentShareLinkOpen();
@@ -137,11 +259,42 @@ export function ProductAnalytics() {
       const currentConsent = getAnalyticsConsent();
       if (active && (!publicId || token) && !internal && !privateRoute && location.hostname === "thehouse.game" && (currentConsent.analytics || currentConsent.advertising)) {
         bindCampaignAccount(publicId);
-        retainCampaignTouch(location.search);
-        if (ready && publicId) {
-          const result = await api.retainCampaignAttribution(false, accountPreferenceVersion.current);
+        const currentUrlKey = `${pathname}${location.search}`;
+        const retained =
+          lastRetainedUrl.current !== currentUrlKey
+            ? retainCampaignTouch(location.search)
+            : getStoredCampaignAttribution();
+        lastRetainedUrl.current = currentUrlKey;
+        const hasRetainedTouch = Boolean(retained.firstTouch || retained.lastNonDirectTouch);
+        const retainedJson = JSON.stringify(retained);
+        const expectedVer = accountPreferenceVersion.current;
+        const retainedKey = `${publicId}:${retainedJson}`;
+        if (ready && publicId && hasRetainedTouch && lastSyncedTouchKey.current !== retainedKey) {
+          const result = await api.retainCampaignAttribution(false, expectedVer);
           if (!active || api.getAuthToken() !== token) return;
           accountPreferenceVersion.current = result.version;
+          const prevSynced = syncedAccountPref.current?.publicId === publicId ? syncedAccountPref.current : null;
+          syncedAccountPref.current = {
+            publicId,
+            analytics: result.analytics,
+            advertising: result.advertising,
+            version: result.version,
+            ...(prevSynced?.analyticsExplicit !== undefined
+              ? { analyticsExplicit: prevSynced.analyticsExplicit }
+              : {}),
+            ...(prevSynced?.advertisingExplicit !== undefined
+              ? { advertisingExplicit: prevSynced.advertisingExplicit }
+              : {}),
+          };
+          if (!result.analytics && !result.advertising) {
+            lastSyncedTouchKey.current = null;
+            lastRetainedUrl.current = null;
+            setSyncedCampaignAttributionKey(null);
+          } else if (expectedVer === result.version) {
+            const syncedKey = `${publicId}:${retainedJson}`;
+            lastSyncedTouchKey.current = syncedKey;
+            setSyncedCampaignAttributionKey(syncedKey);
+          }
           setAccountAnalyticsAllowed(result.analytics, result.advertising);
         }
       }
@@ -167,7 +320,7 @@ export function ProductAnalytics() {
       console.warn("[Analytics] Account preference sync unavailable; tracking remains stopped");
     });
     return () => { active = false; clearTimeout(retryTimer); recordBrowserSession(false); };
-  }, [ready, authenticated, deferredAuthenticated, hydrationError, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, internal, privateRoute,
+  }, [ready, authenticated, deferredAuthenticated, hydrationError, config.ready, config.POSTHOG_PROJECT_TOKEN, pathname, account?.publicId, account?.analyticsPreference?.version, internal, privateRoute,
     consent.ready, consent.analytics, consent.cookieless, consent.advertising, consent.choiceRevision, retryAttempt]);
   if (internal || privateRoute || pathname === "/privacy") return null;
   return <AnalyticsPreference banner />;

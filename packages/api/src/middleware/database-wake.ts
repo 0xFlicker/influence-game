@@ -77,15 +77,22 @@ export function isDeferredDatabaseWakePath(
   hasCampaignCookie = false,
 ): boolean {
   // When DynamoDB auth state is configured, browser auth validation/refresh/logout,
-  // MCP OAuth token/authorize/register/revoke/introspect, and MCP JSON-RPC
-  // handshake/static tools run at 0 ACU and wake Aurora lazily only on cache miss
-  // or DB-backed tool execution.
+  // global logged-in shell reads/retain, MCP OAuth token/authorize/register/revoke/introspect,
+  // and MCP JSON-RPC handshake/static tools run at 0 ACU and wake Aurora lazily only on
+  // cache miss or DB-backed writes/tool execution.
   if (isCloudAuthStateActive()) {
     if (
-      (method === "GET" && path === "/api/auth/me")
+      (method === "GET" && (
+        path === "/api/auth/me"
+        || path === "/api/moderation/pending-count"
+        || path === "/api/billing/production-tasks"
+        || path === "/api/account/next-actions"
+        || path === "/api/agent-learning/eligible-inputs"
+      ))
       || (method === "POST" && (
         path === "/api/auth/refresh"
         || path === "/api/auth/logout"
+        || path === "/api/attribution/retain"
         || path === "/api/oauth/mcp/register"
         || path === "/api/oauth/mcp/authorize"
         || path === "/api/oauth/mcp/token"
@@ -214,6 +221,8 @@ const AUTH_REQUIRED_EXACT_PATHS = new Set([
   "/api/auth/logout",
   "/api/auth/legal-acceptance",
   "/api/account",
+  "/api/account/next-actions",
+  "/api/attribution/retain",
   "/api/profile",
   "/api/provider-models",
   "/api/game-assets/capabilities",

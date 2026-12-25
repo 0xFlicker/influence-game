@@ -7,6 +7,7 @@ import type { OwnerLearningResolution } from "./owner-learning-contracts.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import { refundOwnerLearningReviewCredits } from "./owner-learning-review.js";
 import { abortActiveOwnerLearningReview } from "./owner-learning-worker.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 
 export type OwnerLearningResolutionTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type LockedOwnerLearningReview = Hydrated<typeof schema.agentLearningReviews.$inferSelect>;
@@ -183,6 +184,7 @@ export async function persistOwnerLearningResolution(
     agentProfileId: input.review.agentProfileId,
     occurredAt: input.nowIso,
   }, { resolution: input.resolution }), input.idFactory);
+  await syncUserOwnerLearningBestEffort(tx, input.review.ownerUserId);
 }
 
 export async function resolveOwnedOwnerLearningReview(

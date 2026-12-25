@@ -22,6 +22,7 @@ import type { VisualBoundaryGuard } from "./visual-execution-boundary.js";
 import { preparePlayerVisualJobRetry, rollupVisualRepairJobCost } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { syncUserProductionTasksBestEffort } from "./shell-state-sync.js";
 import {
   estimateVisualSceneQuote,
   findActiveCreditHoldForTarget,
@@ -307,6 +308,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         await formGuard(tx);
         await tx.update(jobs).set({ status: "ready", step: "wolf form ready", finishedAt: now(), leaseUntil: null, owner: null }).where(eq(jobs.id, job.id));
         await finalizeVisualRepairJobMetering(tx, job.id, "ready");
+        if (job.operatorId) await syncUserProductionTasksBestEffort(tx, job.operatorId);
       });
       return;
     }
@@ -563,6 +565,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         owner: null,
       }).where(eq(jobs.id, job.id));
       await finalizeVisualRepairJobMetering(tx, job.id, "ready");
+      if (job.operatorId) await syncUserProductionTasksBestEffort(tx, job.operatorId);
       return publishedAudience;
     });
     if (autoPublishedAudience === "public") {
@@ -619,6 +622,9 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
           })
             .where(and(eq(jobs.id, job.id), eq(jobs.owner, job.owner!)))
             .returning({ id: jobs.id });
+          if (updated && job.operatorId) {
+            await syncUserProductionTasksBestEffort(tx, job.operatorId);
+          }
           return Boolean(updated);
         });
         if (requeued) {
@@ -641,6 +647,9 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
           requeueDelaySeconds: 15,
         });
         if (prepared.owned && prepared.eligible) {
+          if (job.operatorId) {
+            await syncUserProductionTasksBestEffort(db, job.operatorId);
+          }
           fireAndForgetAsyncJob("visual_repair", job.id, { delaySeconds: 15 });
           return;
         }
@@ -664,6 +673,7 @@ export async function executeVisualMediaJob(db: DrizzleDB, job: Job, signal: Abo
         .returning({ id: jobs.id });
       if (updated) {
         await finalizeVisualRepairJobMetering(tx, job.id, nextStatus, { preDispatchAbort });
+        if (job.operatorId) await syncUserProductionTasksBestEffort(tx, job.operatorId);
       }
     });
   }

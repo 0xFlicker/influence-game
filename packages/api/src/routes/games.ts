@@ -1205,6 +1205,12 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       gameSlug: game.slug,
       seasonId: game.seasonId,
     });
+    const { syncUsersShellStateForGameBestEffort } = await import("../services/shell-state-sync.js");
+    await syncUsersShellStateForGameBestEffort(db, gameId, {
+      nextActions: true,
+      ownerLearning: true,
+      productionTasks: true,
+    });
 
     return c.json({ id: gameId, hiddenAt });
   });
@@ -1237,6 +1243,12 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       gameId,
       gameSlug: game.slug,
       seasonId: game.seasonId,
+    });
+    const { syncUsersShellStateForGameBestEffort } = await import("../services/shell-state-sync.js");
+    await syncUsersShellStateForGameBestEffort(db, gameId, {
+      nextActions: true,
+      ownerLearning: true,
+      productionTasks: true,
     });
 
     return c.json({ id: gameId, hiddenAt: null });

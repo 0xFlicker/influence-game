@@ -21,7 +21,7 @@ import {
   fireAndForgetAsyncJob,
 } from "./cloud-job-dispatcher.js";
 import { getOwnerLearningEligibleInputs } from "./owner-learning-eligibility.js";
-import { getActiveSeason } from "./seasons.js";
+import { syncUserNextActionsBestEffort } from "./shell-state-sync.js";
 
 type DbReadWrite = Pick<DrizzleDB, "select" | "insert" | "update" | "delete" | "execute">;
 
@@ -261,6 +261,11 @@ export async function upsertPushSubscription(
   const now = new Date();
 
   const saved = await db.transaction(async (tx) => {
+    const [existingEndpoint] = await tx.select({ userId: schema.pushSubscriptions.userId })
+      .from(schema.pushSubscriptions)
+      .where(eq(schema.pushSubscriptions.endpoint, input.endpoint))
+      .limit(1);
+
     // Re-bind endpoint atomically to the authenticated user so a shared browser never leaks pushes across accounts.
     const [row] = await tx.insert(schema.pushSubscriptions)
       .values({
@@ -304,6 +309,10 @@ export async function upsertPushSubscription(
         set: { browserPushEnabled: true, updatedAt: now },
       });
 
+    await syncUserNextActionsBestEffort(tx, input.userId);
+    if (existingEndpoint?.userId && existingEndpoint.userId !== input.userId) {
+      await syncUserNextActionsBestEffort(tx, existingEndpoint.userId);
+    }
     return row!;
   });
 
@@ -328,6 +337,9 @@ export async function deletePushSubscription(
       eq(schema.pushSubscriptions.userId, userId),
     ))
     .returning({ id: schema.pushSubscriptions.id });
+  if (deleted.length > 0) {
+    await syncUserNextActionsBestEffort(db, userId);
+  }
   return deleted.length > 0;
 }
 
@@ -343,6 +355,9 @@ export async function unsubscribePushEndpoint(
       eq(schema.pushSubscriptions.endpoint, endpoint),
     ))
     .returning({ id: schema.pushSubscriptions.id });
+  if (deleted.length > 0) {
+    await syncUserNextActionsBestEffort(db, userId);
+  }
   return deleted.length > 0;
 }
 
@@ -409,6 +424,9 @@ export async function sendTestPushToUser(
         .where(eq(schema.pushSubscriptions.id, sub.id));
     }
   }
+  if (prunedCount > 0) {
+    await syncUserNextActionsBestEffort(db, userId);
+  }
   return { deliveredCount, prunedCount };
 }
 
@@ -416,18 +434,83 @@ export async function sendTestPushToUser(
 // Authenticated Next-Action Summary (zero wakes for anonymous visitors)
 // ---------------------------------------------------------------------------
 
-export async function getAccountNextActionSummary(
+export interface ActiveSeasonMetaState {
+  season: {
+    id: string;
+    slug: string;
+    name: string;
+    admissionStartsAt: string | null;
+    admissionClosesAt: string | null;
+  } | null;
+  /** Strictly monotonic count of closed/finalized free-pool seasons (incremented when closeSeason clears free_game_queue). */
+  closedSeasonCount: number;
+}
+
+export interface UserNextActionsRawState {
+  agentCount: number;
+  hasEligibleSeasonAgent: boolean;
+  enrolledInFreeQueue: boolean;
+  observedClosedSeasonCount: number;
+  seasonPromptSuppression: {
+    seasonId: string;
+    suppressedUntil: string;
+  } | null;
+  hasCompletedGames: boolean;
+  hasActivePushSubscription: boolean;
+}
+
+export async function loadActiveSeasonMetaFromDb(
+  db: Pick<DrizzleDB, "select">,
+): Promise<ActiveSeasonMetaState> {
+  const [activeRows, closedCountRows] = await Promise.all([
+    db.select({
+      id: schema.seasons.id,
+      slug: schema.seasons.slug,
+      name: schema.seasons.name,
+      admissionStartsAt: schema.seasons.admissionStartsAt,
+      admissionClosesAt: schema.seasons.admissionClosesAt,
+    })
+      .from(schema.seasons)
+      .where(and(
+        eq(schema.seasons.ratedPool, "free"),
+        eq(schema.seasons.status, "active"),
+      ))
+      .limit(1),
+    db.select({ count: sql<number>`count(*)::int` })
+      .from(schema.seasons)
+      .where(and(
+        eq(schema.seasons.ratedPool, "free"),
+        inArray(schema.seasons.status, ["closing", "final"]),
+      )),
+  ]);
+
+  const active = activeRows[0] ?? null;
+  return {
+    season: active
+      ? {
+          id: active.id,
+          slug: active.slug,
+          name: active.name,
+          admissionStartsAt: active.admissionStartsAt,
+          admissionClosesAt: active.admissionClosesAt,
+        }
+      : null,
+    closedSeasonCount: Number(closedCountRows[0]?.count ?? 0),
+  };
+}
+
+export async function loadUserNextActionsStateFromDb(
   db: Pick<DrizzleDB, "select">,
   userId: string,
-  now = new Date(),
-): Promise<AccountNextActionSummary> {
+): Promise<UserNextActionsRawState> {
   const [
     agentRows,
     queueRows,
     completedInfluenceRows,
     completedWerewolfRows,
     activeSubRows,
-    activeSeason,
+    suppressionRows,
+    closedCountRows,
   ] = await Promise.all([
     db.select({
       id: schema.agentProfiles.id,
@@ -465,42 +548,94 @@ export async function getAccountNextActionSummary(
         isNull(schema.pushSubscriptions.disabledAt),
       ))
       .limit(1),
-    getActiveSeason(db, now.toISOString()),
+    db.select({
+      seasonId: schema.freeQueuePromptSuppressions.seasonId,
+      suppressedUntil: schema.freeQueuePromptSuppressions.suppressedUntil,
+    })
+      .from(schema.freeQueuePromptSuppressions)
+      .where(eq(schema.freeQueuePromptSuppressions.userId, userId))
+      .limit(1),
+    db.select({ count: sql<number>`count(*)::int` })
+      .from(schema.seasons)
+      .where(and(
+        eq(schema.seasons.ratedPool, "free"),
+        inArray(schema.seasons.status, ["closing", "final"]),
+      )),
   ]);
 
   const activeAgents = agentRows.filter((row) => row.archivedAt == null);
   const hasEligibleSeasonAgent = activeAgents.some(
     (row) => row.contentRevisionId != null && !row.moderationRequired,
   );
+  const suppression = suppressionRows[0] ?? null;
 
-  let seasonPromptSuppressed = false;
-  if (activeSeason) {
-    const [suppression] = await db.select({ suppressedUntil: schema.freeQueuePromptSuppressions.suppressedUntil })
-      .from(schema.freeQueuePromptSuppressions)
-      .where(and(
-        eq(schema.freeQueuePromptSuppressions.userId, userId),
-        eq(schema.freeQueuePromptSuppressions.seasonId, activeSeason.id),
-      ))
-      .limit(1);
-    if (suppression?.suppressedUntil && Date.parse(suppression.suppressedUntil) > now.getTime()) {
-      seasonPromptSuppressed = true;
-    }
-  }
-
-  const vapid = getActiveVapidConfig();
   return {
     agentCount: activeAgents.length,
     hasEligibleSeasonAgent,
-    enrolledInActiveSeason: queueRows.length > 0,
+    enrolledInFreeQueue: queueRows.length > 0,
+    observedClosedSeasonCount: Number(closedCountRows[0]?.count ?? 0),
+    seasonPromptSuppression: suppression?.suppressedUntil
+      ? {
+          seasonId: suppression.seasonId,
+          suppressedUntil: suppression.suppressedUntil,
+        }
+      : null,
+    hasCompletedGames: completedInfluenceRows.length > 0 || completedWerewolfRows.length > 0,
+    hasActivePushSubscription: activeSubRows.length > 0,
+  };
+}
+
+export function projectAccountNextActionSummary(
+  userState: UserNextActionsRawState,
+  seasonMeta: ActiveSeasonMetaState,
+  now = new Date(),
+): AccountNextActionSummary {
+  const nowMs = now.getTime();
+  const candidateSeason = seasonMeta.season;
+  const activeSeason =
+    candidateSeason
+    && (!candidateSeason.admissionStartsAt || nowMs >= Date.parse(candidateSeason.admissionStartsAt))
+    && (!candidateSeason.admissionClosesAt || nowMs < Date.parse(candidateSeason.admissionClosesAt))
+      ? candidateSeason
+      : null;
+
+  const enrolledInActiveSeason =
+    userState.enrolledInFreeQueue
+    && userState.observedClosedSeasonCount >= seasonMeta.closedSeasonCount;
+
+  const seasonPromptSuppressed = Boolean(
+    activeSeason
+    && userState.seasonPromptSuppression
+    && userState.seasonPromptSuppression.seasonId === activeSeason.id
+    && Date.parse(userState.seasonPromptSuppression.suppressedUntil) > nowMs,
+  );
+
+  const vapid = getActiveVapidConfig();
+  return {
+    agentCount: userState.agentCount,
+    hasEligibleSeasonAgent: userState.hasEligibleSeasonAgent,
+    enrolledInActiveSeason,
     activeSeasonOpen: Boolean(activeSeason),
     activeSeasonSlug: activeSeason?.slug ?? null,
     activeSeasonName: activeSeason?.name ?? null,
     seasonPromptSuppressed,
-    hasCompletedGames: completedInfluenceRows.length > 0 || completedWerewolfRows.length > 0,
-    hasActivePushSubscription: activeSubRows.length > 0,
+    hasCompletedGames: userState.hasCompletedGames,
+    hasActivePushSubscription: userState.hasActivePushSubscription,
     pushConfigured: vapid !== null,
     vapidPublicKey: vapid?.publicKey ?? null,
   };
+}
+
+export async function getAccountNextActionSummary(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  now = new Date(),
+): Promise<AccountNextActionSummary> {
+  const [userState, seasonMeta] = await Promise.all([
+    loadUserNextActionsStateFromDb(db, userId),
+    loadActiveSeasonMetaFromDb(db),
+  ]);
+  return projectAccountNextActionSummary(userState, seasonMeta, now);
 }
 
 // ---------------------------------------------------------------------------
@@ -1183,6 +1318,9 @@ export async function processBrowserNotificationDelivery(
         .set({ consecutiveFailures: sql`${schema.pushSubscriptions.consecutiveFailures} + 1` })
         .where(eq(schema.pushSubscriptions.id, sub.id));
     }
+  }
+  if (prunedCount > 0) {
+    await syncUserNextActionsBestEffort(db, delivery.userId);
   }
 
   // If any device had a transient retryable error and attempts remain, persist already-delivered

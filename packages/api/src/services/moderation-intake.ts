@@ -24,10 +24,15 @@ import {
   resolvePublishedModelPreferenceFrontierAnchor,
 } from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
 import {
   deriveTransparentAvatarForAcceptedProfile,
   refreshWaitingGamesForAgents,
 } from "./transparent-avatar-derivation.js";
+import {
+  syncModerationPendingCountBestEffort,
+  syncUserShellAfterProfileMutationBestEffort,
+} from "./shell-state-sync.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type Reader = Pick<DrizzleDB, "select">;
@@ -237,8 +242,29 @@ async function receipt(tx: Tx, userId: string, actionId: string, requestHash: st
   return result;
 }
 
-export async function readModerationPendingCount(db: DrizzleDB, userId: string) {
-  const authority = await moderationAuthority(db, userId);
+export function moderationAuthorityFromSnapshot(
+  snapshot: Pick<CloudUserAuthSnapshot, "roles" | "permissions">,
+) {
+  if (!snapshot.permissions.includes("review_agent_content")) {
+    throw new ModerationError("moderation_forbidden", "Moderator access is required.", 403);
+  }
+  const admin = snapshot.roles.includes("admin") || snapshot.roles.includes("sysop");
+  return {
+    canEscalateReview: admin && snapshot.permissions.includes("review_moderation_escalations"),
+    canUndo: admin && snapshot.permissions.includes("undo_moderation"),
+  };
+}
+
+export interface RawModerationPendingCounts {
+  ordinaryPendingCount: number;
+  escalatedPendingCount: number;
+  ordinaryFlaggedPendingCount: number;
+  escalatedFlaggedPendingCount: number;
+}
+
+export async function loadModerationPendingCountsRaw(
+  db: Reader,
+): Promise<RawModerationPendingCounts> {
   const rows = await db
     .select({
       route: reviews.route,
@@ -246,31 +272,58 @@ export async function readModerationPendingCount(db: DrizzleDB, userId: string) 
       flagged: sql<number>`count(*) FILTER (WHERE ${reviews.flagged})::int`,
     })
     .from(reviews)
-    .where(and(
-      eq(reviews.status, "pending"),
-      authority.canEscalateReview ? undefined : eq(reviews.route, "ordinary"),
-    ))
+    .where(eq(reviews.status, "pending"))
     .groupBy(reviews.route);
 
   let ordinaryPendingCount = 0;
   let escalatedPendingCount = 0;
-  let flaggedPendingCount = 0;
+  let ordinaryFlaggedPendingCount = 0;
+  let escalatedFlaggedPendingCount = 0;
   for (const row of rows) {
     const total = Number(row.total ?? 0);
     const flagged = Number(row.flagged ?? 0);
-    if (row.route === "escalated") escalatedPendingCount += total;
-    else ordinaryPendingCount += total;
-    flaggedPendingCount += flagged;
+    if (row.route === "escalated") {
+      escalatedPendingCount += total;
+      escalatedFlaggedPendingCount += flagged;
+    } else {
+      ordinaryPendingCount += total;
+      ordinaryFlaggedPendingCount += flagged;
+    }
   }
-
   return {
-    pendingCount: ordinaryPendingCount + (authority.canEscalateReview ? escalatedPendingCount : 0),
     ordinaryPendingCount,
-    escalatedPendingCount: authority.canEscalateReview ? escalatedPendingCount : 0,
+    escalatedPendingCount,
+    ordinaryFlaggedPendingCount,
+    escalatedFlaggedPendingCount,
+  };
+}
+
+export function projectModerationPendingCountResponse(
+  counts: RawModerationPendingCounts,
+  authority: { canEscalateReview: boolean },
+  asOfIso: string,
+) {
+  const escalatedPendingCount = authority.canEscalateReview ? counts.escalatedPendingCount : 0;
+  const flaggedPendingCount =
+    counts.ordinaryFlaggedPendingCount
+    + (authority.canEscalateReview ? counts.escalatedFlaggedPendingCount : 0);
+  return {
+    pendingCount: counts.ordinaryPendingCount + escalatedPendingCount,
+    ordinaryPendingCount: counts.ordinaryPendingCount,
+    escalatedPendingCount,
     flaggedPendingCount,
     scope: authority.canEscalateReview ? ("all_queues" as const) : ("ordinary" as const),
-    asOf: await databaseTime(db),
+    asOf: asOfIso,
   };
+}
+
+export async function readModerationPendingCount(db: DrizzleDB, userId: string) {
+  const authority = await moderationAuthority(db, userId);
+  const [counts, asOf] = await Promise.all([
+    loadModerationPendingCountsRaw(db),
+    databaseTime(db),
+  ]);
+  return projectModerationPendingCountResponse(counts, authority, asOf);
 }
 
 /** Operational metadata only; never hydrate private screening or revision payloads. */
@@ -518,6 +571,9 @@ export async function triageModerationReview(db: DrizzleDB, userId: string, inpu
     const [updated] = await tx.update(reviews).set({ route, flagged: review.flagged || input.action === "flag", version: review.version + 1 })
       .where(eq(reviews.id, review.id)).returning();
     await tx.delete(claims).where(eq(claims.reviewId, review.id));
+    if (input.action === "flag" || input.action === "pass" || input.action === "return") {
+      await syncModerationPendingCountBestEffort(tx);
+    }
     return receipt(tx, userId, input.actionId, hash, input.action, updated!, null, reason);
   });
 }
@@ -664,6 +720,8 @@ export async function decideModerationReview(db: DrizzleDB, userId: string, inpu
       agentId: profile.id,
       ownerUserId: profile.userId,
     };
+    await syncModerationPendingCountBestEffort(tx);
+    await syncUserShellAfterProfileMutationBestEffort(tx, profile.userId);
     return result;
   });
   if(resolvedReviewId)abortActiveOwnerLearningReview(resolvedReviewId);
@@ -704,6 +762,7 @@ export async function reopenModerationReview(db: DrizzleDB, userId: string, inpu
     await tx.update(schema.agentProfiles).set({ moderationVersion: sql`${schema.agentProfiles.moderationVersion} + 1`, updatedAt: now })
       .where(eq(schema.agentProfiles.id, target.revision.agentProfileId));
     await tx.delete(claims).where(eq(claims.reviewId, input.reviewId));
+    await syncModerationPendingCountBestEffort(tx);
     return receipt(tx, userId, input.actionId, hash, "reopen", review!, null, reason);
   });
 }
@@ -781,6 +840,7 @@ export async function bulkApproveLegacyModerationQueue(db: DrizzleDB, userId: st
         },
       });
     }
+    await syncModerationPendingCountBestEffort(tx);
     return { clearedCount: targets.length };
   });
 }

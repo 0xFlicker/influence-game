@@ -19,6 +19,10 @@ import type { AuthenticationProviderName } from "./authentication-providers.js";
 import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
 import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  syncModerationPendingCountBestEffort,
+  syncUserShellAfterProfileMutationBestEffort,
+} from "./shell-state-sync.js";
 import { sha256StableJson } from "./stable-hash.js";
 
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -457,6 +461,11 @@ export async function banAccountInTransaction(
     userId: user.id,
     reason: "account_banned",
   });
+
+  if (pendingReviews.length > 0) {
+    await syncModerationPendingCountBestEffort(tx);
+  }
+  await syncUserShellAfterProfileMutationBestEffort(tx, user.id);
 
   return {
     bannedAt,

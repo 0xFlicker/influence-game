@@ -7,6 +7,7 @@ import { lockProfileAfterLiveRosterGames } from "./owned-seat-projection.js";
 import { recordAvatarChange } from "./avatar-change-events.js";
 import { moderationAuthority, ModerationError } from "./moderation-intake.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { syncUserShellAfterProfileMutationBestEffort } from "./shell-state-sync.js";
 
 /** Retain identity, competitive history, immutable submissions and all seat references. */
 export async function archiveOwnedAgentProfile(db: DrizzleDB, userId: string, profileId: string) {
@@ -92,6 +93,7 @@ export async function archiveOwnedAgentProfile(db: DrizzleDB, userId: string, pr
         .where(eq(schema.agentProfiles.id, profileId));
       await tx.insert(schema.agentProfileLifecycleActions).values({ id: randomUUID(), agentProfileId: profileId,
         actorId: userId, kind: "archive", reason: "Owner archived character", profileVersion: version });
+      await syncUserShellAfterProfileMutationBestEffort(tx, userId);
       return "archived" as const;
     });
     if (outcome === "archived") {
@@ -121,6 +123,7 @@ export async function restoreArchivedAgentProfile(db: DrizzleDB, userId: string,
     await tx.insert(schema.agentProfileLifecycleActions).values({ id: randomUUID(), agentProfileId: profile.id, actorId: userId, kind: "restore", reason: input.reason.trim(), profileVersion: version });
     ownerUserId = profile.userId;
     restored = true;
+    await syncUserShellAfterProfileMutationBestEffort(tx, profile.userId);
     return { profileId: profile.id, version, archived: false };
   });
   if (restored) {
