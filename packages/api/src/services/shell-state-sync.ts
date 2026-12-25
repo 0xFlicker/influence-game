@@ -8,7 +8,7 @@ import {
   type CloudUserAuthSnapshot,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
-  fireAndForgetAsyncJob,
+  enqueueAsyncJobWithOutboxFallback,
   registerPostCommitDbTask,
 } from "./cloud-job-dispatcher.js";
 import {
@@ -60,7 +60,42 @@ export type CloudShellSyncScope =
   | "active_season"
   | "user_next_actions"
   | "user_production_tasks"
-  | "user_owner_learning";
+  | "user_owner_learning"
+  | "audio_track_production_tasks"
+  | "game_shell_fanout";
+
+async function enqueueDurableShellReconciliation(
+  scope: CloudShellSyncScope,
+  targetId: string,
+  payload: Record<string, unknown> = {},
+): Promise<"queued" | "unconfigured" | "failed"> {
+  try {
+    const outcome = await enqueueAsyncJobWithOutboxFallback(
+      "auth_state_shell_sync",
+      `${scope}:${targetId}`,
+      {
+        delaySeconds: 2,
+        payload: {
+          scope,
+          targetId,
+          ...payload,
+        },
+      },
+    );
+    if (outcome === "unconfigured") {
+      console.error(
+        `[shell-state-sync] Durable reconciliation queue unconfigured for ${scope} (${targetId}); run auth:backfill-state --reconcile to repair if stale`,
+      );
+    }
+    return outcome;
+  } catch (enqueueError) {
+    console.error(
+      `[shell-state-sync] CRITICAL: failed to durably enqueue reconciliation for ${scope} (${targetId}):`,
+      enqueueError instanceof Error ? enqueueError.message : enqueueError,
+    );
+    return "failed";
+  }
+}
 
 function userShellTtl(nowMs: number): number {
   return Math.floor(nowMs / 1000) + USER_SHELL_ITEM_TTL_SECONDS;
@@ -113,13 +148,7 @@ async function syncShellKeyWithEpoch<T>(
       error instanceof Error ? error.message : error,
     );
     if (options.enqueueReconciliationOnFailure !== false) {
-      fireAndForgetAsyncJob("auth_state_shell_sync", `${options.scope}:${options.targetId}`, {
-        delaySeconds: 2,
-        payload: {
-          scope: options.scope,
-          targetId: options.targetId,
-        },
-      });
+      await enqueueDurableShellReconciliation(options.scope, options.targetId);
     }
     if (options.strict) {
       throw error;
@@ -526,6 +555,50 @@ export function syncUserShellAfterProfileMutationBestEffort(
   ]).then(() => undefined);
 }
 
+async function syncAudioTrackOwnerProductionTasksWithDb(
+  rootDb: DrizzleDB,
+  trackId: string,
+  fallbackCreatedById?: string | null,
+  options: { strict?: boolean; enqueueReconciliationOnFailure?: boolean } = {},
+): Promise<void> {
+  try {
+    const [hold] = await rootDb
+      .select({ userId: schema.creditHolds.userId })
+      .from(schema.creditHolds)
+      .where(and(
+        eq(schema.creditHolds.operationKind, "audio_track"),
+        eq(schema.creditHolds.targetId, trackId),
+      ))
+      .orderBy(sql`${schema.creditHolds.createdAt} DESC, ${schema.creditHolds.id} DESC`)
+      .limit(1);
+    let ownerUserId = hold?.userId ?? fallbackCreatedById ?? null;
+    if (!ownerUserId) {
+      const [track] = await rootDb
+        .select({ createdById: schema.gameAudioTracks.createdById })
+        .from(schema.gameAudioTracks)
+        .where(eq(schema.gameAudioTracks.id, trackId))
+        .limit(1);
+      ownerUserId = track?.createdById ?? null;
+    }
+    if (ownerUserId) {
+      await syncUserProductionTasksToCloud(rootDb, ownerUserId, options);
+    }
+  } catch (error) {
+    console.warn(
+      `[shell-state-sync] Failed to resolve or sync audio track owner (${trackId}):`,
+      error instanceof Error ? error.message : error,
+    );
+    if (options.enqueueReconciliationOnFailure !== false) {
+      await enqueueDurableShellReconciliation("audio_track_production_tasks", trackId, {
+        ...(fallbackCreatedById ? { fallbackCreatedById } : {}),
+      });
+    }
+    if (options.strict) {
+      throw error;
+    }
+  }
+}
+
 export async function syncAudioTrackOwnerProductionTasksBestEffort(
   dbOrTx: DbOrTx,
   trackId: string,
@@ -535,34 +608,12 @@ export async function syncAudioTrackOwnerProductionTasksBestEffort(
   await dispatchShellSyncBestEffort(
     dbOrTx,
     `shell:audio_track_prod_tasks:${trackId}`,
-    async (rootDb) => {
-      const [hold] = await rootDb
-        .select({ userId: schema.creditHolds.userId })
-        .from(schema.creditHolds)
-        .where(and(
-          eq(schema.creditHolds.operationKind, "audio_track"),
-          eq(schema.creditHolds.targetId, trackId),
-        ))
-        .orderBy(sql`${schema.creditHolds.createdAt} DESC, ${schema.creditHolds.id} DESC`)
-        .limit(1);
-      let ownerUserId = hold?.userId ?? fallbackCreatedById ?? null;
-      if (!ownerUserId) {
-        const [track] = await rootDb
-          .select({ createdById: schema.gameAudioTracks.createdById })
-          .from(schema.gameAudioTracks)
-          .where(eq(schema.gameAudioTracks.id, trackId))
-          .limit(1);
-        ownerUserId = track?.createdById ?? null;
-      }
-      if (ownerUserId) {
-        await syncUserProductionTasksToCloud(rootDb, ownerUserId);
-      }
-    },
+    (rootDb) => syncAudioTrackOwnerProductionTasksWithDb(rootDb, trackId, fallbackCreatedById),
   );
 }
 
-export function syncUsersShellStateForGameBestEffort(
-  dbOrTx: DbOrTx,
+async function syncUsersShellStateForGameWithDb(
+  rootDb: DrizzleDB,
   gameId: string,
   scopes: {
     nextActions?: boolean;
@@ -570,10 +621,9 @@ export function syncUsersShellStateForGameBestEffort(
     productionTasks?: boolean;
     knownOwnerUserIds?: readonly string[];
   },
+  options: { strict?: boolean; enqueueReconciliationOnFailure?: boolean } = {},
 ): Promise<void> {
-  if (!isCloudAuthStateActive() || !gameId) return Promise.resolve();
-  const key = `shell:game:${gameId}:${scopes.nextActions ? "n" : ""}${scopes.ownerLearning ? "l" : ""}${scopes.productionTasks ? "p" : ""}`;
-  return dispatchShellSyncBestEffort(dbOrTx, key, async (rootDb) => {
+  try {
     const seatOwners = new Set<string>(scopes.knownOwnerUserIds ?? []);
     const prodTaskOwners = new Set<string>();
 
@@ -637,16 +687,51 @@ export function syncUsersShellStateForGameBestEffort(
 
     const syncs: Promise<void>[] = [];
     for (const userId of seatOwners) {
-      if (scopes.nextActions) syncs.push(syncUserNextActionsToCloud(rootDb, userId));
-      if (scopes.ownerLearning) syncs.push(syncUserOwnerLearningToCloud(rootDb, userId));
+      if (scopes.nextActions) syncs.push(syncUserNextActionsToCloud(rootDb, userId, options));
+      if (scopes.ownerLearning) syncs.push(syncUserOwnerLearningToCloud(rootDb, userId, options));
     }
     for (const userId of prodTaskOwners) {
-      syncs.push(syncUserProductionTasksToCloud(rootDb, userId));
+      syncs.push(syncUserProductionTasksToCloud(rootDb, userId, options));
     }
     if (syncs.length > 0) {
       await Promise.all(syncs);
     }
-  });
+  } catch (error) {
+    console.warn(
+      `[shell-state-sync] Failed to resolve or sync game shell fanout (${gameId}):`,
+      error instanceof Error ? error.message : error,
+    );
+    if (options.enqueueReconciliationOnFailure !== false) {
+      await enqueueDurableShellReconciliation("game_shell_fanout", gameId, {
+        nextActions: scopes.nextActions === true,
+        ownerLearning: scopes.ownerLearning === true,
+        productionTasks: scopes.productionTasks === true,
+        ...(scopes.knownOwnerUserIds?.length ? { knownOwnerUserIds: [...scopes.knownOwnerUserIds] } : {}),
+      });
+    }
+    if (options.strict) {
+      throw error;
+    }
+  }
+}
+
+export function syncUsersShellStateForGameBestEffort(
+  dbOrTx: DbOrTx,
+  gameId: string,
+  scopes: {
+    nextActions?: boolean;
+    ownerLearning?: boolean;
+    productionTasks?: boolean;
+    knownOwnerUserIds?: readonly string[];
+  },
+): Promise<void> {
+  if (!isCloudAuthStateActive() || !gameId) return Promise.resolve();
+  const key = `shell:game:${gameId}:${scopes.nextActions ? "n" : ""}${scopes.ownerLearning ? "l" : ""}${scopes.productionTasks ? "p" : ""}`;
+  return dispatchShellSyncBestEffort(
+    dbOrTx,
+    key,
+    (rootDb) => syncUsersShellStateForGameWithDb(rootDb, gameId, scopes),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -656,17 +741,20 @@ export function syncUsersShellStateForGameBestEffort(
 /**
  * Safely seeds global zero-wake shell metadata (`meta:moderation-pending-count:v1`
  * and `meta:active-season:v1`) during `backfill-auth-state` without overwriting
- * newer live mutations.
+ * newer live mutations. When `reconcile: true`, refreshes existing clean records
+ * under generation CAS so stale global metadata is repaired while concurrent live
+ * mutations (which increment `generation` via `markShellStateDirty`) still win.
  */
 export async function backfillGlobalCloudShellStateFromDb(
   db: DrizzleDB,
-  options: { nowMs?: number } = {},
+  options: { nowMs?: number; reconcile?: boolean } = {},
 ): Promise<{ moderationPendingSynced: boolean; activeSeasonSynced: boolean }> {
   const transport = getCloudAuthStateTransport();
   if (!transport) {
     return { moderationPendingSynced: false, activeSeasonSynced: false };
   }
   const nowMs = options.nowMs ?? Date.now();
+  const reconcile = options.reconcile === true;
   const existing = await transport.batchGetShellStates([
     MODERATION_PENDING_COUNT_SHELL_KEY,
     ACTIVE_SEASON_SHELL_KEY,
@@ -675,7 +763,7 @@ export async function backfillGlobalCloudShellStateFromDb(
   const seasonRec = existing.get(ACTIVE_SEASON_SHELL_KEY) ?? null;
 
   let moderationPendingSynced = false;
-  if (!modRec || modRec.dirty || modRec.payload === null) {
+  if (reconcile || !modRec || modRec.dirty || modRec.payload === null) {
     const counts = await loadModerationPendingCountsRaw(db);
     moderationPendingSynced = await transport.commitShellStateIfGeneration(
       MODERATION_PENDING_COUNT_SHELL_KEY,
@@ -686,7 +774,7 @@ export async function backfillGlobalCloudShellStateFromDb(
   }
 
   let activeSeasonSynced = false;
-  if (!seasonRec || seasonRec.dirty || seasonRec.payload === null) {
+  if (reconcile || !seasonRec || seasonRec.dirty || seasonRec.payload === null) {
     const meta = await loadActiveSeasonMetaFromDb(db);
     activeSeasonSynced = await transport.commitShellStateIfGeneration(
       ACTIVE_SEASON_SHELL_KEY,
@@ -703,6 +791,7 @@ export async function reconcileCloudShellStateJob(
   db: DrizzleDB,
   scope: string,
   targetId: string,
+  payload?: Record<string, unknown>,
 ): Promise<string> {
   if (!isCloudAuthStateActive()) return "skipped_inactive";
   const strictOpts = { strict: true, enqueueReconciliationOnFailure: false };
@@ -725,6 +814,32 @@ export async function reconcileCloudShellStateJob(
       if (!targetId) return "ignored:missing_target";
       await syncUserOwnerLearningToCloud(db, targetId, strictOpts);
       return "synced:user_owner_learning";
+    case "audio_track_production_tasks": {
+      if (!targetId) return "ignored:missing_target";
+      const fallbackCreatedById = typeof payload?.fallbackCreatedById === "string"
+        ? payload.fallbackCreatedById
+        : null;
+      await syncAudioTrackOwnerProductionTasksWithDb(db, targetId, fallbackCreatedById, strictOpts);
+      return "synced:audio_track_production_tasks";
+    }
+    case "game_shell_fanout": {
+      if (!targetId) return "ignored:missing_target";
+      const knownOwnerUserIds = Array.isArray(payload?.knownOwnerUserIds)
+        ? payload.knownOwnerUserIds.filter((id): id is string => typeof id === "string" && id.length > 0)
+        : undefined;
+      await syncUsersShellStateForGameWithDb(
+        db,
+        targetId,
+        {
+          nextActions: payload?.nextActions === true,
+          ownerLearning: payload?.ownerLearning === true,
+          productionTasks: payload?.productionTasks === true,
+          ...(knownOwnerUserIds?.length ? { knownOwnerUserIds } : {}),
+        },
+        strictOpts,
+      );
+      return "synced:game_shell_fanout";
+    }
     default:
       return `ignored:unknown_scope:${scope}`;
   }

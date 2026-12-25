@@ -34,6 +34,7 @@ interface SyncedAccountAnalyticsPreference {
   version: string;
   analyticsExplicit?: boolean;
   advertisingExplicit?: boolean;
+  webUserAgentSynced?: boolean;
 }
 
 export function ProductAnalytics() {
@@ -66,6 +67,7 @@ export function ProductAnalytics() {
   const lastHydrationRetryAttempt = useRef(-1);
   const accountPreferenceVersion = useRef<string | undefined>(undefined);
   const syncedAccountPref = useRef<SyncedAccountAnalyticsPreference | null>(null);
+  const verifiedPathnameForPref = useRef<string | null>(null);
   const lastSyncedTouchKey = useRef<string | null>(null);
   const lastRetainedUrl = useRef<string | null>(null);
   const lastPageCapture = useRef<string | null>(null);
@@ -99,6 +101,7 @@ export function ProductAnalytics() {
       lastAccount.current = publicId;
       accountPreferenceVersion.current = undefined;
       syncedAccountPref.current = null;
+      verifiedPathnameForPref.current = null;
       lastSyncedTouchKey.current = getSyncedCampaignAttributionKey();
       lastRetainedUrl.current = null;
       setAccountAnalyticsAllowed(null);
@@ -154,8 +157,14 @@ export function ProductAnalytics() {
             ...(accountPref.advertisingExplicit !== undefined
               ? { advertisingExplicit: accountPref.advertisingExplicit }
               : {}),
+            ...(accountPref.webUserAgentSynced !== undefined
+              ? { webUserAgentSynced: accountPref.webUserAgentSynced }
+              : {}),
           };
           accountPreferenceVersion.current = accountPref.version;
+          // /api/auth/me evaluated strongly consistent DynamoDB preference + Sec-GPC
+          // + webUserAgentSynced for this initial route load.
+          verifiedPathnameForPref.current = pathname;
         }
 
         const knownPref =
@@ -189,6 +198,12 @@ export function ProductAnalytics() {
             || (knownPref.advertising && browserAdvertisingExplicit && knownPref.advertisingExplicit === false)
           ),
         );
+        const needsUserAgentSync = Boolean(
+          knownPref
+          && knownPref.advertising
+          && browserAdvertisingRequested
+          && knownPref.webUserAgentSynced === false,
+        );
         const needsStoredTouchUpload = Boolean(
           knownPref
           && (knownPref.analytics || knownPref.advertising)
@@ -196,12 +211,27 @@ export function ProductAnalytics() {
           && hasStoredTouchBefore
           && lastSyncedTouchKey.current !== `${publicId}:${storedBeforeJson}`,
         );
+        // Revalidate against zero-wake DynamoDB on subsequent route navigations
+        // whenever optional tracking is allowed so consent withdrawals on another
+        // device or header-only Sec-GPC signals take effect immediately with 0 DB wakes.
+        const needsNavigationRevalidation = Boolean(
+          knownPref
+          && verifiedPathnameForPref.current !== pathname
+          && (
+            knownPref.analytics
+            || knownPref.advertising
+            || browserAnalyticsRequested
+            || browserAdvertisingRequested
+          ),
+        );
         const needsServerSync =
           explicitChoice
           || !knownPref
           || needsDowngrade
           || needsExplicitUpgrade
-          || needsStoredTouchUpload;
+          || needsUserAgentSync
+          || needsStoredTouchUpload
+          || needsNavigationRevalidation;
 
         if (needsServerSync) {
           let expectedVersion = accountPreferenceVersion.current;
@@ -213,8 +243,16 @@ export function ProductAnalytics() {
             expectedVersion = baseline.version;
             accountPreferenceVersion.current = baseline.version;
           }
-          const result = await api.retainCampaignAttribution(explicitChoice, expectedVersion);
+          let result = await api.retainCampaignAttribution(explicitChoice, expectedVersion);
           if (!active || api.getAuthToken() !== token) return;
+          // If advertising just became allowed with a new preference version (e.g. explicit
+          // opt-in after withdrawal on a direct visit), perform one version-matched follow-up
+          // so the server persists webUserAgent even without a campaign touch.
+          if (result.advertising && result.webUserAgentSynced === false) {
+            expectedVersion = result.version;
+            result = await api.retainCampaignAttribution(false, result.version);
+            if (!active || api.getAuthToken() !== token) return;
+          }
           accountPreferenceVersion.current = result.version;
           syncedAccountPref.current = {
             publicId,
@@ -229,7 +267,11 @@ export function ProductAnalytics() {
               ? (knownPref?.advertisingExplicit === true
                 || (browserAdvertisingExplicit && (!knownPref || expectedVersion === result.version)))
               : false,
+            ...(result.webUserAgentSynced !== undefined
+              ? { webUserAgentSynced: result.webUserAgentSynced }
+              : {}),
           };
+          verifiedPathnameForPref.current = pathname;
           if (!result.analytics && !result.advertising) {
             lastSyncedTouchKey.current = null;
             lastRetainedUrl.current = null;

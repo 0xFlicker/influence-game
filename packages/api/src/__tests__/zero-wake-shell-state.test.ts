@@ -36,6 +36,7 @@ import { createModerationRoutes } from "../routes/moderation.js";
 import { createNotificationRoutes } from "../routes/notifications.js";
 import { createOwnerLearningRoutes } from "../routes/owner-learning.js";
 import { createProductionUpgradeRoutes } from "../routes/production-upgrade.js";
+import { createEpisodeRoutes } from "../routes/episodes.js";
 import {
   CURRENT_PRIVACY_VERSION,
   CURRENT_TERMS_VERSION,
@@ -67,7 +68,10 @@ import {
   upsertPushSubscription,
 } from "../services/browser-notifications.js";
 import type { UserProductionTasksCachedState } from "../services/production-upgrade.js";
-import { PRODUCTION_TASKS_RECENT_WINDOW_MS } from "../services/production-upgrade.js";
+import {
+  PRODUCTION_TASKS_RECENT_WINDOW_MS,
+  projectUserProductionTasksAtTime,
+} from "../services/production-upgrade.js";
 import type { OwnerLearningEligibleInputsCachedState } from "../services/owner-learning-eligibility.js";
 import { dismissOwnerLearningPrompt } from "../services/owner-learning-analytics.js";
 import { createSeason, closeSeason } from "../services/seasons.js";
@@ -185,6 +189,7 @@ function buildShellApp(options: {
   app.route("/", createCampaignAttributionRoutes(db, routeOpts));
   app.route("/", createModerationRoutes(db, routeOpts));
   app.route("/", createProductionUpgradeRoutes(db, routeOpts));
+  app.route("/", createEpisodeRoutes(db, routeOpts));
   app.route("/", createNotificationRoutes(db, routeOpts));
   app.route("/", createOwnerLearningRoutes(db, {
     ...routeOpts,
@@ -445,6 +450,7 @@ describe("zero-wake logged-in shell state (unit & HTTP routes, 0 DB)", () => {
       analytics: true,
       advertising: true,
       version: prefVersion,
+      webUserAgentSynced: true,
     });
 
     // 3. GET /api/moderation/pending-count -> ordinary moderator sees ONLY ordinary + ordinary-flagged counts!
@@ -738,8 +744,42 @@ describe("zero-wake logged-in shell state (unit & HTTP routes, 0 DB)", () => {
       seasonPromptSuppressed: true,
     });
 
-    // Advance to T+100s: recent production task dropped, suppression expired, learning cooldown flipped to balance=1!
-    nowMs += 55_000;
+    // Advance to T+100s: recent production task dropped (strictly past 7-day boundary), suppression expired, learning cooldown flipped to balance=1!
+    // First verify inclusive exact-boundary behavior (F-007): at exact expiry (T+60s), task is STILL included!
+    nowMs += 15_000;
+    const prodExactBoundary = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, { headers })).json() as {
+      tasks: Array<{ gameId: string }>;
+    };
+    expect(prodExactBoundary.tasks.map((t) => t.gameId)).toEqual(["active-g", "recent-g"]);
+
+    // Verify F-007 for mixed/overflow revalidation boundary: inclusive at exact expiry, revalidates at expiry + 1ms
+    const expiryMs = recentCreatedAtMs + PRODUCTION_TASKS_RECENT_WINDOW_MS;
+    const mixedState: UserProductionTasksCachedState = {
+      entries: [
+        {
+          task: {
+            gameId: "mixed-g",
+            gameSlug: "mixed-g",
+            gameKind: "influence",
+            gameTitle: "Mixed",
+            status: "ready",
+            reconciling: false,
+            visuals: { total: 2, ready: 2, active: 0, failed: 0 },
+            audio: { status: "ready", readyClips: 2, totalClips: 2 },
+            updatedAt: new Date(recentCreatedAtMs).toISOString(),
+          },
+          simpleDropAtMs: null,
+          revalidateAtMs: expiryMs,
+        },
+      ],
+      activeCount: 0,
+      hasOverflow: false,
+    };
+    expect(projectUserProductionTasksAtTime(mixedState, expiryMs - 1).hit).toBe(true);
+    expect(projectUserProductionTasksAtTime(mixedState, expiryMs).hit).toBe(true);
+    expect(projectUserProductionTasksAtTime(mixedState, expiryMs + 1).hit).toBe(false);
+
+    nowMs += 40_000;
     const prodAfter = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, { headers })).json() as {
       tasks: Array<{ gameId: string }>;
     };
@@ -1085,6 +1125,115 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
     expect(snap?.analyticsPreference?.analytics).toBe(false);
     expect(snap?.analyticsPreference?.advertising).toBe(false);
     expect(snap?.analyticsPreference?.lastAttributionTouchHash).toBeNull();
+
+    // 7. F-003: Direct-visit explicit advertising opt-in after withdrawal returns webUserAgentSynced: false
+    //    on version-changing call #1, then version-matched follow-up persists webUserAgent & returns true!
+    const withdrawnBody = (await withdraw.json()) as { version: string };
+    wakeController.invalidate();
+    resetEnsureReadyCalls();
+    const reOptIn = await app.request(`${TEST_ORIGIN}/api/attribution/retain`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        analytics: true,
+        advertising: true,
+        analyticsExplicit: true,
+        advertisingExplicit: true,
+        explicitChoice: true,
+        expectedVersion: withdrawnBody.version,
+      }),
+    });
+    expect(reOptIn.status).toBe(200);
+    const reOptInBody = (await reOptIn.json()) as {
+      analytics: boolean;
+      advertising: boolean;
+      version: string;
+      webUserAgentSynced?: boolean;
+    };
+    expect(reOptInBody.advertising).toBe(true);
+    expect(reOptInBody.webUserAgentSynced).toBe(false);
+
+    const uaFollowUp = await app.request(`${TEST_ORIGIN}/api/attribution/retain`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        analytics: true,
+        advertising: true,
+        analyticsExplicit: true,
+        advertisingExplicit: true,
+        explicitChoice: false,
+        expectedVersion: reOptInBody.version,
+      }),
+    });
+    expect(uaFollowUp.status).toBe(200);
+    const uaFollowUpBody = (await uaFollowUp.json()) as { webUserAgentSynced?: boolean; version: string };
+    expect(uaFollowUpBody.webUserAgentSynced).toBe(true);
+    const [savedPrefRow] = await db
+      .select({ webUserAgent: schema.userAnalyticsPreferences.webUserAgent })
+      .from(schema.userAnalyticsPreferences)
+      .where(eq(schema.userAnalyticsPreferences.userId, user.id));
+    expect(savedPrefRow?.webUserAgent).toBe("HouseBrowser/2.0");
+
+    // Repeat request with matching UA now takes 0 DB wakes!
+    wakeController.invalidate();
+    resetEnsureReadyCalls();
+    const afterUaSync = await app.request(`${TEST_ORIGIN}/api/attribution/retain`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        analytics: true,
+        advertising: true,
+        explicitChoice: false,
+        expectedVersion: uaFollowUpBody.version,
+      }),
+    });
+    expect(afterUaSync.status).toBe(200);
+    expect(afterUaSync.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 8. F-002: Header-only Sec-GPC: 1 on GET /api/auth/me persists advertising downgrade while preserving analytics!
+    wakeController.invalidate();
+    resetEnsureReadyCalls();
+    const meGpc = await app.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        "User-Agent": "HouseBrowser/2.0",
+        "Sec-GPC": "1",
+      },
+    });
+    expect(meGpc.status).toBe(200);
+    const meGpcBody = (await meGpc.json()) as {
+      analyticsPreference?: { analytics: boolean; advertising: boolean; webUserAgentSynced?: boolean };
+    };
+    expect(meGpcBody.analyticsPreference).toMatchObject({
+      analytics: true,
+      advertising: false,
+      webUserAgentSynced: true,
+    });
+    expect(getEnsureReadyCalls()).toBe(1);
+    const [afterMeGpcRow] = await db
+      .select({
+        analytics: schema.userAnalyticsPreferences.analytics,
+        advertising: schema.userAnalyticsPreferences.advertising,
+        webUserAgent: schema.userAnalyticsPreferences.webUserAgent,
+      })
+      .from(schema.userAnalyticsPreferences)
+      .where(eq(schema.userAnalyticsPreferences.userId, user.id));
+    expect(afterMeGpcRow).toEqual({ analytics: true, advertising: false, webUserAgent: null });
+
+    // Subsequent Sec-GPC: 1 /api/auth/me takes 0 DB wakes!
+    wakeController.invalidate();
+    resetEnsureReadyCalls();
+    const meGpcRepeat = await app.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: {
+        Authorization: `Bearer ${user.token}`,
+        "User-Agent": "HouseBrowser/2.0",
+        "Sec-GPC": "1",
+      },
+    });
+    expect(meGpcRepeat.status).toBe(200);
+    expect(meGpcRepeat.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(getEnsureReadyCalls()).toBe(0);
   });
 
   test("moderation pending count auto-updates on mutations, survives DynamoDB failure via SQS reconciliation, and preserves ordinary vs escalated isolation", async () => {
@@ -1499,9 +1648,39 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
     expect(prodAfter.tasks[0]).toMatchObject({ gameId, status: "active" });
     expect(getEnsureReadyCalls()).toBe(0);
 
-    // 5. backfillCloudAuthStateFromDb seeds user analyticsPreference + global shell metadata cleanly
+    // 5. F-008: Manual episode title edit immediately updates cached production-tasks title with 0 DB wakes!
+    const editEpRes = await app.request(`${TEST_ORIGIN}/api/admin/games/${gameId}/episode`, {
+      method: "PATCH",
+      headers: {
+        Authorization: `Bearer ${admin.token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        title: "Edited Episode Title",
+        description: "Updated editorial description",
+        locked: true,
+        coverUrl: null,
+        revision: 0,
+        frameOrder: [],
+      }),
+    });
+    expect(editEpRes.status).toBe(200);
+    resetEnsureReadyCalls();
+    const prodAfterTitleEdit = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, { headers })).json() as {
+      tasks: Array<{ gameId: string; gameTitle: string }>;
+    };
+    expect(prodAfterTitleEdit.tasks[0]?.gameTitle).toBe("Edited Episode Title");
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 6. F-011: Explicit reconcile repairs clean but stale global shell records while respecting concurrent live writes
     const freshTransport = createInMemoryCloudAuthStateTransport();
     setCloudAuthStateTransportForTests(freshTransport);
+    await freshTransport.commitShellStateIfGeneration(
+      MODERATION_PENDING_COUNT_SHELL_KEY,
+      null,
+      { ordinaryPendingCount: 99, escalatedPendingCount: 99, ordinaryFlaggedPendingCount: 99, escalatedFlaggedPendingCount: 99 },
+      Date.now(),
+    );
     await db.insert(schema.userAnalyticsPreferences).values({
       userId: user.id,
       analytics: true,
@@ -1510,7 +1689,13 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
       advertisingExplicit: false,
       webUserAgent: "BackfillBrowser/1.0",
     });
-    await backfillCloudAuthStateFromDb(db);
+    // Initial non-reconcile backfill leaves clean record untouched
+    await backfillCloudAuthStateFromDb(db, { reconcile: false });
+    expect(
+      (await freshTransport.getShellState<RawModerationPendingCounts>(MODERATION_PENDING_COUNT_SHELL_KEY))?.payload?.ordinaryPendingCount,
+    ).toBe(99);
+    // Explicit --reconcile repairs clean stale global records cleanly!
+    await backfillCloudAuthStateFromDb(db, { reconcile: true });
     const backfilledUser = await freshTransport.getUserSnapshot(user.id);
     expect(backfilledUser?.analyticsPreference).toMatchObject({
       analytics: true,
@@ -1520,9 +1705,43 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
     });
     const backfilledMod = await freshTransport.getShellState<RawModerationPendingCounts>(MODERATION_PENDING_COUNT_SHELL_KEY);
     expect(backfilledMod?.dirty).toBe(false);
-    expect(backfilledMod?.payload).not.toBeNull();
+    expect(backfilledMod?.payload?.ordinaryPendingCount).toBe(0);
     const backfilledSeason = await freshTransport.getShellState<ActiveSeasonMetaState>(ACTIVE_SEASON_SHELL_KEY);
     expect(backfilledSeason?.dirty).toBe(false);
     expect(backfilledSeason?.payload?.closedSeasonCount).toBeGreaterThanOrEqual(1);
+
+    // 7. F-004 & F-005: Post-commit owner lookup failure never rolls back committed PG tx and enqueues durable game_shell_fanout reconciliation
+    const sentFanoutJobs: Array<{ body: string }> = [];
+    setCloudJobTransportForTests({
+      async send(input) {
+        sentFanoutJobs.push({ body: input.body });
+        return { messageId: `fanout-${sentFanoutJobs.length}` };
+      },
+    });
+    setCloudAuthStateTransportForTests(transport);
+    const failingLookupDb = new Proxy(db, {
+      get(target, prop) {
+        if (prop === "selectDistinct") {
+          return () => {
+            throw new Error("Simulated post-commit lookup outage");
+          };
+        }
+        return Reflect.get(target, prop);
+      },
+    });
+    // Must resolve without throwing and durably enqueue game_shell_fanout reconciliation!
+    await expect(
+      syncUsersShellStateForGameBestEffort(failingLookupDb, gameId, {
+        nextActions: true,
+        ownerLearning: true,
+        productionTasks: true,
+      }),
+    ).resolves.toBeUndefined();
+    const fanoutEnvelope = sentFanoutJobs
+      .map((item) => parseAsyncJobEnvelope(item.body))
+      .find((env) => env?.kind === "auth_state_shell_sync" && env.payload?.scope === "game_shell_fanout");
+    expect(fanoutEnvelope).toBeDefined();
+    const fanoutReconciled = await executeAsyncJob(db, fanoutEnvelope!);
+    expect(fanoutReconciled.status).toBe("synced:game_shell_fanout");
   });
 });

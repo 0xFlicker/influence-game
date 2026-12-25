@@ -82,6 +82,8 @@ export function createCampaignAttributionRoutes(
     const reqAdvertising = body.advertising === true && c.req.header("Sec-GPC") !== "1";
     const reqAdvertisingExplicit = body.advertisingExplicit === true;
 
+    const requestUa = c.req.header("User-Agent");
+    const requestUaHash = hashWebUserAgent(requestUa);
     const snapshot = c.get("authSnapshot");
     const prev = snapshot?.analyticsPreference ?? null;
     if (isCloudAuthStateActive() && prev && !reqExplicitChoice) {
@@ -111,11 +113,12 @@ export function createCampaignAttributionRoutes(
         && versionMatches
         && hasNonDirectTouch
         && !touchAlreadyPersisted;
+      const uaMatchesSnapshot = prev.webUserAgentHash !== undefined && requestUaHash === prev.webUserAgentHash;
       const needsUaWrite =
         adsAllowed
         && versionMatches
         && prev.webUserAgentHash !== undefined
-        && hashWebUserAgent(c.req.header("User-Agent")) !== prev.webUserAgentHash;
+        && !uaMatchesSnapshot;
       const needsInitialUaCheck = adsAllowed && versionMatches && prev.webUserAgentHash === undefined;
 
       if (
@@ -129,6 +132,7 @@ export function createCampaignAttributionRoutes(
           analytics: prev.analytics,
           advertising: prev.advertising,
           version: prev.version,
+          webUserAgentSynced: !prev.advertising || uaMatchesSnapshot,
         });
       }
     }
@@ -138,15 +142,27 @@ export function createCampaignAttributionRoutes(
       // GPC applies to advertising measurement / sharing, not first-party product analytics.
       const allowed = await syncAnalyticsPreference(tx, user.id, reqAnalytics, reqExplicitChoice, reqExpectedVersion, reqAnalyticsExplicit, reqAdvertising, reqAdvertisingExplicit);
       const [saved] = await tx.select().from(schema.userAnalyticsPreferences).where(eq(schema.userAnalyticsPreferences.userId, user.id));
+      let effectiveWebUserAgent = saved!.webUserAgent;
       // A delayed touch from before withdrawal cannot reappear after re-enabling.
       // Initial sync returns the version; the next browser write supplies it.
       if ((allowed || saved!.advertising) && reqExpectedVersion === saved!.updatedAt) {
-        await retainBrowserUserAgent(tx, user.id, c.req.header("User-Agent"));
+        await retainBrowserUserAgent(tx, user.id, requestUa);
+        if (saved!.advertising) {
+          effectiveWebUserAgent = typeof requestUa === "string" && requestUa.length > 0 && requestUa.length <= 1024 && !/[\x00-\x1f\x7f]/.test(requestUa)
+            ? requestUa
+            : null;
+        }
         await retainUserAttribution(tx, {
           userId: user.id, channel: "web", firstTouch: body.firstTouch, lastTouch: body.lastTouch,
         });
       }
-      return { analytics: allowed, advertising: saved!.advertising === true, version: saved!.updatedAt };
+      const adsSaved = saved!.advertising === true;
+      return {
+        analytics: allowed,
+        advertising: adsSaved,
+        version: saved!.updatedAt,
+        webUserAgentSynced: !adsSaved || hashWebUserAgent(effectiveWebUserAgent) === requestUaHash,
+      };
     });
     if (isCloudAuthStateActive()) {
       await syncUserAuthSnapshotToCloud(db, user.id);

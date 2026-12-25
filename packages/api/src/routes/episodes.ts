@@ -98,6 +98,11 @@ export function createEpisodeRoutes(db: DrizzleDB, options: EpisodeRoutesOptions
       seasonId: game.seasonId,
       ...(game.status === "completed" ? { views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS } : {}),
     });
+    const { syncUsersShellStateForGameBestEffort } = await import("../services/shell-state-sync.js");
+    await syncUsersShellStateForGameBestEffort(db, game.id, {
+      ownerLearning: true,
+      productionTasks: true,
+    });
     return c.json({ saved: true });
   });
   app.post("/api/admin/episodes/backfill", requireAuth(db), requirePermission("manage_postgame_media", "manage_roles"), async c => {

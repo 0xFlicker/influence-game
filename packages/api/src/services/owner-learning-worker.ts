@@ -460,6 +460,9 @@ export async function reserveOwnerLearningCall(
         executionPhase: "call_reservation",
         updatedAt: nowIso,
       }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
+      if (review.stage !== input.stage) {
+        await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
+      }
       return {
         callId,
         ordinal: retryTarget.ordinal,
@@ -515,6 +518,9 @@ export async function reserveOwnerLearningCall(
       retryable: false,
       updatedAt: nowIso,
     }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
+    if (review.stage !== input.stage) {
+      await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
+    }
     return {
       callId,
       ordinal,
@@ -1482,6 +1488,7 @@ export async function persistOwnerLearningCheckpoint(
       payload: event.payload,
       occurredAt: event.occurredAt,
     });
+    await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     return checkpointHash;
   });
 }
@@ -2328,6 +2335,7 @@ export async function runClaimedOwnerLearningReview(
                 leaseExpiresAt: null,
                 updatedAt: nowIso,
               }).where(activeLeaseWhere(review.id, claim.leaseToken, nowIso));
+              await syncUserOwnerLearningBestEffort(tx, lockedReview.ownerUserId);
               return true;
             }
             return false;
@@ -3046,6 +3054,7 @@ async function rebindOwnerLearningEvidenceBeforeFirstCall(
         stage: "evidence_ready",
         updatedAt: nowIso,
       }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
+      await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     }
     return true;
   });

@@ -505,12 +505,11 @@ export async function loadUserNextActionsStateFromDb(
 ): Promise<UserNextActionsRawState> {
   const [
     agentRows,
-    queueRows,
+    queueAndClosedRows,
     completedInfluenceRows,
     completedWerewolfRows,
     activeSubRows,
     suppressionRows,
-    closedCountRows,
   ] = await Promise.all([
     db.select({
       id: schema.agentProfiles.id,
@@ -520,10 +519,23 @@ export async function loadUserNextActionsStateFromDb(
     })
       .from(schema.agentProfiles)
       .where(eq(schema.agentProfiles.userId, userId)),
-    db.select({ id: schema.freeGameQueue.id })
-      .from(schema.freeGameQueue)
-      .where(eq(schema.freeGameQueue.userId, userId))
-      .limit(1),
+    // Read free-queue membership and closed-season count inside ONE single
+    // PostgreSQL statement (one atomic MVCC snapshot) so a concurrent
+    // closeSeason cannot split the two reads and cache an obsolete enrollment
+    // paired with the incremented closedSeasonCount.
+    db.select({
+      enrolledInFreeQueue: sql<boolean>`EXISTS (
+        SELECT 1
+        FROM ${schema.freeGameQueue}
+        WHERE ${schema.freeGameQueue.userId} = ${userId}
+      )`,
+      closedSeasonCount: sql<number>`(
+        SELECT count(*)::int
+        FROM ${schema.seasons}
+        WHERE ${schema.seasons.ratedPool} = 'free'
+          AND ${schema.seasons.status} IN ('closing', 'final')
+      )`,
+    }).from(sql`(SELECT 1) AS _queue_season_snapshot`),
     db.select({ id: schema.gamePlayers.id })
       .from(schema.gamePlayers)
       .innerJoin(schema.games, eq(schema.gamePlayers.gameId, schema.games.id))
@@ -555,12 +567,6 @@ export async function loadUserNextActionsStateFromDb(
       .from(schema.freeQueuePromptSuppressions)
       .where(eq(schema.freeQueuePromptSuppressions.userId, userId))
       .limit(1),
-    db.select({ count: sql<number>`count(*)::int` })
-      .from(schema.seasons)
-      .where(and(
-        eq(schema.seasons.ratedPool, "free"),
-        inArray(schema.seasons.status, ["closing", "final"]),
-      )),
   ]);
 
   const activeAgents = agentRows.filter((row) => row.archivedAt == null);
@@ -568,12 +574,13 @@ export async function loadUserNextActionsStateFromDb(
     (row) => row.contentRevisionId != null && !row.moderationRequired,
   );
   const suppression = suppressionRows[0] ?? null;
+  const queueAndClosed = queueAndClosedRows[0];
 
   return {
     agentCount: activeAgents.length,
     hasEligibleSeasonAgent,
-    enrolledInFreeQueue: queueRows.length > 0,
-    observedClosedSeasonCount: Number(closedCountRows[0]?.count ?? 0),
+    enrolledInFreeQueue: Boolean(queueAndClosed?.enrolledInFreeQueue),
+    observedClosedSeasonCount: Number(queueAndClosed?.closedSeasonCount ?? 0),
     seasonPromptSuppression: suppression?.suppressedUntil
       ? {
           seasonId: suppression.seasonId,

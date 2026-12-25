@@ -2320,6 +2320,7 @@ export interface AuthMeAnalyticsPreference {
   version: string;
   analyticsExplicit?: boolean;
   advertisingExplicit?: boolean;
+  webUserAgentSynced?: boolean;
 }
 
 export interface AuthMe extends AuthenticatedPublicIdentity {
@@ -2565,7 +2566,7 @@ export function recordCurrentShareLinkOpen() {
 }
 
 /** Sync even denials and empty attribution. Capture the session before starting the request. */
-export async function retainCampaignAttribution(explicitChoice = false, expectedVersion?: string): Promise<{ analytics: boolean; advertising: boolean; version: string }> {
+export async function retainCampaignAttribution(explicitChoice = false, expectedVersion?: string): Promise<{ analytics: boolean; advertising: boolean; version: string; webUserAgentSynced?: boolean }> {
   const consent = getAnalyticsConsent();
   const stored = permittedCampaignAttribution();
   return apiFetch("/api/attribution/retain", {

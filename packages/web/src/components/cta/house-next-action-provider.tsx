@@ -170,7 +170,8 @@ export function HouseNextActionProvider({
   const productionTasksEpoch = useRef(0);
   const productionPollInFlight = useRef(false);
   const activeAccountIdRef = useRef<string | null>(accountId);
-  const lastAccountSignalsFetchRef = useRef<{ ownerId: string; atMs: number } | null>(null);
+  const lastAccountSignalsAttemptRef = useRef<{ ownerId: string; atMs: number } | null>(null);
+  const lastAccountSignalsSuccessRef = useRef<{ ownerId: string; atMs: number } | null>(null);
   const accountSignalsInFlightOwnerRef = useRef<string | null>(null);
   const wasOnSuppressedRouteRef = useRef<boolean>(isCtaSuppressedRoute(pathname));
 
@@ -180,7 +181,8 @@ export function HouseNextActionProvider({
     productionTasksEpoch.current += 1;
     productionPollInFlight.current = false;
     postUpgradeSyncFailuresRef.current = 0;
-    lastAccountSignalsFetchRef.current = null;
+    lastAccountSignalsAttemptRef.current = null;
+    lastAccountSignalsSuccessRef.current = null;
     accountSignalsInFlightOwnerRef.current = null;
   }, [accountId, authenticated]);
 
@@ -252,15 +254,15 @@ export function HouseNextActionProvider({
       if (accountSignalsInFlightOwnerRef.current === accountId) {
         return;
       }
-      const last = lastAccountSignalsFetchRef.current;
-      if (last?.ownerId === accountId && nowMs - last.atMs < SIGNAL_BURST_DEDUPE_MS) {
+      const lastAttempt = lastAccountSignalsAttemptRef.current;
+      if (lastAttempt?.ownerId === accountId && nowMs - lastAttempt.atMs < SIGNAL_BURST_DEDUPE_MS) {
         return;
       }
     }
     const targetOwnerId = accountId;
     const epoch = ++fetchEpoch.current;
     accountSignalsInFlightOwnerRef.current = targetOwnerId;
-    lastAccountSignalsFetchRef.current = { ownerId: targetOwnerId, atMs: nowMs };
+    lastAccountSignalsAttemptRef.current = { ownerId: targetOwnerId, atMs: nowMs };
     void Promise.all([
       getAccountNextActions().catch(() => null),
       getOwnerLearningEligibleInputs().catch(() => null),
@@ -268,6 +270,9 @@ export function HouseNextActionProvider({
       if (epoch !== fetchEpoch.current) return;
       if (nextSummary) setSummaryState({ ownerId: targetOwnerId, data: nextSummary });
       if (nextEligible) setEligibleReviewState({ ownerId: targetOwnerId, data: nextEligible });
+      if (nextSummary && nextEligible) {
+        lastAccountSignalsSuccessRef.current = { ownerId: targetOwnerId, atMs: Date.now() };
+      }
     }).finally(() => {
       if (epoch === fetchEpoch.current && accountSignalsInFlightOwnerRef.current === targetOwnerId) {
         accountSignalsInFlightOwnerRef.current = null;
@@ -297,11 +302,11 @@ export function HouseNextActionProvider({
     const returningFromSuppressed = wasOnSuppressedRouteRef.current && !suppressed;
     wasOnSuppressedRouteRef.current = suppressed;
     if (suppressed || !authenticated || !accountId) return;
-    const last = lastAccountSignalsFetchRef.current;
+    const lastSuccess = lastAccountSignalsSuccessRef.current;
     const isFreshForAccount =
-      last?.ownerId === accountId && Date.now() - last.atMs < ACCOUNT_SIGNALS_STALE_MS;
+      lastSuccess?.ownerId === accountId && Date.now() - lastSuccess.atMs < ACCOUNT_SIGNALS_STALE_MS;
     if (returningFromSuppressed || !isFreshForAccount) {
-      refreshAccountSignals({ force: returningFromSuppressed });
+      refreshAccountSignals({ force: returningFromSuppressed || !isFreshForAccount });
     }
   }, [accountId, authenticated, pathname, refreshAccountSignals]);
 

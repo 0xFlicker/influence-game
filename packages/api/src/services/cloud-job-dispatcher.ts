@@ -344,8 +344,15 @@ export async function withPostCommitCloudWakeups<T>(
   const runners: Array<() => Promise<void>> = [...scope.staged];
   if (scope.rootDb && scope.tasks.size > 0) {
     const dbForTasks = scope.rootDb;
-    for (const task of scope.tasks.values()) {
-      runners.push(() => task(dbForTasks));
+    for (const [taskKey, task] of scope.tasks.entries()) {
+      runners.push(() =>
+        task(dbForTasks).catch((error) => {
+          console.error(
+            `[post-commit-task] Best-effort post-commit task failed (${taskKey}):`,
+            error instanceof Error ? error.message : error,
+          );
+        }),
+      );
     }
   }
   if (runners.length > 0) {

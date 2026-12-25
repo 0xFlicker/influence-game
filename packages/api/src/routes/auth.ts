@@ -53,6 +53,7 @@ import { projectAuthenticatedPublicIdentity } from "../services/authenticated-pu
 import {
   recordAuthenticationTracking,
   requestPosthogSessionId,
+  syncAnalyticsPreference,
 } from "../services/campaign-conversions.js";
 import {
   createClerkAuthenticationVerifier,
@@ -92,11 +93,13 @@ import {
   type CloudUserAuthSnapshot,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
+  hashWebUserAgent,
   isSnapshotActiveHuman,
   projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
   resolveUserAuthSnapshot,
   syncUserAuthSnapshotToCloud,
+  type PublicAnalyticsPreference,
 } from "../services/auth-state-sync.js";
 import {
   CURRENT_PRIVACY_VERSION,
@@ -1116,13 +1119,68 @@ export function createAuthRoutes(
     const snapshot = c.get("authSnapshot");
     const roles = c.get("userRoles") ?? [];
     const permissions = c.get("userPermissions") ?? [];
-    const [loginMethods, legal, analyticsPreference] = snapshot
-      ? [
-        snapshot.loginMethods,
-        projectSnapshotLegalAcceptance(snapshot),
-        projectSnapshotAnalyticsPreference(snapshot),
-      ]
-      : await Promise.all([
+    const gpcEnabled = c.req.header("Sec-GPC") === "1";
+    const requestUserAgent = c.req.header("User-Agent") ?? null;
+    const requestUaHash = hashWebUserAgent(requestUserAgent);
+
+    let loginMethods: CloudUserAuthSnapshot["loginMethods"];
+    let legal: ReturnType<typeof projectSnapshotLegalAcceptance>;
+    let analyticsPreference: PublicAnalyticsPreference | null;
+
+    if (snapshot) {
+      loginMethods = snapshot.loginMethods;
+      legal = projectSnapshotLegalAcceptance(snapshot);
+      if (gpcEnabled && snapshot.analyticsPreference?.advertising === true) {
+        // Header-only Sec-GPC: 1 must persist advertising withdrawal even when
+        // navigator.globalPrivacyControl is absent and the browser has no new touch.
+        await dependencies.ensureDatabaseReady?.();
+        const saved = await db.transaction(async (tx) => {
+          const allowed = await syncAnalyticsPreference(
+            tx,
+            user.id,
+            snapshot.analyticsPreference!.analytics,
+            false,
+            snapshot.analyticsPreference!.version,
+            false,
+            false,
+            false,
+          );
+          const [row] = await tx
+            .select({
+              analytics: schema.userAnalyticsPreferences.analytics,
+              advertising: schema.userAnalyticsPreferences.advertising,
+              analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
+              advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
+              updatedAt: schema.userAnalyticsPreferences.updatedAt,
+            })
+            .from(schema.userAnalyticsPreferences)
+            .where(eq(schema.userAnalyticsPreferences.userId, user.id))
+            .limit(1);
+          return {
+            analytics: allowed,
+            advertising: row?.advertising === true,
+            version: row?.updatedAt ?? snapshot.analyticsPreference!.version,
+            analyticsExplicit: row?.analyticsExplicit === true,
+            advertisingExplicit: row?.advertisingExplicit === true,
+            webUserAgentSynced: true,
+          } satisfies PublicAnalyticsPreference;
+        });
+        if (isCloudAuthStateActive()) {
+          try {
+            await syncUserAuthSnapshotToCloud(db, user.id);
+          } catch (error) {
+            if (isDynamoAuthUnavailableError(error)) {
+              return authStateUnavailableResponse(c, error);
+            }
+            throw error;
+          }
+        }
+        analyticsPreference = saved;
+      } else {
+        analyticsPreference = projectSnapshotAnalyticsPreference(snapshot, requestUserAgent);
+      }
+    } else {
+      const [methods, currentLegal, prefRow] = await Promise.all([
         projectLoginMethods(db, user.id),
         projectCurrentLegalAcceptance(db, user.id),
         db
@@ -1132,20 +1190,62 @@ export function createAuthRoutes(
             analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
             advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
             updatedAt: schema.userAnalyticsPreferences.updatedAt,
+            webUserAgent: schema.userAnalyticsPreferences.webUserAgent,
           })
           .from(schema.userAnalyticsPreferences)
           .where(eq(schema.userAnalyticsPreferences.userId, user.id))
           .limit(1)
-          .then(([pref]) => (pref
-            ? {
-              analytics: pref.analytics === true,
-              advertising: pref.advertising === true,
-              version: pref.updatedAt,
-              analyticsExplicit: pref.analyticsExplicit === true,
-              advertisingExplicit: pref.advertisingExplicit === true,
-            }
-            : null)),
+          .then((rows) => rows[0] ?? null),
       ]);
+      loginMethods = methods;
+      legal = currentLegal;
+      if (prefRow && gpcEnabled && prefRow.advertising === true) {
+        const saved = await db.transaction(async (tx) => {
+          const allowed = await syncAnalyticsPreference(
+            tx,
+            user.id,
+            prefRow.analytics === true,
+            false,
+            prefRow.updatedAt,
+            false,
+            false,
+            false,
+          );
+          const [row] = await tx
+            .select({
+              analytics: schema.userAnalyticsPreferences.analytics,
+              advertising: schema.userAnalyticsPreferences.advertising,
+              analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
+              advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
+              updatedAt: schema.userAnalyticsPreferences.updatedAt,
+            })
+            .from(schema.userAnalyticsPreferences)
+            .where(eq(schema.userAnalyticsPreferences.userId, user.id))
+            .limit(1);
+          return {
+            analytics: allowed,
+            advertising: row?.advertising === true,
+            version: row?.updatedAt ?? prefRow.updatedAt,
+            analyticsExplicit: row?.analyticsExplicit === true,
+            advertisingExplicit: row?.advertisingExplicit === true,
+            webUserAgentSynced: true,
+          } satisfies PublicAnalyticsPreference;
+        });
+        analyticsPreference = saved;
+      } else {
+        analyticsPreference = prefRow
+          ? {
+            analytics: prefRow.analytics === true,
+            advertising: prefRow.advertising === true,
+            version: prefRow.updatedAt,
+            analyticsExplicit: prefRow.analyticsExplicit === true,
+            advertisingExplicit: prefRow.advertisingExplicit === true,
+            webUserAgentSynced: prefRow.advertising !== true
+              || hashWebUserAgent(prefRow.webUserAgent) === requestUaHash,
+          }
+          : null;
+      }
+    }
 
     const isAdmin =
       roles.includes("sysop") ||

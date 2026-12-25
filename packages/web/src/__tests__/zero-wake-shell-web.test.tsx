@@ -15,7 +15,7 @@ async function runIsolatedCase(mode: "analytics" | "cta") {
   expect({ code, errors: code ? stdout + stderr : "" }).toEqual({ code: 0, errors: "" });
 }
 
-test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redundant /api/attribution/retain calls while preserving UTM/click-ID/GPC/consent", async () => {
+test("ProductAnalytics skips initial-mount retain, revalidates on navigation for cross-device withdrawal, and syncs UA on direct advertising opt-in", async () => {
   const mode = process.env.ZERO_WAKE_WEB_TEST_MODE;
   if (!mode) {
     await runIsolatedCase("analytics");
@@ -56,12 +56,14 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
     version: string;
     analyticsExplicit?: boolean;
     advertisingExplicit?: boolean;
-  } | null = {
+    webUserAgentSynced?: boolean;
+  } = {
     analytics: true,
     advertising: true,
     version: "2026-12-25T10:00:00.000Z",
     analyticsExplicit: false,
     advertisingExplicit: false,
+    webUserAgentSynced: true,
   };
   const retainCalls: Array<{
     explicit: boolean;
@@ -70,7 +72,9 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
     advertising: boolean;
     stored: unknown;
   }> = [];
-  let serverPref = { ...accountPref };
+  let serverPref = { ...accountPref, webUserAgentSynced: true };
+  let serverHasUa = true;
+  const capturedPages: string[] = [];
 
   mock.module("next/navigation", () => ({ usePathname: () => pathname }));
   mock.module("@/hooks/use-auth", () => ({
@@ -111,20 +115,35 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
         advertising: current.advertising,
         stored,
       });
-      if (explicit || current.analytics !== serverPref.analytics || current.advertising !== serverPref.advertising) {
+      const versionMatches = expectedVersion === serverPref.version;
+      const effectiveAnalytics = explicit
+        ? current.analytics && (versionMatches || !current.analytics)
+        : current.analytics && serverPref.analytics;
+      const effectiveAdvertising = explicit
+        ? current.advertising && (versionMatches || !current.advertising)
+        : current.advertising && serverPref.advertising;
+      const changed =
+        effectiveAnalytics !== serverPref.analytics
+        || effectiveAdvertising !== serverPref.advertising
+        || (explicit && (!current.analytics || !current.advertising));
+      if (changed) {
         serverPref = {
           ...serverPref,
-          analytics: current.analytics,
-          advertising: current.advertising,
+          analytics: effectiveAnalytics,
+          advertising: effectiveAdvertising,
           version: `2026-12-25T10:00:0${retainCalls.length}.000Z`,
-          analyticsExplicit: explicit ? current.analytics : serverPref.analyticsExplicit,
-          advertisingExplicit: explicit ? current.advertising : serverPref.advertisingExplicit,
+          analyticsExplicit: explicit ? effectiveAnalytics : serverPref.analyticsExplicit,
+          advertisingExplicit: explicit ? effectiveAdvertising : serverPref.advertisingExplicit,
         };
+        if (!effectiveAdvertising) serverHasUa = false;
+      } else if (effectiveAdvertising && versionMatches) {
+        serverHasUa = true;
       }
       return {
         analytics: serverPref.analytics,
         advertising: serverPref.advertising,
         version: serverPref.version,
+        webUserAgentSynced: !serverPref.advertising || serverHasUa,
       };
     },
   }));
@@ -137,7 +156,9 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
       opt_in_capturing: () => {},
       clear_opt_in_out_capturing: () => {},
       get_property: () => null,
-      capture: () => {},
+      capture: (event: string, props?: Record<string, unknown>) => {
+        if (event === "$pageview") capturedPages.push(String(props?.$current_url ?? pathname));
+      },
       identify: () => {},
       reset: () => {},
     },
@@ -149,29 +170,16 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
   try {
     await consent.loadAnalyticsConsent();
 
-    // 1. Normal logged-in page load with account.analyticsPreference present and no new touch:
-    //    ZERO POST /api/attribution/retain calls on mount OR route navigations!
+    // 1. Initial logged-in mount with /api/auth/me analyticsPreference (webUserAgentSynced: true)
+    //    and no new touch makes ZERO POST /api/attribution/retain calls!
     const view = render(<ProductAnalytics />);
     await act(async () => {
       await new Promise((r) => setTimeout(r, 25));
     });
     expect(retainCalls).toHaveLength(0);
 
+    // 2. Navigating to a new route performs ONE zero-wake revalidation (NO duplicate second call!).
     pathname = "/seasons";
-    view.rerender(<ProductAnalytics />);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 25));
-    });
-    pathname = "/dashboard";
-    view.rerender(<ProductAnalytics />);
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 25));
-    });
-    expect(retainCalls).toHaveLength(0);
-
-    // 2. Landing with a new UTM + click ID touch makes EXACTLY 1 POST /api/attribution/retain call (not 2!).
-    dom.happyDOM.setURL("https://thehouse.game/season-1?utm_campaign=launch&gclid=gclid-123");
-    pathname = "/season-1";
     view.rerender(<ProductAnalytics />);
     await waitFor(() => expect(retainCalls).toHaveLength(1));
     expect(retainCalls[0]).toMatchObject({
@@ -183,38 +191,73 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
     });
     expect(retainCalls).toHaveLength(1);
 
-    // 3. Reloading the page (unmount + remount on a direct URL with the SAME touch still in localStorage)
-    //    must NOT fire another POST /api/attribution/retain call!
-    view.unmount();
-    dom.happyDOM.setURL("https://thehouse.game/games");
-    pathname = "/games";
-    const reloaded = render(<ProductAnalytics />);
+    // 3. F-001: Consent withdrawn in another browser stops tracking immediately on next navigation!
+    serverPref = {
+      ...serverPref,
+      analytics: false,
+      advertising: false,
+      version: "2026-12-25T10:05:00.000Z",
+    };
+    serverHasUa = false;
+    const pagesBeforeWithdrawNav = capturedPages.length;
+    pathname = "/leaderboard";
+    view.rerender(<ProductAnalytics />);
+    await waitFor(() => expect(retainCalls).toHaveLength(2));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 25));
     });
-    expect(retainCalls).toHaveLength(1);
+    expect(consent.getAnalyticsConsent().analytics).toBe(false);
+    expect(consent.getAnalyticsConsent().advertising).toBe(false);
+    expect(capturedPages.length).toBe(pagesBeforeWithdrawNav);
 
-    // 4. Arriving via a NEW campaign click makes 1 call to update lastNonDirectTouch.
-    dom.happyDOM.setURL("https://thehouse.game/games?utm_campaign=spring");
-    pathname = "/games/spring";
-    reloaded.rerender(<ProductAnalytics />);
-    await waitFor(() => expect(retainCalls).toHaveLength(2));
-    expect(retainCalls[1]).toMatchObject({
-      explicit: false,
-      expectedVersion: "2026-12-25T10:00:00.000Z",
-    });
-
-    // 5. Explicit consent change still calls retainCampaignAttribution(true, expectedVersion).
+    // 4. F-003: Re-enabling advertising on a DIRECT visit (no UTM params) bumps preference version
+    //    (webUserAgentSynced: false) and triggers one version-matched follow-up so webUserAgent is saved!
+    const callsBeforeOptIn = retainCalls.length;
     await act(async () => {
-      consent.saveAnalyticsChoice({ analytics: true, advertising: false });
+      consent.saveAnalyticsChoice({ analytics: true, advertising: true });
     });
-    await waitFor(() => expect(retainCalls).toHaveLength(3));
-    expect(retainCalls[2]).toMatchObject({
+    await waitFor(() => expect(retainCalls).toHaveLength(callsBeforeOptIn + 2));
+    expect(retainCalls[callsBeforeOptIn]).toMatchObject({
       explicit: true,
       analytics: true,
-      advertising: false,
-      expectedVersion: "2026-12-25T10:00:00.000Z",
+      advertising: true,
+      expectedVersion: "2026-12-25T10:05:00.000Z",
     });
+    expect(retainCalls[callsBeforeOptIn + 1]).toMatchObject({
+      explicit: false,
+      analytics: true,
+      advertising: true,
+      expectedVersion: serverPref.version,
+    });
+    expect(serverHasUa).toBe(true);
+
+    // 5. Reloading with a persisted touch already synced makes ZERO calls on initial mount!
+    attribution.retainCampaignTouch("?utm_campaign=launch&gclid=gclid-123");
+    const callsBeforeTouch = retainCalls.length;
+    dom.happyDOM.setURL("https://thehouse.game/season-1?utm_campaign=launch&gclid=gclid-123");
+    pathname = "/season-1";
+    view.rerender(<ProductAnalytics />);
+    await waitFor(() => expect(retainCalls.length).toBeGreaterThanOrEqual(callsBeforeTouch + 1));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const callsAfterTouch = retainCalls.length;
+
+    // Reload on direct URL with serverPref synced into /api/auth/me -> 0 calls on mount!
+    accountPref.analytics = serverPref.analytics;
+    accountPref.advertising = serverPref.advertising;
+    accountPref.version = serverPref.version;
+    accountPref.analyticsExplicit = true;
+    accountPref.advertisingExplicit = true;
+    accountPref.webUserAgentSynced = true;
+    view.unmount();
+    dom.happyDOM.setURL("https://thehouse.game/games");
+    pathname = "/games";
+    render(<ProductAnalytics />);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(retainCalls).toHaveLength(callsAfterTouch);
   } finally {
     cleanup();
     globalThis.fetch = originalFetch;
@@ -227,7 +270,7 @@ test("ProductAnalytics uses /api/auth/me analyticsPreference to eliminate redund
   }
 });
 
-test("HouseNextActionProvider dedupes mount/session bursts and avoids redundant fetches on read-only route changes while refreshing after mutations", async () => {
+test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next navigation (F-010), and refreshes after mutations", async () => {
   const mode = process.env.ZERO_WAKE_WEB_TEST_MODE;
   if (!mode) {
     await runIsolatedCase("cta");
@@ -261,6 +304,7 @@ test("HouseNextActionProvider dedupes mount/session bursts and avoids redundant 
   let nextActionsCalls = 0;
   let eligibleInputsCalls = 0;
   let productionTasksCalls = 0;
+  let failNextActionsOnce = true;
 
   mock.module("next/navigation", () => ({ usePathname: () => pathname }));
   mock.module("@/app/providers", () => ({
@@ -308,6 +352,10 @@ test("HouseNextActionProvider dedupes mount/session bursts and avoids redundant 
     dismissOwnerLearningPrompt: async () => ({ ok: true }),
     getAccountNextActions: async () => {
       nextActionsCalls += 1;
+      if (failNextActionsOnce) {
+        failNextActionsOnce = false;
+        throw new Error("Simulated transient 503");
+      }
       return {
         agentCount: 1,
         hasEligibleSeasonAgent: true,
@@ -363,31 +411,36 @@ test("HouseNextActionProvider dedupes mount/session bursts and avoids redundant 
   const { HouseNextActionProvider } = await import("../components/cta/house-next-action-provider");
 
   try {
+    // 1. Initial mount fails getAccountNextActions (transient 503).
     const view = render(
       <HouseNextActionProvider>
         <div>shell</div>
       </HouseNextActionProvider>,
     );
     await waitFor(() => expect(nextActionsCalls).toBe(1));
-    expect(eligibleInputsCalls).toBe(1);
-    expect(productionTasksCalls).toBe(1);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
 
-    // 1. Immediate auth:session-ready burst is deduped (does NOT double-fetch!).
+    // Immediate auth:session-ready burst within 2s is still deduped.
     await act(async () => {
       dom.dispatchEvent(new dom.Event("auth:session-ready"));
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(nextActionsCalls).toBe(1);
-    expect(eligibleInputsCalls).toBe(1);
-    expect(productionTasksCalls).toBe(1);
 
-    // 2. Read-only route transitions within 60s do NOT re-fetch all 3 shell endpoints.
+    // 2. F-010: Because initial fetch failed, navigating within 60s DOES retry and succeed!
     pathname = "/seasons";
     view.rerender(
       <HouseNextActionProvider>
         <div>shell</div>
       </HouseNextActionProvider>,
     );
+    await waitFor(() => expect(nextActionsCalls).toBe(2));
+    expect(eligibleInputsCalls).toBe(2);
+    expect(productionTasksCalls).toBe(2);
+
+    // 3. Once succeeded, subsequent read-only route transitions within 60s do NOT re-fetch!
     pathname = "/dashboard";
     view.rerender(
       <HouseNextActionProvider>
@@ -397,11 +450,11 @@ test("HouseNextActionProvider dedupes mount/session bursts and avoids redundant 
     await act(async () => {
       await new Promise((r) => setTimeout(r, 20));
     });
-    expect(nextActionsCalls).toBe(1);
-    expect(eligibleInputsCalls).toBe(1);
-    expect(productionTasksCalls).toBe(1);
+    expect(nextActionsCalls).toBe(2);
+    expect(eligibleInputsCalls).toBe(2);
+    expect(productionTasksCalls).toBe(2);
 
-    // 3. Returning from a CTA-suppressed mutation route (/agents/create) forces a fresh fetch!
+    // 4. Returning from a CTA-suppressed mutation route (/agents/create) forces a fresh fetch!
     pathname = "/agents/create";
     view.rerender(
       <HouseNextActionProvider>
@@ -414,25 +467,25 @@ test("HouseNextActionProvider dedupes mount/session bursts and avoids redundant 
         <div>shell</div>
       </HouseNextActionProvider>,
     );
-    await waitFor(() => expect(nextActionsCalls).toBe(2));
-    expect(eligibleInputsCalls).toBe(2);
-    expect(productionTasksCalls).toBe(2);
-
-    // 4. Explicit mutation events force an immediate refresh.
-    await act(async () => {
-      dom.dispatchEvent(new dom.Event("house:enrolled"));
-    });
     await waitFor(() => expect(nextActionsCalls).toBe(3));
     expect(eligibleInputsCalls).toBe(3);
     expect(productionTasksCalls).toBe(3);
 
-    // 5. Production upgrade changed refreshes production tasks without hitting next-actions/learning.
+    // 5. Explicit mutation events force an immediate refresh.
+    await act(async () => {
+      dom.dispatchEvent(new dom.Event("house:enrolled"));
+    });
+    await waitFor(() => expect(nextActionsCalls).toBe(4));
+    expect(eligibleInputsCalls).toBe(4);
+    expect(productionTasksCalls).toBe(4);
+
+    // 6. Production upgrade changed refreshes production tasks without hitting next-actions/learning.
     await act(async () => {
       dom.dispatchEvent(new dom.Event("house:production-upgrade-changed"));
     });
-    await waitFor(() => expect(productionTasksCalls).toBe(4));
-    expect(nextActionsCalls).toBe(3);
-    expect(eligibleInputsCalls).toBe(3);
+    await waitFor(() => expect(productionTasksCalls).toBe(5));
+    expect(nextActionsCalls).toBe(4);
+    expect(eligibleInputsCalls).toBe(4);
   } finally {
     cleanup();
     dom.close();

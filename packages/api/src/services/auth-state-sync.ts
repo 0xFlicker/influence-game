@@ -93,19 +93,28 @@ export interface PublicAnalyticsPreference {
   version: string;
   analyticsExplicit?: boolean;
   advertisingExplicit?: boolean;
+  webUserAgentSynced?: boolean;
 }
 
 export function projectSnapshotAnalyticsPreference(
   snapshot: CloudUserAuthSnapshot | null | undefined,
+  currentUserAgent?: string | null,
 ): PublicAnalyticsPreference | null {
   const pref = snapshot?.analyticsPreference;
   if (!pref) return null;
+  const webUserAgentSynced = currentUserAgent === undefined
+    ? undefined
+    : !pref.advertising || (
+      pref.webUserAgentHash !== undefined
+      && pref.webUserAgentHash === hashWebUserAgent(currentUserAgent)
+    );
   return {
     analytics: pref.analytics,
     advertising: pref.advertising,
     version: pref.version,
     ...(pref.analyticsExplicit !== undefined ? { analyticsExplicit: pref.analyticsExplicit } : {}),
     ...(pref.advertisingExplicit !== undefined ? { advertisingExplicit: pref.advertisingExplicit } : {}),
+    ...(webUserAgentSynced !== undefined ? { webUserAgentSynced } : {}),
   };
 }
 
@@ -1207,7 +1216,10 @@ export async function backfillCloudAuthStateFromDb(
   });
 
   // 8. Global zero-wake shell metadata (moderation pending count + active season).
-  await backfillGlobalCloudShellStateFromDb(db, { nowMs });
+  await backfillGlobalCloudShellStateFromDb(db, {
+    nowMs,
+    reconcile: options.reconcile === true,
+  });
 
   await transport.markSeeded(nowMs);
 

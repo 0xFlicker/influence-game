@@ -1674,7 +1674,7 @@ export async function executeAsyncJob(
     case "auth_state_shell_sync": {
       const scope = typeof envelope.payload?.scope === "string" ? envelope.payload.scope : "";
       const targetId = typeof envelope.payload?.targetId === "string" ? envelope.payload.targetId : "";
-      const status = await reconcileCloudShellStateJob(db, scope, targetId);
+      const status = await reconcileCloudShellStateJob(db, scope, targetId, envelope.payload);
       return {
         kind: envelope.kind,
         targetId: envelope.targetId,

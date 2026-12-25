@@ -1471,10 +1471,13 @@ export function projectUserProductionTasksAtTime(
   let droppedAny = false;
   const tasks: UserProductionTaskItem[] = [];
   for (const entry of cached.entries) {
-    if (entry.revalidateAtMs !== null && nowMs >= entry.revalidateAtMs) {
+    // Authoritative SQL includes rows with created_at/updated_at >= cutoff, so
+    // an entry remains valid inclusively at `nowMs === expiry` and only drops
+    // or revalidates strictly after (`nowMs > expiry`).
+    if (entry.revalidateAtMs !== null && nowMs > entry.revalidateAtMs) {
       return { hit: false };
     }
-    if (entry.simpleDropAtMs !== null && nowMs >= entry.simpleDropAtMs) {
+    if (entry.simpleDropAtMs !== null && nowMs > entry.simpleDropAtMs) {
       droppedAny = true;
       continue;
     }
