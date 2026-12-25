@@ -1959,12 +1959,15 @@ export async function mergeCompletedGameViewMapToStore<V>(
       visibility: "public",
       payload: merged,
     };
-    await Promise.all([
-      options.strictWrite
-        ? store.put(viewKey, JSON.stringify(envelope))
-        : storePutJson(store, viewKey, envelope),
-      writeCompletedGameIdIndexToStore(store, fresh),
-    ]);
+    if (options.strictWrite) {
+      await store.put(viewKey, JSON.stringify(envelope));
+      await writeCompletedGameIdIndexToStore(store, fresh);
+    } else {
+      await Promise.all([
+        storePutJson(store, viewKey, envelope),
+        writeCompletedGameIdIndexToStore(store, fresh),
+      ]);
+    }
     return true;
   });
 }
@@ -2467,14 +2470,19 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
       gameKind: fresh.gameKind,
       status: fresh.status,
     };
-    await Promise.all([
-      options.strictWrite
-        ? store.put(portraitsKey, JSON.stringify(envelope))
-        : storePutJson(store, portraitsKey, envelope),
-      isUuidShapedPublicIdentity(fresh.id)
-        ? storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer)
-        : Promise.resolve(),
-    ]);
+    if (options.strictWrite) {
+      await store.put(portraitsKey, JSON.stringify(envelope));
+      if (isUuidShapedPublicIdentity(fresh.id)) {
+        await storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer);
+      }
+    } else {
+      await Promise.all([
+        storePutJson(store, portraitsKey, envelope),
+        isUuidShapedPublicIdentity(fresh.id)
+          ? storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer)
+          : Promise.resolve(),
+      ]);
+    }
     return true;
   });
 }

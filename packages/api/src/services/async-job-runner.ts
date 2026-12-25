@@ -150,10 +150,13 @@ export function parseAsyncJobEnvelope(rawBody: string): AsyncJobEnvelope | null 
     return null;
   }
   if (typeof record.targetId !== "string" || !record.targetId.trim()) return null;
-  const payload =
-    record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
-      ? (record.payload as Record<string, unknown>)
-      : undefined;
+  let payload: Record<string, unknown> | undefined;
+  if (Object.hasOwn(record, "payload") && record.payload !== undefined) {
+    if (!record.payload || typeof record.payload !== "object" || Array.isArray(record.payload)) {
+      return null;
+    }
+    payload = record.payload as Record<string, unknown>;
+  }
   return {
     schema: "house.async-job.v1",
     kind: record.kind as AsyncJobKind,

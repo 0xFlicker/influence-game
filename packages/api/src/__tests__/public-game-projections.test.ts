@@ -7975,13 +7975,22 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         "portrait:player-1",
       ]);
 
-      // Transient S3 card-portraits PUT failure during strict worker merge also propagates for SQS retry.
+      // F-007: Transient S3 card-portraits PUT failure during strict worker merge propagates for SQS
+      // retry and NEVER starts the sibling ID-index PUT so no delayed write can outlive the game lock
+      // and resurrect a deleted ID-index after a competing visibility purge.
+      const completedIdIndexKey = PROJECTION_KEYS.completedGameIdIndex(gildedGameId);
+      await store.delete(completedIdIndexKey);
+      let completedIndexPutCalls = 0;
       const failingViewPutStore: PublicProjectionStore = {
         backend: "memory",
         get: (key) => store.get(key),
         put: async (key, body) => {
           if (key === PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")) {
             throw new Error("Simulated transient S3 card-portraits PUT outage");
+          }
+          if (key === completedIdIndexKey) {
+            completedIndexPutCalls += 1;
+            await new Promise((r) => setTimeout(r, 40));
           }
           return store.put(key, body);
         },
@@ -7995,6 +8004,9 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       } finally {
         setPublicProjectionStoreForTests(store);
       }
+      await new Promise((r) => setTimeout(r, 60));
+      expect(completedIndexPutCalls).toBe(0);
+      expect(await store.get(completedIdIndexKey)).toBeNull();
       // Preserved slots were not purged on failure.
       expect(
         await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
@@ -8125,24 +8137,40 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       expect(lambdaWarmedSiblingHit.status).toBe(200);
       expect(lambdaWarmedSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
 
-      // Non-Lambda with no SQS returns BEFORE sibling warming completes.
+      // F-008: Non-Lambda with no SQS starts sibling warming, returns HTTP 200 BEFORE the blocked
+      // sibling fetch finishes, and completes the sibling cache write once released.
       const nonLambdaEntriesApp = new Hono();
       nonLambdaEntriesApp.use("*", createPendingWorkFlushMiddleware({ isLambdaPlatform: false }));
       nonLambdaEntriesApp.route("/", createGameEntryRoutes(db, { store }));
       await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
       let releaseLocalSibling!: () => void;
+      let localSiblingGateReleased = false;
       siblingFetchGate = new Promise<void>((resolveGate) => {
-        releaseLocalSibling = resolveGate;
+        releaseLocalSibling = () => {
+          localSiblingGateReleased = true;
+          resolveGate();
+        };
       });
-      siblingFetchStarted = null;
+      const localSiblingStarted = new Promise<void>((resolveStarted) => {
+        siblingFetchStarted = resolveStarted;
+      });
       const nonLambdaRes = await nonLambdaEntriesApp.request(
         "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=portrait",
       );
       expect(nonLambdaRes.status).toBe(200);
+      await localSiblingStarted;
+      expect(localSiblingGateReleased).toBe(false);
       releaseLocalSibling();
       await flushPendingCardPortraitWarms();
       siblingFetchGate = null;
+      siblingFetchStarted = null;
       globalThis.fetch = prevFetch;
+      const nonLambdaWarmedSiblingHit = await zeroDbEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=portrait",
+      );
+      expect(nonLambdaWarmedSiblingHit.status).toBe(200);
+      expect(nonLambdaWarmedSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(nonLambdaWarmedSiblingHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
 
       // Restore SQS queue URL for worker transition checks below.
       process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
@@ -8185,6 +8213,46 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           joinedAt: "2026-12-08T00:00:02.000Z",
         },
       ]);
+      // F-007 (non-completed merge path): strict portraits PUT failure never starts the waiting
+      // ID-index PUT so no delayed write can outlive the game advisory lock.
+      const waitingIdIndexKey = PROJECTION_KEYS.publicNonCompletedGameIdIndex(waitingGameId);
+      let waitingIndexPutCalls = 0;
+      const failingWaitingPortraitsStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        put: async (key, body) => {
+          if (key === PROJECTION_KEYS.publicNonCompletedGameCardPortraits(waitingSlug)) {
+            throw new Error("Simulated transient S3 waiting portraits PUT outage");
+          }
+          if (key === waitingIdIndexKey) {
+            waitingIndexPutCalls += 1;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          return store.put(key, body);
+        },
+        delete: (key) => store.delete(key),
+      };
+      setPublicProjectionStoreForTests(failingWaitingPortraitsStore);
+      try {
+        await expect(
+          executeAsyncJob(db, {
+            schema: "house.async-job.v1",
+            kind: "public_projection_refresh",
+            targetId: waitingGameId,
+            payload: {
+              transitionKind: "game_card_portraits_warm",
+              gameId: waitingGameId,
+              gameSlug: waitingSlug,
+            },
+          }),
+        ).rejects.toThrow("Simulated transient S3 waiting portraits PUT outage");
+      } finally {
+        setPublicProjectionStoreForTests(store);
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      expect(waitingIndexPutCalls).toBe(0);
+      expect(await store.get(waitingIdIndexKey)).toBeNull();
+
       const waitingOutcome = await executeAsyncJob(db, {
         schema: "house.async-job.v1",
         kind: "public_projection_refresh",
@@ -8302,9 +8370,35 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         ).toBeNull();
       }
 
-      // 8. F-002: Missing, non-string, and unknown transitionKind values (even with a real game UUID
-      //    as targetId) are safely ignored and NEVER trigger a full `{ kind: "all" }` rebuild,
+      // 8. F-002: Malformed wire SQS bodies (non-object payload with targetId "all") are rejected
+      //    at parseAsyncJobEnvelope, and missing/non-string/unknown transitionKind values (even with
+      //    a real game UUID as targetId) are safely ignored and NEVER trigger `{ kind: "all" }`,
       //    while explicit `all` transitions still work.
+      for (const badPayload of [null, [], "all", 42, true]) {
+        expect(
+          parseAsyncJobEnvelope(
+            JSON.stringify({
+              schema: "house.async-job.v1",
+              kind: "public_projection_refresh",
+              targetId: "all",
+              payload: badPayload,
+            }),
+          ),
+        ).toBeNull();
+      }
+      const parsedBareAllEnvelope = parseAsyncJobEnvelope(
+        JSON.stringify({
+          schema: "house.async-job.v1",
+          kind: "public_projection_refresh",
+          targetId: "all",
+        }),
+      );
+      expect(parsedBareAllEnvelope).toEqual({
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: "all",
+      });
+
       store.clear();
       for (const invalidEnvelope of [
         {
