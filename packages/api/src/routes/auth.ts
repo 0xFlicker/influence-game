@@ -228,6 +228,52 @@ export function createAuthRoutes(
     );
   }
 
+  async function enforceRequestGpcOnAnalyticsPreference(
+    c: Context,
+    userId: string,
+    pref: PublicAnalyticsPreference | null,
+  ): Promise<PublicAnalyticsPreference | null> {
+    if (!pref || !pref.advertising || c.req.header("Sec-GPC") !== "1") {
+      return pref;
+    }
+    await dependencies.ensureDatabaseReady?.();
+    const saved = await db.transaction(async (tx) => {
+      const allowed = await syncAnalyticsPreference(
+        tx,
+        userId,
+        pref.analytics,
+        false,
+        pref.version,
+        false,
+        false,
+        false,
+      );
+      const [row] = await tx
+        .select({
+          analytics: schema.userAnalyticsPreferences.analytics,
+          advertising: schema.userAnalyticsPreferences.advertising,
+          analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
+          advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
+          updatedAt: schema.userAnalyticsPreferences.updatedAt,
+        })
+        .from(schema.userAnalyticsPreferences)
+        .where(eq(schema.userAnalyticsPreferences.userId, userId))
+        .limit(1);
+      return {
+        analytics: allowed,
+        advertising: row?.advertising === true,
+        version: row?.updatedAt ?? pref.version,
+        analyticsExplicit: row?.analyticsExplicit === true,
+        advertisingExplicit: row?.advertisingExplicit === true,
+        webUserAgentSynced: true,
+      } satisfies PublicAnalyticsPreference;
+    });
+    if (isCloudAuthStateActive()) {
+      await syncUserAuthSnapshotToCloud(db, userId);
+    }
+    return saved;
+  }
+
   async function issueBrowserSessionResponse(
     c: Context,
     user: Parameters<typeof issueInfluenceSession>[1],
@@ -235,12 +281,14 @@ export function createAuthRoutes(
   ): Promise<Response> {
     const now = new Date(nowMs());
     const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
+    const requestUserAgent = c.req.header("User-Agent") ?? null;
     const { session, refresh } = await db.transaction(async (tx) => {
       if (options?.revokeCookieToken) {
         await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
       }
       const projected = await issueInfluenceSession(tx, user, {
         authenticatedAt: authenticatedAtSeconds,
+        requestUserAgent,
       });
       const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
         authenticatedAt: new Date(authenticatedAtSeconds * 1000),
@@ -263,6 +311,18 @@ export function createAuthRoutes(
         return authStateUnavailableResponse(c, err);
       }
     }
+    try {
+      session.user.analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(
+        c,
+        user.id,
+        session.user.analyticsPreference,
+      );
+    } catch (err) {
+      if (isDynamoAuthUnavailableError(err)) {
+        return authStateUnavailableResponse(c, err);
+      }
+      throw err;
+    }
     c.header("Cache-Control", "private, no-store");
     setWebRefreshCookie(c, refresh.refreshToken, refresh.maxAge);
     return c.json(session);
@@ -275,6 +335,7 @@ export function createAuthRoutes(
   ): Promise<Response> {
     const now = new Date(nowMs());
     const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
+    const requestUserAgent = c.req.header("User-Agent") ?? null;
     if (options?.revokeCookieToken) {
       await revokeWebSessionRefreshToken(db, options.revokeCookieToken, {
         now,
@@ -283,7 +344,20 @@ export function createAuthRoutes(
     }
     const session = await issueInfluenceSessionFromSnapshot(snapshot, {
       authenticatedAt: authenticatedAtSeconds,
+      requestUserAgent,
     });
+    try {
+      session.user.analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(
+        c,
+        snapshot.userId,
+        session.user.analyticsPreference,
+      );
+    } catch (err) {
+      if (isDynamoAuthUnavailableError(err)) {
+        return authStateUnavailableResponse(c, err);
+      }
+      throw err;
+    }
     const refresh = await issueCloudWebSessionRefreshToken(snapshot.userId, {
       authenticatedAt: new Date(authenticatedAtSeconds * 1000),
       now,
@@ -1119,7 +1193,6 @@ export function createAuthRoutes(
     const snapshot = c.get("authSnapshot");
     const roles = c.get("userRoles") ?? [];
     const permissions = c.get("userPermissions") ?? [];
-    const gpcEnabled = c.req.header("Sec-GPC") === "1";
     const requestUserAgent = c.req.header("User-Agent") ?? null;
     const requestUaHash = hashWebUserAgent(requestUserAgent);
 
@@ -1130,54 +1203,17 @@ export function createAuthRoutes(
     if (snapshot) {
       loginMethods = snapshot.loginMethods;
       legal = projectSnapshotLegalAcceptance(snapshot);
-      if (gpcEnabled && snapshot.analyticsPreference?.advertising === true) {
-        // Header-only Sec-GPC: 1 must persist advertising withdrawal even when
-        // navigator.globalPrivacyControl is absent and the browser has no new touch.
-        await dependencies.ensureDatabaseReady?.();
-        const saved = await db.transaction(async (tx) => {
-          const allowed = await syncAnalyticsPreference(
-            tx,
-            user.id,
-            snapshot.analyticsPreference!.analytics,
-            false,
-            snapshot.analyticsPreference!.version,
-            false,
-            false,
-            false,
-          );
-          const [row] = await tx
-            .select({
-              analytics: schema.userAnalyticsPreferences.analytics,
-              advertising: schema.userAnalyticsPreferences.advertising,
-              analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
-              advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
-              updatedAt: schema.userAnalyticsPreferences.updatedAt,
-            })
-            .from(schema.userAnalyticsPreferences)
-            .where(eq(schema.userAnalyticsPreferences.userId, user.id))
-            .limit(1);
-          return {
-            analytics: allowed,
-            advertising: row?.advertising === true,
-            version: row?.updatedAt ?? snapshot.analyticsPreference!.version,
-            analyticsExplicit: row?.analyticsExplicit === true,
-            advertisingExplicit: row?.advertisingExplicit === true,
-            webUserAgentSynced: true,
-          } satisfies PublicAnalyticsPreference;
-        });
-        if (isCloudAuthStateActive()) {
-          try {
-            await syncUserAuthSnapshotToCloud(db, user.id);
-          } catch (error) {
-            if (isDynamoAuthUnavailableError(error)) {
-              return authStateUnavailableResponse(c, error);
-            }
-            throw error;
-          }
+      try {
+        analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(
+          c,
+          user.id,
+          projectSnapshotAnalyticsPreference(snapshot, requestUserAgent),
+        );
+      } catch (error) {
+        if (isDynamoAuthUnavailableError(error)) {
+          return authStateUnavailableResponse(c, error);
         }
-        analyticsPreference = saved;
-      } else {
-        analyticsPreference = projectSnapshotAnalyticsPreference(snapshot, requestUserAgent);
+        throw error;
       }
     } else {
       const [methods, currentLegal, prefRow] = await Promise.all([
@@ -1199,52 +1235,18 @@ export function createAuthRoutes(
       ]);
       loginMethods = methods;
       legal = currentLegal;
-      if (prefRow && gpcEnabled && prefRow.advertising === true) {
-        const saved = await db.transaction(async (tx) => {
-          const allowed = await syncAnalyticsPreference(
-            tx,
-            user.id,
-            prefRow.analytics === true,
-            false,
-            prefRow.updatedAt,
-            false,
-            false,
-            false,
-          );
-          const [row] = await tx
-            .select({
-              analytics: schema.userAnalyticsPreferences.analytics,
-              advertising: schema.userAnalyticsPreferences.advertising,
-              analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
-              advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
-              updatedAt: schema.userAnalyticsPreferences.updatedAt,
-            })
-            .from(schema.userAnalyticsPreferences)
-            .where(eq(schema.userAnalyticsPreferences.userId, user.id))
-            .limit(1);
-          return {
-            analytics: allowed,
-            advertising: row?.advertising === true,
-            version: row?.updatedAt ?? prefRow.updatedAt,
-            analyticsExplicit: row?.analyticsExplicit === true,
-            advertisingExplicit: row?.advertisingExplicit === true,
-            webUserAgentSynced: true,
-          } satisfies PublicAnalyticsPreference;
-        });
-        analyticsPreference = saved;
-      } else {
-        analyticsPreference = prefRow
-          ? {
-            analytics: prefRow.analytics === true,
-            advertising: prefRow.advertising === true,
-            version: prefRow.updatedAt,
-            analyticsExplicit: prefRow.analyticsExplicit === true,
-            advertisingExplicit: prefRow.advertisingExplicit === true,
-            webUserAgentSynced: prefRow.advertising !== true
-              || hashWebUserAgent(prefRow.webUserAgent) === requestUaHash,
-          }
-          : null;
-      }
+      const initialPref: PublicAnalyticsPreference | null = prefRow
+        ? {
+          analytics: prefRow.analytics === true,
+          advertising: prefRow.advertising === true,
+          version: prefRow.updatedAt,
+          analyticsExplicit: prefRow.analyticsExplicit === true,
+          advertisingExplicit: prefRow.advertisingExplicit === true,
+          webUserAgentSynced: prefRow.advertising !== true
+            || hashWebUserAgent(prefRow.webUserAgent) === requestUaHash,
+        }
+        : null;
+      analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(c, user.id, initialPref);
     }
 
     const isAdmin =
@@ -1348,6 +1350,7 @@ export function createAuthRoutes(
           nowFn: nowMs,
           expectedUserId,
           ensureDatabaseReady: dependencies.ensureDatabaseReady,
+          requestUserAgent: c.req.header("User-Agent") ?? null,
         });
       } catch (err) {
         if (isDynamoAuthUnavailableError(err)) {
@@ -1358,6 +1361,18 @@ export function createAuthRoutes(
       if (rotated.status === "ok") {
         if (rotated.refreshToken) {
           setWebRefreshCookie(c, rotated.refreshToken, rotated.maxAge);
+        }
+        try {
+          rotated.session.user.analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(
+            c,
+            rotated.session.user.id,
+            rotated.session.user.analyticsPreference,
+          );
+        } catch (err) {
+          if (isDynamoAuthUnavailableError(err)) {
+            return authStateUnavailableResponse(c, err);
+          }
+          throw err;
         }
         return c.json(rotated.session);
       }

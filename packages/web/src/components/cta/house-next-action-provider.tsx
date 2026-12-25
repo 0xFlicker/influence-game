@@ -255,7 +255,12 @@ export function HouseNextActionProvider({
         return;
       }
       const lastAttempt = lastAccountSignalsAttemptRef.current;
-      if (lastAttempt?.ownerId === accountId && nowMs - lastAttempt.atMs < SIGNAL_BURST_DEDUPE_MS) {
+      const hasSucceededForAccount = lastAccountSignalsSuccessRef.current?.ownerId === accountId;
+      if (
+        hasSucceededForAccount
+        && lastAttempt?.ownerId === accountId
+        && nowMs - lastAttempt.atMs < SIGNAL_BURST_DEDUPE_MS
+      ) {
         return;
       }
     }
@@ -272,6 +277,10 @@ export function HouseNextActionProvider({
       if (nextEligible) setEligibleReviewState({ ownerId: targetOwnerId, data: nextEligible });
       if (nextSummary && nextEligible) {
         lastAccountSignalsSuccessRef.current = { ownerId: targetOwnerId, atMs: Date.now() };
+      } else if (lastAccountSignalsSuccessRef.current?.ownerId === targetOwnerId) {
+        // Invalidate prior freshness when a current-epoch refresh fails so the
+        // next navigation retries instead of serving pre-mutation state for 60s.
+        lastAccountSignalsSuccessRef.current = null;
       }
     }).finally(() => {
       if (epoch === fetchEpoch.current && accountSignalsInFlightOwnerRef.current === targetOwnerId) {
@@ -306,7 +315,10 @@ export function HouseNextActionProvider({
     const isFreshForAccount =
       lastSuccess?.ownerId === accountId && Date.now() - lastSuccess.atMs < ACCOUNT_SIGNALS_STALE_MS;
     if (returningFromSuppressed || !isFreshForAccount) {
-      refreshAccountSignals({ force: returningFromSuppressed || !isFreshForAccount });
+      // Reserve `force: true` for mutation-driven returns from suppressed routes;
+      // ordinary stale navigations respect the in-flight guard while retrying
+      // immediately once a failed request has completed.
+      refreshAccountSignals({ force: returningFromSuppressed });
     }
   }, [accountId, authenticated, pathname, refreshAccountSignals]);
 

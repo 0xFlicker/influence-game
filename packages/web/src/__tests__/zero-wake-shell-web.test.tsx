@@ -75,6 +75,8 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
   let serverPref = { ...accountPref, webUserAgentSynced: true };
   let serverHasUa = true;
   const capturedPages: string[] = [];
+  let holdRetainResolvers: Array<() => void> = [];
+  let holdNextRetain = false;
 
   mock.module("next/navigation", () => ({ usePathname: () => pathname }));
   mock.module("@/hooks/use-auth", () => ({
@@ -115,6 +117,12 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
         advertising: current.advertising,
         stored,
       });
+      if (holdNextRetain) {
+        holdNextRetain = false;
+        await new Promise<void>((resolve) => {
+          holdRetainResolvers.push(resolve);
+        });
+      }
       const versionMatches = expectedVersion === serverPref.version;
       const effectiveAnalytics = explicit
         ? current.analytics && (versionMatches || !current.analytics)
@@ -191,24 +199,48 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
     });
     expect(retainCalls).toHaveLength(1);
 
-    // 3. F-001: Consent withdrawn in another browser stops tracking immediately on next navigation!
+    // 2b. F-001 rapid A -> B -> A return navigation before B's retain resolves:
+    //     Consent is withdrawn elsewhere; navigating /seasons -> /games (held) -> /seasons
+    //     must invalidate /seasons's prior verification and revalidate before tracking resumes!
     serverPref = {
       ...serverPref,
       analytics: false,
       advertising: false,
-      version: "2026-12-25T10:05:00.000Z",
+      version: "2026-12-25T10:03:00.000Z",
     };
     serverHasUa = false;
-    const pagesBeforeWithdrawNav = capturedPages.length;
-    pathname = "/leaderboard";
+    const pagesBeforeRapidNav = capturedPages.length;
+    holdNextRetain = true;
+    pathname = "/games";
     view.rerender(<ProductAnalytics />);
     await waitFor(() => expect(retainCalls).toHaveLength(2));
+    // Navigate BACK to /seasons BEFORE /games's retain settles!
+    pathname = "/seasons";
+    view.rerender(<ProductAnalytics />);
+    // Release the held /games retain so the serialized chain can advance to /seasons's fresh retain
+    for (const release of holdRetainResolvers) release();
+    holdRetainResolvers = [];
+    await waitFor(() => expect(retainCalls).toHaveLength(3));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 25));
     });
     expect(consent.getAnalyticsConsent().analytics).toBe(false);
     expect(consent.getAnalyticsConsent().advertising).toBe(false);
-    expect(capturedPages.length).toBe(pagesBeforeWithdrawNav);
+    expect(capturedPages.length).toBe(pagesBeforeRapidNav);
+
+    // Step 2b already updated syncedAccountPref to analytics=false, advertising=false,
+    // version="2026-12-25T10:03:00.000Z". Navigating again while denied does NOT
+    // capture pageviews or wake the server.
+    const pagesBeforeDeniedNav = capturedPages.length;
+    pathname = "/leaderboard";
+    view.rerender(<ProductAnalytics />);
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(retainCalls).toHaveLength(3);
+    expect(consent.getAnalyticsConsent().analytics).toBe(false);
+    expect(consent.getAnalyticsConsent().advertising).toBe(false);
+    expect(capturedPages.length).toBe(pagesBeforeDeniedNav);
 
     // 4. F-003: Re-enabling advertising on a DIRECT visit (no UTM params) bumps preference version
     //    (webUserAgentSynced: false) and triggers one version-matched follow-up so webUserAgent is saved!
@@ -221,7 +253,7 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
       explicit: true,
       analytics: true,
       advertising: true,
-      expectedVersion: "2026-12-25T10:05:00.000Z",
+      expectedVersion: "2026-12-25T10:03:00.000Z",
     });
     expect(retainCalls[callsBeforeOptIn + 1]).toMatchObject({
       explicit: false,
@@ -305,6 +337,8 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
   let eligibleInputsCalls = 0;
   let productionTasksCalls = 0;
   let failNextActionsOnce = true;
+  let holdInitialFetch = true;
+  let releaseInitialFetch: (() => void) | null = null;
 
   mock.module("next/navigation", () => ({ usePathname: () => pathname }));
   mock.module("@/app/providers", () => ({
@@ -352,6 +386,12 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
     dismissOwnerLearningPrompt: async () => ({ ok: true }),
     getAccountNextActions: async () => {
       nextActionsCalls += 1;
+      if (holdInitialFetch) {
+        holdInitialFetch = false;
+        await new Promise<void>((resolve) => {
+          releaseInitialFetch = resolve;
+        });
+      }
       if (failNextActionsOnce) {
         failNextActionsOnce = false;
         throw new Error("Simulated transient 503");
@@ -411,23 +451,38 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
   const { HouseNextActionProvider } = await import("../components/cta/house-next-action-provider");
 
   try {
-    // 1. Initial mount fails getAccountNextActions (transient 503).
+    // 1. Initial mount starts a held fetch. Navigating rapidly across ordinary
+    //    routes while initial fetch is in flight MUST NOT multiply requests (F-012)!
     const view = render(
       <HouseNextActionProvider>
         <div>shell</div>
       </HouseNextActionProvider>,
     );
     await waitFor(() => expect(nextActionsCalls).toBe(1));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 20));
-    });
-
-    // Immediate auth:session-ready burst within 2s is still deduped.
+    pathname = "/leaderboard";
+    view.rerender(
+      <HouseNextActionProvider>
+        <div>shell</div>
+      </HouseNextActionProvider>,
+    );
+    pathname = "/games";
+    view.rerender(
+      <HouseNextActionProvider>
+        <div>shell</div>
+      </HouseNextActionProvider>,
+    );
     await act(async () => {
       dom.dispatchEvent(new dom.Event("auth:session-ready"));
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(nextActionsCalls).toBe(1);
+    expect(eligibleInputsCalls).toBe(1);
+
+    // Release initial fetch so it rejects with simulated 503.
+    await act(async () => {
+      releaseInitialFetch?.();
+      await new Promise((r) => setTimeout(r, 20));
+    });
 
     // 2. F-010: Because initial fetch failed, navigating within 60s DOES retry and succeed!
     pathname = "/seasons";
@@ -454,6 +509,25 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
     expect(eligibleInputsCalls).toBe(2);
     expect(productionTasksCalls).toBe(2);
 
+    // 3b. F-010 (reopened): If a forced mutation refresh fails AFTER an earlier
+    //     success, the prior 60s freshness window is invalidated so the next
+    //     ordinary navigation within 60s retries!
+    failNextActionsOnce = true;
+    await act(async () => {
+      dom.dispatchEvent(new dom.Event("house:agent-created"));
+    });
+    await waitFor(() => expect(nextActionsCalls).toBe(3));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    pathname = "/leaderboard";
+    view.rerender(
+      <HouseNextActionProvider>
+        <div>shell</div>
+      </HouseNextActionProvider>,
+    );
+    await waitFor(() => expect(nextActionsCalls).toBe(4));
+
     // 4. Returning from a CTA-suppressed mutation route (/agents/create) forces a fresh fetch!
     pathname = "/agents/create";
     view.rerender(
@@ -467,25 +541,25 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
         <div>shell</div>
       </HouseNextActionProvider>,
     );
-    await waitFor(() => expect(nextActionsCalls).toBe(3));
-    expect(eligibleInputsCalls).toBe(3);
-    expect(productionTasksCalls).toBe(3);
+    await waitFor(() => expect(nextActionsCalls).toBe(5));
+    expect(eligibleInputsCalls).toBe(5);
+    expect(productionTasksCalls).toBe(5);
 
     // 5. Explicit mutation events force an immediate refresh.
     await act(async () => {
       dom.dispatchEvent(new dom.Event("house:enrolled"));
     });
-    await waitFor(() => expect(nextActionsCalls).toBe(4));
-    expect(eligibleInputsCalls).toBe(4);
-    expect(productionTasksCalls).toBe(4);
+    await waitFor(() => expect(nextActionsCalls).toBe(6));
+    expect(eligibleInputsCalls).toBe(6);
+    expect(productionTasksCalls).toBe(6);
 
     // 6. Production upgrade changed refreshes production tasks without hitting next-actions/learning.
     await act(async () => {
       dom.dispatchEvent(new dom.Event("house:production-upgrade-changed"));
     });
-    await waitFor(() => expect(productionTasksCalls).toBe(5));
-    expect(nextActionsCalls).toBe(4);
-    expect(eligibleInputsCalls).toBe(4);
+    await waitFor(() => expect(productionTasksCalls).toBe(7));
+    expect(nextActionsCalls).toBe(6);
+    expect(eligibleInputsCalls).toBe(6);
   } finally {
     cleanup();
     dom.close();

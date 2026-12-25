@@ -261,6 +261,11 @@ export async function upsertPushSubscription(
   const now = new Date();
 
   const saved = await db.transaction(async (tx) => {
+    // Serialize concurrent registrations for the same endpoint (including first
+    // insert) so any displaced intermediate owner is always observed and synced.
+    await tx.execute(
+      sql`SELECT pg_advisory_xact_lock(hashtextextended(${`influence:push-endpoint:${input.endpoint}`}, 0))`,
+    );
     const [existingEndpoint] = await tx.select({ userId: schema.pushSubscriptions.userId })
       .from(schema.pushSubscriptions)
       .where(eq(schema.pushSubscriptions.endpoint, input.endpoint))

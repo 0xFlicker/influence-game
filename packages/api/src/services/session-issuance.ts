@@ -6,6 +6,7 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { createSessionToken } from "../middleware/auth.js";
 import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
 import {
+  hashWebUserAgent,
   projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
   type PublicAnalyticsPreference,
@@ -41,7 +42,7 @@ export async function projectLoginMethods(
  */
 export async function issueInfluenceSessionFromSnapshot(
   snapshot: CloudUserAuthSnapshot,
-  options?: { authenticatedAt?: number },
+  options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   const legal = projectSnapshotLegalAcceptance(snapshot);
   const token = await createSessionToken(snapshot.userId, {
@@ -74,7 +75,7 @@ export async function issueInfluenceSessionFromSnapshot(
       permissions: snapshot.permissions,
       loginMethods: snapshot.loginMethods,
       legal,
-      analyticsPreference: projectSnapshotAnalyticsPreference(snapshot),
+      analyticsPreference: projectSnapshotAnalyticsPreference(snapshot, options?.requestUserAgent),
     },
   };
 }
@@ -86,7 +87,7 @@ export async function issueInfluenceSessionFromSnapshot(
 export async function issueInfluenceSession(
   db: SessionProjectionDB,
   user: AuthenticatedAccount,
-  options?: { authenticatedAt?: number },
+  options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   await bootstrapSysop(db);
   const [resolved, loginMethods, legal, [analyticsPref]] = await Promise.all([
@@ -100,6 +101,7 @@ export async function issueInfluenceSession(
         analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
         advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
         updatedAt: schema.userAnalyticsPreferences.updatedAt,
+        webUserAgent: schema.userAnalyticsPreferences.webUserAgent,
       })
       .from(schema.userAnalyticsPreferences)
       .where(eq(schema.userAnalyticsPreferences.userId, user.id))
@@ -125,6 +127,12 @@ export async function issueInfluenceSession(
       version: analyticsPref.updatedAt,
       analyticsExplicit: analyticsPref.analyticsExplicit === true,
       advertisingExplicit: analyticsPref.advertisingExplicit === true,
+      ...(options?.requestUserAgent !== undefined
+        ? {
+          webUserAgentSynced: analyticsPref.advertising !== true
+            || hashWebUserAgent(analyticsPref.webUserAgent) === hashWebUserAgent(options.requestUserAgent),
+        }
+        : {}),
     }
     : null;
 

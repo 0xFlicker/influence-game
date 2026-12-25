@@ -582,6 +582,29 @@ export async function reserveCreditHold(
       }
     }
 
+    let previousAudioOwnerId: string | null = null;
+    if (input.operationKind === "audio_track") {
+      const [priorHold] = await tx
+        .select({ userId: schema.creditHolds.userId })
+        .from(schema.creditHolds)
+        .where(and(
+          eq(schema.creditHolds.operationKind, "audio_track"),
+          eq(schema.creditHolds.targetId, targetId),
+        ))
+        .orderBy(desc(schema.creditHolds.createdAt), desc(schema.creditHolds.id))
+        .limit(1);
+      if (priorHold?.userId) {
+        previousAudioOwnerId = priorHold.userId;
+      } else {
+        const [trackRow] = await tx
+          .select({ createdById: schema.gameAudioTracks.createdById })
+          .from(schema.gameAudioTracks)
+          .where(eq(schema.gameAudioTracks.id, targetId))
+          .limit(1);
+        previousAudioOwnerId = trackRow?.createdById ?? null;
+      }
+    }
+
     const nowMs = Date.now();
     const cutoffMs = account.protectedExpiredGrantCutoffAt?.getTime() ?? null;
     const now = cutoffMs !== null && nowMs <= cutoffMs ? new Date(cutoffMs + 1) : new Date(nowMs);
@@ -613,6 +636,9 @@ export async function reserveCreditHold(
     await syncUserOwnerLearningBestEffort(tx, userId);
     if (input.operationKind === "visual_scene" || input.operationKind === "audio_track") {
       await syncUserProductionTasksBestEffort(tx, userId);
+      if (previousAudioOwnerId && previousAudioOwnerId !== userId) {
+        await syncUserProductionTasksBestEffort(tx, previousAudioOwnerId);
+      }
     }
 
     return {

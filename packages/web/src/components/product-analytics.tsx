@@ -112,6 +112,12 @@ export function ProductAnalytics() {
         lastHydrationRetryAttempt.current = -1;
       }
     }
+    // Synchronously invalidate previous route verification on navigation so a
+    // rapid A -> B -> A round-trip before B's retain resolves cannot reuse A's
+    // stale verification and resume tracking after withdrawal on another device.
+    if (verifiedPathnameForPref.current !== null && verifiedPathnameForPref.current !== pathname) {
+      verifiedPathnameForPref.current = null;
+    }
     const explicitChoice = ready && !deferredAuthenticated && lastChoiceRevision.current !== consent.choiceRevision;
     let active = true;
     let retryTimer: ReturnType<typeof setTimeout> | undefined;
@@ -162,9 +168,14 @@ export function ProductAnalytics() {
               : {}),
           };
           accountPreferenceVersion.current = accountPref.version;
-          // /api/auth/me evaluated strongly consistent DynamoDB preference + Sec-GPC
-          // + webUserAgentSynced for this initial route load.
-          verifiedPathnameForPref.current = pathname;
+          // Only treat a hydrated preference as request-level verified (Sec-GPC +
+          // UA checked by /api/auth/me or /api/auth/refresh) when the server
+          // explicitly supplied webUserAgentSynced.
+          if (accountPref.webUserAgentSynced !== undefined) {
+            verifiedPathnameForPref.current = pathname;
+          } else {
+            verifiedPathnameForPref.current = null;
+          }
         }
 
         const knownPref =
@@ -202,7 +213,7 @@ export function ProductAnalytics() {
           knownPref
           && knownPref.advertising
           && browserAdvertisingRequested
-          && knownPref.webUserAgentSynced === false,
+          && knownPref.webUserAgentSynced !== true,
         );
         const needsStoredTouchUpload = Boolean(
           knownPref

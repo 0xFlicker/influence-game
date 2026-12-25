@@ -43,6 +43,11 @@ import {
   recordCurrentLegalAcceptance,
 } from "../services/legal-acceptance.js";
 import {
+  issueCloudWebSessionRefreshToken,
+  WEB_SESSION_REFRESH_COOKIE,
+} from "../services/web-session-refresh.js";
+import { reserveCreditHold } from "../services/credit-metering.js";
+import {
   ACTIVE_SEASON_SHELL_KEY,
   MODERATION_PENDING_COUNT_SHELL_KEY,
   syncUserProductionTasksToCloud,
@@ -1234,6 +1239,56 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
     expect(meGpcRepeat.status).toBe(200);
     expect(meGpcRepeat.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     expect(getEnsureReadyCalls()).toBe(0);
+
+    // 9. F-002 (reopened): Refresh-cookie bootstrap with header-only Sec-GPC: 1
+    //    must also persist advertising withdrawal and set webUserAgentSynced!
+    const currentVersion = (await meGpcRepeat.json() as { analyticsPreference?: { version: string } }).analyticsPreference!.version;
+    const reEnableForRefresh = await app.request(`${TEST_ORIGIN}/api/attribution/retain`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        analytics: true,
+        advertising: true,
+        analyticsExplicit: true,
+        advertisingExplicit: true,
+        explicitChoice: true,
+        expectedVersion: currentVersion,
+      }),
+    });
+    expect(reEnableForRefresh.status).toBe(200);
+    const issuedRefresh = await issueCloudWebSessionRefreshToken(user.id, {
+      authenticatedAt: new Date(),
+      now: new Date(),
+    });
+    wakeController.invalidate();
+    resetEnsureReadyCalls();
+    const refreshGpcRes = await app.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${issuedRefresh.refreshToken}`,
+        "User-Agent": "HouseBrowser/2.0",
+        "Sec-GPC": "1",
+      },
+    });
+    expect(refreshGpcRes.status).toBe(200);
+    const refreshGpcBody = (await refreshGpcRes.json()) as {
+      user: { analyticsPreference?: { analytics: boolean; advertising: boolean; webUserAgentSynced?: boolean } };
+    };
+    expect(refreshGpcBody.user.analyticsPreference).toMatchObject({
+      analytics: true,
+      advertising: false,
+      webUserAgentSynced: true,
+    });
+    expect(getEnsureReadyCalls()).toBe(1);
+    const [afterRefreshGpcRow] = await db
+      .select({
+        analytics: schema.userAnalyticsPreferences.analytics,
+        advertising: schema.userAnalyticsPreferences.advertising,
+        webUserAgent: schema.userAnalyticsPreferences.webUserAgent,
+      })
+      .from(schema.userAnalyticsPreferences)
+      .where(eq(schema.userAnalyticsPreferences.userId, user.id));
+    expect(afterRefreshGpcRow).toEqual({ analytics: true, advertising: false, webUserAgent: null });
   });
 
   test("moderation pending count auto-updates on mutations, survives DynamoDB failure via SQS reconciliation, and preserves ordinary vs escalated isolation", async () => {
@@ -1549,6 +1604,43 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
     });
     expect(getEnsureReadyCalls()).toBe(0);
 
+    // F-013: Interleaved push endpoint transfer between two accounts invalidates displaced owner's warm cache!
+    const sharedEndpoint = "https://fcm.googleapis.com/fcm/send/shared-browser-endpoint";
+    await upsertPushSubscription(db, {
+      userId: user.id,
+      endpoint: sharedEndpoint,
+      p256dh: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+      auth: "tBHItJI5svbpez7KI4CCXg",
+      userAgent: "TestBrowser/1.0",
+    });
+    // Warm both users' next-actions caches
+    expect(await (await app.request(`${TEST_ORIGIN}/api/account/next-actions`, { headers })).json()).toMatchObject({
+      hasActivePushSubscription: true,
+    });
+    expect(await (await app.request(`${TEST_ORIGIN}/api/account/next-actions`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })).json()).toMatchObject({
+      hasActivePushSubscription: false,
+    });
+    // Rebind the same endpoint to admin (serialized via advisory lock on endpoint)
+    await upsertPushSubscription(db, {
+      userId: admin.id,
+      endpoint: sharedEndpoint,
+      p256dh: "BNcRdreALRFXTkOOUHK1EtK2wtaz5Ry4YfYCA_0QTpQtUbVlUls0VJXg7A8u-Ts1XbjhazAkj7I99e8QcYP7DkM",
+      auth: "tBHItJI5svbpez7KI4CCXg",
+      userAgent: "TestBrowser/1.0",
+    });
+    resetEnsureReadyCalls();
+    expect(await (await app.request(`${TEST_ORIGIN}/api/account/next-actions`, { headers })).json()).toMatchObject({
+      hasActivePushSubscription: false,
+    });
+    expect(await (await app.request(`${TEST_ORIGIN}/api/account/next-actions`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })).json()).toMatchObject({
+      hasActivePushSubscription: true,
+    });
+    expect(getEnsureReadyCalls()).toBe(0);
+
     // 3. Game completion + prompt dismissal -> updates next-actions + owner-learning automatically!
     const gameId = randomUUID();
     const endedAt = new Date().toISOString();
@@ -1670,6 +1762,73 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
       tasks: Array<{ gameId: string; gameTitle: string }>;
     };
     expect(prodAfterTitleEdit.tasks[0]?.gameTitle).toBe("Edited Episode Title");
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 5b. F-014: Replacement audio credit hold by a second producer invalidates displaced producer's warm production-tasks cache!
+    const audioGameId = randomUUID();
+    await db.insert(schema.games).values({
+      id: audioGameId,
+      slug: `zw-audio-${audioGameId.slice(0, 6)}`,
+      gameKind: "influence",
+      status: "completed",
+      trackType: "free",
+      minPlayers: 4,
+      maxPlayers: 8,
+      config: JSON.stringify({ visibility: "public" }),
+      startedAt: new Date(Date.now() - 120_000).toISOString(),
+      endedAt: new Date().toISOString(),
+    });
+    const [audioTrack] = await db.insert(schema.gameAudioTracks).values({
+      id: randomUUID(),
+      gameId: audioGameId,
+      mode: "live",
+      coverage: "full",
+      status: "queued",
+      active: true,
+      voices: await storeJson({}),
+      manifest: await storeJson({
+        version: 1 as const,
+        gameId: audioGameId,
+        throughEventSequence: 1,
+        lines: [],
+      }),
+      budgetUsd: 1,
+      throughEventSequence: 1,
+      readyEventSequence: 0,
+      createdById: user.id,
+    }).returning();
+    await syncUserProductionTasksToCloud(db, user.id);
+    // Warm both user and admin production-tasks caches
+    const userProdBeforeTransfer = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, { headers })).json() as {
+      tasks: Array<{ gameId: string }>;
+    };
+    expect(userProdBeforeTransfer.tasks.some((t) => t.gameId === audioGameId)).toBe(true);
+    const adminProdBeforeTransfer = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })).json() as { tasks: Array<{ gameId: string }> };
+    expect(adminProdBeforeTransfer.tasks.some((t) => t.gameId === audioGameId)).toBe(false);
+
+    // Admin reserves a new audio_track hold on the same track -> ownership transfers from user -> admin!
+    await db.transaction(async (tx) => {
+      await reserveCreditHold(tx, {
+        idempotencyKey: `audio_track:${audioTrack!.id}:retry:${randomUUID()}`,
+        userId: admin.id,
+        gameId: audioGameId,
+        operationKind: "audio_track",
+        targetId: audioTrack!.id,
+        holdMillicredits: 0,
+        isProducer: true,
+      });
+    });
+    resetEnsureReadyCalls();
+    const userProdAfterTransfer = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, { headers })).json() as {
+      tasks: Array<{ gameId: string }>;
+    };
+    const adminProdAfterTransfer = await (await app.request(`${TEST_ORIGIN}/api/billing/production-tasks`, {
+      headers: { Authorization: `Bearer ${admin.token}` },
+    })).json() as { tasks: Array<{ gameId: string }> };
+    expect(userProdAfterTransfer.tasks.some((t) => t.gameId === audioGameId)).toBe(false);
+    expect(adminProdAfterTransfer.tasks.some((t) => t.gameId === audioGameId)).toBe(true);
     expect(getEnsureReadyCalls()).toBe(0);
 
     // 6. F-011: Explicit reconcile repairs clean but stale global shell records while respecting concurrent live writes

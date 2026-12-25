@@ -197,6 +197,7 @@ async function rotateCloudWebSessionRefreshToken(
     expectedUserId?: string;
     ensureDatabaseReady?: () => Promise<unknown>;
     projectCloudSession?: typeof issueInfluenceSessionFromSnapshot;
+    requestUserAgent?: string | null;
   },
 ): Promise<RotateWebSessionResult | null> {
   const projectCloud = options?.projectCloudSession ?? issueInfluenceSessionFromSnapshot;
@@ -238,6 +239,7 @@ async function rotateCloudWebSessionRefreshToken(
     if (elapsedMs >= -5_000 && elapsedMs <= WEB_SESSION_REFRESH_CONCURRENCY_GRACE_MS) {
       const session = await projectCloud(snapshot, {
         authenticatedAt: authenticatedAtSeconds,
+        ...(options?.requestUserAgent !== undefined ? { requestUserAgent: options.requestUserAgent } : {}),
       });
       return {
         status: "ok",
@@ -258,6 +260,7 @@ async function rotateCloudWebSessionRefreshToken(
 
   const session = await projectCloud(snapshot, {
     authenticatedAt: authenticatedAtSeconds,
+    ...(options?.requestUserAgent !== undefined ? { requestUserAgent: options.requestUserAgent } : {}),
   });
   const nextRefreshToken = generateWebRefreshToken();
   const nextExpiresAtMs = nowMs + WEB_SESSION_REFRESH_TTL_SECONDS * 1000;
@@ -336,6 +339,7 @@ export async function rotateWebSessionRefreshToken(
     /** Overridable for testing cloud projection failure rollback safety. */
     projectCloudSession?: typeof issueInfluenceSessionFromSnapshot;
     ensureDatabaseReady?: () => Promise<unknown>;
+    requestUserAgent?: string | null;
   },
 ): Promise<RotateWebSessionResult> {
   if (!isPlausibleWebRefreshToken(rawRefreshToken)) {
@@ -364,6 +368,7 @@ export async function rotateWebSessionRefreshToken(
           expectedUserId,
           ensureDatabaseReady: options?.ensureDatabaseReady,
           projectCloudSession: options?.projectCloudSession,
+          ...(options?.requestUserAgent !== undefined ? { requestUserAgent: options.requestUserAgent } : {}),
         },
       ),
     );
@@ -441,6 +446,7 @@ export async function rotateWebSessionRefreshToken(
         expectedUserId,
         ensureDatabaseReady: options?.ensureDatabaseReady,
         projectCloudSession: options?.projectCloudSession,
+        ...(options?.requestUserAgent !== undefined ? { requestUserAgent: options.requestUserAgent } : {}),
       },
     );
     return delegated ?? { status: "invalid", clearCookie: true };
@@ -560,6 +566,7 @@ export async function rotateWebSessionRefreshToken(
       ) {
         const session = await projectSession(tx, authenticatedAccount, {
           authenticatedAt: authenticatedAtSeconds,
+          ...(options?.requestUserAgent !== undefined ? { requestUserAgent: options.requestUserAgent } : {}),
         });
         return {
           status: "ok",
@@ -589,6 +596,7 @@ export async function rotateWebSessionRefreshToken(
     // presented refresh token usable.
     const session = await projectSession(tx, authenticatedAccount, {
       authenticatedAt: authenticatedAtSeconds,
+      ...(options?.requestUserAgent !== undefined ? { requestUserAgent: options.requestUserAgent } : {}),
     });
 
     const nextRefreshToken = generateWebRefreshToken();
