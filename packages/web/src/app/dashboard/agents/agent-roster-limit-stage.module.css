@@ -540,6 +540,16 @@
 }
 
 /* Loading & error states — unboxed, matching stage height to avoid reflow */
+.castLoadingRegion {
+  display: flex;
+  flex-direction: column;
+  gap: 24px;
+}
+
+.castWakeBarSlot {
+  width: 100%;
+}
+
 .skeletonFigure {
   display: flex;
   flex-direction: column;

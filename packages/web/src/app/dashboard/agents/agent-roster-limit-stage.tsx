@@ -4,11 +4,23 @@ import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type TouchEve
 import Image from "next/image";
 import Link from "next/link";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { deleteAgent, listAgents, type SavedAgent } from "@/lib/api";
+import {
+  deleteAgent,
+  isDatabaseWakingError,
+  listAgents,
+  type SavedAgent,
+} from "@/lib/api";
 import type { AgentRosterQuota } from "@/lib/billing-api";
 import { PERSONAS } from "@/lib/personas";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
 import { agentModelLabel } from "@/components/agent-model-label";
+import {
+  DEFAULT_COLD_START_THRESHOLDS,
+  HouseColdStartError,
+  HouseWakeNotice,
+  useColdStartStage,
+  type ColdStartThresholds,
+} from "@/components/cold-start/house-cold-start";
 import { AgentWorkspacePanel } from "./agent-workspace-panel";
 import { withManagementReturn } from "./agent-management-navigation";
 import styles from "./agent-roster-limit-stage.module.css";
@@ -70,12 +82,14 @@ export function AgentRosterLimitStage({
   quotaStale = false,
   quotaChecking = false,
   onRefreshQuota,
+  coldStartThresholds = DEFAULT_COLD_START_THRESHOLDS,
 }: {
   quota: AgentRosterQuota;
   accountId?: string | null;
   quotaStale?: boolean;
   quotaChecking?: boolean;
   onRefreshQuota?: () => Promise<void>;
+  coldStartThresholds?: ColdStartThresholds;
 }) {
   const queryClient = useQueryClient();
   const pageSize = useResponsivePageSize();
@@ -94,6 +108,11 @@ export function AgentRosterLimitStage({
     queryFn: ({ signal }) => listAgents(signal),
     retry: false,
   });
+
+  const showCastLoading =
+    castQuery.isPending || (castQuery.isError && castQuery.isFetching);
+  const castWakeStage = useColdStartStage(showCastLoading, coldStartThresholds);
+  const castErrorIsWaking = castQuery.isError && isDatabaseWakingError(castQuery.error);
 
   const agents = castQuery.data ?? EMPTY_AGENTS;
   const totalPages = Math.max(1, Math.ceil(agents.length / pageSize));
@@ -369,7 +388,7 @@ export function AgentRosterLimitStage({
           <div className={styles.castBar}>
             <div className={styles.castTitleGroup}>
               <h2 className={styles.castHeading}>The Live Cast</h2>
-              {!castQuery.isLoading && agents.length > 0 && (
+              {!showCastLoading && agents.length > 0 && (
                 <span className={styles.castSubcount}>
                   {totalPages > 1
                     ? `Showing ${pageIndex * pageSize + 1}–${Math.min(
@@ -403,32 +422,54 @@ export function AgentRosterLimitStage({
             </p>
           )}
 
-          {castQuery.isLoading ? (
+          {showCastLoading ? (
             <div
-              className={styles.castGrid}
-              data-count={Math.min(3, pageSize)}
+              className={styles.castLoadingRegion}
+              data-testid="roster-limit-cast-loading"
+              data-wait-stage={castWakeStage}
               aria-busy="true"
               aria-label="Loading active agents"
             >
-              {Array.from({ length: Math.min(3, pageSize) }, (_, index) => (
-                <div key={index} className={styles.skeletonFigure}>
-                  <div className={styles.skeletonArt} />
-                  <div className={styles.skeletonName} />
-                  <div className={styles.skeletonMeta} />
-                </div>
-              ))}
+              <div className={styles.castWakeBarSlot}>
+                <HouseWakeNotice
+                  active
+                  variant="bar"
+                  subject="your active cast"
+                  initialLabel="Loading active cast…"
+                  thresholds={coldStartThresholds}
+                />
+              </div>
+              <div
+                className={styles.castGrid}
+                data-count={Math.min(3, pageSize)}
+              >
+                {Array.from({ length: Math.min(3, pageSize) }, (_, index) => (
+                  <div key={index} className={styles.skeletonFigure}>
+                    <div className={styles.skeletonArt} />
+                    <div className={styles.skeletonName} />
+                    <div className={styles.skeletonMeta} />
+                  </div>
+                ))}
+              </div>
             </div>
           ) : castQuery.isError ? (
-            <div role="alert" className={styles.castMessage}>
-              <p>We couldn’t load your active agents right now.</p>
-              <button
-                type="button"
-                className={styles.retryButton}
-                onClick={() => void castQuery.refetch()}
-              >
-                Retry loading cast
-              </button>
-            </div>
+            <HouseColdStartError
+              waking={castErrorIsWaking}
+              eyebrow={castErrorIsWaking ? "Still waking up" : "Cast unavailable"}
+              title={
+                castErrorIsWaking
+                  ? "The House is still waking up."
+                  : "We couldn’t load your active agents."
+              }
+              message={
+                castErrorIsWaking
+                  ? undefined
+                  : "Try again to load your roster, or open Manage all agents."
+              }
+              onRetry={() => void castQuery.refetch()}
+              secondaryHref="/dashboard/agents"
+              secondaryLabel="Manage all agents"
+            />
           ) : agents.length === 0 ? (
             <div className={styles.castMessage}>
               <p>

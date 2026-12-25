@@ -181,6 +181,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
   }));
 
   const { InfluenceAuthContext } = await import("@/hooks/use-auth");
+  const { markHouseWaking, resetHouseWakeForTests } = await import("@/lib/house-wake");
   const { AgentRosterLimitStage, resolveRosterStagePageSize } = await import(
     "@/app/dashboard/agents/agent-roster-limit-stage"
   );
@@ -778,8 +779,60 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       cleanup();
     });
 
-    // 7. Cast load error & retry state
-    shouldFailList = true;
+    // 7. Cast cold-start progression (initial -> waking -> extended) & 503 database_waking error recovery
+    resetHouseWakeForTests();
+    let resolveColdStartCast!: (agents: SavedAgent[]) => void;
+    listAgentsOverride = () =>
+      new Promise<SavedAgent[]>((resolve) => {
+        resolveColdStartCast = resolve;
+      });
+    const coldStartClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const coldStartView = render(
+      <QueryClientProvider client={coldStartClient}>
+        <AgentRosterLimitStage
+          quota={freeQuota5}
+          accountId="user-cold"
+          coldStartThresholds={{ wakingMs: 5000, extendedMs: 40 }}
+        />
+      </QueryClientProvider>,
+    );
+    const loadingRegion = coldStartView.getByTestId("roster-limit-cast-loading");
+    expect(loadingRegion.getAttribute("data-wait-stage")).toBe("initial");
+    expect(coldStartView.getByTestId("house-loading-bar")).toBeTruthy();
+
+    // Explicit 503 database_waking signal via markHouseWaking() promotes immediately to waking
+    await act(async () => {
+      markHouseWaking();
+    });
+    expect(loadingRegion.getAttribute("data-wait-stage")).toBe("waking");
+    expect(coldStartView.getByTestId("house-wake-notice")).toBeTruthy();
+    expect(coldStartView.getByText("Waking The House…")).toBeTruthy();
+
+    // Extended wake threshold promotes smoothly in place
+    await waitFor(() => {
+      expect(loadingRegion.getAttribute("data-wait-stage")).toBe("extended");
+      expect(coldStartView.getByText("Almost ready…")).toBeTruthy();
+    });
+
+    // Resolving listAgents hydrates the cast inside the reserved stage
+    listAgentsOverride = null;
+    await act(async () => {
+      resolveColdStartCast([makeAgent(1)]);
+    });
+    await waitFor(() => {
+      expect(coldStartView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
+    });
+    resetHouseWakeForTests();
+    await act(async () => {
+      cleanup();
+    });
+
+    // 7b. Cast 503 database_waking error & generic error recovery via HouseColdStartError
+    listAgentsOverride = async () => {
+      throw new actualApi.ApiError(503, "Database is waking", "database_waking");
+    };
     const errorClient = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
@@ -789,20 +842,22 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       </QueryClientProvider>,
     );
     await waitFor(() => {
-      expect(
-        errorView.getByText("We couldn’t load your active agents right now."),
-      ).toBeTruthy();
+      const errorCard = errorView.getByTestId("house-cold-start-error");
+      expect(errorCard.getAttribute("data-waking")).toBe("true");
+      expect(errorView.getByText("The House is still waking up.")).toBeTruthy();
     });
 
+    listAgentsOverride = null;
     shouldFailList = false;
     agentsFixture = [makeAgent(1)];
     await act(async () => {
-      fireEvent.click(errorView.getByText("Retry loading cast"));
+      fireEvent.click(errorView.getByText("Try again"));
     });
     await waitFor(() => {
       expect(errorView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
     });
   } finally {
+    resetHouseWakeForTests();
     await act(async () => {
       cleanup();
     });
