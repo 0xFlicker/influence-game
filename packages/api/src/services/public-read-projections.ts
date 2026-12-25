@@ -1406,7 +1406,28 @@ export async function readPublicSeasonsIndexSnapshot(
   const now = options.now?.() ?? new Date();
   const buildAndPersist = async (readDb: DrizzleDB) => {
     const snapshot = await buildPublicSeasonsIndexSnapshot(readDb, now);
-    const { body, etag } = await tryStorePutJson(store, PROJECTION_KEYS.seasonsIndex, snapshot);
+    const body = JSON.stringify(snapshot);
+    const etag = computeProjectionEtag(body);
+    if (store.backend === "disabled") {
+      return { snapshot, body, etag };
+    }
+    // When seasons/index.json is missing, any pre-existing by-slug or default
+    // bundles in storage are unvalidated. Purge them under the "season-bundle"
+    // lock BEFORE publishing the refreshed index so index read-through can never
+    // reattach to stale dashboards.
+    const unvalidatedKeys = new Set<string>([PROJECTION_KEYS.seasonsDefaultBundle]);
+    for (const season of snapshot.seasons) {
+      if (isValidProjectionSlug(season.slug)) {
+        unvalidatedKeys.add(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+        unvalidatedKeys.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug));
+      }
+    }
+    const deleteResults = await Promise.allSettled(
+      [...unvalidatedKeys].map((key) => store.delete(key)),
+    );
+    if (deleteResults.every((result) => result.status === "fulfilled")) {
+      await tryStorePutJson(store, PROJECTION_KEYS.seasonsIndex, snapshot);
+    }
     return { snapshot, body, etag };
   };
   const { snapshot, body, etag } = store.backend !== "disabled"
@@ -1533,8 +1554,13 @@ export async function tryReadPublicSeasonBundleFromStore(
 ): Promise<PublicSeasonBundleSnapshot | null> {
   const store = options.store ?? activePublicProjectionStore();
   if (store.backend === "disabled" || !isValidProjectionSlug(seasonSlug)) return null;
-  const cached = await store.get(PROJECTION_KEYS.seasonBundleBySlug(seasonSlug));
-  if (!cached) return null;
+  const [cached, seasonsIndex] = await Promise.all([
+    store.get(PROJECTION_KEYS.seasonBundleBySlug(seasonSlug)),
+    tryReadPublicSeasonsIndexFromStore({ store }),
+  ]);
+  if (!cached || !seasonsIndex || !seasonsIndex.seasons.some((season) => season.slug === seasonSlug)) {
+    return null;
+  }
   try {
     const parsed: unknown = JSON.parse(cached.body);
     return isSeasonBundleSnapshot(parsed) ? parsed : null;
@@ -1545,9 +1571,9 @@ export async function tryReadPublicSeasonBundleFromStore(
 
 /**
  * Resolves a public season bundle from S3 by either slug OR UUID without
- * waking PostgreSQL. Checks `seasons/by-slug/<param>.json` first; on miss,
- * consults `seasons/index.json` to map a season UUID (`season.id === param`)
- * to its canonical `season.slug`, then loads `seasons/by-slug/<slug>.json`.
+ * waking PostgreSQL. Requires `seasons/index.json` as the freshness gate so
+ * invalidated/orphaned `seasons/by-slug/<slug>.json` objects cannot remain
+ * readable while the index is absent.
  */
 export async function tryReadPublicSeasonBundleByIdOrSlugFromStore(
   idOrSlug: string,
@@ -1572,20 +1598,23 @@ export async function tryReadPublicSeasonBundleByIdOrSlugFromStore(
     return applyFreshSeasonBundleClock(cached, now);
   };
 
-  const direct = await trySlug(trimmed);
-  if (
-    direct?.dashboard
-    && (direct.dashboard.season.slug === trimmed || direct.dashboard.season.id === trimmed)
-  ) {
-    return direct;
-  }
-
-  const seasonsIndex = await tryReadPublicSeasonsIndexFromStore({ store });
+  const [direct, seasonsIndex] = await Promise.all([
+    isValidProjectionSlug(trimmed) ? trySlug(trimmed) : Promise.resolve(null),
+    tryReadPublicSeasonsIndexFromStore({ store }),
+  ]);
   if (!seasonsIndex) return null;
   const matched = seasonsIndex.seasons.find(
     (season) => season.id === trimmed || season.slug === trimmed,
   );
-  if (!matched || matched.slug === trimmed) return null;
+  if (!matched) return null;
+
+  if (
+    matched.slug === trimmed
+    && direct?.dashboard
+    && (direct.dashboard.season.slug === trimmed || direct.dashboard.season.id === trimmed)
+  ) {
+    return direct;
+  }
 
   const resolved = await trySlug(matched.slug);
   if (
@@ -1630,21 +1659,28 @@ export async function readPublicSeasonBundleSnapshot(
   };
 
   if (!trimmedSlug) {
-    const cached = await readValidBundle(PROJECTION_KEYS.seasonsDefaultBundle);
-    if (cached) return hitResult(cached);
+    const [cached, seasonsIndex] = await Promise.all([
+      readValidBundle(PROJECTION_KEYS.seasonsDefaultBundle),
+      tryReadPublicSeasonsIndexFromStore({ store }),
+    ]);
+    if (cached && seasonsIndex) return hitResult(cached);
   } else {
-    if (isValidProjectionSlug(trimmedSlug)) {
-      const cached = await readValidBundle(PROJECTION_KEYS.seasonBundleBySlug(trimmedSlug));
-      if (cached) return hitResult(cached);
-    }
-    // Check seasons/index.json to resolve season UUIDs or serve the default
-    // bundle for unknown/legacy ?season= query params with 0 DB queries.
-    const seasonsIndex = await tryReadPublicSeasonsIndexFromStore({ store });
+    const [direct, seasonsIndex] = await Promise.all([
+      isValidProjectionSlug(trimmedSlug)
+        ? readValidBundle(PROJECTION_KEYS.seasonBundleBySlug(trimmedSlug))
+        : Promise.resolve(null),
+      tryReadPublicSeasonsIndexFromStore({ store }),
+    ]);
+    // Require seasons/index.json as the freshness gate; resolve season UUIDs or
+    // serve the default bundle for unknown/legacy ?season= query params with 0 DB queries.
     if (seasonsIndex) {
       const matched = seasonsIndex.seasons.find(
         (season) => season.id === trimmedSlug || season.slug === trimmedSlug,
       );
       if (matched) {
+        if (matched.slug === trimmedSlug && direct) {
+          return hitResult(direct);
+        }
         if (matched.slug !== trimmedSlug && isValidProjectionSlug(matched.slug)) {
           const cached = await readValidBundle(PROJECTION_KEYS.seasonBundleBySlug(matched.slug));
           if (cached) return hitResult(cached);
@@ -1657,9 +1693,7 @@ export async function readPublicSeasonBundleSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const built = await buildAndPersistPublicSeasonBundleSnapshot(db, trimmedSlug, store, now, {
-    invalidateBeforeReplace: Boolean(trimmedSlug && !isValidProjectionSlug(trimmedSlug)),
-  });
+  const built = await buildAndPersistPublicSeasonBundleSnapshot(db, trimmedSlug, store, now);
 
   const body = JSON.stringify(built.snapshot);
   return {
@@ -1677,7 +1711,6 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
   trimmedSlug: string | null,
   store: PublicProjectionStore,
   now: Date,
-  options: { invalidateBeforeReplace?: boolean } = {},
 ) {
   const buildAndPersist = async (readDb: DrizzleDB) => {
     const built = await buildPublicSeasonBundleSnapshot(readDb, trimmedSlug, { now });
@@ -1701,8 +1734,10 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
 
     // Start storage mutations only after all fallible database reads finish so no
     // in-flight write can outlive the "season-bundle" advisory lock on query error.
-    // Replace or purge canonical bundle objects BEFORE publishing seasons/index.json
-    // so concurrent UUID readers can never follow a fresh index to a stale slug bundle.
+    // Always purge target canonical keys before replacing them, and if
+    // seasons/index.json was absent, purge all other unvalidated season bundles
+    // BEFORE publishing the refreshed index so neither concurrent readers nor
+    // cross-season lookups can observe stale dashboards.
     const selectedSlugKey =
       shouldWriteSelectedSlug && selectedSlug
         ? PROJECTION_KEYS.seasonBundleBySlug(selectedSlug)
@@ -1713,18 +1748,39 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
         : null;
     const bundleBody = JSON.stringify(built.snapshot);
 
-    if (options.invalidateBeforeReplace) {
-      const preDeleteKeys = [
-        ...(selectedSlugKey ? [selectedSlugKey] : []),
-        ...(receiptTotalsKey ? [receiptTotalsKey] : []),
-        ...(built.isDefaultSeason ? [PROJECTION_KEYS.seasonsDefaultBundle] : []),
-      ];
-      if (preDeleteKeys.length > 0) {
-        await Promise.allSettled(preDeleteKeys.map((key) => store.delete(key)));
+    const hadSeasonsIndex = (await tryReadPublicSeasonsIndexFromStore({ store })) !== null;
+    const targetPreDeleteKeys = new Set<string>();
+    if (selectedSlugKey) targetPreDeleteKeys.add(selectedSlugKey);
+    if (receiptTotalsKey) targetPreDeleteKeys.add(receiptTotalsKey);
+    if (built.isDefaultSeason) targetPreDeleteKeys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+
+    const otherUnvalidatedKeys = new Set<string>();
+    if (!hadSeasonsIndex) {
+      if (!built.isDefaultSeason) {
+        otherUnvalidatedKeys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+      }
+      for (const season of built.snapshot.seasons) {
+        if (!isValidProjectionSlug(season.slug)) continue;
+        const slugKey = PROJECTION_KEYS.seasonBundleBySlug(season.slug);
+        if (!targetPreDeleteKeys.has(slugKey)) otherUnvalidatedKeys.add(slugKey);
+        const totalsKey = PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug);
+        if (!targetPreDeleteKeys.has(totalsKey)) otherUnvalidatedKeys.add(totalsKey);
       }
     }
 
+    if (targetPreDeleteKeys.size > 0) {
+      await Promise.allSettled([...targetPreDeleteKeys].map((key) => store.delete(key)));
+    }
     let canonicalWriteSucceeded = true;
+    if (otherUnvalidatedKeys.size > 0) {
+      const otherDeleteResults = await Promise.allSettled(
+        [...otherUnvalidatedKeys].map((key) => store.delete(key)),
+      );
+      if (!otherDeleteResults.every((result) => result.status === "fulfilled")) {
+        canonicalWriteSucceeded = false;
+      }
+    }
+
     if (selectedSlugKey) {
       try {
         await store.put(selectedSlugKey, bundleBody);
@@ -1776,8 +1832,9 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
 /**
  * Unconditionally rebuilds and persists a season's canonical slug bundle and
  * `seasons/index.json` under the `"season-bundle"` lock without short-circuiting
- * on any pre-existing cached slug bundle. Used on UUID dashboard misses so a
- * missing index can never expose a stale by-slug bundle on the next request.
+ * on any pre-existing cached slug bundle. Used on UUID dashboard and first-page
+ * games misses so a missing index can never expose a stale by-slug bundle on
+ * subsequent requests.
  */
 export async function refreshPublicSeasonBundleSnapshot(
   db: DrizzleDB,
@@ -1788,9 +1845,7 @@ export async function refreshPublicSeasonBundleSnapshot(
   if (store.backend === "disabled") return null;
   const now = options.now?.() ?? new Date();
   const trimmedSlug = requestedSlug?.trim() ? requestedSlug.trim() : null;
-  const built = await buildAndPersistPublicSeasonBundleSnapshot(db, trimmedSlug, store, now, {
-    invalidateBeforeReplace: true,
-  });
+  const built = await buildAndPersistPublicSeasonBundleSnapshot(db, trimmedSlug, store, now);
   return built.snapshot;
 }
 
@@ -2615,6 +2670,8 @@ export async function refreshPublicProjectionsForTransition(
       const freshQueue = await buildPublicQueueSnapshot(txDb, now);
       const effectiveSeasons = freshSeasons.length > 0 ? freshSeasons : seasons;
       const effectiveQueue = freshQueue ?? publicQueue;
+      const hadSeasonsIndex = (await tryReadPublicSeasonsIndexFromStore({ store })) !== null;
+      const rebuiltSlugs = new Set<string>();
       const defaultTarget = pickDefaultSeason(effectiveSeasons, null);
       if (defaultTarget) {
         slugsToRebuild.add(defaultTarget.slug);
@@ -2626,6 +2683,7 @@ export async function refreshPublicProjectionsForTransition(
             preloadedPublicQueue: effectiveQueue,
           });
           await put(PROJECTION_KEYS.seasonBundleBySlug(slug), built.snapshot);
+          rebuiltSlugs.add(slug);
           if (built.isDefaultSeason) {
             await put(PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot);
           }
@@ -2646,6 +2704,13 @@ export async function refreshPublicProjectionsForTransition(
           preloadedPublicQueue: effectiveQueue,
         });
         await put(PROJECTION_KEYS.seasonsDefaultBundle, empty.snapshot);
+      }
+      if (!hadSeasonsIndex) {
+        for (const season of effectiveSeasons) {
+          if (!isValidProjectionSlug(season.slug) || rebuiltSlugs.has(season.slug)) continue;
+          await store.delete(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+          await store.delete(PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug));
+        }
       }
       await put(PROJECTION_KEYS.seasonsIndex, {
         schemaVersion: 1,
@@ -3673,6 +3738,21 @@ async function invalidateStaleKeysAfterFailure(
       keys.add(PROJECTION_KEYS.seasonsIndex);
       keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
       for (const agentId of transition.agentIds ?? []) addAgentKeys(agentId);
+      // Collect affected season slugs from both PostgreSQL and the currently
+      // cached seasons/index.json (before deleting it under lock) so repeated
+      // database enumeration failures cannot leave non-default by-slug bundles
+      // behind.
+      try {
+        const cachedIndex = await tryReadPublicSeasonsIndexFromStore({ store });
+        for (const season of cachedIndex?.seasons ?? []) {
+          if (isValidProjectionSlug(season.slug)) {
+            keys.add(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+            keys.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug));
+          }
+        }
+      } catch {
+        // Best-effort S3 index inspection; database enumeration and static deletions still run.
+      }
       try {
         const seasons = await db.select({ slug: schema.seasons.slug }).from(schema.seasons);
         for (const season of seasons) {
@@ -3682,7 +3762,7 @@ async function invalidateStaleKeysAfterFailure(
           }
         }
       } catch {
-        // Best-effort lookup; static season index/default keys are still deleted under lock below.
+        // Best-effort lookup; cached-index slugs and static index/default keys are still deleted under lock below.
       }
     }
     try {
@@ -3770,7 +3850,27 @@ async function invalidateStaleKeysAfterFailure(
   if (seasonLockedKeys.length > 0) {
     try {
       await withSnapshotProjectionLock(db, "season-bundle", async () => {
-        await Promise.allSettled(seasonLockedKeys.map((key) => store.delete(key)));
+        const lockedDeleteSet = new Set(seasonLockedKeys);
+        if (lockedDeleteSet.has(PROJECTION_KEYS.seasonsIndex)) {
+          try {
+            const cachedIndex = await tryReadPublicSeasonsIndexFromStore({ store });
+            for (const season of cachedIndex?.seasons ?? []) {
+              if (isValidProjectionSlug(season.slug)) {
+                lockedDeleteSet.add(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+                lockedDeleteSet.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug));
+              }
+            }
+          } catch {
+            // Best-effort index read under lock; still delete all collected season keys below.
+          }
+          // Delete seasons/index.json first so concurrent readers immediately
+          // observe a freshness-gate miss even while sibling bundle deletes run.
+          await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsIndex)]);
+          lockedDeleteSet.delete(PROJECTION_KEYS.seasonsIndex);
+        }
+        if (lockedDeleteSet.size > 0) {
+          await Promise.allSettled([...lockedDeleteSet].map((key) => store.delete(key)));
+        }
       });
     } catch {
       // Do not perform an unlocked deletion that could race a pre-mutation season writer;

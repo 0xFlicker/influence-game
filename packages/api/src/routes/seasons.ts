@@ -292,17 +292,13 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       const result = await getPublicSeasonGames(db, param, query);
       if (!result) return c.json({ error: "Season not found" }, 404);
       if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE) {
-        const seasonsIndex = await readPublicSeasonsIndexSnapshot(db, {
-          ...readOptions,
-          ensureDatabaseReady: undefined,
+        // Rebuild the canonical slug bundle before publishing seasons/index.json
+        // under the "season-bundle" lock so a first-page games miss can never
+        // reattach a fresh index to a stale by-slug dashboard.
+        await refreshPublicSeasonBundleSnapshot(db, result.seasonId, {
+          ...storeOptions,
+          ...(options.now ? { now: options.now } : {}),
         });
-        const matched = seasonsIndex.data.seasons.find((s) => s.id === result.seasonId);
-        if (matched && isValidProjectionSlug(matched.slug)) {
-          await readPublicSeasonBundleSnapshot(db, matched.slug, {
-            ...readOptions,
-            ensureDatabaseReady: undefined,
-          });
-        }
       }
       return c.json(result);
     } catch (error) {

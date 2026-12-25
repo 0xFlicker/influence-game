@@ -179,10 +179,13 @@ export async function warmOpeningCastCardPortraits(
           preSigBudget.signal ? { signal: preSigBudget.signal } : undefined,
         ),
       ]);
-    } catch {
-      // Timed out or failed collecting cutout signatures; skip cutout warming rather than
-      // holding permits or persisting unverifiable entries.
-      return false;
+    } catch (error) {
+      if (preSigBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+        // Timed out collecting cutout signatures; skip cutout warming rather than
+        // holding permits or persisting unverifiable entries.
+        return false;
+      }
+      throw error;
     } finally {
       preSigBudget.dispose();
     }
@@ -254,8 +257,11 @@ export async function warmOpeningCastCardPortraits(
           )
         ).get(game.id) ?? []
       ).slice(0, 4);
-    } catch {
-      return null;
+    } catch (error) {
+      if (castBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+        return null;
+      }
+      throw error;
     } finally {
       castBudget.dispose();
     }
@@ -292,8 +298,12 @@ export async function warmOpeningCastCardPortraits(
           ]);
           canValidateCutouts =
             !lockSigBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs);
-        } catch {
-          canValidateCutouts = false;
+        } catch (error) {
+          if (lockSigBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+            canValidateCutouts = false;
+          } else {
+            throw error;
+          }
         } finally {
           lockSigBudget.dispose();
         }

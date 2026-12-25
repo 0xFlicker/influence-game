@@ -4752,7 +4752,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         [
           { id: "player-2", name: "Opaque Recheck", avatarUrl: null, personaKey: "strategic" },
         ],
-        { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 400, perSlotTimeoutMs: 50 },
+        { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 800, perSlotTimeoutMs: 120 },
       );
       expect(Date.now() - recheckStart).toBeLessThan(1_500);
       expect(opaqueFetchCount).toBe(2);
@@ -4943,7 +4943,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           db,
           gildedRow!,
           [{ id: "player-2", name: "Stored Cutout Recheck", avatarUrl: null, personaKey: "strategic" }],
-          { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 400, perSlotTimeoutMs: 50 },
+          { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 800, perSlotTimeoutMs: 120 },
         );
         expect(Date.now() - cutoutPayloadStart).toBeLessThan(1_500);
         expect(cutoutPayloadReads).toBe(2);
@@ -5045,7 +5045,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           db,
           gildedRow!,
           [{ id: "player-2", name: "Revision Lock Recheck", avatarUrl: null, personaKey: "strategic" }],
-          { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 400, perSlotTimeoutMs: 50 },
+          { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 800, perSlotTimeoutMs: 120 },
         );
         expect(Date.now() - revLockStart).toBeLessThan(1_500);
         expect(revSnapshotReads).toBe(3);
@@ -5106,7 +5106,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           db,
           wolfRow!,
           [{ id: champSeatId, name: "Champ Wolf", avatarUrl: null, personaKey: null }],
-          { store, skipKeys: new Set([`cutout:${champSeatId}`]), budgetMs: 400, perSlotTimeoutMs: 50 },
+          { store, skipKeys: new Set([`cutout:${champSeatId}`]), budgetMs: 800, perSlotTimeoutMs: 120 },
         );
         expect(Date.now() - champWarmStart).toBeLessThan(1_500);
         expect(champBuildAborted).toBe(true);
@@ -5294,9 +5294,20 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       };
 
       setPayloadObjectStoreForTests(stalledWaitingRevStore);
+      const releaseHeldPermits: Array<() => void> = [];
+      const heldPermits = Array.from({ length: 3 }, () =>
+        withPublicArtworkCapacity(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseHeldPermits.push(resolve);
+            }),
+        ),
+      );
       try {
+        // Hold 3 of 4 artwork permits so the stalled warm consumes the 4th (final) permit;
+        // a follow-up acquisition can succeed ONLY if the stalled warm truly released its permit (F-024).
         // 1. Waiting Influence: under-lock readEpisodeCast -> readAgentTransparentArtwork -> readJson(snapshot)
-        //    must honor the warming deadline and release both artwork permit and projection lock.
+        //    must honor the warming deadline and release both the 4th artwork permit and projection lock.
         const infStart = Date.now();
         const infPersisted = await withPublicArtworkCapacity(() =>
           warmOpeningCastCardPortraits(
@@ -5310,16 +5321,22 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         expect(Date.now() - infStart).toBeLessThan(1_500);
         expect(waitingInfAborted).toBe(true);
         expect(await readPublicNonCompletedCardPortraitsProjection(waitingInfSlug, { store })).toBeNull();
-        // Verify subsequent artwork permit and projection lock acquire immediately.
-        const infPermitAndLockOk = await withPublicArtworkCapacity(() =>
+        // Verify the 4th artwork permit is immediately available and the projection merge callback runs.
+        const infFollowUpStart = Date.now();
+        let infMergeCallbackRan = false;
+        await withPublicArtworkCapacity(() =>
           mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
             db,
             waitingInfRow!,
-            async () => null,
+            async () => {
+              infMergeCallbackRan = true;
+              return null;
+            },
             { store },
-          ).then(() => true),
+          ),
         );
-        expect(infPermitAndLockOk).toBe(true);
+        expect(infMergeCallbackRan).toBe(true);
+        expect(Date.now() - infFollowUpStart).toBeLessThan(1_500);
 
         // 2. Waiting Werewolf: under-lock readEpisodeCast -> readWerewolfCastingPlayers ->
         //    readPublishedWerewolfCharacters / readAgentTransparentArtwork must honor the deadline.
@@ -5336,15 +5353,52 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         expect(Date.now() - wolfStart).toBeLessThan(1_500);
         expect(waitingWolfAborted).toBe(true);
         expect(await readPublicNonCompletedCardPortraitsProjection(waitingWolfSlug, { store })).toBeNull();
-        const wolfPermitAndLockOk = await withPublicArtworkCapacity(() =>
+        const wolfFollowUpStart = Date.now();
+        let wolfMergeCallbackRan = false;
+        await withPublicArtworkCapacity(() =>
           mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
             db,
             waitingWolfRow!,
-            async () => null,
+            async () => {
+              wolfMergeCallbackRan = true;
+              return null;
+            },
             { store },
-          ).then(() => true),
+          ),
         );
-        expect(wolfPermitAndLockOk).toBe(true);
+        expect(wolfMergeCallbackRan).toBe(true);
+        expect(Date.now() - wolfFollowUpStart).toBeLessThan(1_500);
+      } finally {
+        for (const release of releaseHeldPermits) release();
+        await Promise.all(heldPermits);
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+
+      // 2b. F-023: Unexpected under-lock revision storage failure during strict (unbudgeted)
+      //     idle-game backfill must propagate to the caller instead of silently returning false.
+      let strictUnderLockRevReads = 0;
+      const failUnderLockRevStore: PayloadObjectStore = {
+        putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+        async get(key) {
+          if (key === waitingInfSnapshot.key) {
+            strictUnderLockRevReads += 1;
+            if (strictUnderLockRevReads >= 2) {
+              throw new Error("Simulated strict backfill under-lock revision read failure");
+            }
+          }
+          return testPayloadStore.get(key);
+        },
+      };
+      setPayloadObjectStoreForTests(failUnderLockRevStore);
+      try {
+        await expect(
+          warmIdlePublicNonCompletedGameProjections(db, waitingInfRow!, {
+            store,
+            skipEntryWrite: true,
+            bestEffort: false,
+          }),
+        ).rejects.toThrow("Simulated strict backfill under-lock revision read failure");
+        expect(strictUnderLockRevReads).toBe(2);
       } finally {
         setPayloadObjectStoreForTests(testPayloadStore);
       }
@@ -5429,7 +5483,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           db,
           gildedForNullCheck!,
           [{ id: "player-1", name: "Late Null Recheck", avatarUrl: null, personaKey: "honest" }],
-          { store, skipKeys: new Set(["portrait:player-1"]), budgetMs: 600, perSlotTimeoutMs: 60 },
+          { store, skipKeys: new Set(["portrait:player-1"]), budgetMs: 800, perSlotTimeoutMs: 120 },
         );
         expect(lateNullFetchCount).toBe(2);
         expect(lateNullRecheckObservedAbort).toBe(true);
@@ -6352,6 +6406,78 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(afterBlockedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(await afterBlockedSlugHit.text()).not.toContain(champSlug);
 
+    // 6b-ii. F-018 (bundle UUID blocked slug PUT): GET /api/seasons/bundle?season=<uuid> must also
+    //        purge the stale canonical slug bundle BEFORE starting store.put, even though VALID_SLUG_RE
+    //        accepts lowercase UUIDs.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const blockedBundlePutGate = { entered: () => {}, release: () => {} };
+    const blockedBundlePutEntered = new Promise<void>((resolve) => {
+      blockedBundlePutGate.entered = resolve;
+    });
+    const blockedBundlePutReleased = new Promise<void>((resolve) => {
+      blockedBundlePutGate.release = resolve;
+    });
+    let bundleSlugPutBlockedOnce = false;
+    const blockingBundlePutStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !bundleSlugPutBlockedOnce) {
+          bundleSlugPutBlockedOnce = true;
+          blockedBundlePutGate.entered();
+          await blockedBundlePutReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const blockingBundleSeasonsApp = createSeasonRoutes(db, {
+      ...wakeOpts,
+      store: blockingBundlePutStore,
+    });
+    const bundleRepairPromise = Promise.resolve(
+      blockingBundleSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s1Uuid}`),
+    );
+    await blockedBundlePutEntered;
+    let concurrentBundleSlugPromise: Promise<Response>;
+    try {
+      expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+      expect(await store.get(s1BundleKey)).toBeNull();
+      expect(
+        await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+      ).toBeNull();
+      const wakesBeforeBundleConcurrent = wakes;
+      concurrentBundleSlugPromise = Promise.resolve(
+        dbSeasonsApp.request("http://localhost/api/seasons/season-1-3588af22"),
+      );
+      const bundleConcurrentDeadline = Date.now() + 3_000;
+      while (wakes < wakesBeforeBundleConcurrent + 1 && Date.now() < bundleConcurrentDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(wakes).toBe(wakesBeforeBundleConcurrent + 1);
+    } finally {
+      blockedBundlePutGate.release();
+    }
+    const [bundleRepairRes, concurrentBundleSlugRes] = await Promise.all([
+      bundleRepairPromise,
+      concurrentBundleSlugPromise!,
+    ]);
+    for (const res of [bundleRepairRes, concurrentBundleSlugRes]) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain(champSlug);
+    }
+    const afterBundleBlockedSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterBundleBlockedSlugHit.status).toBe(200);
+    expect(afterBundleBlockedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBundleBlockedSlugHit.text()).not.toContain(champSlug);
+    const afterBundleBlockedUuidHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterBundleBlockedUuidHit.status).toBe(200);
+    expect(afterBundleBlockedUuidHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBundleBlockedUuidHit.text()).not.toContain(champSlug);
+
     // 6c. F-018 (rejected slug PUT): If replacing the stale canonical slug bundle fails, the
     //     fresh PostgreSQL response is preserved, the stale slug bundle is deleted, seasons/index.json
     //     is NOT published, and subsequent UUID and slug requests exclude the unpublished championship.
@@ -6394,9 +6520,56 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(afterRejectedUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(await afterRejectedUuidRes.text()).not.toContain(champSlug);
 
-    // 6d. F-021: A failed player_visibility_changed refresh after deleting a visible owner must
-    //     invalidate non-default by-slug season bundles and seasons/index.json under the season lock
-    //     so neither UUID nor slug dashboards expose the deleted owner identity before background retry.
+    // 6c-ii. F-022 (games-first & index-first with stale slug fixture): Neither first-page
+    //        GET /api/seasons/<uuid>/games nor independent GET /api/seasons can republish
+    //        seasons/index.json pointing to an unvalidated stale by-slug dashboard.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const gamesFirstRes = await dbSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}/games`);
+    expect(gamesFirstRes.status).toBe(200);
+    expect(gamesFirstRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const afterGamesFirstUuidHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterGamesFirstUuidHit.status).toBe(200);
+    expect(afterGamesFirstUuidHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterGamesFirstUuidHit.text()).not.toContain(champSlug);
+    const afterGamesFirstSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterGamesFirstSlugHit.status).toBe(200);
+    expect(afterGamesFirstSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterGamesFirstSlugHit.text()).not.toContain(champSlug);
+
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const indexFirstRes = await dbSeasonsApp.request("http://localhost/api/seasons");
+    expect(indexFirstRes.status).toBe(200);
+    expect(indexFirstRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    // Independent index rebuild purged the unvalidated stale slug bundle before publishing index.json.
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+    const afterIndexFirstUuidRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterIndexFirstUuidRes.status).toBe(200);
+    expect(afterIndexFirstUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await afterIndexFirstUuidRes.text()).not.toContain(champSlug);
+    const afterIndexFirstSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterIndexFirstSlugHit.status).toBe(200);
+    expect(afterIndexFirstSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterIndexFirstSlugHit.text()).not.toContain(champSlug);
+
+    // 6d. F-021: Repeated/persistent season enumeration failures during player_visibility_changed
+    //     after deleting a visible owner must still purge non-default by-slug bundles (using the
+    //     cached seasons/index.json before deleting it) and keep both direct slug and UUID reads
+    //     incapable of serving stale deleted owner identities before background retry.
     const visibleOwnerId = "season-owner-visibility-test";
     const visibleOwnerPublicId = "44444444-4444-4444-8444-444444444499";
     const visibleOwnerAgentId = "44444444-4444-4444-8444-444444444498";
@@ -6431,6 +6604,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
       { store },
     );
+    const warmedOwnerBundleRaw = await store.get(s1BundleKey);
+    expect(warmedOwnerBundleRaw).not.toBeNull();
     const warmedOwnerUuidRes = await zeroSeasonsApp.request(
       `http://localhost/api/seasons/${s1Uuid}`,
     );
@@ -6440,14 +6615,14 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(warmedOwnerUuidText).toContain("Season Visible Owner");
     expect(warmedOwnerUuidText).toContain("seasonvisibleowner");
 
-    // Soft-delete the owner and force an early failure inside player_visibility_changed
-    // (before refreshSeasonsBundleSlugs runs).
+    // Soft-delete the owner and reject EVERY schema.seasons query (both refreshPublicProjectionsForTransition
+    // and invalidateStaleKeysAfterFailure) so DB enumeration is completely unavailable.
     await db
       .update(schema.users)
       .set({ deletedAt: "2026-12-08T00:00:00.000Z" })
       .where(eq(schema.users.id, visibleOwnerId));
-    let earlyVisibilityFailureTriggered = false;
-    const failBeforeSeasonRefreshDb = new Proxy(db, {
+    let persistentSeasonQueryFailures = 0;
+    const alwaysFailSeasonsQueryDb = new Proxy(db, {
       get(target, prop, receiver) {
         if (prop === "select") {
           return (...args: Parameters<DrizzleDB["select"]>) => {
@@ -6456,9 +6631,9 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
               get(bTarget, bProp, bReceiver) {
                 if (bProp === "from") {
                   return (table: unknown) => {
-                    if (!earlyVisibilityFailureTriggered && table === schema.seasons) {
-                      earlyVisibilityFailureTriggered = true;
-                      throw new Error("Simulated early player_visibility_changed refresh failure");
+                    if (table === schema.seasons) {
+                      persistentSeasonQueryFailures += 1;
+                      throw new Error("Simulated persistent schema.seasons enumeration failure");
                     }
                     return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
                   };
@@ -6472,7 +6647,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       },
     });
     await refreshPublicProjectionsBestEffort(
-      failBeforeSeasonRefreshDb,
+      alwaysFailSeasonsQueryDb,
       {
         kind: "player_visibility_changed",
         userId: visibleOwnerId,
@@ -6482,31 +6657,36 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       },
       { store },
     );
-    expect(earlyVisibilityFailureTriggered).toBe(true);
+    expect(persistentSeasonQueryFailures).toBeGreaterThanOrEqual(2);
     expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
     expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
     expect(await store.get(s1BundleKey)).toBeNull();
+
+    // Even if a stale non-default slug object survived while seasons/index.json is absent,
+    // neither direct slug reads nor UUID reads accept it without a valid seasons/index.json gate.
+    await store.put(s1BundleKey, warmedOwnerBundleRaw!.body);
     expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
     expect(
       await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
     ).toBeNull();
 
-    const postDeleteOwnerUuidRes = await dbSeasonsApp.request(
-      `http://localhost/api/seasons/${s1Uuid}`,
-    );
-    expect(postDeleteOwnerUuidRes.status).toBe(200);
-    const postDeleteOwnerUuidText = await postDeleteOwnerUuidRes.text();
-    expect(postDeleteOwnerUuidText).not.toContain("Season Visible Owner");
-    expect(postDeleteOwnerUuidText).not.toContain("seasonvisibleowner");
-
-    const postDeleteOwnerSlugRes = await zeroSeasonsApp.request(
+    const postDeleteOwnerSlugRes = await dbSeasonsApp.request(
       "http://localhost/api/seasons/season-1-3588af22",
     );
     expect(postDeleteOwnerSlugRes.status).toBe(200);
-    expect(postDeleteOwnerSlugRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(postDeleteOwnerSlugRes.headers.get(PROJECTION_HEADER)).toBe("miss");
     const postDeleteOwnerSlugText = await postDeleteOwnerSlugRes.text();
     expect(postDeleteOwnerSlugText).not.toContain("Season Visible Owner");
     expect(postDeleteOwnerSlugText).not.toContain("seasonvisibleowner");
+
+    const postDeleteOwnerUuidRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(postDeleteOwnerUuidRes.status).toBe(200);
+    expect(postDeleteOwnerUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const postDeleteOwnerUuidText = await postDeleteOwnerUuidRes.text();
+    expect(postDeleteOwnerUuidText).not.toContain("Season Visible Owner");
+    expect(postDeleteOwnerUuidText).not.toContain("seasonvisibleowner");
 
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
@@ -6612,7 +6792,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(14);
+    expect(wakes).toBe(19);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {
