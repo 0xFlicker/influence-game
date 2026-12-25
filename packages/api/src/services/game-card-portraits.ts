@@ -25,6 +25,7 @@ import { readWerewolfCharacter } from "./werewolf-presentation.js";
 
 const DEFAULT_BACKGROUND_CARD_PORTRAIT_WARM_BUDGET_MS = 10_000;
 const DEFAULT_BACKGROUND_CARD_PORTRAIT_SLOT_TIMEOUT_MS = 4_000;
+const MAX_CARD_PORTRAIT_MERGE_BUDGET_RESERVE_MS = 5_000;
 const CARD_PORTRAIT_WARM_DISPATCH_COOLDOWN_MS = 30_000;
 const MAX_DISPATCH_COOLDOWN_ENTRIES = 512;
 
@@ -159,11 +160,26 @@ export async function warmOpeningCastCardPortraits(
   const boundedCast = openingCast.slice(0, 4);
   if (boundedCast.length === 0) return false;
 
-  const deadlineMs =
-    options.budgetMs !== undefined ? Date.now() + Math.max(0, options.budgetMs) : null;
-  const createSlotBudget = (): { expired: boolean; signal?: AbortSignal; dispose: () => void } => {
-    if (deadlineMs !== null) {
-      const remainingMs = deadlineMs - Date.now();
+  const totalBudgetMs = options.budgetMs !== undefined ? Math.max(0, options.budgetMs) : null;
+  const startMs = Date.now();
+  const totalDeadlineMs = totalBudgetMs !== null ? startMs + totalBudgetMs : null;
+  // Reserve a bounded portion of the overall budget for under-lock revalidation
+  // and S3 merge so slow later slots exhausting the rendering deadline never
+  // discard earlier successfully rendered and uploaded portrait slots.
+  const mergeReserveMs =
+    totalBudgetMs !== null && totalBudgetMs > 0
+      ? Math.min(
+          MAX_CARD_PORTRAIT_MERGE_BUDGET_RESERVE_MS,
+          Math.max(1, Math.floor(totalBudgetMs * 0.25)),
+        )
+      : 0;
+  const renderDeadlineMs =
+    totalBudgetMs !== null ? startMs + (totalBudgetMs - mergeReserveMs) : null;
+  const createPhaseBudget = (
+    phaseDeadlineMs: number | null,
+  ): { expired: boolean; signal?: AbortSignal; dispose: () => void } => {
+    if (phaseDeadlineMs !== null) {
+      const remainingMs = phaseDeadlineMs - Date.now();
       if (remainingMs <= 0) return { expired: true, dispose: () => {} };
       const slotTimeoutMs =
         options.perSlotTimeoutMs !== undefined
@@ -229,7 +245,7 @@ export async function warmOpeningCastCardPortraits(
   let originalSeatRows: Array<{ id: string; persona: string }> = [];
   let originalCutoutSigById = new Map<string, string>();
   if (hasPendingCutout) {
-    const preSigBudget = createSlotBudget();
+    const preSigBudget = createPhaseBudget(renderDeadlineMs);
     if (preSigBudget.expired) {
       markIncomplete("cutout signature budget expired");
       throwIfIncomplete();
@@ -256,7 +272,10 @@ export async function warmOpeningCastCardPortraits(
         ),
       ]);
     } catch (error) {
-      if (preSigBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+      if (
+        preSigBudget.signal?.aborted
+        || (renderDeadlineMs !== null && Date.now() >= renderDeadlineMs)
+      ) {
         // Timed out collecting cutout signatures; skip cutout warming rather than
         // holding permits or persisting unverifiable entries.
         markIncomplete("cutout signature read timed out", error);
@@ -275,7 +294,7 @@ export async function warmOpeningCastCardPortraits(
   // warming never multiplies concurrent image decoding/resizing beyond the
   // configured artwork capacity bound.
   for (const { member, kind, portraitKey } of pendingSlots) {
-    const slotBudget = createSlotBudget();
+    const slotBudget = createPhaseBudget(renderDeadlineMs);
     if (slotBudget.expired) {
       markIncomplete("card portrait warm budget expired");
       break;
@@ -290,7 +309,10 @@ export async function warmOpeningCastCardPortraits(
       );
       if (png) {
         nextEntries[portraitKey] = await storeImage(png);
-      } else if (!slotBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs)) {
+      } else if (
+        !slotBudget.signal?.aborted
+        && (renderDeadlineMs === null || Date.now() < renderDeadlineMs)
+      ) {
         nextEntries[portraitKey] = null;
       } else {
         markIncomplete(`timed out rendering ${portraitKey}`);
@@ -308,6 +330,14 @@ export async function warmOpeningCastCardPortraits(
     throwIfIncomplete();
     return false;
   }
+
+  // Always grant at least `mergeReserveMs` for under-lock revalidation + S3 merge
+  // so completed slots in `nextEntries` survive even if a slow slot slightly
+  // overshot `renderDeadlineMs` before aborting.
+  const mergeDeadlineMs =
+    totalDeadlineMs !== null
+      ? Math.max(totalDeadlineMs, Date.now() + mergeReserveMs)
+      : null;
 
   const mergeUnderLock = async (
     existing: Record<string, StoredPayload<Buffer> | null>,
@@ -330,7 +360,7 @@ export async function warmOpeningCastCardPortraits(
 
     let changed = false;
     const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
-    const castBudget = createSlotBudget();
+    const castBudget = createPhaseBudget(mergeDeadlineMs);
     if (castBudget.expired) {
       markIncomplete("under-lock cast revalidation budget expired");
       return null;
@@ -347,7 +377,10 @@ export async function warmOpeningCastCardPortraits(
         ).get(game.id) ?? []
       ).slice(0, 4);
     } catch (error) {
-      if (castBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+      if (
+        castBudget.signal?.aborted
+        || (mergeDeadlineMs !== null && Date.now() >= mergeDeadlineMs)
+      ) {
         markIncomplete("under-lock cast revalidation timed out", error);
         return null;
       }
@@ -355,7 +388,10 @@ export async function warmOpeningCastCardPortraits(
     } finally {
       castBudget.dispose();
     }
-    if (castBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+    if (
+      castBudget.signal?.aborted
+      || (mergeDeadlineMs !== null && Date.now() >= mergeDeadlineMs)
+    ) {
       markIncomplete("under-lock cast revalidation timed out");
       return null;
     }
@@ -365,7 +401,7 @@ export async function warmOpeningCastCardPortraits(
     let freshCutoutSigById = new Map<string, string>();
     let canValidateCutouts = false;
     if (hasCutoutEntry) {
-      const lockSigBudget = createSlotBudget();
+      const lockSigBudget = createPhaseBudget(mergeDeadlineMs);
       if (!lockSigBudget.expired) {
         try {
           [freshSeatRows, freshCutoutSigById] = await Promise.all([
@@ -388,12 +424,16 @@ export async function warmOpeningCastCardPortraits(
             ),
           ]);
           canValidateCutouts =
-            !lockSigBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs);
+            !lockSigBudget.signal?.aborted
+            && (mergeDeadlineMs === null || Date.now() < mergeDeadlineMs);
           if (!canValidateCutouts) {
             markIncomplete("under-lock cutout signature revalidation timed out");
           }
         } catch (error) {
-          if (lockSigBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+          if (
+            lockSigBudget.signal?.aborted
+            || (mergeDeadlineMs !== null && Date.now() >= mergeDeadlineMs)
+          ) {
             canValidateCutouts = false;
             markIncomplete("under-lock cutout signature revalidation timed out", error);
           } else {
@@ -442,7 +482,7 @@ export async function warmOpeningCastCardPortraits(
         }
       }
       if (value === null) {
-        const recheckBudget = createSlotBudget();
+        const recheckBudget = createPhaseBudget(mergeDeadlineMs);
         if (recheckBudget.expired) {
           markIncomplete(`under-lock negative recheck budget expired for ${key}`);
           continue;
@@ -461,7 +501,7 @@ export async function warmOpeningCastCardPortraits(
           }
           if (
             recheckBudget.signal?.aborted
-            || (deadlineMs !== null && Date.now() >= deadlineMs)
+            || (mergeDeadlineMs !== null && Date.now() >= mergeDeadlineMs)
           ) {
             markIncomplete(`under-lock negative recheck timed out for ${key}`);
             continue;
