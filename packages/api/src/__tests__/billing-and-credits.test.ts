@@ -7289,5 +7289,189 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       body: unrelatedSigned.payload,
     });
     expect(unrelatedRes.status).toBe(200);
+
+    // 7. F-003: Failed/canceled Stripe refund (`refund.updated`) restores credits deducted for
+    //    that refund AND unpauses the shortfall-paused wallet once total shortfall drops to 0
+    //    (duplicate reversal is an idempotent no-op).
+    mock.chargesById.set(chargeId, {
+      id: chargeId,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 250,
+      refunded: false,
+      payment_intent: paymentIntentId,
+    } as Stripe.Charge);
+    const refundFailedSigned = await mock.signWebhook({
+      id: "evt_pr609_refund_failed",
+      object: "event",
+      type: "refund.updated",
+      livemode: false,
+      data: { object: { id: "re_pr609_2", charge: chargeId, payment_intent: paymentIntentId, status: "failed" } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": refundFailedSigned.signature },
+          body: refundFailedSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    const walletAfterReversal = await readHouseCreditWallet(db, buyer.id);
+    // 250 cr reversed: first 150 cr forgives shortfall, remaining 100 cr restores previously deducted balance -> 100 cr & unpaused!
+    expect(walletAfterReversal.purchasedGrant).toBe(100);
+    expect(walletAfterReversal.paused).toBe(false);
+
+    // Duplicate reversal event with new event ID is an idempotent no-op
+    const dupReversalSigned = await mock.signWebhook({
+      id: "evt_pr609_refund_failed_dup",
+      object: "event",
+      type: "charge.refund.updated",
+      livemode: false,
+      data: { object: { id: "re_pr609_2", charge: chargeId, payment_intent: paymentIntentId, status: "failed" } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": dupReversalSigned.signature },
+          body: dupReversalSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await readHouseCreditWallet(db, buyer.id)).purchasedGrant).toBe(100);
+
+    // 8. F-002: Conflicting fallback session carrying buyer's operationId but different sessionId & PI
+    //    MUST NOT claw back buyer's completed purchase!
+    const [buyerOp] = await db
+      .select()
+      .from(schema.billingCheckoutOperations)
+      .where(eq(schema.billingCheckoutOperations.stripeSessionId, sessionId));
+    expect(buyerOp).toBeDefined();
+    const roguePiId = "pi_pr609_rogue_conflict";
+    const rogueChargeId = "ch_pr609_rogue_conflict";
+    mock.sessionsById.set("cs_pr609_rogue", {
+      id: "cs_pr609_rogue",
+      object: "checkout.session",
+      mode: "payment",
+      status: "complete",
+      payment_status: "paid",
+      payment_intent: roguePiId,
+      customer: "cus_rogue_other",
+      client_reference_id: buyerOp!.id,
+      metadata: { operationId: buyerOp!.id, userId: buyer.id },
+    } as unknown as Stripe.Checkout.Session);
+    mock.chargesById.set(rogueChargeId, {
+      id: rogueChargeId,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 500,
+      refunded: true,
+      payment_intent: roguePiId,
+      customer: "cus_rogue_other",
+    } as Stripe.Charge);
+    const rogueSigned = await mock.signWebhook({
+      id: "evt_pr609_rogue_refund",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: rogueChargeId, payment_intent: roguePiId } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": rogueSigned.signature },
+          body: rogueSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    // Buyer's 100 cr balance and unpaused state remain completely untouched!
+    const walletAfterRogue = await readHouseCreditWallet(db, buyer.id);
+    expect(walletAfterRogue.purchasedGrant).toBe(100);
+    expect(walletAfterRogue.paused).toBe(false);
+
+    // 9. F-001: Locally expired or failed credit-pack checkout that actually paid and refunded
+    //    reconciles atomically (fulfills + claws back = 0 net credits), and later delayed
+    //    `checkout.session.completed` never revives refunded credits!
+    for (const staleStatus of ["expired", "failed"] as const) {
+      const staleBuyer = await seedUser(`refund-stale-${staleStatus}`);
+      const staleToken = await createSessionToken(staleBuyer.id);
+      const staleCoRes = await app.request("/api/billing/checkout/credit-pack", {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${staleToken}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          catalogKey: "credit_pack_500",
+          idempotencyKey: `pr609-stale-${staleStatus}`,
+        }),
+      });
+      expect(staleCoRes.status).toBe(200);
+      const { sessionId: staleSessionId } = (await staleCoRes.json()) as { sessionId: string };
+      await db
+        .update(schema.billingCheckoutOperations)
+        .set({ status: staleStatus })
+        .where(eq(schema.billingCheckoutOperations.stripeSessionId, staleSessionId));
+
+      const stalePi = `pi_pr609_${staleStatus}`;
+      const staleCh = `ch_pr609_${staleStatus}`;
+      const baseStaleSession = mock.sessionsById.get(staleSessionId)!;
+      mock.sessionsById.set(staleSessionId, {
+        ...baseStaleSession,
+        status: "complete",
+        payment_status: "paid",
+        amount_subtotal: 500,
+        currency: "usd",
+        payment_intent: stalePi,
+      } as Stripe.Checkout.Session);
+      mock.chargesById.set(staleCh, {
+        id: staleCh,
+        object: "charge",
+        amount: 500,
+        amount_refunded: 500,
+        refunded: true,
+        payment_intent: stalePi,
+        customer: baseStaleSession.customer,
+      } as Stripe.Charge);
+
+      const staleRefundSigned = await mock.signWebhook({
+        id: `evt_pr609_stale_refund_${staleStatus}`,
+        object: "event",
+        type: "charge.refunded",
+        livemode: false,
+        data: { object: { id: staleCh, payment_intent: stalePi } },
+      });
+      expect(
+        (
+          await app.request("/api/webhooks/stripe", {
+            method: "POST",
+            headers: { "stripe-signature": staleRefundSigned.signature },
+            body: staleRefundSigned.payload,
+          })
+        ).status,
+      ).toBe(200);
+      expect((await readHouseCreditWallet(db, staleBuyer.id)).purchasedGrant).toBe(0);
+
+      // Delayed `checkout.session.completed` arriving afterward MUST NOT grant refunded credits!
+      const lateCompletedSigned = await mock.signWebhook({
+        id: `evt_pr609_stale_late_comp_${staleStatus}`,
+        object: "event",
+        type: "checkout.session.completed",
+        livemode: false,
+        data: { object: { id: staleSessionId } },
+      });
+      expect(
+        (
+          await app.request("/api/webhooks/stripe", {
+            method: "POST",
+            headers: { "stripe-signature": lateCompletedSigned.signature },
+            body: lateCompletedSigned.payload,
+          })
+        ).status,
+      ).toBe(200);
+      expect((await readHouseCreditWallet(db, staleBuyer.id)).purchasedGrant).toBe(0);
+    }
   });
 });

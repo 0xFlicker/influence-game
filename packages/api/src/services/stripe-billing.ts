@@ -10,11 +10,11 @@ import type {
   StripeMode,
 } from "../db/billing-schema.js";
 import {
-  clawbackRefundedPackCredits,
   expireMonthlyAllowanceOnCancellation,
   grantPurchasedCredits,
   grantSubscriptionMonthlyCredits,
   readHouseCreditWallet,
+  reconcileRefundedPackCredits,
 } from "./house-credits.js";
 import { enqueueStripeSubscriptionCancellationInTransaction } from "./account-billing-lifecycle.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
@@ -2618,6 +2618,16 @@ export async function handleStripeWebhook(
       chargeRefundLockId = stripeIdOf(eventCharge.payment_intent) ?? eventCharge.id;
       break;
     }
+    case "refund.updated":
+    case "charge.refund.updated": {
+      const eventRefund = event.data.object;
+      objectId = stripeIdOf(eventRefund.charge) ?? eventRefund.id;
+      chargeRefundLockId =
+        stripeIdOf(eventRefund.payment_intent) ??
+        stripeIdOf(eventRefund.charge) ??
+        eventRefund.id;
+      break;
+    }
     default: {
       // Unhandled event type: record as acknowledged so Stripe does not retry.
       await db
@@ -2726,6 +2736,15 @@ export async function handleStripeWebhook(
         freshCharge = await client.retrieveCharge(eventCharge.id);
         break;
       }
+      case "refund.updated":
+      case "charge.refund.updated": {
+        const eventRefund = event.data.object;
+        const chargeId = stripeIdOf(eventRefund.charge);
+        if (chargeId) {
+          freshCharge = await client.retrieveCharge(chargeId);
+        }
+        break;
+      }
     }
 
     if (freshSession) {
@@ -2779,7 +2798,7 @@ async function applyFreshChargeRefundInTx(
     typeof charge.amount !== "number" ||
     charge.amount <= 0 ||
     typeof charge.amount_refunded !== "number" ||
-    charge.amount_refunded <= 0
+    charge.amount_refunded < 0
   ) {
     return;
   }
@@ -2797,16 +2816,19 @@ async function applyFreshChargeRefundInTx(
     .for("update")
     .limit(1);
 
+  let verifiedPaymentSession: Stripe.Checkout.Session | null = null;
   if (!operation) {
-    // Fallback for out-of-order delivery where `charge.refunded` arrives before
-    // `checkout.session.completed` has persisted `stripe_payment_intent_id`.
+    // Fallback for out-of-order delivery where refund webhook arrives before
+    // `checkout.session.completed` persists `stripe_payment_intent_id`.
+    // F-002: Strictly require a payment-mode session and verify session/PI/user/customer
+    // bindings before touching any existing operation.
     const sessions = await client.listCheckoutSessionsByPaymentIntent(paymentIntentId);
-    const matchingSession = sessions.find((s) => s.mode === "payment") ?? sessions[0];
-    if (matchingSession) {
+    const paymentSession = sessions.find((s) => s.mode === "payment") ?? null;
+    if (paymentSession) {
       const candidateOpId =
-        matchingSession.metadata?.operationId ?? matchingSession.client_reference_id ?? null;
+        paymentSession.metadata?.operationId ?? paymentSession.client_reference_id ?? null;
       const lookupConditions = [
-        eq(schema.billingCheckoutOperations.stripeSessionId, matchingSession.id),
+        eq(schema.billingCheckoutOperations.stripeSessionId, paymentSession.id),
       ];
       if (candidateOpId) {
         lookupConditions.push(eq(schema.billingCheckoutOperations.id, candidateOpId));
@@ -2823,46 +2845,103 @@ async function applyFreshChargeRefundInTx(
         )
         .for("update")
         .limit(1);
-      operation = fallbackOp;
+
+      if (fallbackOp) {
+        const sessionConflict = Boolean(
+          fallbackOp.stripeSessionId && fallbackOp.stripeSessionId !== paymentSession.id,
+        );
+        const piConflict = Boolean(
+          fallbackOp.stripePaymentIntentId &&
+            fallbackOp.stripePaymentIntentId !== paymentIntentId,
+        );
+        const userConflict = Boolean(
+          paymentSession.metadata?.userId &&
+            paymentSession.metadata.userId !== fallbackOp.userId,
+        );
+        const chargeCustomerId =
+          stripeIdOf(charge.customer) ?? stripeIdOf(paymentSession.customer);
+        const customerConflict = Boolean(
+          chargeCustomerId &&
+            fallbackOp.requestParams.stripeCustomerId &&
+            chargeCustomerId !== fallbackOp.requestParams.stripeCustomerId,
+        );
+        if (!sessionConflict && !piConflict && !userConflict && !customerConflict) {
+          operation = fallbackOp;
+          verifiedPaymentSession = paymentSession;
+        }
+      }
     }
   }
 
   if (!operation) {
-    // Not a House credit-pack checkout payment (e.g. subscription invoice charge).
+    // Not a House credit-pack checkout payment (e.g. subscription invoice charge or conflicting session).
     return;
   }
 
-  if (
-    operation.status === "pending" ||
-    operation.status === "open" ||
-    operation.status === "processing"
-  ) {
-    // Fail transiently so `billing_webhook_events` rolls back and Stripe retries once
-    // checkout fulfillment finishes writing the pack grant and payment_intent_id.
-    throw new BillingError(
-      "credit_pack_not_fulfilled_yet",
-      "Credit pack checkout has not finished fulfilling yet; retry refund reconciliation.",
-      503,
-    );
+  // F-001: Any non-completed checkout (including locally expired or failed operations that can
+  // still recover to `completed` under `canTransitionCheckoutStatus`) MUST NOT drop a refund.
+  // If Stripe confirms the session is already paid, fulfill and reconcile atomically in this tx;
+  // otherwise fail with 503 when a refund exists so Stripe retries after fulfillment.
+  if (operation.status !== "completed") {
+    if (charge.amount_refunded === 0) {
+      return;
+    }
+    if (!verifiedPaymentSession) {
+      const sessions = await client.listCheckoutSessionsByPaymentIntent(paymentIntentId);
+      const candidate = sessions.find(
+        (s) =>
+          s.mode === "payment" &&
+          (!operation!.stripeSessionId || s.id === operation!.stripeSessionId),
+      );
+      if (candidate) {
+        verifiedPaymentSession = candidate;
+      }
+    }
+    if (verifiedPaymentSession && verifiedPaymentSession.payment_status === "paid") {
+      await applyFreshCheckoutSessionInTx(
+        tx,
+        mode,
+        "checkout.session.completed",
+        verifiedPaymentSession,
+        null,
+      );
+      const [refreshedOp] = await tx
+        .select()
+        .from(schema.billingCheckoutOperations)
+        .where(eq(schema.billingCheckoutOperations.id, operation.id))
+        .limit(1);
+      if (!refreshedOp || refreshedOp.status !== "completed") {
+        throw new BillingError(
+          "credit_pack_not_fulfilled_yet",
+          "Credit pack checkout has not finished fulfilling yet; retry refund reconciliation.",
+          503,
+        );
+      }
+      operation = refreshedOp;
+    } else {
+      throw new BillingError(
+        "credit_pack_not_fulfilled_yet",
+        "Credit pack checkout has not finished fulfilling yet; retry refund reconciliation.",
+        503,
+      );
+    }
   }
 
-  if (operation.status !== "completed" || operation.creditsGranted <= 0) {
+  if (operation.creditsGranted <= 0) {
     return;
   }
 
   const targetClawbackCredits =
-    charge.refunded || charge.amount_refunded >= charge.amount
-      ? operation.creditsGranted
-      : Math.min(
-          operation.creditsGranted,
-          Math.ceil((operation.creditsGranted * charge.amount_refunded) / charge.amount),
-        );
+    charge.amount_refunded === 0
+      ? 0
+      : charge.refunded || charge.amount_refunded >= charge.amount
+        ? operation.creditsGranted
+        : Math.min(
+            operation.creditsGranted,
+            Math.ceil((operation.creditsGranted * charge.amount_refunded) / charge.amount),
+          );
 
-  if (targetClawbackCredits <= 0) {
-    return;
-  }
-
-  await clawbackRefundedPackCredits(tx, {
+  await reconcileRefundedPackCredits(tx, {
     ledgerId: `pack-refund:${eventId}`,
     userId: operation.userId,
     operationId: operation.id,

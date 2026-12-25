@@ -844,7 +844,7 @@ export async function grantPurchasedCredits(
   };
 }
 
-export interface ClawbackRefundedPackCreditsInput {
+export interface ReconcileRefundedPackCreditsInput {
   ledgerId: string;
   userId: string;
   operationId: string;
@@ -856,22 +856,33 @@ export interface ClawbackRefundedPackCreditsInput {
 }
 
 /**
- * Idempotently reconciles a refunded Stripe credit-pack charge against the buyer's
- * unified House Credits wallet.
+ * Idempotently reconciles the cumulative refunded credit-pack amount for a Stripe
+ * charge against the buyer's unified House Credits wallet (supports both forward
+ * partial/full refund clawbacks AND failed/canceled refund reversals via `refund.updated`
+ * / `charge.refund.updated`).
  *
- * - Supports full and cumulative partial refunds by subtracting already-reconciled
- *   clawbacks for the same `operationId`.
- * - Preserves purchased funds actively backing open Studio holds so holds remain
- *   funded; whenever available purchased balance cannot cover the refund delta
- *   (already spent or locked in holds), deducts all free purchased credits and
- *   pauses the credit wallet (`paused = true`) so the buyer cannot keep spending
- *   unpaid credits until operator review.
+ * - Positive delta (new refund): deducts up to free `purchased_millicredits` (preserving
+ *   funds actively backing open Studio holds). If a shortfall occurs, pauses the wallet
+ *   (`paused = true`) and records `pausedWalletByRefund` in metadata.
+ * - Negative delta (refund failed/canceled): first forgives outstanding shortfall for
+ *   this operation, then restores up to previously deducted purchased credits; unpauses
+ *   ONLY if the user is active (not banned/deleted), the pause originated from a refund
+ *   shortfall, and total remaining shortfall across all refund operations is 0.
  */
-export async function clawbackRefundedPackCredits(
+export async function reconcileRefundedPackCredits(
   tx: CreditTx,
-  input: ClawbackRefundedPackCreditsInput,
+  input: ReconcileRefundedPackCreditsInput,
 ) {
-  assertPositiveInt(input.targetClawbackCredits, "Refund clawback credits");
+  if (
+    !Number.isSafeInteger(input.targetClawbackCredits) ||
+    input.targetClawbackCredits < 0
+  ) {
+    throw new HouseCreditsError(
+      "invalid_amount",
+      "Refund clawback target credits must be a non-negative integer.",
+      400,
+    );
+  }
   const wallet = await lockCreditWallet(tx, input.userId);
   const [existing] = await tx
     .select()
@@ -892,6 +903,8 @@ export async function clawbackRefundedPackCredits(
   const [prior] = await tx
     .select({
       reconciledCredits: sql<number>`coalesce(sum(coalesce((${schema.creditLedgerEntries.metadata}->>'requestedDeltaCredits')::int, 0)), 0)::int`,
+      netDeductedMc: sql<number>`coalesce(sum(coalesce((${schema.creditLedgerEntries.metadata}->>'deductedMillicredits')::bigint, 0)), 0)::bigint`,
+      netShortfallMc: sql<number>`coalesce(sum(coalesce((${schema.creditLedgerEntries.metadata}->>'shortfallMillicredits')::bigint, 0)), 0)::bigint`,
     })
     .from(schema.creditLedgerEntries)
     .where(
@@ -905,11 +918,10 @@ export async function clawbackRefundedPackCredits(
     );
 
   const alreadyReconciledCredits = Math.max(0, Number(prior?.reconciledCredits ?? 0));
-  const requestedDeltaCredits = Math.max(
-    0,
-    input.targetClawbackCredits - alreadyReconciledCredits,
-  );
-  if (requestedDeltaCredits <= 0) {
+  const netDeductedMc = Math.max(0, Number(prior?.netDeductedMc ?? 0));
+  const netShortfallMc = Math.max(0, Number(prior?.netShortfallMc ?? 0));
+  const requestedDeltaCredits = input.targetClawbackCredits - alreadyReconciledCredits;
+  if (requestedDeltaCredits === 0) {
     return {
       wallet,
       entry: null,
@@ -920,20 +932,124 @@ export async function clawbackRefundedPackCredits(
     };
   }
 
-  const requestedDeltaMc = requestedDeltaCredits * MILLICREDITS_PER_CREDIT;
-  const minPurchasedNeededForHoldsMc = Math.max(
-    0,
-    wallet.heldMillicredits - wallet.grantMillicredits,
-  );
-  const freePurchasedMc = Math.max(
-    0,
-    wallet.purchasedMillicredits - minPurchasedNeededForHoldsMc,
-  );
-  const deductedMc = Math.min(freePurchasedMc, requestedDeltaMc);
-  const shortfallMc = requestedDeltaMc - deductedMc;
-  const nextPurchasedMc = wallet.purchasedMillicredits - deductedMc;
-  const nextPaused = wallet.paused || shortfallMc > 0;
   const now = new Date();
+
+  if (requestedDeltaCredits > 0) {
+    const requestedDeltaMc = requestedDeltaCredits * MILLICREDITS_PER_CREDIT;
+    const minPurchasedNeededForHoldsMc = Math.max(
+      0,
+      wallet.heldMillicredits - wallet.grantMillicredits,
+    );
+    const freePurchasedMc = Math.max(
+      0,
+      wallet.purchasedMillicredits - minPurchasedNeededForHoldsMc,
+    );
+    const deductedMc = Math.min(freePurchasedMc, requestedDeltaMc);
+    const shortfallMc = requestedDeltaMc - deductedMc;
+    const nextPurchasedMc = wallet.purchasedMillicredits - deductedMc;
+    const pausedWalletByRefund = !wallet.paused && shortfallMc > 0;
+    const nextPaused = wallet.paused || shortfallMc > 0;
+
+    const [updated] = await tx
+      .update(schema.creditAccounts)
+      .set({
+        purchasedMillicredits: nextPurchasedMc,
+        paused: nextPaused,
+        version: wallet.version + 1,
+        updatedAt: now,
+      })
+      .where(eq(schema.creditAccounts.userId, input.userId))
+      .returning();
+
+    const description =
+      shortfallMc > 0
+        ? "Credit pack payment refunded (wallet paused due to spent balance)"
+        : "Credit pack payment refunded";
+
+    const [entry] = await tx
+      .insert(schema.creditLedgerEntries)
+      .values({
+        userId: input.userId,
+        operationKind: "credit_pack",
+        targetId: input.operationId,
+        entryType: "adjustment",
+        billedMillicredits: -deductedMc,
+        unpriced: false,
+        pricingSource: "stripe_charge_refund",
+        idempotencyKey: input.ledgerId,
+        description,
+        metadata: {
+          stripeChargeId: input.chargeId,
+          stripePaymentIntentId: input.paymentIntentId,
+          targetClawbackCredits: input.targetClawbackCredits,
+          requestedDeltaCredits,
+          deductedMillicredits: deductedMc,
+          shortfallMillicredits: shortfallMc,
+          pausedWalletByRefund,
+          amountRefundedCents: input.amountRefundedCents,
+          chargeAmountCents: input.chargeAmountCents,
+        },
+        monthlyDeltaMillicredits: 0,
+        purchasedDeltaMillicredits: -deductedMc,
+        grantBalanceAfterMillicredits: updated!.grantMillicredits,
+        purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
+        createdAt: now,
+      })
+      .returning();
+
+    return {
+      wallet: toWalletSnapshot(updated!),
+      entry: mapLedgerRowForWallet(entry!),
+      applied: true,
+      deductedCredits: Math.round(deductedMc / MILLICREDITS_PER_CREDIT),
+      shortfallCredits: Math.round(shortfallMc / MILLICREDITS_PER_CREDIT),
+      walletPaused: nextPaused,
+    };
+  }
+
+  // Negative delta: Stripe refund failed or was canceled (F-003).
+  // Forgive shortfall first, then restore up to credits previously deducted for this pack.
+  const reversalMc = Math.abs(requestedDeltaCredits) * MILLICREDITS_PER_CREDIT;
+  const shortfallForgivenMc = Math.min(netShortfallMc, reversalMc);
+  const restoredMc = Math.min(netDeductedMc, reversalMc - shortfallForgivenMc);
+  const nextPurchasedMc = wallet.purchasedMillicredits + restoredMc;
+
+  let nextPaused = wallet.paused;
+  if (wallet.paused && shortfallForgivenMc > 0) {
+    const [userRow] = await tx
+      .select({
+        bannedAt: schema.users.bannedAt,
+        deletedAt: schema.users.deletedAt,
+      })
+      .from(schema.users)
+      .where(eq(schema.users.id, input.userId))
+      .limit(1);
+    const [accountRefundTotals] = await tx
+      .select({
+        totalNetShortfallMc: sql<number>`coalesce(sum(coalesce((${schema.creditLedgerEntries.metadata}->>'shortfallMillicredits')::bigint, 0)), 0)::bigint`,
+        hadRefundPause: sql<boolean>`coalesce(bool_or((${schema.creditLedgerEntries.metadata}->>'pausedWalletByRefund') = 'true'), false)`,
+      })
+      .from(schema.creditLedgerEntries)
+      .where(
+        and(
+          eq(schema.creditLedgerEntries.userId, input.userId),
+          eq(schema.creditLedgerEntries.operationKind, "credit_pack"),
+          eq(schema.creditLedgerEntries.entryType, "adjustment"),
+          eq(schema.creditLedgerEntries.pricingSource, "stripe_charge_refund"),
+        ),
+      );
+    const remainingAccountShortfallMc =
+      Number(accountRefundTotals?.totalNetShortfallMc ?? 0) - shortfallForgivenMc;
+    if (
+      userRow &&
+      !userRow.bannedAt &&
+      !userRow.deletedAt &&
+      Boolean(accountRefundTotals?.hadRefundPause) &&
+      remainingAccountShortfallMc <= 0
+    ) {
+      nextPaused = false;
+    }
+  }
 
   const [updated] = await tx
     .update(schema.creditAccounts)
@@ -946,11 +1062,6 @@ export async function clawbackRefundedPackCredits(
     .where(eq(schema.creditAccounts.userId, input.userId))
     .returning();
 
-  const description =
-    shortfallMc > 0
-      ? "Credit pack payment refunded (wallet paused due to spent balance)"
-      : "Credit pack payment refunded";
-
   const [entry] = await tx
     .insert(schema.creditLedgerEntries)
     .values({
@@ -958,23 +1069,24 @@ export async function clawbackRefundedPackCredits(
       operationKind: "credit_pack",
       targetId: input.operationId,
       entryType: "adjustment",
-      billedMillicredits: -deductedMc,
+      billedMillicredits: restoredMc,
       unpriced: false,
       pricingSource: "stripe_charge_refund",
       idempotencyKey: input.ledgerId,
-      description,
+      description: "Credit pack refund reversed (credits restored)",
       metadata: {
         stripeChargeId: input.chargeId,
         stripePaymentIntentId: input.paymentIntentId,
         targetClawbackCredits: input.targetClawbackCredits,
         requestedDeltaCredits,
-        deductedMillicredits: deductedMc,
-        shortfallMillicredits: shortfallMc,
+        deductedMillicredits: -restoredMc,
+        shortfallMillicredits: -shortfallForgivenMc,
+        pausedWalletByRefund: false,
         amountRefundedCents: input.amountRefundedCents,
         chargeAmountCents: input.chargeAmountCents,
       },
       monthlyDeltaMillicredits: 0,
-      purchasedDeltaMillicredits: -deductedMc,
+      purchasedDeltaMillicredits: restoredMc,
       grantBalanceAfterMillicredits: updated!.grantMillicredits,
       purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
       createdAt: now,
@@ -985,8 +1097,8 @@ export async function clawbackRefundedPackCredits(
     wallet: toWalletSnapshot(updated!),
     entry: mapLedgerRowForWallet(entry!),
     applied: true,
-    deductedCredits: Math.round(deductedMc / MILLICREDITS_PER_CREDIT),
-    shortfallCredits: Math.round(shortfallMc / MILLICREDITS_PER_CREDIT),
+    deductedCredits: -Math.round(restoredMc / MILLICREDITS_PER_CREDIT),
+    shortfallCredits: -Math.round(shortfallForgivenMc / MILLICREDITS_PER_CREDIT),
     walletPaused: nextPaused,
   };
 }
