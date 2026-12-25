@@ -21,6 +21,7 @@ import { readEpisodeCast, type EpisodeCast } from "../services/episode-presentat
 import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
 import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import {
+  hasMissingOpeningCastCardPortraitSlot,
   renderGameCardPortraitPng,
   scheduleOpeningCastCardPortraitWarm,
   type CardPortraitGameIdentity,
@@ -169,6 +170,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         const isCompleted = game!.status === "completed";
         const isIdlePublic = isCacheableIdlePublicNonCompletedGame(game!);
         if (!isCompleted && !isIdlePublic) return;
+        let lockedSiblingWarmCast: EpisodeCast[] | null = null;
         const mergeMissing = async (
           existing: Record<string, StoredPayload<Buffer> | null>,
           tx: DrizzleDB,
@@ -181,9 +183,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           // Revalidate artwork absence under the per-game projection lock so an
           // in-flight miss cannot persist a stale 404 after saveReadyCharacterArt
           // or a cast update commits and purges the view.
-          const freshPlayer = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? [])
-            .slice(0, 4)
-            .find((p) => p.id === playerId);
+          const freshCast = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? []).slice(0, 4);
+          const freshPlayer = freshCast.find((p) => p.id === playerId);
           if (!freshPlayer) {
             return null;
           }
@@ -198,6 +199,9 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           } else if (await readGameCardCutout(tx, portraitGame, freshPlayer.id)) {
             return null;
           }
+          lockedSiblingWarmCast = hasMissingOpeningCastCardPortraitSlot(existing, freshCast, portraitKey)
+            ? freshCast
+            : null;
           return { ...existing, [portraitKey]: null };
         };
         try {
@@ -215,8 +219,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
                 mergeMissing,
                 storeOptions,
               );
-          if (wrote) {
-            siblingWarmTarget = { game: game!, cast };
+          if (wrote && lockedSiblingWarmCast) {
+            siblingWarmTarget = { game: game!, cast: lockedSiblingWarmCast };
           }
         } catch {
           // Best-effort negative cache; never block returning 404.
@@ -259,7 +263,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       }
       const revalidatePositivePortraitUnderLock = async (
         tx: DrizzleDB,
-      ): Promise<boolean> => {
+      ): Promise<EpisodeCast[] | null> => {
         const [freshGame] = await tx
           .select({
             id: schema.games.id,
@@ -272,18 +276,17 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           .where(eq(schema.games.id, current!.id))
           .limit(1);
         if (!freshGame || freshGame.status !== current!.status) {
-          return false;
+          return null;
         }
-        const freshPlayer = ((await readEpisodeCast(tx, [freshGame])).get(current!.id) ?? [])
-          .slice(0, 4)
-          .find((p) => p.id === player.id);
+        const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(current!.id) ?? []).slice(0, 4);
+        const freshPlayer = freshCast.find((p) => p.id === player.id);
         if (
           !freshPlayer
           || freshPlayer.name !== player.name
           || freshPlayer.avatarUrl !== player.avatarUrl
           || freshPlayer.personaKey !== player.personaKey
         ) {
-          return false;
+          return null;
         }
         if (kind === "cutout") {
           const [[freshSeat], freshCutoutSig] = await Promise.all([
@@ -301,28 +304,33 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             || (current!.gameKind === "influence"
               && (!originalSeat || !freshSeat || originalSeat.persona !== freshSeat.persona))
           ) {
-            return false;
+            return null;
           }
         }
-        return true;
+        return freshCast;
       };
       if (current!.status === "completed") {
         try {
           const stored = await storeImage(png);
+          let lockedSiblingWarmCast: EpisodeCast[] | null = null;
           const wrote = await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
             db,
             current!,
             "card-portraits",
             async (existing, tx) => {
-              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+              const freshCast = await revalidatePositivePortraitUnderLock(tx);
+              if (!freshCast) {
                 return null;
               }
+              lockedSiblingWarmCast = hasMissingOpeningCastCardPortraitSlot(existing, freshCast, portraitKey)
+                ? freshCast
+                : null;
               return { ...existing, [portraitKey]: stored };
             },
             storeOptions,
           );
-          if (wrote) {
-            siblingWarmTarget = { game: current!, cast };
+          if (wrote && lockedSiblingWarmCast) {
+            siblingWarmTarget = { game: current!, cast: lockedSiblingWarmCast };
           }
         } catch {
           // Best-effort cache backfill; never block serving the portrait.
@@ -330,19 +338,24 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       } else if (isCacheableIdlePublicNonCompletedGame(current!)) {
         try {
           const stored = await storeImage(png);
+          let lockedSiblingWarmCast: EpisodeCast[] | null = null;
           const wrote = await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
             db,
             current!,
             async (existing, tx) => {
-              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+              const freshCast = await revalidatePositivePortraitUnderLock(tx);
+              if (!freshCast) {
                 return null;
               }
+              lockedSiblingWarmCast = hasMissingOpeningCastCardPortraitSlot(existing, freshCast, portraitKey)
+                ? freshCast
+                : null;
               return { ...existing, [portraitKey]: stored };
             },
             storeOptions,
           );
-          if (wrote) {
-            siblingWarmTarget = { game: current!, cast };
+          if (wrote && lockedSiblingWarmCast) {
+            siblingWarmTarget = { game: current!, cast: lockedSiblingWarmCast };
           }
         } catch {
           // Best-effort cache backfill; never block serving the portrait.

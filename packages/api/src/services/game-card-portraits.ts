@@ -2,6 +2,10 @@ import { and, eq, inArray } from "drizzle-orm";
 import sharp from "sharp";
 import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import { schema, type DrizzleDB } from "../db/index.js";
+import {
+  configuredAsyncJobsQueueUrl,
+  fireAndForgetAsyncJob,
+} from "./cloud-job-dispatcher.js";
 import { readEpisodeCast, type EpisodeCast } from "./episode-presentation.js";
 import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "./game-card-cutout.js";
 import { storeImage, type StoredPayload } from "./payload-storage.js";
@@ -21,9 +25,58 @@ import { readWerewolfCharacter } from "./werewolf-presentation.js";
 
 const DEFAULT_BACKGROUND_CARD_PORTRAIT_WARM_BUDGET_MS = 10_000;
 const DEFAULT_BACKGROUND_CARD_PORTRAIT_SLOT_TIMEOUT_MS = 4_000;
+const CARD_PORTRAIT_WARM_DISPATCH_COOLDOWN_MS = 30_000;
+const MAX_DISPATCH_COOLDOWN_ENTRIES = 512;
 
 const pendingCardPortraitWarms = new Set<Promise<void>>();
 const inflightCardPortraitWarmByGameId = new Map<string, Promise<void>>();
+const recentlyDispatchedCardPortraitWarmAt = new Map<string, number>();
+
+function claimCardPortraitWarmDispatchCooldown(dispatchKey: string, nowMs = Date.now()): boolean {
+  const lastDispatchedAt = recentlyDispatchedCardPortraitWarmAt.get(dispatchKey);
+  if (
+    lastDispatchedAt !== undefined
+    && nowMs - lastDispatchedAt < CARD_PORTRAIT_WARM_DISPATCH_COOLDOWN_MS
+  ) {
+    return false;
+  }
+  if (recentlyDispatchedCardPortraitWarmAt.size >= MAX_DISPATCH_COOLDOWN_ENTRIES) {
+    for (const [key, dispatchedAt] of recentlyDispatchedCardPortraitWarmAt) {
+      if (nowMs - dispatchedAt >= CARD_PORTRAIT_WARM_DISPATCH_COOLDOWN_MS) {
+        recentlyDispatchedCardPortraitWarmAt.delete(key);
+      }
+    }
+    while (recentlyDispatchedCardPortraitWarmAt.size >= MAX_DISPATCH_COOLDOWN_ENTRIES) {
+      const oldestKey = recentlyDispatchedCardPortraitWarmAt.keys().next().value;
+      if (oldestKey === undefined) break;
+      recentlyDispatchedCardPortraitWarmAt.delete(oldestKey);
+    }
+  }
+  recentlyDispatchedCardPortraitWarmAt.delete(dispatchKey);
+  recentlyDispatchedCardPortraitWarmAt.set(dispatchKey, nowMs);
+  return true;
+}
+
+export function resetCardPortraitWarmDispatchCooldownForTests(): void {
+  recentlyDispatchedCardPortraitWarmAt.clear();
+}
+
+export function hasMissingOpeningCastCardPortraitSlot(
+  existing: Record<string, StoredPayload<Buffer> | null>,
+  openingCast: readonly EpisodeCast[],
+  writtenKey: string,
+): boolean {
+  const boundedCast = openingCast.slice(0, 4);
+  for (const kind of ["cutout", "portrait"] as const) {
+    for (const member of boundedCast) {
+      const slotKey = `${kind}:${member.id}`;
+      if (slotKey !== writtenKey && !Object.hasOwn(existing, slotKey)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
 
 function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
   const controller = new AbortController();
@@ -393,11 +446,18 @@ export async function warmOpeningCastCardPortraits(
 }
 
 /**
- * Schedules a deduplicated, artwork-capacity-bounded, abort-budgeted background
- * warm for sibling opening-cast portrait/cutout slots. Callers MUST invoke this
- * outside `withPublicArtworkCapacity` (after releasing their own permit) so the
- * requested portrait response never blocks on optional sibling renders and total
- * active rendering work stays strictly within the shared artwork admission bound.
+ * Schedules a deduplicated sibling opening-cast portrait/cutout warm.
+ *
+ * When `HOUSE_ASYNC_JOBS_QUEUE_URL` is configured (AWS staging/prod Lambda),
+ * dispatches a durable `public_projection_refresh` (`game_card_portraits_warm`)
+ * job via SQS so `flushPendingCloudDispatches()` drains only the enqueue before
+ * Lambda freezes and `HouseJobWorker` finishes rendering sibling slots without
+ * extending HTTP portrait latency or risking Lambda freeze mid-render.
+ *
+ * Otherwise (local dev / non-SQS runtimes), runs an in-process deduplicated,
+ * artwork-capacity-bounded, abort-budgeted task tracked in `pendingCardPortraitWarms`.
+ * Callers MUST invoke this outside `withPublicArtworkCapacity` (after releasing
+ * their own permit).
  */
 export function scheduleOpeningCastCardPortraitWarm(
   db: DrizzleDB,
@@ -412,6 +472,28 @@ export function scheduleOpeningCastCardPortraitWarm(
 ): void {
   const store = options.store ?? activePublicProjectionStore();
   if (store.backend === "disabled") return;
+  const isCompletedPublic =
+    game.status === "completed"
+    && !game.hiddenAt
+    && storedGameVisibility(game.config) === "public"
+    && isOrdinaryGameKind(game.gameKind);
+  const isIdlePublic = isCacheableIdlePublicNonCompletedGame(game);
+  if (!isCompletedPublic && !isIdlePublic) return;
+  if (openingCast.length === 0) return;
+
+  if (configuredAsyncJobsQueueUrl()) {
+    const dispatchKey = `${game.id}:${game.status}`;
+    if (!claimCardPortraitWarmDispatchCooldown(dispatchKey)) return;
+    fireAndForgetAsyncJob("public_projection_refresh", game.id, {
+      payload: {
+        transitionKind: "game_card_portraits_warm",
+        gameId: game.id,
+        gameSlug: game.slug,
+      },
+    });
+    return;
+  }
+
   if (inflightCardPortraitWarmByGameId.has(game.id)) return;
 
   const task = (async () => {
@@ -439,8 +521,9 @@ export function scheduleOpeningCastCardPortraitWarm(
 }
 
 /**
- * Awaits all tracked background card-portrait warming tasks (for deterministic
- * test assertions and clean shutdown). Never awaited on HTTP request paths.
+ * Awaits all tracked in-process background card-portrait warming tasks (used for
+ * deterministic test assertions and as a Lambda lifecycle fallback when SQS is
+ * unconfigured).
  */
 export async function flushPendingCardPortraitWarms(): Promise<void> {
   while (pendingCardPortraitWarms.size > 0) {

@@ -1867,6 +1867,12 @@ function parsePublicProjectionTransition(
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":
       return { kind: "game_hidden", gameId, gameSlug, seasonId };
+    case "game_card_portraits_warm":
+      return {
+        kind: "game_card_portraits_warm",
+        gameId: gameId ?? "",
+        ...(gameSlug ? { gameSlug } : {}),
+      };
     case "agent_profile_updated":
       return agentId
         ? { kind: "agent_profile_updated", agentId, ownerUserId }

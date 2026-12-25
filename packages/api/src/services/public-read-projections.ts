@@ -2557,6 +2557,7 @@ export type PublicProjectionTransition =
     }
   | { kind: "game_completed"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
   | { kind: "game_hidden"; gameId?: string | null; gameSlug?: string | null; seasonId?: string | null }
+  | { kind: "game_card_portraits_warm"; gameId: string; gameSlug?: string | null }
   | { kind: "agent_profile_updated"; agentId: string; ownerUserId?: string | null }
   | { kind: "agent_visibility_changed"; agentId: string; ownerUserId?: string | null; ownerPublicId?: string | null }
   | { kind: "player_profile_updated"; userId?: string | null; userPublicId?: string | null; previousHandle?: string | null }
@@ -3186,6 +3187,52 @@ export async function refreshPublicProjectionsForTransition(
       break;
     }
 
+    case "game_card_portraits_warm": {
+      if (!transition.gameId) break;
+      const [fullGame] = await db
+        .select({
+          id: schema.games.id,
+          slug: schema.games.slug,
+          seasonId: schema.games.seasonId,
+          gameKind: schema.games.gameKind,
+          status: schema.games.status,
+          hiddenAt: schema.games.hiddenAt,
+          config: schema.games.config,
+        })
+        .from(schema.games)
+        .where(eq(schema.games.id, transition.gameId))
+        .limit(1);
+      if (!fullGame || !isViewerGame(fullGame) || !isOrdinaryGameKind(fullGame.gameKind)) {
+        break;
+      }
+      const isCompletedPublic =
+        fullGame.status === "completed"
+        && !fullGame.hiddenAt
+        && storedGameVisibility(fullGame.config) === "public";
+      const isIdlePublic = isCacheableIdlePublicNonCompletedGame(fullGame);
+      if (!isCompletedPublic && !isIdlePublic) {
+        break;
+      }
+      const openingCast = (await readEpisodeCast(db, [fullGame])).get(fullGame.id) ?? [];
+      if (openingCast.length === 0) {
+        break;
+      }
+      const { warmOpeningCastCardPortraits } = await import("./game-card-portraits.js");
+      const warmed = await warmOpeningCastCardPortraits(db, fullGame, openingCast, {
+        store,
+        budgetMs: 45_000,
+        perSlotTimeoutMs: 10_000,
+      });
+      if (warmed && isValidProjectionSlug(fullGame.slug)) {
+        updatedKeys.push(
+          isCompletedPublic
+            ? PROJECTION_KEYS.completedGameView(fullGame.slug, "card-portraits")
+            : PROJECTION_KEYS.publicNonCompletedGameCardPortraits(fullGame.slug),
+        );
+      }
+      break;
+    }
+
     case "agent_profile_updated":
     case "agent_visibility_changed": {
       const purgeFirst = transition.kind === "agent_visibility_changed";
@@ -3342,6 +3389,7 @@ function transitionRetryTargetId(transition: PublicProjectionTransition): string
     case "game_changed":
     case "game_completed":
     case "game_hidden":
+    case "game_card_portraits_warm":
       return transition.gameId ?? transition.gameSlug ?? transition.kind;
     case "season_changed":
       return transition.seasonId ?? transition.seasonSlug ?? transition.kind;
@@ -3415,7 +3463,10 @@ async function invalidateStaleKeysAfterFailure(
     if (normalized) keys.add(PROJECTION_KEYS.playerHandlePointer(normalized));
   };
 
-  if (transition.kind === "billing_catalog_changed") {
+  if (transition.kind === "game_card_portraits_warm") {
+    // Additive opening-cast warm only; failure never implies existing cached slots are stale.
+    return;
+  } else if (transition.kind === "billing_catalog_changed") {
     const modes: readonly StripeMode[] = transition.stripeMode
       ? [transition.stripeMode]
       : ["test", "live"];

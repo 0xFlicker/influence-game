@@ -50,6 +50,7 @@ import { warmCompletedGameProjections, warmIdlePublicNonCompletedGameProjections
 import { readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import {
   flushPendingCardPortraitWarms,
+  resetCardPortraitWarmDispatchCooldownForTests,
   scheduleOpeningCastCardPortraitWarm,
   warmOpeningCastCardPortraits,
 } from "../services/game-card-portraits.js";
@@ -90,6 +91,7 @@ import {
 import {
   createMemoryPublicProjectionStore,
   EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
+  invalidateStalePublicProjectionsAfterFailure,
   mergeCompletedGameViewMapProjection,
   mergePublicNonCompletedCardPortraitsProjection,
   PROJECTION_KEYS,
@@ -173,6 +175,7 @@ beforeEach(async () => {
 
 afterEach(async () => {
   await flushPendingCardPortraitWarms();
+  resetCardPortraitWarmDispatchCooldownForTests();
   setPublicProjectionStoreForTests(null);
 });
 
@@ -7803,5 +7806,252 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store });
     expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();
     expect(await store.get(PROJECTION_KEYS.billingCatalog("live"))).not.toBeNull();
+  });
+
+  test("dispatches sibling card-portrait warming durably via SQS when queue is configured, deduplicates bursts, and warms all opening-cast slots in HouseJobWorker", async () => {
+    await seedPublicHouseData();
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    const sentBodies: string[] = [];
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    setCloudJobTransportForTests({
+      async send(input) {
+        sentBodies.push(input.body);
+        return { messageId: `msg-${sentBodies.length}` };
+      },
+    });
+
+    try {
+      const [gildedRow] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.slug, "gilded-alibi"))
+        .limit(1);
+      expect(gildedRow).toBeDefined();
+      const gildedGameId = gildedRow!.id;
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Mira Vance",
+            personality: "strategic",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+        })
+        .where(eq(schema.gamePlayers.id, "player-1"));
+      await db.insert(schema.gamePlayers).values({
+        id: "player-2",
+        gameId: gildedGameId,
+        persona: JSON.stringify({
+          name: "Dorian Vale",
+          personality: "calculating",
+          personaKey: "honest",
+          avatarUrl: "/avatars/personas/honest.png",
+        }),
+        agentConfig: JSON.stringify({ temperature: 0.7 }),
+        joinedAt: "2026-12-05T10:02:00.000Z",
+      });
+
+      const liveEntriesApp = createGameEntryRoutes(db, { store });
+      const zeroDbEntriesApp = createGameEntryRoutes(throwingDbProxy(), { store });
+
+      // 1. First miss writes only the requested slot inline and enqueues ONE durable SQS warm job
+      //    (leaving no volatile in-memory warm promises to be frozen on AWS Lambda).
+      const firstMiss = await liveEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+      );
+      expect(firstMiss.status).toBe(404);
+      expect(firstMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+      await flushPendingCloudDispatches();
+      await flushPendingCardPortraitWarms();
+
+      const afterFirstMiss = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      expect(afterFirstMiss).not.toBeNull();
+      const firstMap = (JSON.parse(afterFirstMiss!.body) as { payload: Record<string, unknown> })
+        .payload;
+      expect(Object.keys(firstMap)).toEqual(["cutout:player-1"]);
+      expect(sentBodies).toHaveLength(1);
+
+      const warmEnvelope = parseAsyncJobEnvelope(sentBodies[0]!);
+      expect(warmEnvelope).not.toBeNull();
+      expect(warmEnvelope!.kind).toBe("public_projection_refresh");
+      expect(warmEnvelope!.targetId).toBe(gildedGameId);
+      expect(warmEnvelope!.payload).toEqual({
+        transitionKind: "game_card_portraits_warm",
+        gameId: gildedGameId,
+        gameSlug: "gilded-alibi",
+      });
+
+      // 2. A rapid second miss for another sibling slot is deduplicated by the dispatch cooldown.
+      const secondMiss = await liveEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=cutout",
+      );
+      expect(secondMiss.status).toBe(404);
+      await flushPendingCloudDispatches();
+      expect(sentBodies).toHaveLength(1);
+
+      // 3. Running the queued SQS job in HouseJobWorker warms every remaining opening-cast slot.
+      const workerOutcome = await executeAsyncJob(db, warmEnvelope!);
+      expect(workerOutcome.kind).toBe("public_projection_refresh");
+      expect(workerOutcome.status).toBe("updated:1,deleted:0");
+
+      const afterWorker = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      const warmedMap = (JSON.parse(afterWorker!.body) as { payload: Record<string, unknown> })
+        .payload;
+      expect(Object.keys(warmedMap).sort()).toEqual([
+        "cutout:player-1",
+        "cutout:player-2",
+        "portrait:player-1",
+        "portrait:player-2",
+      ]);
+
+      // Every opening-cast portrait + cutout now hits S3 with 0 DB queries.
+      for (const [playerId, kind, expectedStatus] of [
+        ["player-1", "cutout", 404],
+        ["player-2", "cutout", 404],
+        ["player-1", "portrait", 200],
+        ["player-2", "portrait", 200],
+      ] as const) {
+        const hit = await zeroDbEntriesApp.request(
+          `http://localhost/api/game-entries/gilded-alibi/card/portrait/${playerId}?kind=${kind}`,
+        );
+        expect(hit.status).toBe(expectedStatus);
+        expect(hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      }
+
+      // 4. When only a single missing slot remains, filling it emits ZERO extra SQS jobs.
+      resetCardPortraitWarmDispatchCooldownForTests();
+      const partialEnvelope = JSON.parse(afterWorker!.body) as {
+        payload: Record<string, StoredPayload<Buffer> | null>;
+      };
+      delete partialEnvelope.payload["portrait:player-2"];
+      await store.put(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+        JSON.stringify(partialEnvelope),
+      );
+      const lastSlotMiss = await liveEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=portrait",
+      );
+      expect(lastSlotMiss.status).toBe(200);
+      await flushPendingCloudDispatches();
+      expect(sentBodies).toHaveLength(1);
+
+      // 5. Failure invalidation for additive game_card_portraits_warm never purges cached portraits.
+      await invalidateStalePublicProjectionsAfterFailure(
+        db,
+        { kind: "game_card_portraits_warm", gameId: gildedGameId, gameSlug: "gilded-alibi" },
+        { store },
+      );
+      expect(
+        await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
+      ).not.toBeNull();
+
+      // 6. Idle waiting public game warms its non-completed card-portraits projection via SQS worker.
+      const waitingGameId = "ffff6666-6666-4666-8666-666666666661";
+      const waitingSlug = "waiting-sqs-portrait-warm";
+      await db.insert(schema.games).values({
+        id: waitingGameId,
+        slug: waitingSlug,
+        gameKind: "influence",
+        status: "waiting",
+        config: JSON.stringify({ visibility: "public" }),
+        createdAt: "2026-12-08T00:00:00.000Z",
+      });
+      await db.insert(schema.gamePlayers).values([
+        {
+          id: "wait-p1",
+          gameId: waitingGameId,
+          persona: JSON.stringify({
+            name: "Waiting One",
+            personality: "Steady",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:01.000Z",
+        },
+        {
+          id: "wait-p2",
+          gameId: waitingGameId,
+          persona: JSON.stringify({
+            name: "Waiting Two",
+            personality: "Calm",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:02.000Z",
+        },
+      ]);
+      const waitingOutcome = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: waitingGameId,
+        payload: {
+          transitionKind: "game_card_portraits_warm",
+          gameId: waitingGameId,
+          gameSlug: waitingSlug,
+        },
+      });
+      expect(waitingOutcome.status).toBe("updated:1,deleted:0");
+      const waitingPortraitHit = await zeroDbEntriesApp.request(
+        `http://localhost/api/game-entries/${waitingSlug}/card/portrait/wait-p2?kind=portrait`,
+      );
+      expect(waitingPortraitHit.status).toBe(200);
+      expect(waitingPortraitHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(waitingPortraitHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+      // 7. Hidden/unlisted and malformed envelopes skip cleanly without writing S3 or rebuilding `all`.
+      const unlistedGameId = "ffff6666-6666-4666-8666-666666666662";
+      const unlistedSlug = "unlisted-sqs-portrait-warm";
+      await db.insert(schema.games).values({
+        id: unlistedGameId,
+        slug: unlistedSlug,
+        gameKind: "influence",
+        status: "waiting",
+        config: UNLISTED_CONFIG,
+        createdAt: "2026-12-08T00:00:00.000Z",
+      });
+      const unlistedOutcome = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: unlistedGameId,
+        payload: {
+          transitionKind: "game_card_portraits_warm",
+          gameId: unlistedGameId,
+          gameSlug: unlistedSlug,
+        },
+      });
+      expect(unlistedOutcome.status).toBe("updated:0,deleted:0");
+      expect(
+        await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits(unlistedSlug)),
+      ).toBeNull();
+
+      store.clear();
+      const malformedOutcome = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: "malformed",
+        payload: {
+          transitionKind: "game_card_portraits_warm",
+        },
+      });
+      expect(malformedOutcome.status).toBe("updated:0,deleted:0");
+      expect(store.size()).toBe(0);
+    } finally {
+      if (prevQueueUrl === undefined) {
+        delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      } else {
+        process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+      }
+      setCloudJobTransportForTests(null);
+      resetCardPortraitWarmDispatchCooldownForTests();
+    }
   });
 });

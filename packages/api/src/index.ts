@@ -92,6 +92,7 @@ import { createGameRoutes } from "./routes/games.js";
 import { createPublicGamesPageRoutes } from "./routes/public-games-page.js";
 import { PROJECTION_HEADER } from "./lib/public-projection-http.js";
 import { flushPendingPublicProjectionRefreshes } from "./services/public-read-projections.js";
+import { flushPendingCardPortraitWarms } from "./services/game-card-portraits.js";
 import { createProviderModelRoutes } from "./routes/provider-models.js";
 import {
   createAuthRoutes,
@@ -748,6 +749,7 @@ app.use("*", async (_c, next) => {
       flushPendingCloudDispatches(),
       flushPendingCloudWsPushes(),
       flushPendingPublicProjectionRefreshes(),
+      ...(isLambdaPlatform ? [flushPendingCardPortraitWarms()] : []),
     ]);
     // Projection refresh failures enqueue durable SQS retries from their catch
     // handler; drain any newly registered cloud dispatches before Lambda freezes.
