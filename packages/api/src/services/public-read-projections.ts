@@ -3874,8 +3874,10 @@ async function invalidateStaleKeysAfterFailure(
     try {
       await withSnapshotProjectionLock(db, "season-bundle", async () => {
         const lockedDeleteSet = new Set(seasonLockedKeys);
+        let requestedIndexDelete = false;
         let deletedIndex = false;
         if (lockedDeleteSet.has(PROJECTION_KEYS.seasonsIndex)) {
+          requestedIndexDelete = true;
           try {
             const cachedIndex = await tryReadPublicSeasonsIndexFromStore({ store });
             for (const season of cachedIndex?.seasons ?? []) {
@@ -3889,20 +3891,24 @@ async function invalidateStaleKeysAfterFailure(
           }
           // Delete seasons/index.json first so concurrent readers immediately
           // observe a freshness-gate miss even while sibling bundle deletes run.
-          await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsIndex)]);
+          const [indexDeleteResult] = await Promise.allSettled([
+            store.delete(PROJECTION_KEYS.seasonsIndex),
+          ]);
           lockedDeleteSet.delete(PROJECTION_KEYS.seasonsIndex);
-          deletedIndex = true;
+          deletedIndex = indexDeleteResult?.status === "fulfilled";
         }
+        let siblingDeleteRejected = false;
         if (lockedDeleteSet.size > 0) {
           const deleteResults = await Promise.allSettled(
             [...lockedDeleteSet].map((key) => store.delete(key)),
           );
-          if (!deletedIndex && deleteResults.some((result) => result.status === "rejected")) {
-            // A targeted season bundle or receipt-totals deletion failed while
-            // seasons/index.json remained intact; invalidate seasons/index.json
-            // under the same lock so stale objects cannot stay authorized.
-            await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsIndex)]);
-          }
+          siblingDeleteRejected = deleteResults.some((result) => result.status === "rejected");
+        }
+        if (!deletedIndex && (requestedIndexDelete || siblingDeleteRejected)) {
+          // Either the initial seasons/index.json deletion failed transiently or a
+          // targeted bundle/receipt-totals deletion failed; retry deleting
+          // seasons/index.json under the same lock so stale objects cannot stay authorized.
+          await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsIndex)]);
         }
       });
     } catch {

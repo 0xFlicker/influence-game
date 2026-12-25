@@ -7311,6 +7311,53 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(afterSelectiveFailSlugGames.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(await afterSelectiveFailSlugGames.text()).not.toContain(selectiveHideGameSlug);
 
+    // 6j. F-033: When broad invalidation includes seasons/index.json, a one-shot initial index
+    //     DELETE rejection followed by a persistent canonical bundle DELETE rejection MUST still
+    //     retry deleting seasons/index.json under the same advisory lock so both UUID and slug
+    //     reads return null.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    let indexDeleteAttempts = 0;
+    const flakyInitialIndexDeleteStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("Simulated broad invalidation refresh failure");
+      },
+      async delete(key: string) {
+        if (key === PROJECTION_KEYS.seasonsIndex) {
+          indexDeleteAttempts += 1;
+          if (indexDeleteAttempts === 1) {
+            throw new Error("Simulated transient initial seasons/index.json DELETE failure");
+          }
+        }
+        if (key === s1BundleKey) {
+          throw new Error("Simulated persistent canonical bundle DELETE failure");
+        }
+        return store.delete(key);
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "player_visibility_changed",
+        userId: visibleOwnerId,
+        userPublicId: visibleOwnerPublicId,
+      },
+      { store: flakyInitialIndexDeleteStore },
+    );
+    expect(indexDeleteAttempts).toBe(2);
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
     //    and resurrect an unpublished championship in public storage.
