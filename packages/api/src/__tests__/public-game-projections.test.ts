@@ -7219,6 +7219,98 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       seasonTotalPoints: 12,
     });
 
+    // F-029 (existing index): Even when seasons/index.json already exists before a failed
+    // totals PUT + DELETE, the failure path removes the existing index so stale totals cannot stay readable.
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    await store.put(
+      s2TotalsKey,
+      JSON.stringify({
+        schemaVersion: 1,
+        generatedAt: "2026-12-05T00:00:00.000Z",
+        seasonId: s2Uuid,
+        seasonSlug: s2Slug,
+        totalsByAgent: { [receiptAgentId]: 8888 },
+      }),
+    );
+    await refreshPublicSeasonBundleSnapshot(db, s2Slug, { store: failingTotalsStore });
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadSeasonReceiptTotalsFromStore(s2Slug, { store })).toBeNull();
+    expect(await tryZeroWakeReadSeasonGameReceipts(s2Slug, receiptGameSlug, { store })).toBeNull();
+
+    // 6i. F-032: When game_hidden resolves the season slug cleanly (leaving seasons/index.json
+    //     out of the initial target set) and selective bundle PUT + DELETE failures leave the
+    //     stale by-slug bundle behind, the locked cleanup MUST delete seasons/index.json so
+    //     neither UUID nor slug requests can read the hidden game from the surviving stale bundle.
+    const selectiveHideGameId = "77777777-7777-4777-8777-777777777761";
+    const selectiveHideGameSlug = "selective-bundle-delete-fail-game";
+    await db.insert(schema.games).values({
+      id: selectiveHideGameId,
+      slug: selectiveHideGameSlug,
+      seasonId: s1Uuid,
+      gameKind: "influence",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-03T19:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect((await store.get(s1BundleKey))!.body).toContain(selectiveHideGameSlug);
+
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T01:00:00.000Z" })
+      .where(eq(schema.games.id, selectiveHideGameId));
+    const selectiveBundleFailStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey) {
+          throw new Error("Simulated selective canonical bundle PUT failure");
+        }
+        return store.put(key, body);
+      },
+      async delete(key: string) {
+        if (key === s1BundleKey) {
+          throw new Error("Simulated selective canonical bundle DELETE failure");
+        }
+        return store.delete(key);
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "game_hidden",
+        gameId: selectiveHideGameId,
+        gameSlug: selectiveHideGameSlug,
+        seasonId: s1Uuid,
+      },
+      { store: selectiveBundleFailStore },
+    );
+    // Even though the stale canonical bundle survived its selective DELETE failure,
+    // seasons/index.json was invalidated under the lock so both UUID and slug reads reject it.
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+
+    const afterSelectiveFailUuidGames = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}/games`,
+    );
+    expect(afterSelectiveFailUuidGames.status).toBe(200);
+    expect(afterSelectiveFailUuidGames.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await afterSelectiveFailUuidGames.text()).not.toContain(selectiveHideGameSlug);
+    const afterSelectiveFailSlugGames = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22/games",
+    );
+    expect(afterSelectiveFailSlugGames.status).toBe(200);
+    expect(afterSelectiveFailSlugGames.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterSelectiveFailSlugGames.text()).not.toContain(selectiveHideGameSlug);
+
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
     //    and resurrect an unpublished championship in public storage.
@@ -7323,7 +7415,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(23);
+    expect(wakes).toBe(24);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {

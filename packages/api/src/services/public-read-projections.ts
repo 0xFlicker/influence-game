@@ -3874,6 +3874,7 @@ async function invalidateStaleKeysAfterFailure(
     try {
       await withSnapshotProjectionLock(db, "season-bundle", async () => {
         const lockedDeleteSet = new Set(seasonLockedKeys);
+        let deletedIndex = false;
         if (lockedDeleteSet.has(PROJECTION_KEYS.seasonsIndex)) {
           try {
             const cachedIndex = await tryReadPublicSeasonsIndexFromStore({ store });
@@ -3890,9 +3891,18 @@ async function invalidateStaleKeysAfterFailure(
           // observe a freshness-gate miss even while sibling bundle deletes run.
           await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsIndex)]);
           lockedDeleteSet.delete(PROJECTION_KEYS.seasonsIndex);
+          deletedIndex = true;
         }
         if (lockedDeleteSet.size > 0) {
-          await Promise.allSettled([...lockedDeleteSet].map((key) => store.delete(key)));
+          const deleteResults = await Promise.allSettled(
+            [...lockedDeleteSet].map((key) => store.delete(key)),
+          );
+          if (!deletedIndex && deleteResults.some((result) => result.status === "rejected")) {
+            // A targeted season bundle or receipt-totals deletion failed while
+            // seasons/index.json remained intact; invalidate seasons/index.json
+            // under the same lock so stale objects cannot stay authorized.
+            await Promise.allSettled([store.delete(PROJECTION_KEYS.seasonsIndex)]);
+          }
         }
       });
     } catch {
