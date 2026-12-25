@@ -141,6 +141,8 @@ export async function warmOpeningCastCardPortraits(
     skipKeys?: ReadonlySet<string>;
     budgetMs?: number;
     perSlotTimeoutMs?: number;
+    /** When true (durable SQS worker), preserve successfully merged slots and throw on retryable incomplete work so SQS redelivers remaining slots. */
+    throwOnIncomplete?: boolean;
   } = {},
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
@@ -207,11 +209,32 @@ export async function warmOpeningCastCardPortraits(
   const pendingIds = [...new Set(pendingSlots.map((slot) => slot.member.id))];
   const hasPendingCutout = pendingSlots.some((slot) => slot.kind === "cutout");
 
+  let incompleteReason: string | null = null;
+  let firstRetryableError: unknown = null;
+  const markIncomplete = (reason: string, error?: unknown) => {
+    if (!incompleteReason) incompleteReason = reason;
+    if (firstRetryableError === null && error !== undefined) {
+      firstRetryableError = error;
+    }
+  };
+  const throwIfIncomplete = () => {
+    if (options.throwOnIncomplete && incompleteReason) {
+      throw new Error(
+        `Card portrait warm incomplete for ${game.slug}: ${incompleteReason}`,
+        firstRetryableError !== null ? { cause: firstRetryableError } : undefined,
+      );
+    }
+  };
+
   let originalSeatRows: Array<{ id: string; persona: string }> = [];
   let originalCutoutSigById = new Map<string, string>();
   if (hasPendingCutout) {
     const preSigBudget = createSlotBudget();
-    if (preSigBudget.expired) return false;
+    if (preSigBudget.expired) {
+      markIncomplete("cutout signature budget expired");
+      throwIfIncomplete();
+      return false;
+    }
     try {
       [originalSeatRows, originalCutoutSigById] = await Promise.all([
         game.gameKind === "influence"
@@ -236,6 +259,8 @@ export async function warmOpeningCastCardPortraits(
       if (preSigBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
         // Timed out collecting cutout signatures; skip cutout warming rather than
         // holding permits or persisting unverifiable entries.
+        markIncomplete("cutout signature read timed out", error);
+        throwIfIncomplete();
         return false;
       }
       throw error;
@@ -251,7 +276,10 @@ export async function warmOpeningCastCardPortraits(
   // configured artwork capacity bound.
   for (const { member, kind, portraitKey } of pendingSlots) {
     const slotBudget = createSlotBudget();
-    if (slotBudget.expired) break;
+    if (slotBudget.expired) {
+      markIncomplete("card portrait warm budget expired");
+      break;
+    }
     try {
       const png = await renderGameCardPortraitPng(
         db,
@@ -264,15 +292,22 @@ export async function warmOpeningCastCardPortraits(
         nextEntries[portraitKey] = await storeImage(png);
       } else if (!slotBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs)) {
         nextEntries[portraitKey] = null;
+      } else {
+        markIncomplete(`timed out rendering ${portraitKey}`);
       }
-    } catch {
-      // Transient asset read or budget timeout: leave uncached instead of pinning a false 404.
+    } catch (error) {
+      // Transient asset read, storage write, or budget timeout: leave uncached
+      // instead of pinning a false 404 (and propagate to SQS when durable).
+      markIncomplete(`failed rendering ${portraitKey}`, error);
     } finally {
       slotBudget.dispose();
     }
   }
 
-  if (Object.keys(nextEntries).length === 0) return false;
+  if (Object.keys(nextEntries).length === 0) {
+    throwIfIncomplete();
+    return false;
+  }
 
   const mergeUnderLock = async (
     existing: Record<string, StoredPayload<Buffer> | null>,
@@ -297,6 +332,7 @@ export async function warmOpeningCastCardPortraits(
     const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
     const castBudget = createSlotBudget();
     if (castBudget.expired) {
+      markIncomplete("under-lock cast revalidation budget expired");
       return null;
     }
     let freshCast: EpisodeCast[];
@@ -312,6 +348,7 @@ export async function warmOpeningCastCardPortraits(
       ).slice(0, 4);
     } catch (error) {
       if (castBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+        markIncomplete("under-lock cast revalidation timed out", error);
         return null;
       }
       throw error;
@@ -319,6 +356,7 @@ export async function warmOpeningCastCardPortraits(
       castBudget.dispose();
     }
     if (castBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+      markIncomplete("under-lock cast revalidation timed out");
       return null;
     }
     const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
@@ -351,15 +389,21 @@ export async function warmOpeningCastCardPortraits(
           ]);
           canValidateCutouts =
             !lockSigBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs);
+          if (!canValidateCutouts) {
+            markIncomplete("under-lock cutout signature revalidation timed out");
+          }
         } catch (error) {
           if (lockSigBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
             canValidateCutouts = false;
+            markIncomplete("under-lock cutout signature revalidation timed out", error);
           } else {
             throw error;
           }
         } finally {
           lockSigBudget.dispose();
         }
+      } else {
+        markIncomplete("under-lock cutout signature revalidation budget expired");
       }
     }
     const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
@@ -399,7 +443,10 @@ export async function warmOpeningCastCardPortraits(
       }
       if (value === null) {
         const recheckBudget = createSlotBudget();
-        if (recheckBudget.expired) continue;
+        if (recheckBudget.expired) {
+          markIncomplete(`under-lock negative recheck budget expired for ${key}`);
+          continue;
+        }
         try {
           const recheckPng = await renderGameCardPortraitPng(
             tx,
@@ -408,14 +455,19 @@ export async function warmOpeningCastCardPortraits(
             kind,
             recheckBudget.signal ? { signal: recheckBudget.signal } : undefined,
           );
-          if (
-            recheckPng
-            || recheckBudget.signal?.aborted
-            || (deadlineMs !== null && Date.now() >= deadlineMs)
-          ) {
+          if (recheckPng) {
+            markIncomplete(`artwork became available during negative recheck for ${key}`);
             continue;
           }
-        } catch {
+          if (
+            recheckBudget.signal?.aborted
+            || (deadlineMs !== null && Date.now() >= deadlineMs)
+          ) {
+            markIncomplete(`under-lock negative recheck timed out for ${key}`);
+            continue;
+          }
+        } catch (error) {
+          markIncomplete(`under-lock negative recheck failed for ${key}`, error);
           continue;
         } finally {
           recheckBudget.dispose();
@@ -428,21 +480,26 @@ export async function warmOpeningCastCardPortraits(
     return changed ? merged : null;
   };
 
-  if (isCompletedPublic) {
-    return mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
-      db,
-      game,
-      "card-portraits",
-      mergeUnderLock,
-      storeOptions,
-    );
-  }
-  return mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
-    db,
-    game,
-    mergeUnderLock,
-    storeOptions,
-  );
+  const mergeOptions = options.throwOnIncomplete
+    ? { ...storeOptions, strictWrite: true }
+    : storeOptions;
+  const wrote = isCompletedPublic
+    ? await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+        db,
+        game,
+        "card-portraits",
+        mergeUnderLock,
+        mergeOptions,
+      )
+    : await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+        db,
+        game,
+        mergeUnderLock,
+        mergeOptions,
+      );
+
+  throwIfIncomplete();
+  return wrote;
 }
 
 /**

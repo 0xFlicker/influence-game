@@ -2229,10 +2229,18 @@ export async function mergeCompletedGameViewMapProjection<V>(
     existing: Record<string, V>,
     tx: DrizzleDB,
   ) => Record<string, V> | null | Promise<Record<string, V> | null>,
-  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+  options: Pick<ReadProjectionOptions, "store" | "now"> & { strictWrite?: boolean } = {},
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
-  return mergeCompletedGameViewMapToStore(db, store, game, view, mergeEntries, options.now?.() ?? new Date());
+  return mergeCompletedGameViewMapToStore(
+    db,
+    store,
+    game,
+    view,
+    mergeEntries,
+    options.now?.() ?? new Date(),
+    options.strictWrite ? { strictWrite: true } : undefined,
+  );
 }
 
 export async function readPublicNonCompletedGameEntryProjection(
@@ -2284,7 +2292,7 @@ export async function mergePublicNonCompletedCardPortraitsProjection<V>(
     existing: Record<string, V>,
     tx: DrizzleDB,
   ) => Record<string, V> | null | Promise<Record<string, V> | null>,
-  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+  options: Pick<ReadProjectionOptions, "store" | "now"> & { strictWrite?: boolean } = {},
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
   return mergePublicNonCompletedCardPortraitsToStore(
@@ -2293,6 +2301,7 @@ export async function mergePublicNonCompletedCardPortraitsProjection<V>(
     game,
     mergeEntries,
     options.now?.() ?? new Date(),
+    options.strictWrite ? { strictWrite: true } : undefined,
   );
 }
 
@@ -3222,6 +3231,7 @@ export async function refreshPublicProjectionsForTransition(
         store,
         budgetMs: 45_000,
         perSlotTimeoutMs: 10_000,
+        throwOnIncomplete: true,
       });
       if (warmed && isValidProjectionSlug(fullGame.slug)) {
         updatedKeys.push(

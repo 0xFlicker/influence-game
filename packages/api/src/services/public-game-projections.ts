@@ -235,6 +235,22 @@ async function storeGetJson<T>(
   }
 }
 
+async function storeGetJsonStrict<T>(
+  store: PublicProjectionStore,
+  key: string,
+  validate: (parsed: unknown) => parsed is T,
+): Promise<T | null> {
+  if (store.backend === "disabled") return null;
+  const entry = await store.get(key);
+  if (!entry) return null;
+  try {
+    const parsed: unknown = JSON.parse(entry.body);
+    return validate(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 async function storePutJson(
   store: PublicProjectionStore,
   key: string,
@@ -1881,6 +1897,7 @@ export async function mergeCompletedGameViewMapToStore<V>(
     tx: DrizzleDB,
   ) => Record<string, V> | null | Promise<Record<string, V> | null>,
   now = new Date(),
+  options: { strictWrite?: boolean } = {},
 ): Promise<boolean> {
   if (store.backend === "disabled") return false;
   if (
@@ -1917,7 +1934,9 @@ export async function mergeCompletedGameViewMapToStore<V>(
       return false;
     }
     const viewKey = GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view);
-    const current = await storeGetJson(store, viewKey, isCompletedGameViewEnvelope);
+    const current = options.strictWrite
+      ? await storeGetJsonStrict(store, viewKey, isCompletedGameViewEnvelope)
+      : await storeGetJson(store, viewKey, isCompletedGameViewEnvelope);
     const existing: Record<string, V> =
       current
       && current.gameId === fresh.id
@@ -1941,7 +1960,9 @@ export async function mergeCompletedGameViewMapToStore<V>(
       payload: merged,
     };
     await Promise.all([
-      storePutJson(store, viewKey, envelope),
+      options.strictWrite
+        ? store.put(viewKey, JSON.stringify(envelope))
+        : storePutJson(store, viewKey, envelope),
       writeCompletedGameIdIndexToStore(store, fresh),
     ]);
     return true;
@@ -2381,6 +2402,7 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
     tx: DrizzleDB,
   ) => Record<string, V> | null | Promise<Record<string, V> | null>,
   now = new Date(),
+  options: { strictWrite?: boolean } = {},
 ): Promise<boolean> {
   if (
     store.backend === "disabled"
@@ -2413,11 +2435,9 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
       return false;
     }
     const portraitsKey = GAME_PROJECTION_KEYS.publicNonCompletedGameCardPortraits(fresh.slug);
-    const current = await storeGetJson(
-      store,
-      portraitsKey,
-      isPublicNonCompletedCardPortraitsEnvelope,
-    );
+    const current = options.strictWrite
+      ? await storeGetJsonStrict(store, portraitsKey, isPublicNonCompletedCardPortraitsEnvelope)
+      : await storeGetJson(store, portraitsKey, isPublicNonCompletedCardPortraitsEnvelope);
     const existing: Record<string, V> =
       current
       && current.gameId === fresh.id
@@ -2448,7 +2468,9 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
       status: fresh.status,
     };
     await Promise.all([
-      storePutJson(store, portraitsKey, envelope),
+      options.strictWrite
+        ? store.put(portraitsKey, JSON.stringify(envelope))
+        : storePutJson(store, portraitsKey, envelope),
       isUuidShapedPublicIdentity(fresh.id)
         ? storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer)
         : Promise.resolve(),
