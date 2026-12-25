@@ -50,6 +50,7 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
   );
 
   let pathname = "/games";
+  let posthogToken = "ph-test";
   const accountPref: {
     analytics: boolean;
     advertising: boolean;
@@ -95,7 +96,7 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
     }),
   }));
   mock.module("@/lib/runtime-config", () => ({
-    useRuntimeConfig: () => ({ ready: true, POSTHOG_PROJECT_TOKEN: "ph-test" }),
+    useRuntimeConfig: () => ({ ready: true, POSTHOG_PROJECT_TOKEN: posthogToken }),
   }));
   mock.module("../components/analytics-preference", () => ({ AnalyticsPreference: () => null }));
 
@@ -220,12 +221,11 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
     // Release the held /games retain so the serialized chain can advance to /seasons's fresh retain
     for (const release of holdRetainResolvers) release();
     holdRetainResolvers = [];
-    await waitFor(() => expect(retainCalls).toHaveLength(3));
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, 25));
+    await waitFor(() => {
+      expect(retainCalls).toHaveLength(3);
+      expect(consent.getAnalyticsConsent().analytics).toBe(false);
+      expect(consent.getAnalyticsConsent().advertising).toBe(false);
     });
-    expect(consent.getAnalyticsConsent().analytics).toBe(false);
-    expect(consent.getAnalyticsConsent().advertising).toBe(false);
     expect(capturedPages.length).toBe(pagesBeforeRapidNav);
 
     // Step 2b already updated syncedAccountPref to analytics=false, advertising=false,
@@ -248,7 +248,10 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
     await act(async () => {
       consent.saveAnalyticsChoice({ analytics: true, advertising: true });
     });
-    await waitFor(() => expect(retainCalls).toHaveLength(callsBeforeOptIn + 2));
+    await waitFor(() => {
+      expect(retainCalls).toHaveLength(callsBeforeOptIn + 2);
+      expect(serverHasUa).toBe(true);
+    });
     expect(retainCalls[callsBeforeOptIn]).toMatchObject({
       explicit: true,
       analytics: true,
@@ -261,19 +264,31 @@ test("ProductAnalytics skips initial-mount retain, revalidates on navigation for
       advertising: true,
       expectedVersion: serverPref.version,
     });
-    expect(serverHasUa).toBe(true);
 
-    // 5. Reloading with a persisted touch already synced makes ZERO calls on initial mount!
-    attribution.retainCampaignTouch("?utm_campaign=launch&gclid=gclid-123");
+    // 5. Navigating to a UTM/gclid URL persists and syncs the touch once, keeps
+    //    webUserAgentSynced intact across same-route rerenders, and reloading with
+    //    that persisted touch already synced makes ZERO calls on initial mount!
     const callsBeforeTouch = retainCalls.length;
     dom.happyDOM.setURL("https://thehouse.game/season-1?utm_campaign=launch&gclid=gclid-123");
     pathname = "/season-1";
     view.rerender(<ProductAnalytics />);
-    await waitFor(() => expect(retainCalls.length).toBeGreaterThanOrEqual(callsBeforeTouch + 1));
+    await waitFor(() => {
+      const stored = attribution.getStoredCampaignAttribution();
+      expect(stored.lastNonDirectTouch?.clickId).toBe("gclid-123");
+      expect(attribution.getSyncedCampaignAttributionKey()).toBe(
+        `pub-zero-wake:${JSON.stringify(stored)}`,
+      );
+      expect(retainCalls.length).toBeGreaterThanOrEqual(callsBeforeTouch + 1);
+    });
+    const callsAfterTouch = retainCalls.length;
+    // Same-route effect rerun (e.g. runtime config resolving) after touch sync
+    // must not trigger a redundant UA sync because webUserAgentSynced was preserved.
+    posthogToken = "ph-test-2";
+    view.rerender(<ProductAnalytics />);
     await act(async () => {
       await new Promise((r) => setTimeout(r, 25));
     });
-    const callsAfterTouch = retainCalls.length;
+    expect(retainCalls).toHaveLength(callsAfterTouch);
 
     // Reload on direct URL with serverPref synced into /api/auth/me -> 0 calls on mount!
     accountPref.analytics = serverPref.analytics;

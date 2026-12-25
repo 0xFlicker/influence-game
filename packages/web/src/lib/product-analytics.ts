@@ -365,11 +365,11 @@ export function captureRequestFailure(properties: Properties): void {
   });
 }
 
-export function capturePage(pathname: string): void {
+export function capturePage(pathname: string, options?: { retainTouch?: boolean }): void {
   const mode = analyticsCaptureMode();
   if (mode === "off") return;
   const params = new URLSearchParams(location.search);
-  if (mode === "full") retainCampaignTouch(location.search);
+  if (mode === "full" && options?.retainTouch !== false) retainCampaignTouch(location.search);
   const firstTouchOnce = mode === "full"
     ? campaignTouchProperties(getStoredCampaignAttribution().firstTouch, "initial_")
     : {};

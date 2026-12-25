@@ -310,6 +310,7 @@ export function ProductAnalytics() {
         removeShareOpenTicket();
       }
       const currentConsent = getAnalyticsConsent();
+      let touchRetainedForCurrentUrl = false;
       if (active && (!publicId || token) && !internal && !privateRoute && location.hostname === "thehouse.game" && (currentConsent.analytics || currentConsent.advertising)) {
         bindCampaignAccount(publicId);
         const currentUrlKey = `${pathname}${location.search}`;
@@ -318,6 +319,7 @@ export function ProductAnalytics() {
             ? retainCampaignTouch(location.search)
             : getStoredCampaignAttribution();
         lastRetainedUrl.current = currentUrlKey;
+        touchRetainedForCurrentUrl = true;
         const hasRetainedTouch = Boolean(retained.firstTouch || retained.lastNonDirectTouch);
         const retainedJson = JSON.stringify(retained);
         const expectedVer = accountPreferenceVersion.current;
@@ -338,6 +340,11 @@ export function ProductAnalytics() {
             ...(prevSynced?.advertisingExplicit !== undefined
               ? { advertisingExplicit: prevSynced.advertisingExplicit }
               : {}),
+            ...(result.webUserAgentSynced !== undefined
+              ? { webUserAgentSynced: result.webUserAgentSynced }
+              : prevSynced?.webUserAgentSynced !== undefined
+                ? { webUserAgentSynced: prevSynced.webUserAgentSynced }
+                : {}),
           };
           if (!result.analytics && !result.advertising) {
             lastSyncedTouchKey.current = null;
@@ -364,7 +371,7 @@ export function ProductAnalytics() {
       const pageKey = `${pathname}:${afterInit.analytics ? "full" : "cookieless"}`;
       if (lastPageCapture.current !== pageKey) {
         lastPageCapture.current = pageKey;
-        capturePage(pathname);
+        capturePage(pathname, { retainTouch: !touchRetainedForCurrentUrl });
       }
       if (active && afterInit.recordings) recordBrowserSession(recordingAllowedPath(pathname));
     }).catch(() => {
