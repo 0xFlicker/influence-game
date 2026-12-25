@@ -24,6 +24,7 @@ import { gameHref } from "@/lib/game-links";
 import { agentPreparationHref } from "@/lib/agent-entry";
 import { AgentIssueNotice, agentIssue } from "./agent-issue";
 import { AgentForm } from "./agent-form";
+import { AgentRosterLimitStage } from "./agent-roster-limit-stage";
 import { pinSeasonCreationTarget } from "./season-creation-target";
 import {
   readEditorStorage,
@@ -305,62 +306,11 @@ export function AgentCreateContent({
     authenticated && rosterQuota.data && !rosterQuota.data.canCreate;
 
   if (quotaBlocked && rosterQuota.data) {
-    const quota = rosterQuota.data;
-    const isFree = quota.planId === "free";
     return (
-      <div className="mx-auto my-10 w-full max-w-xl px-4">
-        <section
-          role="status"
-          className="influence-panel rounded-2xl p-6 sm:p-8 space-y-5"
-        >
-          <div className="space-y-2">
-            <p className="text-xs font-semibold uppercase tracking-[0.16em] text-accent">
-              Agent Roster Limit
-            </p>
-            <h1 className="influence-phase-title text-2xl font-bold">
-              {quota.grandfatheredOverLimit
-                ? `You have ${quota.activeCount} active agents`
-                : `You’ve reached your ${quota.limit}-agent limit`}
-            </h1>
-            <p className="influence-copy text-sm leading-relaxed">
-              {isFree ? (
-                <>
-                  Free accounts can create up to{" "}
-                  <strong className="text-text-primary">{quota.limit}</strong>{" "}
-                  active agents. Your existing agents stay playable and
-                  editable — upgrade to{" "}
-                  <strong className="text-text-primary">Game Master Pass</strong>{" "}
-                  for up to 10 active agents, or archive an existing agent to
-                  free a slot.
-                </>
-              ) : (
-                <>
-                  Game Master Pass supports up to{" "}
-                  <strong className="text-text-primary">{quota.limit}</strong>{" "}
-                  active agents. Archive an existing agent to free a slot for a
-                  new one.
-                </>
-              )}
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-3 pt-1">
-            {isFree && (
-              <Link
-                href="/pricing"
-                className="influence-button-primary min-h-11 inline-flex items-center justify-center rounded-lg px-5 py-2.5 text-sm font-semibold"
-              >
-                Upgrade to Game Master Pass
-              </Link>
-            )}
-            <Link
-              href="/dashboard/agents"
-              className="influence-button-secondary min-h-11 inline-flex items-center justify-center rounded-lg px-4 py-2.5 text-sm"
-            >
-              Manage existing agents
-            </Link>
-          </div>
-        </section>
-      </div>
+      <AgentRosterLimitStage
+        quota={rosterQuota.data}
+        accountId={account?.id}
+      />
     );
   }
 

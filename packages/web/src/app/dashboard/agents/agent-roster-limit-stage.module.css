@@ -1,0 +1,718 @@
+.stage {
+  --ink: #efe8dc;
+  --muted: #b4b1a5;
+  --subtle: #7f7a6d;
+  --rule: #514a3b;
+  --gold: #dec294;
+  --gold-bright: #edd8a5;
+  --obsidian: #050508;
+
+  position: relative;
+  flex: 1 1 auto;
+  width: 100%;
+  background: var(--obsidian);
+  color: var(--ink);
+  padding-bottom: calc(64px + var(--consent-banner-height, 0px));
+}
+
+/* Full-bleed atmospheric hall dissolving into pure obsidian — zero enclosing card box */
+.heroBackdrop {
+  position: relative;
+  width: 100%;
+  overflow: hidden;
+  background-color: var(--obsidian);
+}
+
+.heroBackdrop::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background:
+    linear-gradient(
+      180deg,
+      rgba(5, 5, 8, 0.34) 0%,
+      rgba(5, 5, 8, 0.62) 52%,
+      rgba(5, 5, 8, 0.94) 84%,
+      #050508 100%
+    ),
+    radial-gradient(
+      90% 80% at 50% 0%,
+      rgba(5, 5, 8, 0.12) 0%,
+      rgba(5, 5, 8, 0.82) 100%
+    ),
+    url("/agent-creation-hall.webp") center top / cover no-repeat;
+  pointer-events: none;
+}
+
+.container {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  max-width: 1120px;
+  margin: 0 auto;
+  padding: 0 20px;
+}
+
+.headerInner {
+  padding-top: clamp(40px, 7vw, 76px);
+  padding-bottom: clamp(28px, 4vw, 44px);
+}
+
+.eyebrow {
+  margin: 0;
+  color: var(--gold);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  font-variant-numeric: tabular-nums;
+}
+
+.title {
+  margin: 12px 0 0;
+  font-family: Georgia, serif;
+  font-weight: 400;
+  font-size: clamp(32px, 5vw, 50px);
+  line-height: 1.08;
+  letter-spacing: -0.015em;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+
+.lead {
+  margin: 16px 0 0;
+  max-width: 58ch;
+  color: var(--muted);
+  font-size: 15px;
+  line-height: 1.65;
+}
+
+.lead strong {
+  color: var(--ink);
+  font-weight: 600;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 14px 24px;
+  margin-top: 26px;
+}
+
+.primaryCta {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  padding: 10px 22px;
+  border: 1px solid #f0ddae;
+  border-radius: 4px;
+  background: linear-gradient(115deg, #edd8a5, #d6b571);
+  color: #1a140b;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  text-decoration: none;
+  transition: filter 150ms ease, transform 150ms ease;
+}
+
+.primaryCta:hover {
+  filter: brightness(1.06);
+}
+
+.primaryCta:active {
+  transform: translateY(1px);
+}
+
+.primaryCta:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 3px;
+}
+
+.secondaryLink {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 44px;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 500;
+  text-decoration: none;
+  border-bottom: 1px solid rgba(222, 194, 148, 0.42);
+  padding-bottom: 2px;
+  transition: color 150ms ease, border-color 150ms ease;
+}
+
+.secondaryLink:hover {
+  color: var(--gold-bright);
+  border-bottom-color: var(--gold-bright);
+}
+
+.secondaryLink:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 4px;
+  border-radius: 2px;
+}
+
+/* Razor-thin bronze hairline dividing header and cast floor */
+.divider {
+  border: 0;
+  border-top: 1px solid var(--rule);
+  margin: 0;
+}
+
+.castSection {
+  padding-top: 24px;
+}
+
+.castBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px 16px;
+  margin-bottom: 24px;
+}
+
+.castTitleGroup {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px 12px;
+}
+
+.castHeading {
+  margin: 0;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+}
+
+.castSubcount {
+  color: var(--subtle);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+.statusNotice {
+  margin: 0 0 20px;
+  padding: 12px 16px;
+  border-left: 2px solid var(--gold);
+  background: rgba(222, 194, 148, 0.06);
+  color: var(--ink);
+  font-size: 13px;
+  line-height: 1.5;
+}
+
+/* Pagination controls — desktop header & mobile footer */
+.pagination {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.pageButton {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 44px;
+  min-height: 44px;
+  padding: 0 10px;
+  border: 1px solid rgba(222, 194, 148, 0.28);
+  border-radius: 4px;
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--ink);
+  font-size: 15px;
+  cursor: pointer;
+  transition: background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+
+.pageButton:hover:not(:disabled) {
+  background: rgba(222, 194, 148, 0.1);
+  border-color: rgba(222, 194, 148, 0.56);
+  color: var(--gold-bright);
+}
+
+.pageButton:disabled {
+  opacity: 0.34;
+  cursor: not-allowed;
+}
+
+.pageButton:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 2px;
+}
+
+.pageCounter {
+  min-width: 48px;
+  text-align: center;
+  color: var(--muted);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.06em;
+}
+
+.pageDots {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin: 0 4px;
+}
+
+.pageDot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 36px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+
+.pageDot::after {
+  content: "";
+  width: 16px;
+  height: 2px;
+  border-radius: 999px;
+  background: rgba(180, 177, 165, 0.32);
+  transition: background-color 150ms ease, width 150ms ease;
+}
+
+.pageDot[aria-current="page"]::after {
+  width: 22px;
+  background: var(--gold);
+}
+
+.pageDot:hover::after {
+  background: rgba(222, 194, 148, 0.72);
+}
+
+.pageDot:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 1px;
+  border-radius: 3px;
+}
+
+/* Open-floor cast stage — touch-action pan-y allows native vertical scroll + horizontal swipe */
+.castViewport {
+  touch-action: pan-y;
+  outline: none;
+}
+
+.castGrid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 32px 28px;
+  align-items: end;
+}
+
+.castGrid[data-count="1"] {
+  grid-template-columns: minmax(0, 340px);
+  justify-content: center;
+}
+
+.castGrid[data-count="2"] {
+  grid-template-columns: repeat(2, minmax(0, 360px));
+  justify-content: center;
+}
+
+/* Each agent stands directly on the dark stage — NO card box */
+.castFigure {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  min-width: 0;
+  animation: stageReveal 220ms ease-out;
+}
+
+@keyframes stageReveal {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.artStage {
+  position: relative;
+  width: 100%;
+  height: 330px;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+/* Soft warm floor pool directly under the character */
+.artStage::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  bottom: 0;
+  width: min(86%, 280px);
+  height: 54px;
+  transform: translateX(-50%);
+  background: radial-gradient(
+    ellipse at center,
+    rgba(222, 194, 148, 0.2) 0%,
+    rgba(222, 194, 148, 0.07) 44%,
+    transparent 74%
+  );
+  pointer-events: none;
+}
+
+.artLink {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  width: 100%;
+  height: 100%;
+  text-decoration: none;
+  border-radius: 6px;
+}
+
+.artLink:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 4px;
+}
+
+.artImage {
+  max-width: 100%;
+  max-height: 100%;
+  width: auto;
+  height: 100%;
+  object-fit: contain;
+  object-position: bottom center;
+  user-select: none;
+  -webkit-user-drag: none;
+  transition: transform 220ms ease, filter 220ms ease;
+}
+
+.artLink:hover .artImage {
+  transform: translateY(-3px);
+  filter: brightness(1.04);
+}
+
+/* Prominent top-right (×) Archive CTA — always visible for desktop & touch */
+.archiveButton {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 999px;
+  border: 1px solid rgba(222, 194, 148, 0.36);
+  background: rgba(12, 11, 10, 0.82);
+  color: var(--ink);
+  cursor: pointer;
+  backdrop-filter: blur(8px);
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.55);
+  transition:
+    background-color 150ms ease,
+    border-color 150ms ease,
+    color 150ms ease,
+    transform 150ms ease;
+}
+
+.archiveButton:hover:not(:disabled) {
+  background: rgba(153, 27, 27, 0.32);
+  border-color: rgba(248, 113, 113, 0.78);
+  color: #fecaca;
+  transform: scale(1.05);
+}
+
+.archiveButton:active:not(:disabled) {
+  transform: scale(0.96);
+}
+
+.archiveButton:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.archiveButton:focus-visible {
+  outline: 2px solid #fca5a5;
+  outline-offset: 3px;
+}
+
+.archiveIcon {
+  width: 18px;
+  height: 18px;
+}
+
+.caption {
+  margin-top: 16px;
+  max-width: 100%;
+  padding: 0 6px;
+}
+
+.agentNameLink {
+  display: inline-block;
+  font-family: Georgia, serif;
+  font-weight: 400;
+  font-size: 22px;
+  line-height: 1.25;
+  color: var(--ink);
+  text-decoration: none;
+  overflow-wrap: anywhere;
+  transition: color 150ms ease;
+}
+
+.agentNameLink:hover {
+  color: var(--gold-bright);
+}
+
+.agentNameLink:focus-visible {
+  outline: 2px solid var(--gold-bright);
+  outline-offset: 3px;
+  border-radius: 2px;
+}
+
+.agentMeta {
+  margin: 5px 0 0;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+/* Mobile-friendly footer pager + swipe hint */
+.mobilePagerFooter {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin-top: 28px;
+}
+
+.swipeHint {
+  margin: 0;
+  color: var(--subtle);
+  font-size: 12px;
+  letter-spacing: 0.04em;
+}
+
+/* Loading & error states — unboxed, matching stage height to avoid reflow */
+.skeletonFigure {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+}
+
+.skeletonArt {
+  width: min(72%, 200px);
+  height: 330px;
+  border-radius: 999px 999px 18px 18px;
+  background: linear-gradient(
+    180deg,
+    rgba(222, 194, 148, 0.07) 0%,
+    rgba(222, 194, 148, 0.02) 72%,
+    transparent 100%
+  );
+  animation: skeletonPulse 1.6s ease-in-out infinite;
+}
+
+.skeletonName {
+  width: 132px;
+  height: 20px;
+  border-radius: 3px;
+  background: rgba(239, 232, 220, 0.08);
+}
+
+.skeletonMeta {
+  width: 104px;
+  height: 12px;
+  border-radius: 3px;
+  background: rgba(180, 177, 165, 0.07);
+}
+
+@keyframes skeletonPulse {
+  0%, 100% { opacity: 0.55; }
+  50% { opacity: 1; }
+}
+
+.castMessage {
+  padding: 36px 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.retryButton {
+  min-height: 44px;
+  padding: 8px 16px;
+  border: 1px solid var(--rule);
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink);
+  font-size: 13px;
+  cursor: pointer;
+}
+
+.retryButton:hover {
+  border-color: var(--gold);
+  color: var(--gold-bright);
+}
+
+/* Confirmation dialog footer actions (reuses AgentWorkspacePanel) */
+.confirmBody {
+  margin: 0;
+  color: var(--muted);
+  font-size: 14px;
+  line-height: 1.55;
+}
+
+.confirmError {
+  margin: 12px 0 0;
+  color: #fca5a5;
+  font-size: 13px;
+}
+
+.confirmActions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 10px;
+  margin-top: 20px;
+}
+
+.confirmCancel,
+.confirmArchive {
+  min-height: 44px;
+  padding: 8px 16px;
+  border-radius: 4px;
+  font-size: 14px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.confirmCancel {
+  border: 1px solid var(--rule);
+  background: transparent;
+  color: var(--ink);
+}
+
+.confirmCancel:hover:not(:disabled) {
+  border-color: var(--gold);
+}
+
+.confirmArchive {
+  border: 1px solid rgba(248, 113, 113, 0.56);
+  background: rgba(185, 28, 28, 0.28);
+  color: #fee2e2;
+  font-weight: 600;
+}
+
+.confirmArchive:hover:not(:disabled) {
+  background: rgba(185, 28, 28, 0.44);
+  border-color: rgba(248, 113, 113, 0.85);
+}
+
+.confirmCancel:disabled,
+.confirmArchive:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+@media (max-width: 959px) {
+  .castGrid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 28px 20px;
+  }
+
+  .castGrid[data-count="1"] {
+    grid-template-columns: minmax(0, 320px);
+  }
+
+  .artStage,
+  .skeletonArt {
+    height: 295px;
+  }
+}
+
+@media (max-width: 639px) {
+  .container {
+    padding: 0 18px;
+  }
+
+  .headerInner {
+    padding-top: 28px;
+    padding-bottom: 24px;
+  }
+
+  .actions {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 12px;
+  }
+
+  .primaryCta {
+    width: 100%;
+  }
+
+  .secondaryLink {
+    align-self: flex-start;
+  }
+
+  .castBar {
+    margin-bottom: 16px;
+  }
+
+  .desktopPagination {
+    display: none;
+  }
+
+  .castGrid,
+  .castGrid[data-count="1"],
+  .castGrid[data-count="2"] {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 20px;
+  }
+
+  .artStage,
+  .skeletonArt {
+    height: clamp(240px, 42dvh, 320px);
+  }
+
+  .archiveButton {
+    top: 4px;
+    right: 4px;
+    width: 46px;
+    height: 46px;
+  }
+}
+
+@media (min-width: 640px) {
+  .mobilePagerFooter {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .castFigure,
+  .skeletonArt,
+  .artImage,
+  .archiveButton,
+  .primaryCta {
+    animation: none;
+    transition: none;
+  }
+}
