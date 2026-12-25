@@ -22,6 +22,7 @@ import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
 import { createProductionStudioRoutes } from "../routes/production-studio.js";
 import { createRenderJobRoutes } from "../routes/render-jobs.js";
 import {
+  computeFixedVisualSceneMillicredits,
   CreditAccountPausedError,
   CreditMeteringInputError,
   ensureCreditAccount,
@@ -36,7 +37,10 @@ import {
   recordDirectLedgerEntry,
   releaseCreditHold,
   reserveCreditHold,
+  roundMillicreditsToWholeCredit,
   settleCreditHold,
+  transferCreditHoldPortion,
+  visualScenePanelCount,
 } from "../services/credit-metering.js";
 import { setPayloadObjectStoreForTests, storeBinary, storeJson } from "../services/payload-storage.js";
 import { freezeProductionSelection } from "../services/production-export-selection.js";
@@ -1190,5 +1194,291 @@ describe("render_jobs and visual_repair_jobs SQL cost rollups & metering integra
     expect(spendAfter.activeHolds).toBe(0);
     expect(spendAfter.providerCostMicrousd).toBe(40_000);
     expect(spendAfter.settledMillicredits).toBe(8_000);
+  });
+
+  test("visual scene pricing scales by panelCount (crops + harmonization) and uncachedWolfForms with exact whole-credit fixed pricing", () => {
+    expect(visualScenePanelCount(0)).toBe(1);
+    expect(visualScenePanelCount(4)).toBe(1);
+    expect(visualScenePanelCount(5)).toBe(2);
+    expect(visualScenePanelCount(8)).toBe(2);
+    expect(visualScenePanelCount(9)).toBe(3);
+
+    // 1-panel NB3: $0.068 image + $0.040 localization = $0.108 -> 21,600 mCr min -> 27,000 mCr (27 cr) fixed @ 1.25x
+    const onePanel = estimateVisualSceneQuote({
+      imageModel: "google:gemini-nano-banana-3",
+      sceneCount: 1,
+      panelCount: 1,
+    });
+    expect(onePanel.estimatedProviderCostMicrousd).toBe(108_000);
+    expect(onePanel.minMillicredits).toBe(21_600);
+    expect(computeFixedVisualSceneMillicredits({ imageModel: "google:gemini-nano-banana-3", panelCount: 1 })).toBe(27_000);
+
+    // 2-panel NB3 (5-8p Village): 3 passes x ($0.072 + $0.060) = $0.396 -> 79,200 mCr min -> 99,000 mCr (99 cr) fixed
+    const twoPanel = estimateVisualSceneQuote({
+      imageModel: "google:gemini-nano-banana-3",
+      sceneCount: 1,
+      panelCount: 2,
+    });
+    expect(twoPanel.estimatedProviderCostMicrousd).toBe(396_000);
+    expect(twoPanel.minMillicredits).toBe(79_200);
+    expect(computeFixedVisualSceneMillicredits({ imageModel: "google:gemini-nano-banana-3", panelCount: 2 })).toBe(99_000);
+
+    // 3-panel NB3 (9-12p Influence): 4 passes x $0.132 = $0.528 -> 105,600 mCr min -> 132,000 mCr (132 cr) fixed
+    const threePanel = estimateVisualSceneQuote({
+      imageModel: "google:gemini-nano-banana-3",
+      sceneCount: 1,
+      panelCount: 3,
+    });
+    expect(threePanel.estimatedProviderCostMicrousd).toBe(528_000);
+    expect(threePanel.minMillicredits).toBe(105_600);
+    expect(computeFixedVisualSceneMillicredits({ imageModel: "google:gemini-nano-banana-3", panelCount: 3 })).toBe(132_000);
+
+    // 1-panel NB3 + 2 uncached wolf forms: $0.108 + 2 x $0.088 = $0.284 -> 56,800 mCr min -> 71,000 mCr (27 + 44 cr)
+    const wolfScene = estimateVisualSceneQuote({
+      imageModel: "google:gemini-nano-banana-3",
+      sceneCount: 1,
+      panelCount: 1,
+      uncachedWolfForms: 2,
+    });
+    expect(wolfScene.estimatedProviderCostMicrousd).toBe(284_000);
+    expect(wolfScene.minMillicredits).toBe(56_800);
+    expect(
+      computeFixedVisualSceneMillicredits({
+        imageModel: "google:gemini-nano-banana-3",
+        panelCount: 1,
+        uncachedWolfForms: 2,
+      }),
+    ).toBe(71_000);
+
+    // Harmonize-only, verify-only (F-004: single saved-panorama localization, not panelCount+1), and forms-only modes
+    expect(
+      estimateVisualSceneQuote({ imageModel: "google:gemini-nano-banana-3", mode: "harmonize" })
+        .estimatedProviderCostMicrousd,
+    ).toBe(132_000);
+    expect(
+      estimateVisualSceneQuote({ mode: "verify", panelCount: 1 }).estimatedProviderCostMicrousd,
+    ).toBe(40_000);
+    const verifyLargeCast = estimateVisualSceneQuote({ mode: "verify", panelCount: 3 });
+    expect(verifyLargeCast.estimatedProviderCostMicrousd).toBe(60_000);
+    expect(verifyLargeCast.maxHoldMillicredits).toBe(24_000);
+    expect(
+      estimateVisualSceneQuote({ mode: "forms", uncachedWolfForms: 2 })
+        .estimatedProviderCostMicrousd,
+    ).toBe(176_000);
+  });
+
+  test("credit_enforced settlements round to nearest whole credit while admin_metered telemetry stays exact", async () => {
+    expect(roundMillicreditsToWholeCredit(0)).toBe(0);
+    expect(roundMillicreditsToWholeCredit(250)).toBe(1_000);
+    expect(roundMillicreditsToWholeCredit(73_512)).toBe(74_000);
+    expect(roundMillicreditsToWholeCredit(69_240)).toBe(69_000);
+
+    const customerId = "whole-credit-customer";
+    await ensureCreditAccount(db, customerId, { isProducer: false });
+    await recordDirectLedgerEntry(db, {
+      userId: customerId,
+      operationKind: "audio_track",
+      targetId: "pack-whole",
+      entryType: "purchase",
+      billedMillicredits: 200_000,
+      pricingSource: "stripe",
+    });
+
+    // 367,560 micro-USD -> 73,512 mCr raw -> 74,000 mCr (74 cr) whole-credit debit
+    const holdUp = await reserveCreditHold(db, {
+      idempotencyKey: "whole-round-up",
+      userId: customerId,
+      operationKind: "audio_track",
+      targetId: "track-up",
+      holdMillicredits: 100_000,
+    });
+    const settledUp = await settleCreditHold(db, {
+      holdId: holdUp.hold.id,
+      providerCostMicrousd: 367_560,
+      pricingSource: "audio-provider",
+    });
+    expect(settledUp.ledgerEntry.billedMillicredits).toBe(74_000);
+    expect(settledUp.ledgerEntry.providerCostMicrousd).toBe(367_560);
+    expect(settledUp.account.purchasedMillicredits).toBe(126_000);
+
+    // 346,200 micro-USD -> 69,240 mCr raw -> 69,000 mCr (69 cr) whole-credit debit
+    const holdDown = await reserveCreditHold(db, {
+      idempotencyKey: "whole-round-down",
+      userId: customerId,
+      operationKind: "audio_track",
+      targetId: "track-down",
+      holdMillicredits: 100_000,
+    });
+    const settledDown = await settleCreditHold(db, {
+      holdId: holdDown.hold.id,
+      providerCostMicrousd: 346_200,
+      pricingSource: "audio-provider",
+    });
+    expect(settledDown.ledgerEntry.billedMillicredits).toBe(69_000);
+    expect(settledDown.account.purchasedMillicredits).toBe(57_000);
+
+    // Fractional maxBilledMillicredits cap (5,500 mCr) floors to 5,000 mCr (never exceeds cap)
+    const holdCap = await reserveCreditHold(db, {
+      idempotencyKey: "whole-cap-floor",
+      userId: customerId,
+      operationKind: "visual_scene",
+      targetId: "scene-cap",
+      holdMillicredits: 10_000,
+    });
+    const settledCap = await settleCreditHold(db, {
+      holdId: holdCap.hold.id,
+      providerCostMicrousd: 50_000,
+      maxBilledMillicredits: 5_500,
+      pricingSource: "visual-retry-cap",
+    });
+    expect(settledCap.ledgerEntry.billedMillicredits).toBe(5_000);
+    expect(settledCap.account.purchasedMillicredits).toBe(52_000);
+
+    // Legacy fractional balance drain floors collectible to whole credits (5,248 -> 5,000 mCr)
+    const legacyUser = "whole-credit-legacy-dust";
+    await ensureCreditAccount(db, legacyUser, { isProducer: false });
+    await db
+      .update(schema.creditAccounts)
+      .set({ grantMillicredits: 5_248, purchasedMillicredits: 0 })
+      .where(eq(schema.creditAccounts.userId, legacyUser));
+    const dustHold = await reserveCreditHold(db, {
+      idempotencyKey: "whole-dust-drain",
+      userId: legacyUser,
+      operationKind: "visual_scene",
+      targetId: "scene-dust",
+      holdMillicredits: 5_000,
+    });
+    const dustSettled = await settleCreditHold(db, {
+      holdId: dustHold.hold.id,
+      providerCostMicrousd: 50_000, // 10,000 mCr raw > 5,248 balance
+      pricingSource: "visual-provider",
+    });
+    expect(dustSettled.ledgerEntry.billedMillicredits).toBe(5_000);
+    expect(dustSettled.account.grantMillicredits).toBe(248);
+
+    // admin_metered telemetry preserves exact millicredits (73,512 mCr)
+    const adminId = "whole-credit-admin";
+    await ensureCreditAccount(db, adminId, { isProducer: true });
+    const adminHold = await reserveCreditHold(db, {
+      idempotencyKey: "whole-admin-exact",
+      userId: adminId,
+      operationKind: "audio_track",
+      targetId: "track-admin",
+      holdMillicredits: 100_000,
+      isProducer: true,
+    });
+    const adminSettled = await settleCreditHold(db, {
+      holdId: adminHold.hold.id,
+      providerCostMicrousd: 367_560,
+      pricingSource: "audio-provider",
+    });
+    expect(adminSettled.ledgerEntry.entryType).toBe("admin_telemetry");
+    expect(adminSettled.ledgerEntry.billedMillicredits).toBe(73_512);
+  });
+
+  test("F-020: transferred pre-cutoff hold tranche preserves protected expired grant without letting post-cutoff base raid sibling protected funds", async () => {
+    const userId = "f020-tranche-isolation-user";
+    await ensureCreditAccount(db, userId, { isProducer: false });
+    const cutoff = new Date(Date.now() - 5_000);
+    const preCutoffAt = new Date(cutoff.getTime() - 2_000);
+
+    // Account has 121 cr protected expired grant backing two pre-cutoff holds (H1=71cr, H3=50cr)
+    // and 0 purchased/active grant.
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        billingMode: "credit_enforced",
+        grantMillicredits: 121_000,
+        purchasedMillicredits: 27_000,
+        heldMillicredits: 0,
+        protectedExpiredGrantMillicredits: 0,
+        protectedExpiredGrantCutoffAt: null,
+      })
+      .where(eq(schema.creditAccounts.userId, userId));
+
+    const h1 = await reserveCreditHold(db, {
+      idempotencyKey: "f020-h1",
+      userId,
+      operationKind: "visual_scene",
+      targetId: "scene-h1",
+      holdMillicredits: 71_000,
+      fixedPrice: true,
+    });
+    const h3 = await reserveCreditHold(db, {
+      idempotencyKey: "f020-h3",
+      userId,
+      operationKind: "visual_scene",
+      targetId: "scene-h3",
+      holdMillicredits: 50_000,
+      fixedPrice: true,
+    });
+    await db
+      .update(schema.creditHolds)
+      .set({ createdAt: preCutoffAt })
+      .where(eq(schema.creditHolds.id, h1.hold.id));
+    await db
+      .update(schema.creditHolds)
+      .set({ createdAt: preCutoffAt })
+      .where(eq(schema.creditHolds.id, h3.hold.id));
+
+    // Mark the 121 cr monthly grant as protected expired with cutoff after H1/H3.
+    await db
+      .update(schema.creditAccounts)
+      .set({
+        protectedExpiredGrantMillicredits: 121_000,
+        protectedExpiredGrantCutoffAt: cutoff,
+      })
+      .where(eq(schema.creditAccounts.userId, userId));
+
+    // Post-cutoff sibling H2 reserves 27 cr base from purchased balance (createdAt > cutoff).
+    const h2 = await reserveCreditHold(db, {
+      idempotencyKey: "f020-h2",
+      userId,
+      operationKind: "visual_scene",
+      targetId: "scene-h2",
+      holdMillicredits: 27_000,
+      fixedPrice: true,
+    });
+    expect(h2.hold.createdAt.getTime()).toBeGreaterThan(cutoff.getTime());
+
+    // Transfer 44 cr wolf-form tranche from pre-cutoff H1 -> post-cutoff H2, then release H1's 27 cr base.
+    const xfer = await transferCreditHoldPortion(db, {
+      fromHoldId: h1.hold.id,
+      toHoldId: h2.hold.id,
+      transferMillicredits: 44_000,
+    });
+    expect(xfer.transferredMillicredits).toBe(44_000);
+    const releasedH1 = await releaseCreditHold(db, { holdId: h1.hold.id });
+    // H1's 27 cr base is swept; H2's 44 cr transferred tranche + H3's 50 cr = 94 cr remain protected!
+    expect(releasedH1?.account.protectedExpiredGrantMillicredits).toBe(94_000);
+    expect(releasedH1?.account.grantMillicredits).toBe(94_000);
+
+    // Retain all 27 cr purchased credits alongside the 94 cr protected expired grant (44 cr
+    // transferred tranche on H2 + 50 cr on H3). Because `maxProtectedForHoldMc` caps H2's
+    // protected consumption strictly at 44 cr, settling H2 (71 cr) MUST debit exactly 44 cr
+    // from protected expired grant and 27 cr from purchased credits, leaving H3's 50 cr intact!
+    // (Without `maxProtectedForHoldMc`, H2 would greedily consume 71 cr from protected grant.)
+    const settledH2 = await settleCreditHold(db, {
+      holdId: h2.hold.id,
+      providerCostMicrousd: 100_000,
+      pricingSource: "visual-render-journal",
+    });
+    expect(settledH2.ledgerEntry.billedMillicredits).toBe(71_000);
+    expect(settledH2.ledgerEntry.monthlyDeltaMillicredits).toBe(-44_000);
+    expect(settledH2.ledgerEntry.purchasedDeltaMillicredits).toBe(-27_000);
+    expect(settledH2.account.grantMillicredits).toBe(50_000);
+    expect(settledH2.account.purchasedMillicredits).toBe(0);
+    expect(settledH2.account.protectedExpiredGrantMillicredits).toBe(50_000);
+
+    // H3's 50 cr protected expired grant remains completely intact and settles in full!
+    const settledH3 = await settleCreditHold(db, {
+      holdId: h3.hold.id,
+      providerCostMicrousd: 100_000,
+      pricingSource: "visual-render-journal",
+    });
+    expect(settledH3.ledgerEntry.billedMillicredits).toBe(50_000);
+    expect(settledH3.account.grantMillicredits).toBe(0);
+    expect(settledH3.account.protectedExpiredGrantMillicredits).toBe(0);
+    expect(settledH3.account.protectedExpiredGrantCutoffAt).toBeNull();
   });
 });

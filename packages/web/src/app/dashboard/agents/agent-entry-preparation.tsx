@@ -4,6 +4,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
+  modelPricingTier,
+  quoteFrontierSeatCredits,
+} from "@influence/engine/game-model-routing";
+import {
   ApiError,
   clearAgentEntryIntent,
   getAgent,
@@ -14,6 +18,7 @@ import {
   listSeasons,
   updateAgent,
   type AgentProfileWriteParams,
+  type ProviderModelInventoryEntry,
   type SavedAgent,
 } from "@/lib/api";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
@@ -128,6 +133,7 @@ async function readLobby(gameId: string, agentId: string) {
   return {
     ...identity,
     name: gameDisplayName(game),
+    playerCount: game.playerCount,
     status: game.status,
     closed,
     full: game.players.length >= game.playerCount,
@@ -171,12 +177,21 @@ export function AgentEntryPreparation({
   const [missingLobby, setMissingLobby] = useState(false);
   const [loadError, setLoadError] = useAgentIssue("load");
   const [entryError, setEntryError] = useState<string | null>(null);
+  const [insufficientCredits, setInsufficientCredits] = useState<{
+    requiredCredits: number;
+    availableCredits: number;
+  } | null>(null);
+  const [preferDefaultModel, setPreferDefaultModel] = useState(false);
   const [activity, setActivity] = useState<string | null>(null);
   const [cancelled, setCancelled] = useState(false);
   const [submittedHere, setSubmittedHere] = useState(false);
+  const [modelInventory, setModelInventory] = useState<ProviderModelInventoryEntry[] | null>(null);
+  const [inventoryStatus, setInventoryStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
   const joining = useRef(false);
   const tried = useRef(false);
   const cancelling = useRef(false);
+  const primaryActionRef = useRef<HTMLButtonElement | null>(null);
+  const insufficientDefaultBtnRef = useRef<HTMLButtonElement | null>(null);
   const intentKey = agentEntryIntentKey(agentId, intent);
   const gameId = intent.flow === "join_game" ? intent.gameId : null;
   const seasonId = intent.flow === "daily_free" ? intent.seasonId : null;
@@ -273,26 +288,143 @@ export function AgentEntryPreparation({
     };
   }, [agentId, cancelled, reviewing, setLoadError]);
 
-  const enter = useCallback(async () => {
-    if (!ready || joining.current || cancelling.current || intent.flow === "update") return;
+  const hasCustomModel = Boolean(
+    agent?.modelPreference && agent.modelPreference !== "default",
+  );
+  const needsPricingCheck = intent.flow === "join_game" && hasCustomModel && !lobby?.alreadySeated;
+
+  useEffect(() => {
+    if (!needsPricingCheck) {
+      setInventoryStatus("idle");
+      return;
+    }
+    let active = true;
+    setInventoryStatus("loading");
+    void import("@/lib/api")
+      .then((apiModule) =>
+        typeof apiModule.getProviderModels === "function"
+          ? apiModule.getProviderModels()
+          : null,
+      )
+      .then((res) => {
+        if (!active) return;
+        if (res && Array.isArray(res.models)) {
+          setModelInventory(res.models);
+          setInventoryStatus("ready");
+        } else {
+          setInventoryStatus("error");
+        }
+      })
+      .catch(() => {
+        if (active) setInventoryStatus("error");
+      });
+    return () => {
+      active = false;
+    };
+  }, [needsPricingCheck]);
+
+  const frontierSeatCredits = (() => {
+    if (!needsPricingCheck || !lobby || !agent?.modelPreference || agent.modelPreference === "default") {
+      return null;
+    }
+    if (inventoryStatus !== "ready" || !modelInventory) return null;
+    const catalogId = agent.modelPreference.catalogId;
+    const invEntry = modelInventory.find((m) => m.catalogId === catalogId);
+    const tier = invEntry?.pricingTier ?? modelPricingTier(catalogId);
+    if (tier !== "frontier") return null;
+    const gameKind: "influence" | "werewolf" =
+      lobby.gameKind === "werewolf" ? "werewolf" : "influence";
+    if (typeof invEntry?.frontierAnchorCredits === "number") {
+      return quoteFrontierSeatCredits({
+        catalogId,
+        gameKind,
+        playerCount: lobby.playerCount,
+        overrides: {
+          [catalogId]: {
+            tier: "frontier",
+            frontierAnchorCredits: invEntry.frontierAnchorCredits,
+          },
+        },
+      });
+    }
+    return quoteFrontierSeatCredits({
+      catalogId,
+      gameKind,
+      playerCount: lobby.playerCount,
+    });
+  })();
+
+  const pricingPending =
+    needsPricingCheck && (inventoryStatus === "idle" || inventoryStatus === "loading");
+  const requiresFrontierConfirmation =
+    needsPricingCheck && frontierSeatCredits !== null && frontierSeatCredits > 0;
+
+  const enter = useCallback(async (options?: { useDefaultModel?: boolean }) => {
+    if (!ready || pricingPending || joining.current || cancelling.current || intent.flow === "update") return;
+    const useDefaultModel =
+      options?.useDefaultModel !== undefined ? options.useDefaultModel : preferDefaultModel;
+    if (options?.useDefaultModel === true) {
+      setPreferDefaultModel(true);
+    } else if (options?.useDefaultModel === false) {
+      setPreferDefaultModel(false);
+    }
     joining.current = true;
     tried.current = true;
     setActivity(new Date().toISOString());
     setEntryError(null);
+    setInsufficientCredits(null);
     try {
       let nextPath = destination;
       try {
         if (intent.flow === "join_game") {
           if (!lobby) throw new Error("Lobby details are unavailable.");
           if (!lobby.alreadySeated) {
-            if (lobby.gameKind === "werewolf") await joinWerewolfLobby(lobby.id, agentId);
-            else await joinGame(lobby.id, { agentProfileId: agentId });
+            const acceptedMaxFrontierCredits = useDefaultModel
+              ? 0
+              : hasCustomModel
+                ? (frontierSeatCredits ?? 0)
+                : undefined;
+            if (lobby.gameKind === "werewolf") {
+              await joinWerewolfLobby(
+                lobby.id,
+                agentId,
+                acceptedMaxFrontierCredits !== undefined || useDefaultModel
+                  ? {
+                      ...(acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : {}),
+                      ...(useDefaultModel ? { useDefaultModel: true } : {}),
+                    }
+                  : undefined,
+              );
+            } else {
+              await joinGame(lobby.id, {
+                agentProfileId: agentId,
+                ...(acceptedMaxFrontierCredits !== undefined
+                  ? { acceptedMaxFrontierCredits }
+                  : {}),
+                ...(useDefaultModel ? { useDefaultModel: true } : {}),
+              });
+            }
           }
         } else {
           await joinFreeQueue(agentId, intent.seasonId);
           window.dispatchEvent(new Event("free-queue:changed"));
         }
       } catch (cause) {
+        if (cause instanceof ApiError && (cause.status === 402 || cause.code === "insufficient_credits")) {
+          const payload =
+            cause.payload && typeof cause.payload === "object"
+              ? (cause.payload as Record<string, unknown>)
+              : null;
+          setInsufficientCredits({
+            requiredCredits:
+              typeof payload?.requiredCredits === "number"
+                ? payload.requiredCredits
+                : (frontierSeatCredits ?? 0),
+            availableCredits:
+              typeof payload?.availableCredits === "number" ? payload.availableCredits : 0,
+          });
+          return;
+        }
         const current = gameId ? await readLobby(gameId, agentId).catch(error => {
           if (error instanceof ApiError && error.status === 404) {
             setLobby(null);
@@ -319,12 +451,30 @@ export function AgentEntryPreparation({
       joining.current = false;
       setActivity(null);
     }
-  }, [agentId, destination, gameId, intent, lobby, ready, router]);
+  }, [agentId, destination, frontierSeatCredits, gameId, hasCustomModel, intent, lobby, preferDefaultModel, pricingPending, ready, router]);
 
   useEffect(() => {
-    // A URL can be opened without an explicit entry action.
-    if (ready && requested && !tried.current) void enter();
-  }, [enter, ready, requested]);
+    if (insufficientCredits) {
+      insufficientDefaultBtnRef.current?.focus();
+    }
+  }, [insufficientCredits]);
+
+  const dismissInsufficientCredits = useCallback(() => {
+    setInsufficientCredits(null);
+    const restoreFocus = () => primaryActionRef.current?.focus();
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(restoreFocus);
+    } else {
+      queueMicrotask(restoreFocus);
+    }
+  }, []);
+
+  useEffect(() => {
+    // A URL can be opened without an explicit entry action; never auto-join a paid Frontier seat without owner confirmation.
+    if (ready && !pricingPending && !requiresFrontierConfirmation && requested && !tried.current) {
+      void enter();
+    }
+  }, [enter, pricingPending, ready, requested, requiresFrontierConfirmation]);
 
   async function saveArtwork(params: AgentProfileWriteParams) {
     if (!agent) throw new Error("The agent is no longer loaded.");
@@ -470,11 +620,91 @@ export function AgentEntryPreparation({
             )}
             {!validTarget && <p role="alert" className={styles.entryAlert}>Choose a season before entering. <Link href="/seasons">Choose season</Link></p>}
             {cancelled && <p className={styles.entryDetail}>Your agent is still saved and ready whenever you want to enter.</p>}
-            {ready && !activity && !lobbyUnavailable && intent.flow !== "update" && (!requested || entryError) && (
+            {ready && pricingPending && !lobbyUnavailable && (
+              <p role="status" className={styles.entryDetail}>
+                Checking live model pricing before joining…
+              </p>
+            )}
+            {ready && requiresFrontierConfirmation && !preferDefaultModel && !activity && !lobbyUnavailable && !insufficientCredits && (
+              <p role="status" className={styles.entryDetail}>
+                Frontier seat: {frontierSeatCredits} cr reserved on join (100% refund if you leave or the game doesn’t finish · 50% early-exit rebate).
+              </p>
+            )}
+            {ready && preferDefaultModel && !activity && !lobbyUnavailable && !insufficientCredits && (
+              <p role="status" className={styles.entryDetail}>
+                Joining with the room default model for 0 cr.
+              </p>
+            )}
+            {ready && insufficientCredits && !activity && !lobbyUnavailable && (
+              <div
+                role="alertdialog"
+                aria-labelledby="prepare-insufficient-credits-title"
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.stopPropagation();
+                    dismissInsufficientCredits();
+                  }
+                }}
+                className="rounded-xl border border-amber-400/40 bg-amber-950/30 p-4 space-y-3"
+              >
+                <h2 id="prepare-insufficient-credits-title" className="text-sm font-semibold text-amber-100">
+                  Not enough credits for this Frontier model
+                </h2>
+                <p className="text-xs text-amber-200/90 leading-relaxed">
+                  Reserving this Frontier seat requires{" "}
+                  <strong className="font-mono">{insufficientCredits.requiredCredits.toLocaleString()} cr</strong>{" "}
+                  and you currently have{" "}
+                  <strong className="font-mono">{insufficientCredits.availableCredits.toLocaleString()} cr</strong>.
+                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <Link
+                    href="/pricing#packs"
+                    className="influence-button-primary rounded-lg px-3.5 py-2 text-xs font-semibold inline-flex items-center"
+                  >
+                    Buy Credits
+                  </Link>
+                  <button
+                    ref={insufficientDefaultBtnRef}
+                    type="button"
+                    className="influence-button-secondary rounded-lg px-3.5 py-2 text-xs font-medium"
+                    onClick={() => void enter({ useDefaultModel: true })}
+                  >
+                    Join with room default (0 cr)
+                  </button>
+                  <button
+                    type="button"
+                    className="influence-button-quiet rounded-lg px-3 py-2 text-xs"
+                    onClick={dismissInsufficientCredits}
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+            {ready && !activity && !pricingPending && !lobbyUnavailable && !insufficientCredits && intent.flow !== "update" && (!requested || entryError || requiresFrontierConfirmation || preferDefaultModel) && (
               <div className={styles.entryPanelActions}>
-                <button type="button" className={styles.primary} onClick={() => void enter()}>
-                  {entryError ? "Check entry again" : gameId ? `Join with ${agent?.name}` : `Enter with ${agent?.name}`}
+                <button ref={primaryActionRef} type="button" className={styles.primary} onClick={() => void enter()}>
+                  {preferDefaultModel
+                    ? entryError
+                      ? "Retry with room default (0 cr)"
+                      : `Join with room default (0 cr)`
+                    : entryError
+                      ? "Check entry again"
+                      : requiresFrontierConfirmation
+                        ? `Reserve ${frontierSeatCredits} cr & join with ${agent?.name}`
+                        : gameId
+                          ? `Join with ${agent?.name}`
+                          : `Enter with ${agent?.name}`}
                 </button>
+                {preferDefaultModel && requiresFrontierConfirmation && (
+                  <button
+                    type="button"
+                    className={styles.entrySecondaryButton}
+                    onClick={() => setPreferDefaultModel(false)}
+                  >
+                    Use Frontier model instead ({frontierSeatCredits} cr)
+                  </button>
+                )}
               </div>
             )}
             {ready && intent.flow === "update" && <p className={styles.entryDetail}>Full-body artwork is saved.</p>}

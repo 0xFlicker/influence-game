@@ -42,6 +42,7 @@ import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
   audioTrackHoldKey,
+  computeFixedAudioUpgradeMillicredits,
   estimateAudioClipsQuote,
   findActiveCreditHoldForTarget,
   releaseCreditHold,
@@ -92,15 +93,29 @@ async function finalizeAudioTrackMetering(
   const attemptCount = agg?.attemptCount ?? 0;
   const billedAttemptCount = agg?.billedAttemptCount ?? 0;
   const pricedCount = agg?.pricedCount ?? 0;
+  const hasUnpricedAttempts = pricedCount < attemptCount;
   const totalCost = pricedCount > 0 ? Number(agg?.totalCost ?? 0) : null;
-  if (outcome === "failed" && (attemptCount === 0 || billedAttemptCount === 0)) {
-    await releaseCreditHold(tx, { holdId: activeHold.id });
+  const isFixedPlayerHold = activeHold.idempotencyKey.startsWith("fixed:");
+  if (outcome === "failed" && (isFixedPlayerHold || attemptCount === 0 || billedAttemptCount === 0)) {
+    const cogsRecord =
+      isFixedPlayerHold && attemptCount > 0 && (billedAttemptCount > 0 || hasUnpricedAttempts)
+        ? {
+            providerCostMicrousd: totalCost,
+            unpriced: hasUnpricedAttempts,
+            pricingSource: "audio-provider-rates-2027-01",
+          }
+        : undefined;
+    await releaseCreditHold(tx, {
+      holdId: activeHold.id,
+      ...(cogsRecord ? { cogsRecord } : {}),
+    });
     return;
   }
   const providerCostMicrousd = attemptCount === 0 ? 0 : totalCost;
   await settleCreditHold(tx, {
     holdId: activeHold.id,
     providerCostMicrousd,
+    unpriced: attemptCount > 0 && hasUnpricedAttempts,
     pricingSource: "audio-provider-rates-2027-01",
   });
 }
@@ -273,6 +288,15 @@ export interface QueueSparseAudioOptions {
   geminiDeliveryMode?: GeminiAudioDeliveryMode;
   studioSessionId?: string;
   isProducer?: boolean;
+  bypassCreditEnforcement?: boolean;
+  forceCreditEnforcement?: boolean;
+  fixedPrice?: boolean;
+  /**
+   * When true and the target track is already `failed` (no active worker or open hold),
+   * allows explicitly retrying clips left in `status = "generating"` from a hard crash.
+   */
+  allowResetInterruptedClips?: boolean;
+  leaseFence?: { key: string; token: string };
 }
 
 export function selectSparseAudioSourceLines(
@@ -380,7 +404,12 @@ export async function preflightSparseAudioGenerate(
   gameId: string,
   userId: string,
   options: QueueSparseAudioOptions,
-): Promise<{ hasExactReplayHold: boolean; requiredRawHoldMillicredits: number }> {
+): Promise<{
+  hasExactReplayHold: boolean;
+  requiredMinMillicredits: number;
+  requiredRawHoldMillicredits: number;
+  expectedHoldSuffix: string;
+}> {
   const deliveryMode: GeminiAudioDeliveryMode = options.geminiDeliveryMode ?? "flex";
   if (!isGeminiAudioDeliveryMode(deliveryMode)) {
     throw new StudioInputError("Choose a valid Gemini delivery mode (flex, batch, flex_fallback, or standard)");
@@ -447,7 +476,10 @@ export async function preflightSparseAudioGenerate(
             && /^[0-9a-f]{16}$/.test(idempotencyKey.slice(k.legacyPrefix.length)))
         );
       });
-    if (trackHolds.some(hold => identity.reqMatch.test(hold.idempotencyKey) || hasLegacyHoldMatch(hold.idempotencyKey))) {
+    if (trackHolds.some(hold => {
+      const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:|fixed:)/, "");
+      return identity.reqMatch.test(k) || hasLegacyHoldMatch(k);
+    })) {
       throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
     }
     await assertNoActiveAudioGenerationOnTracks(db, existingTracks);
@@ -477,12 +509,17 @@ export async function preflightSparseAudioGenerate(
       });
     }
     const quote = estimateAudioClipsQuote({ clips: billableLines });
-    return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
+    return {
+      hasExactReplayHold: false,
+      requiredMinMillicredits: quote.minMillicredits,
+      requiredRawHoldMillicredits: quote.maxHoldMillicredits,
+      expectedHoldSuffix: `req:${identity.requestIdDigest}#${identity.sparseRequestHash}`,
+    };
   }
 
   const keys = identity.keysForTrack(targetTrack.id);
   const existingRequestHold = trackHolds.find((hold) => {
-    const k = hold.idempotencyKey;
+    const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:|fixed:)/, "");
     if (identity.reqMatch.test(k)) return true;
     return (
       k === keys.legacy
@@ -491,15 +528,21 @@ export async function preflightSparseAudioGenerate(
     );
   });
   if (existingRequestHold) {
+    const normalizedExistingKey = existingRequestHold.idempotencyKey.replace(/^(?:opexempt:|enforced:|fixed:)/, "");
     if (
       existingRequestHold.operationKind !== "audio_track"
       || existingRequestHold.targetId !== targetTrack.id
       || existingRequestHold.userId !== userId
-      || existingRequestHold.idempotencyKey !== keys.expected
+      || normalizedExistingKey !== keys.expected
     ) {
       throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
     }
-    return { hasExactReplayHold: true, requiredRawHoldMillicredits: 0 };
+    return {
+      hasExactReplayHold: true,
+      requiredMinMillicredits: 0,
+      requiredRawHoldMillicredits: 0,
+      expectedHoldSuffix: `req:${identity.requestIdDigest}#${identity.sparseRequestHash}`,
+    };
   }
 
   const hasUnexpiredRunningLease =
@@ -526,6 +569,20 @@ export async function preflightSparseAudioGenerate(
       .where(eq(tracks.gameId, gameId)),
   ]);
   const clipByMoment = new Map(existingClips.map(clip => [clip.momentId, clip]));
+  const targetMomentIds = new Set(targetLines.map(line => line.momentId));
+  const canResetInterrupted = Boolean(options.allowResetInterruptedClips) && targetTrack.status === "failed";
+  // Even when retrying interrupted clips on a failed track, never allow an un-selected
+  // generating clip to remain stuck (the worker rejects any generating clip on pickup).
+  if (
+    existingClips.some(
+      clip =>
+        clip.activeVersionId === null
+        && clip.status === "generating"
+        && (!canResetInterrupted || !targetMomentIds.has(clip.momentId)),
+    )
+  ) {
+    throw new AudioTrackConflict("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+  }
   const readyPairKeys = new Set(gameReadyVersions.map(row => `${row.sourceHash}:${row.recipeHash}`));
 
   const billableLines: Array<{ characters: number; provider: VoiceProvider; deliveryMode: GeminiAudioDeliveryMode }> = [];
@@ -537,7 +594,7 @@ export async function preflightSparseAudioGenerate(
     const existing = clipByMoment.get(line.momentId);
     if (existing) {
       if (existing.activeVersionId !== null && existing.sourceHash === sourceHash) continue;
-      if (existing.status === "generating") {
+      if (existing.status === "generating" && !canResetInterrupted) {
         throw new AudioTrackConflict("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
       }
       if (readyPairKeys.has(`${sourceHash}:${recipeHash}`)) continue;
@@ -551,7 +608,12 @@ export async function preflightSparseAudioGenerate(
     });
   }
   const quote = estimateAudioClipsQuote({ clips: billableLines });
-  return { hasExactReplayHold: false, requiredRawHoldMillicredits: quote.maxHoldMillicredits };
+  return {
+    hasExactReplayHold: false,
+    requiredMinMillicredits: quote.minMillicredits,
+    requiredRawHoldMillicredits: quote.maxHoldMillicredits,
+    expectedHoldSuffix: `req:${identity.requestIdDigest}#${identity.sparseRequestHash}`,
+  };
 }
 
 /**
@@ -619,6 +681,22 @@ export async function queueSparseAudioGenerate(
   const sparseHoldKeyForTrack = holdIdentity.keysForTrack;
 
   const outcome = await db.transaction(async tx => {
+    if (options.leaseFence) {
+      const [leaseRow] = await tx
+        .select({ key: schema.appSettings.key })
+        .from(schema.appSettings)
+        .where(
+          and(
+            eq(schema.appSettings.key, options.leaseFence.key),
+            sql`((${schema.appSettings.value})::jsonb->>'token') = ${options.leaseFence.token}`,
+            sql`((${schema.appSettings.value})::jsonb->>'expiresAt')::timestamptz >= now()`,
+          ),
+        )
+        .for("update");
+      if (!leaseRow) {
+        throw new AudioTrackConflict("Production lock expired or was superseded before audio admission.");
+      }
+    }
     const [game] = await tx.select().from(schema.games).where(eq(schema.games.id, gameId)).for("update");
     if (!game || game.status !== "completed") {
       throw new AudioTrackConflict("Selective audio generation requires a completed game");
@@ -650,7 +728,10 @@ export async function queueSparseAudioGenerate(
               && /^[0-9a-f]{16}$/.test(idempotencyKey.slice(k.legacyPrefix.length)))
           );
         });
-      if (priorTrackHolds.some(hold => holdIdentity.reqMatch.test(hold.idempotencyKey) || hasLegacyHoldMatch(hold.idempotencyKey))) {
+      if (priorTrackHolds.some(hold => {
+        const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:|fixed:)/, "");
+        return holdIdentity.reqMatch.test(k) || hasLegacyHoldMatch(k);
+      })) {
         throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
       }
       await assertNoActiveAudioGenerationOnTracks(tx, existingRows);
@@ -769,6 +850,11 @@ export async function queueSparseAudioGenerate(
         );
       }
 
+      const newTrackHoldMillicredits = allReused
+        ? 0
+        : options.fixedPrice
+          ? computeFixedAudioUpgradeMillicredits(creditQuote.minMillicredits)
+          : creditQuote.maxHoldMillicredits;
       const reserved = await reserveCreditHold(tx, {
         idempotencyKey: sparseHoldKeyForTrack(track!.id).expected,
         userId,
@@ -776,9 +862,12 @@ export async function queueSparseAudioGenerate(
         gameId,
         operationKind: "audio_track",
         targetId: track!.id,
-        holdMillicredits: allReused ? 0 : creditQuote.maxHoldMillicredits,
+        holdMillicredits: newTrackHoldMillicredits,
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
       });
       if (allReused && reserved.created) {
         await releaseCreditHold(tx, { holdId: reserved.hold.id });
@@ -808,7 +897,7 @@ export async function queueSparseAudioGenerate(
         ),
       );
     const existingRequestHold = trackHolds.find((hold) => {
-      const k = hold.idempotencyKey;
+      const k = hold.idempotencyKey.replace(/^(?:opexempt:|enforced:|fixed:)/, "");
       if (holdIdentity.reqMatch.test(k)) return true;
       return (
         k === keys.legacy
@@ -817,11 +906,12 @@ export async function queueSparseAudioGenerate(
       );
     });
     if (existingRequestHold) {
+      const normalizedExistingKey = existingRequestHold.idempotencyKey.replace(/^(?:opexempt:|enforced:|fixed:)/, "");
       if (
         existingRequestHold.operationKind !== "audio_track"
         || existingRequestHold.targetId !== lockedTrack!.id
         || existingRequestHold.userId !== userId
-        || existingRequestHold.idempotencyKey !== keys.expected
+        || normalizedExistingKey !== keys.expected
       ) {
         throw new AudioTrackConflict("Audio generation requestId was already used for a different operation");
       }
@@ -876,6 +966,19 @@ export async function queueSparseAudioGenerate(
     const toReset: Array<{ item: (typeof preparedLines)[number]; clip: typeof existingClips[number] }> = [];
     const toInsert: typeof preparedLines = [];
 
+    const preparedMomentIds = new Set(preparedLines.map(item => item.line.momentId));
+    const canResetInterrupted = Boolean(options.allowResetInterruptedClips) && lockedTrack!.status === "failed";
+    if (
+      existingClips.some(
+        clip =>
+          clip.activeVersionId === null
+          && clip.status === "generating"
+          && (!canResetInterrupted || !preparedMomentIds.has(clip.momentId)),
+      )
+    ) {
+      throw new AudioTrackConflict("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+    }
+
     for (const item of preparedLines) {
       const existing = clipByMoment.get(item.line.momentId);
       if (existing) {
@@ -883,7 +986,7 @@ export async function queueSparseAudioGenerate(
           reusedExisting.push(item);
           continue;
         }
-        if (existing.status === "generating") {
+        if (existing.status === "generating" && !canResetInterrupted) {
           throw new AudioTrackConflict("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
         }
         const reusable = reusableByPair.get(`${item.sourceHash}:${item.recipeHash}`);
@@ -935,6 +1038,9 @@ export async function queueSparseAudioGenerate(
         holdMillicredits: 0,
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
       });
       if (zeroHold.created) {
         await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
@@ -1050,6 +1156,9 @@ export async function queueSparseAudioGenerate(
         updatedAt: new Date(),
       }).where(eq(tracks.id, lockedTrack!.id));
 
+      const extendHoldMillicredits = options.fixedPrice
+        ? computeFixedAudioUpgradeMillicredits(creditQuote.minMillicredits)
+        : creditQuote.maxHoldMillicredits;
       await reserveCreditHold(tx, {
         idempotencyKey: keys.expected,
         userId,
@@ -1057,9 +1166,12 @@ export async function queueSparseAudioGenerate(
         gameId,
         operationKind: "audio_track",
         targetId: lockedTrack!.id,
-        holdMillicredits: creditQuote.maxHoldMillicredits,
+        holdMillicredits: extendHoldMillicredits,
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
       });
     } else {
       await tx.update(tracks).set({
@@ -1082,6 +1194,9 @@ export async function queueSparseAudioGenerate(
         holdMillicredits: 0,
         isProducer: initialIsProducer,
         preserveExistingBillingMode: true,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
       });
       if (zeroHold.created) {
         await releaseCreditHold(tx, { holdId: zeroHold.hold.id });
@@ -1335,6 +1450,11 @@ export async function runAudioTrack(
     const isBackfill = track.mode === "backfill";
     const activeTrackHold = await findActiveCreditHoldForTarget(db, "audio_track", track.id);
     const isCompletedMeteredRun = isBackfill || track.coverage === "partial" || Boolean(activeTrackHold);
+    const isPlayerAutoRecoverable = Boolean(
+      activeTrackHold
+      && (activeTrackHold.idempotencyKey.startsWith("fixed:")
+        || activeTrackHold.idempotencyKey.startsWith("opexempt:")),
+    );
     const maxRateLimitRetries = isCompletedMeteredRun
       ? MAX_BACKFILL_RATE_LIMIT_RETRIES_PER_CLIP
       : MAX_LIVE_RATE_LIMIT_RETRIES_PER_CLIP;
@@ -1346,15 +1466,159 @@ export async function runAudioTrack(
       ? loadedPending.filter(({ recipe }) => recipe.voice.provider === "google")
       : [];
 
-    for (const { clip } of syncQueue) {
-      if (clip.status === "generating") {
-        throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+    for (const entry of syncQueue) {
+      if (entry.clip.status === "generating") {
+        if (!isPlayerAutoRecoverable) {
+          throw new Error("Prior audio dispatch has an unknown outcome. Inspect and explicitly retry.");
+        }
+        // Player-funded fixed-price/exempt upgrades self-heal abandoned mid-clip crashes on lease
+        // reclaim while preserving any retained provider response audio & evidence (resuming
+        // validation/acceptance of stored audio before ever spending another paid attempt).
+        const chars = audioCharacters(entry.recipe.synthesisText);
+        const clipProvider = entry.recipe.voice.provider === "xai" ? "xai" : "google";
+        const attemptTier: "flex" | "standard" =
+          clipProvider === "google" && track.geminiDeliveryMode !== "standard" ? "flex" : "standard";
+        const abandonedCostMicrousd = estimateAudioAttemptCostMicrousd(chars, clipProvider, attemptTier);
+        const canRetryAbandoned = (entry.clip.attempts ?? 0) < 3;
+
+        const dispatchedAttempts = await db
+          .select({
+            id: schema.gameAudioAttempts.id,
+            responseAudio: schema.gameAudioAttempts.responseAudio,
+            evidence: schema.gameAudioAttempts.evidence,
+            costMicrousd: schema.gameAudioAttempts.costMicrousd,
+            provider: schema.gameAudioAttempts.provider,
+            serviceTier: schema.gameAudioAttempts.serviceTier,
+          })
+          .from(schema.gameAudioAttempts)
+          .where(
+            and(
+              eq(schema.gameAudioAttempts.clipId, entry.clip.id),
+              eq(schema.gameAudioAttempts.status, "dispatched"),
+              ...(activeTrackHold ? [gte(schema.gameAudioAttempts.createdAt, activeTrackHold.createdAt)] : []),
+              sql`NOT EXISTS (SELECT 1 FROM audio_clip_retake_jobs rj WHERE rj.id = ${schema.gameAudioAttempts.leaseId})`,
+            ),
+          )
+          .orderBy(desc(schema.gameAudioAttempts.createdAt), desc(schema.gameAudioAttempts.id));
+
+        const latestWithAudio = dispatchedAttempts.find((row) => row.responseAudio !== null) ?? null;
+        let recoveredFromStoredAudio = false;
+        if (latestWithAudio?.responseAudio) {
+          try {
+            const storedBytes = await readPayload(latestWithAudio.responseAudio);
+            if (storedBytes.byteLength > 0) {
+              const durationMs = await measureAudio(storedBytes);
+              if (Number.isFinite(durationMs) && durationMs > 0) {
+                const effectiveProvider: "gemini" | "xai" =
+                  latestWithAudio.provider === "gemini" || latestWithAudio.provider === "xai"
+                    ? latestWithAudio.provider
+                    : clipProvider === "google"
+                      ? "gemini"
+                      : "xai";
+                const storedEvidenceObj = latestWithAudio.evidence
+                  ? await readJson(latestWithAudio.evidence)
+                  : null;
+                const evidenceServiceTier =
+                  storedEvidenceObj?.effectiveServiceTier === "flex"
+                  || storedEvidenceObj?.effectiveServiceTier === "standard"
+                    ? storedEvidenceObj.effectiveServiceTier
+                    : null;
+                const effectiveServiceTier: "flex" | "standard" =
+                  clipProvider === "google"
+                    ? (evidenceServiceTier
+                      ?? (latestWithAudio.serviceTier === "flex" || latestWithAudio.serviceTier === "standard"
+                        ? latestWithAudio.serviceTier
+                        : attemptTier))
+                    : "standard";
+                const directionMeta: AudioClipTakeDirectionMeta = {
+                  voiceId: entry.recipe.voice.voiceId,
+                  provider: effectiveProvider,
+                  serviceTier: effectiveServiceTier,
+                };
+                const acceptedCost =
+                  latestWithAudio.costMicrousd
+                  ?? estimateAudioAttemptCostMicrousd(chars, clipProvider, effectiveServiceTier);
+                await db.transaction(async (tx) => {
+                  await fence(tx, true);
+                  const [version] = await tx.insert(versions).values({
+                    clipId: entry.clip.id,
+                    recipeHash: entry.clip.recipeHash,
+                    recipe: entry.clip.recipe,
+                    directionMeta,
+                    costMicrousd: acceptedCost,
+                    unpriced: false,
+                    audio: latestWithAudio.responseAudio!,
+                    durationMs,
+                  }).returning({ id: versions.id });
+                  await tx.update(clips).set({
+                    status: "ready",
+                    activeVersionId: version!.id,
+                    error: null,
+                  }).where(and(eq(clips.id, entry.clip.id), sql`${clips.activeVersionId} IS NULL`));
+                  // Preserve existing provider evidence & responseAudio untouched, and persist delivered tier/cost!
+                  await tx.update(schema.gameAudioAttempts).set({
+                    status: "succeeded",
+                    provider: effectiveProvider,
+                    serviceTier: effectiveServiceTier,
+                    costMicrousd: acceptedCost,
+                  }).where(eq(schema.gameAudioAttempts.id, latestWithAudio.id));
+                  for (const other of dispatchedAttempts) {
+                    if (other.id === latestWithAudio.id) continue;
+                    await tx.update(schema.gameAudioAttempts).set({
+                      status: "failed",
+                      costMicrousd: other.costMicrousd ?? abandonedCostMicrousd,
+                    }).where(eq(schema.gameAudioAttempts.id, other.id));
+                  }
+                });
+                entry.clip.status = "ready";
+                entry.clip.error = null;
+                recoveredFromStoredAudio = true;
+              }
+            }
+          } catch (probeErr) {
+            // Only fall through to retry on invalid audio artifact; rethrow local IO/abort errors.
+            if (!(probeErr instanceof InvalidAudioArtifactError)) {
+              throw probeErr;
+            }
+          }
+        }
+
+        if (!recoveredFromStoredAudio) {
+          const syntheticEvidence = await storeJson({
+            provider: clipProvider,
+            abandonedAfterLeaseExpiry: true,
+            autoRecovered: canRetryAbandoned,
+          });
+          await db.transaction(async (tx) => {
+            await fence(tx, true);
+            for (const row of dispatchedAttempts) {
+              // Preserve any already-stored provider evidence; only write synthetic abandonment
+              // evidence when the attempt had no provider evidence yet.
+              await tx.update(schema.gameAudioAttempts).set({
+                status: "failed",
+                costMicrousd: row.costMicrousd ?? abandonedCostMicrousd,
+                ...(row.evidence === null ? { evidence: syntheticEvidence } : {}),
+              }).where(eq(schema.gameAudioAttempts.id, row.id));
+            }
+            await tx.update(clips).set(
+              canRetryAbandoned
+                ? { status: "pending", error: null }
+                : { status: "failed", error: "Audio clip exhausted its attempts" },
+            ).where(and(eq(clips.id, entry.clip.id), sql`${clips.activeVersionId} IS NULL`));
+          });
+          entry.clip.status = canRetryAbandoned ? "pending" : "failed";
+          if (!canRetryAbandoned) {
+            entry.clip.error = "Audio clip exhausted its attempts";
+          }
+        }
       }
     }
 
     const clipFailures: string[] = [];
     const deferredProviderDelays = new Map<"xai" | "google", number>();
     const providerStoppedErrors = new Map<"xai" | "google", string>();
+    const providerStoppedPermanent = new Set<"xai" | "google">();
+    const providerStoppedDuringThisPickup = new Set<"xai" | "google">();
     const consecutiveProviderFailures: Record<"xai" | "google", number> = { xai: 0, google: 0 };
 
     if (isBackfill) {
@@ -1423,11 +1687,20 @@ export async function runAudioTrack(
           if (!failedAfterLastSuccess) continue;
           const clipErr = clip.error ?? "Audio generation failed";
           consecutiveProviderFailures[clipProvider] += 1;
-          if (
-            consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES
-            || clip.rateLimitRetries >= maxRateLimitRetries
-            || /\((?:401|403)\)|_API_KEY is unavailable/.test(clipErr)
-          ) {
+          const isPermanentClipErr = /\((?:401|403)\)|_API_KEY is unavailable/.test(clipErr);
+          const isExhaustedRateLimit = clip.rateLimitRetries >= maxRateLimitRetries;
+          if (isPermanentClipErr || isExhaustedRateLimit) {
+            providerStoppedPermanent.add(clipProvider);
+            providerStoppedErrors.set(clipProvider, clipErr);
+          } else if (isPlayerAutoRecoverable) {
+            // Player-funded tracks allow ONE bounded cooldown probe after hitting
+            // MAX_CONSECUTIVE_PROVIDER_FAILURES; if that probe also fails (count >= +1),
+            // stop permanently so the track never requeues indefinitely.
+            if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES + 1) {
+              providerStoppedPermanent.add(clipProvider);
+              providerStoppedErrors.set(clipProvider, clipErr);
+            }
+          } else if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
             providerStoppedErrors.set(clipProvider, clipErr);
           }
         }
@@ -1436,6 +1709,9 @@ export async function runAudioTrack(
 
     for (const { clip, recipe } of syncQueue) {
       const clipProvider = recipe.voice.provider;
+      if (clip.status === "ready") {
+        continue;
+      }
       if (isBackfill && clip.status === "failed") {
         clipFailures.push(clip.error ?? "Audio generation failed");
         continue;
@@ -1478,6 +1754,9 @@ export async function runAudioTrack(
             provider: attemptProvider,
             serviceTier: attemptTier,
             evidence: requestEvidence,
+            ...(activeTrackHold
+              ? { createdAt: sql`GREATEST(NOW(), ${activeTrackHold.createdAt.toISOString()}::timestamptz)` }
+              : {}),
           }).returning({ id: schema.gameAudioAttempts.id });
           return row!.id;
         });
@@ -1599,12 +1878,25 @@ export async function runAudioTrack(
               error instanceof AudioProviderFailure || error instanceof InvalidAudioArtifactError;
             if (!isBackfill || !isIsolatableProviderOrArtifactFailure) throw error;
             clipFailures.push(errMessage);
-            if (isRateLimit429 || isProviderAuthOrConfigFailure(error)) {
+            if (
+              isRateLimit429
+              || (error instanceof AudioProviderFailure && error.status === 429)
+              || isProviderAuthOrConfigFailure(error)
+            ) {
               providerStoppedErrors.set(clipProvider, errMessage);
+              providerStoppedPermanent.add(clipProvider);
             } else {
               consecutiveProviderFailures[clipProvider] += 1;
               if (consecutiveProviderFailures[clipProvider] >= MAX_CONSECUTIVE_PROVIDER_FAILURES) {
                 providerStoppedErrors.set(clipProvider, errMessage);
+                if (
+                  isPlayerAutoRecoverable
+                  && consecutiveProviderFailures[clipProvider] === MAX_CONSECUTIVE_PROVIDER_FAILURES
+                ) {
+                  providerStoppedDuringThisPickup.add(clipProvider);
+                } else if (isPlayerAutoRecoverable) {
+                  providerStoppedPermanent.add(clipProvider);
+                }
               }
             }
             handledNonFatalFailure = true;
@@ -1687,10 +1979,16 @@ export async function runAudioTrack(
         const audio = await storeBinary(result.bytes);
         await readPayload(audio);
         const evidence = await storeJson(result.evidence);
-        // Preserve every delivered provider body before probing or accepting playback.
+        // Preserve every delivered provider body, evidence, effective tier, and cost atomically before probing.
         await db.transaction(async tx => {
           await fence(tx, true);
-          await tx.update(schema.gameAudioAttempts).set({ responseAudio: audio, evidence }).where(eq(schema.gameAudioAttempts.id, attemptId));
+          await tx.update(schema.gameAudioAttempts).set({
+            responseAudio: audio,
+            evidence,
+            provider: attemptProvider,
+            serviceTier: effectiveServiceTier,
+            costMicrousd: attemptCostMicrousd,
+          }).where(eq(schema.gameAudioAttempts.id, attemptId));
         });
         let durationMs: number;
         try {
@@ -1752,6 +2050,26 @@ export async function runAudioTrack(
       }
     }
 
+    if (isPlayerAutoRecoverable && providerStoppedDuringThisPickup.size > 0) {
+      // Query persisted pending clip IDs so completed/failed clips from this pickup never look pending.
+      const pendingRows = await db
+        .select({ id: clips.id })
+        .from(clips)
+        .where(and(eq(clips.trackId, track.id), eq(clips.status, "pending"), sql`${clips.attempts} < 3`));
+      const persistedPendingIds = new Set(pendingRows.map((row) => row.id));
+      for (const providerKey of providerStoppedDuringThisPickup) {
+        if (providerStoppedPermanent.has(providerKey)) continue;
+        const hasRemainingPendingForProvider = syncQueue.some(
+          ({ clip, recipe }) =>
+            (recipe.voice.provider === "xai" ? "xai" : "google") === providerKey
+            && persistedPendingIds.has(clip.id),
+        );
+        if (hasRemainingPendingForProvider) {
+          deferredProviderDelays.set(providerKey, Math.max(deferredProviderDelays.get(providerKey) ?? 0, 30));
+        }
+      }
+    }
+
     if (deferredProviderDelays.size > 0) {
       throw new RequeueDelayedAudioTrack(Math.max(...deferredProviderDelays.values()));
     }
@@ -1810,6 +2128,9 @@ export async function runAudioTrack(
                 provider: "gemini",
                 serviceTier: "batch",
                 evidence: requestEvidence,
+                ...(activeTrackHold
+                  ? { createdAt: sql`GREATEST(NOW(), ${activeTrackHold.createdAt.toISOString()}::timestamptz)` }
+                  : {}),
               }).returning({ id: schema.gameAudioAttempts.id });
               attemptIdsByClipId[clip.id] = row!.id;
             }

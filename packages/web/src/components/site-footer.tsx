@@ -24,6 +24,7 @@ export const SITE_FOOTER_SECTIONS: ReadonlyArray<{
     links: [
       { label: "Games", href: "/games" },
       { label: "Seasons", href: "/seasons" },
+      { label: "Pricing", href: "/pricing" },
     ],
   },
   {

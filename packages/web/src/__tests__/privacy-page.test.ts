@@ -14,7 +14,8 @@ describe("privacy policy page", () => {
 
   it("publishes the provided policy copy at a stable route", () => {
     expect(pageSource).toContain("Privacy Policy");
-    expect(pageSource).toContain("Policy version December 11, 2026");
+    expect(pageSource).toContain("Policy version December 23, 2026");
+    expect(pageSource).toContain("Stripe Managed Payments");
     expect(pageSource).toContain("cookieless aggregate measurement");
     expect(pageSource).toContain("Global Privacy Control (GPC) automatically disables advertising");
     expect(pageSource).toContain("European Economic Area (EEA)");

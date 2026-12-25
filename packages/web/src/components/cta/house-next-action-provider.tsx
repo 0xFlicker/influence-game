@@ -1,9 +1,7 @@
 "use client";
 
 import {
-  createContext,
   useCallback,
-  useContext,
   useEffect,
   useMemo,
   useRef,
@@ -34,28 +32,65 @@ import {
   type SubscribeBrowserPushResult,
 } from "@/lib/browser-notifications";
 import { captureProductEvent } from "@/lib/product-analytics";
+import { readSessionTokenClaims } from "@/lib/session-token";
+import {
+  getUserProductionTasks,
+  HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT,
+  type UserProductionTaskItem,
+  type UserProductionTasksResponse,
+} from "@/lib/production-upgrade-api";
+import {
+  ProductionTasksModal,
+  resolveTaskRetrySelection,
+} from "@/components/billing/production-tasks-modal";
+import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
 import {
   isCtaSuppressedRoute,
   selectHouseNextAction,
   type HouseNextAction,
 } from "./house-next-action-model";
+import {
+  HouseNextActionContext,
+  useHouseNextAction,
+  type HouseNextActionContextValue,
+} from "./house-next-action-context";
 
-interface HouseNextActionContextValue {
-  authenticated: boolean;
-  summary: AccountNextActionSummary | null;
-  eligibleReview: OwnerLearningEligibleInputs | null;
-  pushEnv: PushEnvironment;
-  currentBrowserSubscribed: boolean;
-  vapidPublicKey: string;
-  selectAction: (options: { placement: "inline" | "dock"; contextGameId?: string }) => HouseNextAction | null;
-  enablePush: () => Promise<SubscribeBrowserPushResult>;
-  endPushRecovery: () => void;
-  dismissAction: (action: HouseNextAction) => void;
-  refresh: () => void;
-  openProfileOnboarding: (() => void) | null;
+export { useHouseNextAction, type HouseNextActionContextValue };
+
+const DISMISSED_PROD_TASKS_STORAGE_PREFIX = "house:dismissed-prod-tasks:";
+const MAX_PERSISTED_DISMISSED_PROD_KEYS = 30;
+const MAX_POST_UPGRADE_SYNC_RETRIES = 3;
+
+function readPersistedDismissedProductionKeys(ownerId: string | null): Set<string> {
+  if (!ownerId || typeof window === "undefined") return new Set();
+  try {
+    const raw = window.localStorage.getItem(`${DISMISSED_PROD_TASKS_STORAGE_PREFIX}${ownerId}`);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return new Set();
+    return new Set(parsed.filter((item): item is string => typeof item === "string"));
+  } catch {
+    return new Set();
+  }
 }
 
-const HouseNextActionContext = createContext<HouseNextActionContextValue | null>(null);
+function persistDismissedProductionKey(ownerId: string | null, key: string): Set<string> {
+  const existing = Array.from(readPersistedDismissedProductionKeys(ownerId));
+  const next = existing.filter((entry) => entry !== key);
+  next.push(key);
+  const trimmed = next.slice(-MAX_PERSISTED_DISMISSED_PROD_KEYS);
+  if (ownerId && typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(
+        `${DISMISSED_PROD_TASKS_STORAGE_PREFIX}${ownerId}`,
+        JSON.stringify(trimmed),
+      );
+    } catch {
+      // Ignore storage quota or private-mode errors; session dismissal still applies.
+    }
+  }
+  return new Set(trimmed);
+}
 
 const INITIAL_PUSH_ENV: PushEnvironment = {
   supported: false,
@@ -73,13 +108,25 @@ export function HouseNextActionProvider({
   onOpenProfileOnboarding?: () => void;
 }) {
   const pathname = usePathname();
-  const { authenticated, account } = useAuth();
+  const { authenticated, account, tokenClaims } = useAuth();
   const identity = useAuthenticatedPublicIdentity();
   const runtimeConfig = useRuntimeConfig();
-  const accountId = account?.id ?? null;
+  const accountId = authenticated ? (account?.id ?? tokenClaims?.userId ?? null) : null;
 
   const [summaryState, setSummaryState] = useState<{ ownerId: string; data: AccountNextActionSummary } | null>(null);
   const [eligibleReviewState, setEligibleReviewState] = useState<{ ownerId: string; data: OwnerLearningEligibleInputs } | null>(null);
+  const [productionTasksState, setProductionTasksState] = useState<{ ownerId: string; data: UserProductionTasksResponse } | null>(null);
+  const [pendingPostUpgradeSyncOwnerId, setPendingPostUpgradeSyncOwnerId] = useState<string | null>(null);
+  const postUpgradeSyncFailuresRef = useRef(0);
+  const [dismissedProdState, setDismissedProdState] = useState<{ ownerId: string | null; keys: Set<string> }>(() => ({
+    ownerId: accountId,
+    keys: readPersistedDismissedProductionKeys(accountId),
+  }));
+  const [tasksModalOwnerId, setTasksModalOwnerId] = useState<string | null>(null);
+  const [upgradeModalState, setUpgradeModalState] = useState<{
+    ownerId: string;
+    task: UserProductionTaskItem;
+  } | null>(null);
   const [pushEnv, setPushEnv] = useState<PushEnvironment>(INITIAL_PUSH_ENV);
   const [currentBrowserSubscribed, setCurrentBrowserSubscribed] = useState(false);
   const [notificationInviteSnoozed, setNotificationInviteSnoozed] = useState(false);
@@ -93,6 +140,23 @@ export function HouseNextActionProvider({
   const summary = accountId && summaryState?.ownerId === accountId ? summaryState.data : null;
   const vapidPublicKey = (runtimeConfig.VAPID_PUBLIC_KEY || summary?.vapidPublicKey || "").trim();
   const eligibleReview = accountId && eligibleReviewState?.ownerId === accountId ? eligibleReviewState.data : null;
+  const productionTasks =
+    accountId && productionTasksState?.ownerId === accountId ? productionTasksState.data : null;
+  const pendingPostUpgradeSync = Boolean(
+    authenticated && accountId && pendingPostUpgradeSyncOwnerId === accountId,
+  );
+  const dismissedProductionKeys = useMemo(
+    () =>
+      dismissedProdState.ownerId === accountId
+        ? dismissedProdState.keys
+        : readPersistedDismissedProductionKeys(accountId),
+    [accountId, dismissedProdState],
+  );
+  const tasksModalOpen = Boolean(authenticated && accountId && tasksModalOwnerId === accountId);
+  const activeUpgradeModalTask =
+    authenticated && accountId && upgradeModalState?.ownerId === accountId
+      ? upgradeModalState.task
+      : null;
   const contextualEnrollmentMoment = Boolean(accountId && contextualEnrollmentOwnerId === accountId);
   const allowDeniedForRecovery = Boolean(accountId && pushRecoveryOwnerId === accountId);
   const sessionDismissedKinds = useMemo(
@@ -101,6 +165,17 @@ export function HouseNextActionProvider({
   );
 
   const fetchEpoch = useRef(0);
+  const productionTasksEpoch = useRef(0);
+  const productionPollInFlight = useRef(false);
+  const activeAccountIdRef = useRef<string | null>(accountId);
+
+  // Sync active account ref and invalidate any in-flight production task fetches when account ownership changes.
+  useEffect(() => {
+    activeAccountIdRef.current = accountId;
+    productionTasksEpoch.current += 1;
+    productionPollInFlight.current = false;
+    postUpgradeSyncFailuresRef.current = 0;
+  }, [accountId, authenticated]);
 
   // Capture ?notif_src=<category> click-through on landing without adding extra DB traffic.
   useEffect(() => {
@@ -113,6 +188,53 @@ export function HouseNextActionProvider({
     setNotificationInviteSnoozed(isNotificationInviteSnoozed());
     setCurrentBrowserSubscribed(Boolean(endpoint));
   }, []);
+
+  const refreshProductionTasksOnly = useCallback(() => {
+    const token = getAuthToken();
+    if (!authenticated || !accountId || !token) {
+      return;
+    }
+    const tokenClaimsUser = readSessionTokenClaims(token)?.userId;
+    if (tokenClaimsUser && tokenClaimsUser !== accountId) {
+      return;
+    }
+    const targetOwnerId = accountId;
+    const tasksEpoch = ++productionTasksEpoch.current;
+    productionPollInFlight.current = true;
+    void getUserProductionTasks()
+      .then((nextProductionTasks) => {
+        if (
+          tasksEpoch !== productionTasksEpoch.current ||
+          activeAccountIdRef.current !== targetOwnerId
+        ) {
+          return;
+        }
+        const latestTokenUser = readSessionTokenClaims(getAuthToken())?.userId;
+        if (latestTokenUser && latestTokenUser !== targetOwnerId) {
+          return;
+        }
+        setProductionTasksState({ ownerId: targetOwnerId, data: nextProductionTasks });
+        postUpgradeSyncFailuresRef.current = 0;
+        setPendingPostUpgradeSyncOwnerId((prev) => (prev === targetOwnerId ? null : prev));
+      })
+      .catch(() => {
+        if (
+          tasksEpoch !== productionTasksEpoch.current ||
+          activeAccountIdRef.current !== targetOwnerId
+        ) {
+          return;
+        }
+        postUpgradeSyncFailuresRef.current += 1;
+        if (postUpgradeSyncFailuresRef.current >= MAX_POST_UPGRADE_SYNC_RETRIES) {
+          setPendingPostUpgradeSyncOwnerId((prev) => (prev === targetOwnerId ? null : prev));
+        }
+      })
+      .finally(() => {
+        if (tasksEpoch === productionTasksEpoch.current) {
+          productionPollInFlight.current = false;
+        }
+      });
+  }, [accountId, authenticated]);
 
   const refreshAccountSignals = useCallback(() => {
     if (!authenticated || !accountId || !getAuthToken()) {
@@ -128,7 +250,8 @@ export function HouseNextActionProvider({
       if (nextSummary) setSummaryState({ ownerId: targetOwnerId, data: nextSummary });
       if (nextEligible) setEligibleReviewState({ ownerId: targetOwnerId, data: nextEligible });
     });
-  }, [accountId, authenticated]);
+    refreshProductionTasksOnly();
+  }, [accountId, authenticated, refreshProductionTasksOnly]);
 
   useEffect(() => {
     let active = true;
@@ -165,17 +288,54 @@ export function HouseNextActionProvider({
     const onAgentCreated = () => {
       refreshAccountSignals();
     };
+    const onProductionUpgradeChanged = () => {
+      if (accountId) {
+        postUpgradeSyncFailuresRef.current = 0;
+        setPendingPostUpgradeSyncOwnerId(accountId);
+      }
+      refreshProductionTasksOnly();
+    };
     window.addEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
     window.addEventListener(HOUSE_PUSH_CHANGED_EVENT, onPushChanged);
     window.addEventListener("auth:session-ready", onSessionReady);
     window.addEventListener("house:agent-created", onAgentCreated);
+    window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onProductionUpgradeChanged);
     return () => {
       window.removeEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
       window.removeEventListener(HOUSE_PUSH_CHANGED_EVENT, onPushChanged);
       window.removeEventListener("auth:session-ready", onSessionReady);
       window.removeEventListener("house:agent-created", onAgentCreated);
+      window.removeEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onProductionUpgradeChanged);
     };
-  }, [accountId, refreshAccountSignals, refreshBrowserPushState]);
+  }, [accountId, refreshAccountSignals, refreshBrowserPushState, refreshProductionTasksOnly]);
+
+  // Bounded 5s visibility-gated polling ONLY while the user has active production tasks
+  // OR is retrying an initial post-enqueue task sync after a transient failure.
+  const activeProductionCount = productionTasks?.activeCount ?? 0;
+  useEffect(() => {
+    if (!authenticated || !accountId || (activeProductionCount <= 0 && !pendingPostUpgradeSync)) {
+      return;
+    }
+    if (isCtaSuppressedRoute(pathname) && !tasksModalOpen) return;
+    const poll = () => {
+      if (document.hidden || productionPollInFlight.current) return;
+      refreshProductionTasksOnly();
+    };
+    const timer = window.setInterval(poll, 5_000);
+    document.addEventListener("visibilitychange", poll);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", poll);
+    };
+  }, [
+    accountId,
+    activeProductionCount,
+    authenticated,
+    pathname,
+    pendingPostUpgradeSync,
+    refreshProductionTasksOnly,
+    tasksModalOpen,
+  ]);
 
   const enablePush = useCallback(async (): Promise<SubscribeBrowserPushResult> => {
     const result = await subscribeCurrentBrowserForPush(vapidPublicKey);
@@ -206,6 +366,12 @@ export function HouseNextActionProvider({
         return { ownerId: accountId, kinds: next };
       });
     };
+    if (action.kind === "production_tasks") {
+      recordDismissal(action.dismissKey);
+      const persisted = persistDismissedProductionKey(accountId, action.dismissKey);
+      setDismissedProdState({ ownerId: accountId, keys: persisted });
+      return;
+    }
     if (action.kind === "enable_notifications") {
       snoozeNotificationInvite();
       setNotificationInviteSnoozed(true);
@@ -225,6 +391,12 @@ export function HouseNextActionProvider({
     recordDismissal(action.kind);
   }, [accountId, refreshAccountSignals]);
 
+  const openProductionTasks = useCallback(() => {
+    if (!authenticated || !accountId) return;
+    setTasksModalOwnerId(accountId);
+    refreshProductionTasksOnly();
+  }, [accountId, authenticated, refreshProductionTasksOnly]);
+
   const selectAction = useCallback(
     (options: { placement: "inline" | "dock"; contextGameId?: string }) =>
       selectHouseNextAction({
@@ -241,6 +413,8 @@ export function HouseNextActionProvider({
         contextualEnrollmentMoment,
         allowDeniedForRecovery,
         sessionDismissedKinds,
+        productionTasks,
+        dismissedProductionKeys,
         contextGameId: options.contextGameId,
       }),
     [
@@ -248,10 +422,12 @@ export function HouseNextActionProvider({
       authenticated,
       contextualEnrollmentMoment,
       currentBrowserSubscribed,
+      dismissedProductionKeys,
       eligibleReview,
       identity,
       notificationInviteSnoozed,
       pathname,
+      productionTasks,
       pushEnv,
       sessionDismissedKinds,
       summary,
@@ -263,6 +439,7 @@ export function HouseNextActionProvider({
     authenticated,
     summary,
     eligibleReview,
+    productionTasks,
     pushEnv,
     currentBrowserSubscribed,
     vapidPublicKey,
@@ -274,6 +451,7 @@ export function HouseNextActionProvider({
       void refreshBrowserPushState();
       refreshAccountSignals();
     },
+    openProductionTasks,
     openProfileOnboarding: onOpenProfileOnboarding ?? null,
   }), [
     authenticated,
@@ -283,6 +461,8 @@ export function HouseNextActionProvider({
     enablePush,
     endPushRecovery,
     onOpenProfileOnboarding,
+    openProductionTasks,
+    productionTasks,
     pushEnv,
     refreshAccountSignals,
     refreshBrowserPushState,
@@ -294,10 +474,32 @@ export function HouseNextActionProvider({
   return (
     <HouseNextActionContext.Provider value={value}>
       {children}
+      {tasksModalOpen && (
+        <ProductionTasksModal
+          tasks={productionTasks?.tasks ?? []}
+          onClose={() => setTasksModalOwnerId(null)}
+          onUpgradeGame={(task) => {
+            setTasksModalOwnerId(null);
+            if (accountId) {
+              setUpgradeModalState({ ownerId: accountId, task });
+            }
+          }}
+        />
+      )}
+      {activeUpgradeModalTask && accountId && (
+        <ProductionUpgradeModal
+          key={`${accountId}:${activeUpgradeModalTask.gameId}`}
+          gameId={activeUpgradeModalTask.gameId}
+          gameSlug={activeUpgradeModalTask.gameSlug}
+          gameTitle={activeUpgradeModalTask.gameTitle}
+          initialSelection={resolveTaskRetrySelection(activeUpgradeModalTask)}
+          onClose={() => setUpgradeModalState(null)}
+          onOpenTasks={() => {
+            setUpgradeModalState(null);
+            openProductionTasks();
+          }}
+        />
+      )}
     </HouseNextActionContext.Provider>
   );
-}
-
-export function useHouseNextAction(): HouseNextActionContextValue | null {
-  return useContext(HouseNextActionContext);
 }

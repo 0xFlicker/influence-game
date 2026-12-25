@@ -299,19 +299,25 @@ async function completeNextVisualJob(gameId: string) {
   expect(job).not.toBeNull();
   const image = await sharp({ create: { width: 640, height: 360, channels: 3, background: "#2a1e38" } }).png().toBuffer();
   const imageArtifactId = await storeVisualArtifact(db, gameId, image);
-  await executeVisualMediaJob(db, job!, new AbortController().signal, async () => ({
-    imageArtifactId,
-    localization: {
-      count: job!.plan.cast.length,
-      verifiedParticipantIds: job!.plan.cast.map(member => member.id),
-      anchors: job!.plan.cast.map((member, index) => ({
-        playerId: member.id,
-        label: index + 1,
-        confidence: "clear" as const,
-        head: { x: 0.2 + index * 0.15, y: 0.3, width: 0.1, height: 0.18 },
-      })),
-    },
-  }));
+  await executeVisualMediaJob(
+    db,
+    job!,
+    new AbortController().signal,
+    async () => ({
+      imageArtifactId,
+      localization: {
+        count: job!.plan.cast.length,
+        verifiedParticipantIds: job!.plan.cast.map(member => member.id),
+        anchors: job!.plan.cast.map((member, index) => ({
+          playerId: member.id,
+          label: index + 1,
+          confidence: "clear" as const,
+          head: { x: 0.2 + index * 0.15, y: 0.3, width: 0.1, height: 0.18 },
+        })),
+      },
+    }),
+    async (_db, _game, plan) => plan,
+  );
   return job!;
 }
 
@@ -589,7 +595,199 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     expect(mysteryPlan.audio.requested).toBe(true);
   });
 
-  test("visual/batch works via slug, honors opt-in autoPublishVerified (Influence public + Werewolf public/private policy), and releases credit hold 100% on pre-dispatch abort", async () => {
+  test("Werewolf pack planner/flags parity and MCP public promotion across private v1, public v1, and public v1 + private v2", async () => {
+    const fixture = await seedProductionStudioFixture(db);
+    const wolfId = fixture.werewolf.id;
+    const visualWolfConfig = JSON.stringify({ visibility: "public", visualMode: true });
+    await db.update(schema.games).set({ config: visualWolfConfig }).where(eq(schema.games.id, wolfId));
+
+    const { renderMissingReplayScene } = await import("../services/visual-replay-production.js");
+    const { planStudioMedia } = await import("../services/production-media-planner.js");
+    const { readGamesMediaProductionFlags } = await import("../services/production-upgrade.js");
+    const { executeProductionMedia } = await import("../game-mcp/production-media-contracts.js");
+    const { readWerewolfPresentation } = await import("../services/werewolf-presentation.js");
+    const { readWerewolfEvents } = await import("../services/werewolf-games.js");
+    const { projectWerewolfView, replayWerewolf } = await import("@influence/engine/werewolf");
+
+    const inventory = await readReplayVisualProduction(db, wolfId);
+    const pack = inventory.scenes.find(s => "purpose" in s && s.purpose === "pack")!;
+    expect(pack).toBeDefined();
+
+    // Render and verify canonical pack scene v1 (starts unpublished)
+    const renderReceipt = await renderMissingReplayScene(db, wolfId, producerUserId, {
+      key: pack.key,
+      previewHash: pack.previewHash,
+      requestId: "wolf-pack-canonical-v1",
+    });
+    expect(renderReceipt.accepted).toBe(true);
+    const v1Job = await completeNextVisualJob(wolfId);
+    const packSceneId = v1Job.sceneId!;
+    const [v1] = await db
+      .select()
+      .from(schema.visualMediaVersions)
+      .where(and(eq(schema.visualMediaVersions.sceneId, packSceneId), eq(schema.visualMediaVersions.version, 1)));
+    expect(v1).toBeDefined();
+
+    const omniscientSource = await readWerewolfProductionSource(db, wolfId, { audience: "omniscient", thinking: true });
+    const allMomentIds = omniscientSource.catalog.moments.map(m => m.id);
+
+    // State A: historical private-only v1 DB row must remain STALE in Omniscient planner and NOT ready in game flags,
+    // and MCP rejects new publicationAudience="private" writes now that private visual publication is retired.
+    const privateMcpRes = await executeProductionMedia(db, producerUserId, "publish_production_image", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+      versionId: v1!.id,
+      expectedVersion: 1,
+      expectedPublication: 0,
+      publicationAudience: "private",
+      requestId: "mcp-private-retired-reject",
+    });
+    expect(privateMcpRes.structuredContent).toMatchObject({ status: "rejected", code: "invalid_input" });
+
+    await db.insert(schema.visualMediaPublications).values({
+      id: randomUUID(),
+      gameId: wolfId,
+      audience: "private",
+      sceneId: packSceneId,
+      versionId: v1!.id,
+      revision: 1,
+      operatorId: producerUserId,
+      createdAt: new Date().toISOString(),
+    });
+
+    const planPrivateOnly = await planStudioMedia(db, wolfId, {
+      momentIds: allMomentIds,
+      audience: "omniscient",
+      thinking: true,
+      visuals: true,
+      audio: false,
+    });
+    expect(planPrivateOnly.visuals.staleScenes.some(s => s.key === pack.key)).toBe(true);
+    expect(planPrivateOnly.visuals.readyScenes.some(s => s.key === pack.key)).toBe(false);
+    const flagsPrivateOnly = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsPrivateOnly.get(wolfId)?.visualsReady).toBe(false);
+
+    // Historical private row stays valid under read_production_scene output contract (audience="private", revision=1).
+    const readWithHistoricalPrivate = await executeProductionMedia(db, producerUserId, "read_production_scene", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+    });
+    expect(readWithHistoricalPrivate.structuredContent).toMatchObject({
+      status: "ok",
+      expectedPublication: 1,
+      publications: [{ versionId: v1!.id, revision: 1, audience: "private" }],
+    });
+
+    // State B: MCP Mystery caller cannot see or publish the pack scene (spoiler safety preserved),
+    // while MCP Omniscient caller CAN promote the existing verified private v1 to public
+    // (omitting optional publicationAudience defaults to "public", and retrying with explicit "public"
+    // and the same requestId is idempotent with a single new publication row).
+    const mysteryMcpRes = await executeProductionMedia(db, producerUserId, "publish_production_image", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "mystery",
+      sceneKey: pack.key,
+      versionId: v1!.id,
+      expectedVersion: 1,
+      expectedPublication: 1,
+      publicationAudience: "public",
+      requestId: "mcp-mystery-pack-reject",
+    });
+    expect(mysteryMcpRes.structuredContent).toMatchObject({ status: "rejected", code: "scene_missing" });
+
+    const omniscientMcpRes = await executeProductionMedia(db, producerUserId, "publish_production_image", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+      versionId: v1!.id,
+      expectedVersion: 1,
+      expectedPublication: 1,
+      requestId: "mcp-omniscient-pack-promote",
+    });
+    expect(omniscientMcpRes.structuredContent).toMatchObject({
+      status: "ok",
+      receipt: { accepted: true, code: "published" },
+    });
+    const omniscientMcpRetry = await executeProductionMedia(db, producerUserId, "publish_production_image", {
+      gameIdOrSlug: fixture.werewolf.slug,
+      audience: "omniscient",
+      sceneKey: pack.key,
+      versionId: v1!.id,
+      expectedVersion: 1,
+      expectedPublication: 1,
+      publicationAudience: "public",
+      requestId: "mcp-omniscient-pack-promote",
+    });
+    expect(omniscientMcpRetry.structuredContent).toEqual(omniscientMcpRes.structuredContent);
+    const pubsAfterPromote = await db
+      .select()
+      .from(schema.visualMediaPublications)
+      .where(eq(schema.visualMediaPublications.sceneId, packSceneId));
+    expect(pubsAfterPromote).toHaveLength(2);
+    expect(pubsAfterPromote.filter(p => p.audience === "public")).toHaveLength(1);
+
+    const planPublic = await planStudioMedia(db, wolfId, {
+      momentIds: allMomentIds,
+      audience: "omniscient",
+      thinking: true,
+      visuals: true,
+      audio: false,
+    });
+    expect(planPublic.visuals.readyScenes.some(s => s.key === pack.key)).toBe(true);
+    expect(planPublic.visuals.staleScenes.some(s => s.key === pack.key)).toBe(false);
+    const flagsPublic = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsPublic.get(wolfId)?.visualsReady).toBe(true);
+
+    // Replay binding renders the promoted pack scene in Omniscient and keeps Mystery spoiler-free
+    const events = await readWerewolfEvents(db, wolfId);
+    const omniView = projectWerewolfView(replayWerewolf(events), "omniscient");
+    const packCursor = omniView.entries.findIndex(e => e.kind === "speech" && e.audience === "pack") + 1;
+    expect(packCursor).toBeGreaterThan(0);
+    expect((await readWerewolfPresentation(db, wolfId, "omniscient", packCursor)).presentation.scene?.version).toBe(1);
+    expect((await readWerewolfPresentation(db, wolfId, "mystery", packCursor)).presentation.scene).toBeNull();
+
+    // State C: public v1 + newer private-published v2 must regress to STALE in planner and visualsReady=false in flags
+    const v2Id = randomUUID();
+    const v2Now = new Date().toISOString();
+    await db.insert(schema.visualMediaVersions).values({
+      ...v1!,
+      id: v2Id,
+      jobId: null,
+      version: 2,
+      createdAt: v2Now,
+    });
+    await db.insert(schema.visualMediaPublications).values({
+      id: randomUUID(),
+      gameId: wolfId,
+      audience: "private",
+      sceneId: packSceneId,
+      versionId: v2Id,
+      revision: 3,
+      operatorId: producerUserId,
+      createdAt: v2Now,
+    });
+
+    const planStalePrivateV2 = await planStudioMedia(db, wolfId, {
+      momentIds: allMomentIds,
+      audience: "omniscient",
+      thinking: true,
+      visuals: true,
+      audio: false,
+    });
+    expect(planStalePrivateV2.visuals.staleScenes.some(s => s.key === pack.key)).toBe(true);
+    expect(planStalePrivateV2.visuals.readyScenes.some(s => s.key === pack.key)).toBe(false);
+    const flagsStalePrivateV2 = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsStalePrivateV2.get(wolfId)?.visualsReady).toBe(false);
+  });
+
+  test("visual/batch works via slug, honors opt-in autoPublishVerified (Influence & Werewolf public publication with Mystery spoiler gating), and releases credit hold 100% on pre-dispatch abort", async () => {
     const game = await seedMultiSceneInfluenceGame("phase2-batch-visual");
     const sessionId = randomUUID();
     const inventory = await readReplayVisualProduction(db, game.gameId);
@@ -637,7 +835,8 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
     const mediaState = await readVisualMedia(db, game.gameId);
     expect(mediaState.publications.find(p => p.sceneId === lobbyJob.sceneId)?.audience).toBe("public");
 
-    // 3. Werewolf autoPublishVerified obeys publication policy: village -> "public", hunt -> "private"
+    // 3. Werewolf autoPublishVerified publishes village AND pack/hunt scenes with audience="public"
+    // so Omniscient replay & Studio render them while bindWerewolfScene keeps Mystery spoiler-free.
     const wolfId = "phase2-wolf-autopub";
     await db.insert(schema.games).values({
       id: wolfId,
@@ -679,6 +878,16 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
         roomDirection: "Daytime discussion in the village square",
       },
     };
+    const packPlan = {
+      ...planVisualScene({ roomId: "mingle-1", backgroundArtifactId: wolfArt, cast: wolfCast }),
+      direction: {
+        purpose: "werewolf-pack" as const,
+        revision: "1",
+        style: "Dark forest night",
+        roomName: "Wolf Pack",
+        roomDirection: "Secret midnight pack meeting",
+      },
+    };
     const huntPlan = {
       ...planVisualScene({ roomId: "lobby", backgroundArtifactId: wolfArt, cast: wolfCast }),
       direction: {
@@ -690,9 +899,10 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
       },
     };
     const villageScene = await prepareVisualScene(db, { gameId: wolfId, boundarySequence: 1, afterDialogueSequence: 0, plan: villagePlan });
-    const huntScene = await prepareVisualScene(db, { gameId: wolfId, boundarySequence: 2, afterDialogueSequence: 0, plan: huntPlan });
+    const packScene = await prepareVisualScene(db, { gameId: wolfId, boundarySequence: 2, afterDialogueSequence: 0, plan: packPlan });
+    const huntScene = await prepareVisualScene(db, { gameId: wolfId, boundarySequence: 3, afterDialogueSequence: 0, plan: huntPlan });
 
-    for (const scene of [villageScene, huntScene]) {
+    for (const scene of [villageScene, packScene, huntScene]) {
       const jobId = randomUUID();
       await db.insert(schema.visualRepairJobs).values(
         await storeFields(
@@ -718,7 +928,89 @@ describe("Scene-by-scene media planner, enqueue, and batch visuals", () => {
 
     const wolfMedia = await readVisualMedia(db, wolfId);
     expect(wolfMedia.publications.find(p => p.sceneId === villageScene.id)?.audience).toBe("public");
-    expect(wolfMedia.publications.find(p => p.sceneId === huntScene.id)?.audience).toBe("private");
+    // Werewolf pack & hunt scenes must also auto-publish with audience="public" so Omniscient
+    // replay & Studio can render them while bindWerewolfScene keeps Mystery mode spoiler-free.
+    expect(wolfMedia.publications.find(p => p.sceneId === packScene.id)?.audience).toBe("public");
+    expect(wolfMedia.publications.find(p => p.sceneId === huntScene.id)?.audience).toBe("public");
+
+    const { publishedWerewolfScenes, bindWerewolfScene } = await import("../services/werewolf-presentation.js");
+    const { readGamesMediaProductionFlags } = await import("../services/production-upgrade.js");
+    const cutoff = new Date(Date.now() + 60_000).toISOString();
+    const publishedRows = await publishedWerewolfScenes(db, wolfId, cutoff);
+    const packStaging = {
+      roomId: "mingle-1" as const,
+      purpose: "pack" as const,
+      boundary: 2,
+      participantIds: wolfCast.map(m => m.id),
+    };
+    const huntStaging = {
+      roomId: "lobby" as const,
+      purpose: "hunt" as const,
+      boundary: 3,
+      participantIds: wolfCast.map(m => m.id),
+    };
+    expect(bindWerewolfScene(publishedRows, wolfId, "omniscient", 2, cutoff, packStaging).scene?.id).toBe(packScene.id);
+    expect(bindWerewolfScene(publishedRows, wolfId, "mystery", 2, cutoff, packStaging).scene).toBeNull();
+    expect(bindWerewolfScene(publishedRows, wolfId, "omniscient", 3, cutoff, huntStaging).scene?.id).toBe(huntScene.id);
+    expect(bindWerewolfScene(publishedRows, wolfId, "mystery", 3, cutoff, huntStaging).scene).toBeNull();
+
+    // readGamesMediaProductionFlags marks Werewolf visuals ready when all scenes have audience="public",
+    // and NOT ready when a non-village scene only has a Studio-only audience="private" draft.
+    const visualWolfConfig = JSON.stringify({ visibility: "public", visualMode: true });
+    const flagsPublic = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsPublic.get(wolfId)?.visualsReady).toBe(true);
+    const privateOnlyPackPlan = {
+      ...planVisualScene({ roomId: "mingle-1", backgroundArtifactId: wolfArt, cast: wolfCast }),
+      direction: {
+        purpose: "werewolf-pack" as const,
+        revision: "1",
+        style: "Dark forest night",
+        roomName: "Wolf Pack",
+        roomDirection: "Private studio draft pack scene",
+      },
+    };
+    const privatePackScene = await prepareVisualScene(db, {
+      gameId: wolfId,
+      boundarySequence: 4,
+      afterDialogueSequence: 0,
+      plan: privateOnlyPackPlan,
+    });
+    const privatePackVersionId = randomUUID();
+    const privateNow = new Date().toISOString();
+    await db.insert(schema.visualMediaVersions).values({
+      id: privatePackVersionId,
+      jobId: null,
+      gameId: wolfId,
+      sceneId: privatePackScene.id,
+      version: 1,
+      plan: privateOnlyPackPlan,
+      imageArtifactId: wolfArt,
+      annotatedArtifactId: wolfArt,
+      localization: {
+        count: 1,
+        verifiedParticipantIds: ["w1"],
+        anchors: [{ playerId: "w1", label: 1, head: { x: 0.3, y: 0.1, width: 0.3, height: 0.2 }, confidence: "clear" }],
+      },
+      shots: null,
+      verificationVersion: "1",
+      createdAt: privateNow,
+    });
+    await db.insert(schema.visualMediaPublications).values({
+      id: randomUUID(),
+      gameId: wolfId,
+      audience: "private",
+      sceneId: privatePackScene.id,
+      versionId: privatePackVersionId,
+      revision: 1,
+      operatorId: producerUserId,
+      createdAt: privateNow,
+    });
+    const flagsWithPrivateDraft = await readGamesMediaProductionFlags(db, [
+      { id: wolfId, status: "completed", gameKind: "werewolf", config: visualWolfConfig },
+    ]);
+    expect(flagsWithPrivateDraft.get(wolfId)?.visualsReady).toBe(false);
 
     // 4. Pre-dispatch abort releases credit hold 100% with zero debit ledger entry
     const abortSessionId = randomUUID();

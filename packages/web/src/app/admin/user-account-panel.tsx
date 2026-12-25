@@ -14,9 +14,11 @@ import {
   type AuthenticatedPublicIdentity,
 } from "@/lib/api";
 import { formatRoleName } from "@/lib/role-display";
+import { getAdminAccountBilling, type UserBillingSummary } from "@/lib/billing-api";
 import { usePermissions } from "@/hooks/use-permissions";
 import { TypedConfirmationDialog } from "@/components/confirm-action-dialog";
 import { AccountRoleEditor } from "./account-role-editor";
+import { AdminAccountBillingSection } from "./admin-account-billing-section";
 import {
   compareSortValues,
   SortableColumnHeader,
@@ -1233,7 +1235,41 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
   const [identityError, setIdentityError] = useState("");
   const [identitySuggestion, setIdentitySuggestion] = useState<string | null>(null);
   const [identityNotice, setIdentityNotice] = useState("");
+  const [billingSummary, setBillingSummary] = useState<UserBillingSummary | null>(null);
+  const [billingLoading, setBillingLoading] = useState(false);
+  const [billingError, setBillingError] = useState("");
+  const billingRequestSeqRef = useRef(0);
   const path = accountPath(publicId);
+
+  const loadBilling = useCallback(async (userId: string, signal?: AbortSignal) => {
+    const reqSeq = ++billingRequestSeqRef.current;
+    setBillingLoading(true);
+    setBillingError("");
+    try {
+      const next = await getAdminAccountBilling(userId, signal);
+      if (!signal?.aborted && reqSeq === billingRequestSeqRef.current) {
+        setBillingSummary(next);
+      }
+    } catch (failure) {
+      if (!signal?.aborted && reqSeq === billingRequestSeqRef.current) {
+        setBillingError(message(failure));
+      }
+    } finally {
+      if (!signal?.aborted && reqSeq === billingRequestSeqRef.current) {
+        setBillingLoading(false);
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    const userId = account?.userId;
+    setBillingSummary(null);
+    setBillingError("");
+    if (!userId) return;
+    const controller = new AbortController();
+    void loadBilling(userId, controller.signal);
+    return () => controller.abort();
+  }, [account?.userId, loadBilling]);
 
   const syncAccountFields = useCallback((fresh: Account, resetInputs: boolean) => {
     setAccount(fresh);
@@ -1308,6 +1344,7 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
     });
     setAccount(current => current && { ...current, deletedAt: result.deletedAt, canDelete: false, canBan: false, canUnban: false, canManageRoles: false, providers: [], roles: [], handle: null, name: null });
     setConfirm(false);
+    if (account?.userId) await loadBilling(account.userId);
   }
 
   async function banAccount() {
@@ -1321,14 +1358,27 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
         banReason: string;
         archivedAgentCount: number;
         bannedIdentitiesCount: number;
+        cancelledSubscriptionsCount?: number;
+        cancelledWaitingGamesCount?: number;
       }>(`${path}/ban`, {
         method: "POST",
         body: JSON.stringify({ reason: banReason.trim() }),
       });
       setBanConfirmOpen(false);
       setBanReason("");
-      setBanNotice(`Account banned. Blocked ${result.bannedIdentitiesCount} identity record(s) and archived ${result.archivedAgentCount} agent(s).`);
+      const extraParts = [
+        result.cancelledSubscriptionsCount
+          ? `queued Stripe cancellation for ${result.cancelledSubscriptionsCount} subscription(s)`
+          : null,
+        result.cancelledWaitingGamesCount
+          ? `canceled ${result.cancelledWaitingGamesCount} waiting custom lobby(s)`
+          : null,
+      ].filter(Boolean);
+      setBanNotice(
+        `Account banned. Blocked ${result.bannedIdentitiesCount} identity record(s), archived ${result.archivedAgentCount} agent(s)${extraParts.length > 0 ? `, and ${extraParts.join(", ")}` : ""}.`,
+      );
       await reloadAccount();
+      if (account?.userId) await loadBilling(account.userId);
     } catch (failure) {
       setBanError(message(failure));
     } finally {
@@ -1343,8 +1393,9 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
     setBanNotice("");
     try {
       await apiFetch(`${path}/unban`, { method: "POST", body: JSON.stringify({}) });
-      setBanNotice("Account unbanned. Archived agents and rejected revisions remain hidden unless explicitly restored.");
+      setBanNotice("Account unbanned and credit wallet unpaused (purchased credits preserved). Archived agents and rejected revisions remain hidden unless explicitly restored.");
       await reloadAccount();
+      if (account?.userId) await loadBilling(account.userId);
     } catch (failure) {
       setBanError(message(failure));
     } finally {
@@ -1412,6 +1463,19 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
         )}
       </section>
     </div>
+    {account.userId && (
+      <AdminAccountBillingSection
+        key={account.userId}
+        userId={account.userId}
+        summary={billingSummary}
+        loading={billingLoading}
+        error={billingError}
+        canGrant={!account.deletedAt}
+        onRefresh={async () => {
+          if (account.userId) await loadBilling(account.userId);
+        }}
+      />
+    )}
     <section className={panelStyle}>
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h2 className="text-lg font-medium">Agents ({account.agents.length})</h2>
@@ -1616,23 +1680,65 @@ export function UserAccountPanel({ publicId }: { publicId: string }) {
             Ban account & remove agents
           </button>
         ) : (
-          <div className="flex flex-wrap items-center gap-3 rounded-lg border border-red-400/40 bg-black/30 p-3">
-            <span className="text-sm text-red-200">Confirm permanent ban of {title}?</span>
-            <button type="button" disabled={banBusy} onClick={() => void banAccount()}
-              className="influence-button-danger min-h-10 rounded-lg px-4 text-sm">
-              {banBusy ? "Banning…" : "Confirm ban"}
-            </button>
-            <button type="button" disabled={banBusy} onClick={() => setBanConfirmOpen(false)}
-              className="influence-button-secondary min-h-10 rounded-lg px-3 text-sm">
-              Cancel
-            </button>
+          <div className="space-y-3 rounded-lg border border-red-400/40 bg-black/30 p-3">
+            <div role="note" className="rounded-md border border-amber-400/40 bg-amber-500/15 px-3 py-2 text-xs text-amber-100 space-y-1">
+              {(() => {
+                const openStripeSub =
+                  billingSummary?.subscription &&
+                  billingSummary.subscription.status !== "canceled" &&
+                  billingSummary.subscription.status !== "incomplete_expired"
+                    ? billingSummary.subscription
+                    : null;
+                const hasCompPass = Boolean(billingSummary?.compPass);
+                if (!billingSummary) {
+                  return (
+                    <p>
+                      <strong>Billing preview unavailable:</strong> check their subscription status after ban if needed.
+                    </p>
+                  );
+                }
+                return (
+                  <>
+                    {hasCompPass && (
+                      <p>
+                        <strong>Complimentary Game Master Pass:</strong> banning immediately revokes their complimentary Pass benefits.
+                      </p>
+                    )}
+                    {openStripeSub && (
+                      <p>
+                        <strong>
+                          {billingSummary.entitlements.source === "stripe"
+                            ? "Active Game Master Pass:"
+                            : `Open subscription (${openStripeSub.status}):`}
+                        </strong>{" "}
+                        banning immediately revokes local Pass benefits and queues automatic Stripe subscription cancellation in the background.
+                      </p>
+                    )}
+                  </>
+                );
+              })()}
+              <p>
+                Banning immediately revokes local benefits and queues automatic cancellation for any non-canceled Stripe subscription (retrying in the background until Stripe confirms), pauses this user&rsquo;s House Credits wallet (expiring monthly Pass credits while preserving purchased credits if later unbanned), cancels any unstarted waiting custom lobbies they host (refunding guests), and removes their seats from other waiting lobbies.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-3">
+              <span className="text-sm text-red-200">Confirm permanent ban of {title}?</span>
+              <button type="button" disabled={banBusy} onClick={() => void banAccount()}
+                className="influence-button-danger min-h-10 rounded-lg px-4 text-sm">
+                {banBusy ? "Banning…" : "Confirm ban"}
+              </button>
+              <button type="button" disabled={banBusy} onClick={() => setBanConfirmOpen(false)}
+                className="influence-button-secondary min-h-10 rounded-lg px-3 text-sm">
+                Cancel
+              </button>
+            </div>
           </div>
         )}
       </div>
     </section>}
     {account.canUnban && <section className="rounded-xl border border-amber-300/30 bg-amber-950/15 p-5">
       <h2 className="text-lg font-medium">Unban account</h2>
-      <p className="mt-2 text-sm text-white/70">Restores sign-in access and lifts identity bans linked to this account. Archived agents and rejected revisions remain hidden unless recovered separately.</p>
+      <p className="mt-2 text-sm text-white/70">Restores sign-in access, lifts identity bans linked to this account, and unpauses their credit wallet so purchased credits remain usable. Canceled subscriptions are not restarted automatically, and archived agents remain hidden unless recovered separately.</p>
       <button type="button" disabled={banBusy} onClick={() => void unbanAccount()}
         className={`${buttonStyle} mt-4`}>
         {banBusy ? "Unbanning…" : "Unban account"}

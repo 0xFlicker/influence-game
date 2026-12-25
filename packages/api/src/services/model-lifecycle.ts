@@ -6,8 +6,17 @@ import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import { lifecycleDefaultManifest, MODEL_LIFECYCLE_KEY, readModelLifecycle, type ModelLifecycleSettings } from "./model-lifecycle-settings.js";
+import {
+  migrateModelPolicyManifestsInTransaction,
+  readStoredModelPolicyManifests,
+} from "./model-policy-settings.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import {
+  frontierSeatReservationId,
+  prelockGameCreditWalletsInTransaction,
+  refundFrontierSeatOnLeaveInTransaction,
+} from "./frontier-seat-billing.js";
 
 export class ModelLifecycleError extends Error {
   constructor(message: string, readonly status: 400 | 403 | 409 = 400) { super(message); }
@@ -175,6 +184,25 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
     const cutoffs = { ...settings.cutoffs, [sourceCatalogId]: cutoff };
     assertCurrentGameModelRouting(gameModelPolicy({ providerManifest: defaultsAfter }), cutoffs);
   }
+  // F-020 & F-021: Include affected stored `model_policy` override manifests in both the
+  // preview summary and previewId hash using the exact capability-aware `manifest()` transform.
+  const storedPolicyManifests = await readStoredModelPolicyManifests(db);
+  const policyManifests = storedPolicyManifests.flatMap(({ field, manifest: before }) => {
+    if (!before.some((entry) => entry.catalogId === sourceCatalogId)) return [];
+    let after = before;
+    try {
+      after = manifest(before);
+      assertCurrentGameModelRouting(gameModelPolicy({ providerManifest: after }), {
+        ...settings.cutoffs,
+        [sourceCatalogId]: cutoff,
+      });
+    } catch (error) {
+      blocked.push(
+        `Model policy ${field} — ${error instanceof Error ? error.message : "Invalid model route."}`,
+      );
+    }
+    return [{ field, before, after }];
+  });
   const summary = {
     change, providerRetirementDate,
     sourceRateCard: source.metadata.rateCard, replacementRateCard: replacement.metadata.rateCard,
@@ -182,15 +210,22 @@ async function planMigration(db: Reader, userId: string, value: unknown, setting
     profiles,
     lobbies: lobbies.map(({ config: _config, ...lobby }) => lobby),
     seasonRoutes,
+    policyManifests,
     defaults: { before: defaultsBefore, after: defaultsAfter, changed: defaultsChanged },
     blocked,
   };
-  return { ...summary, lobbies, previewId: sha256StableJson({ userId, settings, summary }) };
+  return { ...summary, lobbies, manifestTransform: manifest, previewId: sha256StableJson({ userId, settings, summary }) };
 }
 
 export async function previewModelMigration(db: DrizzleDB, userId: string, value: unknown) {
   await requireLifecycleAdmin(db, userId);
-  const plan = await planMigration(db, userId, value, await readModelLifecycle(db), false);
+  const { manifestTransform: _manifestTransform, ...plan } = await planMigration(
+    db,
+    userId,
+    value,
+    await readModelLifecycle(db),
+    false,
+  );
   return { ...plan, lobbies: plan.lobbies.map(({ config: _config, ...lobby }) => lobby) };
 }
 
@@ -211,7 +246,30 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     if (plan.blocked.length) throw new ModelLifecycleError("Resolve the issues in the preview before approving.", 409);
     const approvedAt = new Date().toISOString();
     for (const profile of plan.profiles) {
-      await tx.update(schema.agentProfiles).set({ modelPreference: profile.after, updatedAt: approvedAt }).where(eq(schema.agentProfiles.id, profile.id));
+      await tx.update(schema.agentProfiles).set({
+        modelPreference: profile.after,
+        modelPreferenceMaxFrontierAnchor: 0,
+        updatedAt: approvedAt,
+      }).where(eq(schema.agentProfiles.id, profile.id));
+    }
+    const migratedSeatReservationIds = plan.lobbies.flatMap((lobby) =>
+      lobby.seats.map((seat) => frontierSeatReservationId(lobby.id, seat.id)),
+    );
+    if (migratedSeatReservationIds.length > 0) {
+      const openSeatReservations = await tx
+        .select({ userId: schema.creditReservations.userId })
+        .from(schema.creditReservations)
+        .where(
+          and(
+            inArray(schema.creditReservations.id, migratedSeatReservationIds),
+            eq(schema.creditReservations.state, "reserved"),
+          ),
+        );
+      if (openSeatReservations.length > 0) {
+        await prelockGameCreditWalletsInTransaction(tx, {
+          userIds: openSeatReservations.map((r) => r.userId),
+        });
+      }
     }
     const migratedLobbyIds: string[] = [];
     for (const lobby of plan.lobbies) {
@@ -222,7 +280,15 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
       }
       const table = lobby.kind === "werewolf" ? schema.werewolfLobbySeats : schema.gamePlayers;
       for (const seat of lobby.seats) {
-        await tx.update(table).set({ modelPreference: seat.after }).where(and(eq(table.id, seat.id), eq(table.gameId, lobby.id)));
+        await tx.update(table).set({
+          modelPreference: seat.after,
+          authorizedFrontierCredits: 0,
+        }).where(and(eq(table.id, seat.id), eq(table.gameId, lobby.id)));
+        await refundFrontierSeatOnLeaveInTransaction(tx, {
+          gameId: lobby.id,
+          seatId: seat.id,
+          reason: "model_retired",
+        });
       }
     }
     for (const seasonRoute of plan.seasonRoutes) {
@@ -235,6 +301,12 @@ export async function applyModelMigration(db: DrizzleDB, userId: string, value: 
     const next = { cutoffs: { ...settings.cutoffs, [change.sourceCatalogId]: rule }, defaultManifest: plan.defaults.changed ? plan.defaults.after : settings.defaultManifest };
     await tx.insert(schema.appSettings).values({ key: MODEL_LIFECYCLE_KEY, value: JSON.stringify(next), updatedAt: approvedAt }).onConflictDoUpdate({
       target: schema.appSettings.key, set: { value: JSON.stringify(next), updatedAt: approvedAt },
+    });
+    await migrateModelPolicyManifestsInTransaction(tx, {
+      sourceCatalogId: change.sourceCatalogId,
+      replaceManifest: plan.manifestTransform,
+      updatedAt: approvedAt,
+      updatedBy: userId,
     });
     return { rule, migratedLobbyIds };
   });

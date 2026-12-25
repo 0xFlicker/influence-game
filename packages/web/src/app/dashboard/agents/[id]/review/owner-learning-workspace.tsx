@@ -25,9 +25,11 @@ import {
   type OwnerLearningReviewStatus,
   type SavedAgent,
 } from "@/lib/api";
-import { OwnerLearningEntryView } from "./owner-learning-entry";
+import { OwnerLearningEntryView, resolveReviewTierCreditCost } from "./owner-learning-entry";
 import { OwnerLearningReviewView, type OwnerLearningApplySelection } from "./owner-learning-review";
 import { formatAvailabilityTimestamp, isReviewPolling, reviewPath } from "./owner-learning-model";
+import { AgentBrainMemoryPanel } from "../agent-memory-notebook";
+import type { AgentMemoryNotebookView } from "@/lib/agent-memory-api";
 
 function defaultSelectedGameIds(profile: OwnerLearningEligibleInputs["profiles"][number]): string[] {
   if (profile.recommendedGameIds.length > 0) return profile.recommendedGameIds;
@@ -48,12 +50,16 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   const [selectedGameIds, setSelectedGameIds] = useState<string[]>([]);
   const [reviewScope, setReviewScope] = useState<OwnerLearningReviewScope>("strategy_only");
   const [modelTier, setModelTier] = useState<OwnerLearningModelTier>("balanced");
+  const [includePendingMemory, setIncludePendingMemory] = useState(true);
+  const [memoryView, setMemoryView] = useState<AgentMemoryNotebookView | null>(null);
+  const userChoseModelTierRef = useRef(false);
   const [preflight, setPreflight] = useState<OwnerLearningPreflight | null>(null);
   const [loading, setLoading] = useState(true);
   const [preflightPending, setPreflightPending] = useState(false);
   const [preflightFailed, setPreflightFailed] = useState(false);
   const [preflightNonce, setPreflightNonce] = useState(0);
-  const [startPending, setStartPending] = useState(false);
+  const [startPhase, setStartPhase] = useState<"idle" | "starting" | "opening">("idle");
+  const startPending = startPhase !== "idle";
   const [notice, setNotice] = useState<string | null>(null);
   const preflightRequest = useRef(0);
   const startIdentity = useRef<{ selection: string; key: string } | null>(null);
@@ -62,33 +68,36 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     if (!getAuthToken()) return;
     try {
       const next = await getOwnerLearningEligibleInputs();
-      if (next.openReview) {
-        router.replace(reviewPath(next.openReview.agentProfileId, next.openReview.id));
-        return;
-      }
       const userSelection = userSelectionRef.current?.routeAgentId === agentId
         ? userSelectionRef.current
         : null;
       const requestedProfileId = userSelection?.profileId ?? agentId;
       const requestedKind = userSelection?.gameKind ?? initialKindRef.current;
+      // Stay anchored to the explicitly requested agent so owners never lose access
+      // to that agent's Brain memory/privacy controls or accidentally edit another agent (F-007).
       const exactMatch = next.profiles.find(
         (entry) => entry.agentProfileId === requestedProfileId && entry.gameKind === requestedKind,
       );
-      const profile = exactMatch
-        ?? (userSelection
-          ? null
-          : next.profiles.find((entry) => entry.agentProfileId === agentId)
-            ?? next.profiles.find((entry) => entry.agentProfileId === next.recommendedAgentProfileId)
-            ?? next.profiles[0]
-            ?? null);
+      const sameAgentFallback = next.profiles.find(
+        (entry) => entry.agentProfileId === requestedProfileId,
+      );
+      const profile = exactMatch ?? (userSelection ? null : sameAgentFallback) ?? null;
       setEligible(next);
+      if (
+        !userChoseModelTierRef.current
+        && next.reviewPricing?.hasGameMasterPass
+        && !next.reviewPricing.privileged
+        && (next.credit.mode === "unlimited" || next.credit.balance === 1)
+      ) {
+        setModelTier("high_craft");
+      }
       if (profile) {
         setGameKind(profile.gameKind);
         setSelectedProfileId(profile.agentProfileId);
         setSelectedGameIds(defaultSelectedGameIds(profile));
-      } else if (userSelection) {
-        setGameKind(userSelection.gameKind);
-        setSelectedProfileId(userSelection.profileId);
+      } else {
+        setGameKind(requestedKind);
+        setSelectedProfileId(requestedProfileId);
         setSelectedGameIds([]);
       }
       setPreflightFailed(false);
@@ -98,7 +107,7 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     } finally {
       setLoading(false);
     }
-  }, [agentId, router]);
+  }, [agentId]);
 
   useEffect(() => {
     void loadEligible();
@@ -115,9 +124,11 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     return () => { current = false; };
   }, [selectedProfileId]);
 
+  const hasEligible = eligible !== null;
+
   useEffect(() => {
     const requestId = ++preflightRequest.current;
-    if (!eligible || selectedGameIds.length === 0) {
+    if (!hasEligible || selectedGameIds.length === 0) {
       setPreflightPending(false);
       setPreflight(null);
       setPreflightFailed(false);
@@ -141,12 +152,13 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       .finally(() => {
         if (requestId === preflightRequest.current) setPreflightPending(false);
       });
-  }, [eligible, preflightNonce, selectedGameIds, selectedProfileId]);
+  }, [hasEligible, preflightNonce, selectedGameIds, selectedProfileId]);
 
   function changeGameKind(nextKind: "influence" | "werewolf") {
-    if (!eligible) return;
+    if (!eligible || startPending) return;
     userSelectionRef.current = { routeAgentId: agentId, profileId: selectedProfileId, gameKind: nextKind };
     setGameKind(nextKind);
+    setIncludePendingMemory(true);
     window.history.replaceState(null, "", `${window.location.pathname}?game=${nextKind}`);
     const matchingProfile = eligible.profiles.find(
       (entry) => entry.agentProfileId === selectedProfileId && entry.gameKind === nextKind,
@@ -159,15 +171,17 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   }
 
   function changeProfile(profileId: string, kind = gameKind) {
+    if (startPending) return;
     const profile = eligible?.profiles.find((entry) => entry.agentProfileId === profileId && entry.gameKind === kind)
-      ?? eligible?.profiles.find((entry) => entry.agentProfileId === profileId)
-      ?? eligible?.profiles.find((entry) => entry.gameKind === kind);
-    if (!profile) return;
-    userSelectionRef.current = { routeAgentId: agentId, profileId: profile.agentProfileId, gameKind: profile.gameKind };
-    setGameKind(profile.gameKind);
-    window.history.replaceState(null, "", `${window.location.pathname}?game=${profile.gameKind}`);
-    setSelectedProfileId(profile.agentProfileId);
-    setSelectedGameIds(defaultSelectedGameIds(profile));
+      ?? eligible?.profiles.find((entry) => entry.agentProfileId === profileId);
+    const nextKind = profile?.gameKind ?? kind;
+    userSelectionRef.current = { routeAgentId: agentId, profileId, gameKind: nextKind };
+    setGameKind(nextKind);
+    setMemoryView(null);
+    setIncludePendingMemory(true);
+    window.history.replaceState(null, "", `${window.location.pathname}?game=${nextKind}`);
+    setSelectedProfileId(profileId);
+    setSelectedGameIds(profile ? defaultSelectedGameIds(profile) : []);
     setPreflight(null);
     setPreflightFailed(false);
     setNotice(null);
@@ -175,13 +189,14 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   }
 
   function retryPreflight() {
-    if (selectedGameIds.length === 0) return;
+    if (selectedGameIds.length === 0 || startPending) return;
     setNotice(null);
     setPreflightFailed(false);
     setPreflightNonce((current) => current + 1);
   }
 
   function toggleGame(gameId: string) {
+    if (startPending) return;
     setSelectedGameIds((current) => {
       if (current.includes(gameId)) {
         return current.length === 1 ? current : current.filter((entry) => entry !== gameId);
@@ -193,16 +208,36 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
     startIdentity.current = null;
   }
 
+  const activeMemoryView =
+    memoryView?.agentProfileId === selectedProfileId ? memoryView : null;
+
+  const handleMemoryViewLoaded = useCallback(
+    (next: AgentMemoryNotebookView | null) => {
+      if (next && next.agentProfileId !== selectedProfileId) return;
+      setMemoryView(next);
+    },
+    [selectedProfileId],
+  );
+
   async function startReview() {
     if (!eligible || !preflight || startPending) return;
-    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}`;
+    const tierCreditCost = resolveReviewTierCreditCost(eligible, modelTier);
+    const usesHouseCredits = tierCreditCost > 0;
+    const pendingInMode = gameKind === "werewolf"
+      ? (activeMemoryView?.pendingWerewolfCount ?? 0)
+      : (activeMemoryView?.pendingInfluenceCount ?? 0);
+    const shouldIncludePending = Boolean(
+      activeMemoryView?.entitled && pendingInMode > 0 && includePendingMemory,
+    );
+    const selection = `${selectedProfileId}:${selectedGameIds.join(",")}:${reviewScope}:${modelTier}:${usesHouseCredits ? "credits" : "earned"}:${shouldIncludePending ? "with-pending" : "no-pending"}`;
     if (!startIdentity.current || startIdentity.current.selection !== selection) {
       startIdentity.current = {
         selection,
         key: `web-review-${globalThis.crypto.randomUUID()}`,
       };
     }
-    setStartPending(true);
+    let navigating = false;
+    setStartPhase("starting");
     setNotice(null);
     try {
       const result = await startOwnerLearningReview({
@@ -210,7 +245,9 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         gameIds: selectedGameIds,
         idempotencyKey: startIdentity.current.key,
         reviewScope,
-        ...(eligible.canSelectModelTier ? { modelTier } : {}),
+        ...(eligible.canSelectModelTier || usesHouseCredits ? { modelTier } : {}),
+        ...(usesHouseCredits ? { useHouseCredits: true } : {}),
+        ...(shouldIncludePending ? { includePendingMemory: true } : {}),
       });
       if (result.reviewId) {
         let targetAgentId = selectedProfileId;
@@ -219,7 +256,11 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
           setEligible(refreshed);
           targetAgentId = refreshed.openReview?.agentProfileId ?? selectedProfileId;
         }
+        // Keep the busy state locked while Next.js loads the review route so the entry
+        // buttons ("Start", "Not now", etc.) never flash back to interactive before unmount.
         router.replace(reviewPath(targetAgentId, result.reviewId));
+        navigating = true;
+        setStartPhase("opening");
         return;
       }
       if (result.preflight) setPreflight(result.preflight);
@@ -231,6 +272,8 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
         setEligible(refreshed);
         if (refreshed.openReview) {
           router.replace(reviewPath(refreshed.openReview.agentProfileId, refreshed.openReview.id));
+          navigating = true;
+          setStartPhase("opening");
           return;
         }
       } catch {
@@ -238,11 +281,12 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       }
       setNotice(apiMessage(error, "The review start could not be confirmed. Try again to resume."));
     } finally {
-      setStartPending(false);
+      if (!navigating) setStartPhase("idle");
     }
   }
 
   async function dismissPrompt() {
+    if (startPending) return;
     try {
       await dismissOwnerLearningPrompt({ agentProfileId: selectedProfileId, gameKind });
       router.push(`/dashboard/agents/${encodeURIComponent(selectedProfileId)}`);
@@ -263,6 +307,18 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       ?? (eligible.prompt.threshold && !eligible.prompt.suppressedByDismissal),
   );
 
+  const totalPendingMemory =
+    (activeMemoryView?.pendingInfluenceCount ?? 0) + (activeMemoryView?.pendingWerewolfCount ?? 0);
+  const modePendingMemory =
+    gameKind === "werewolf"
+      ? (activeMemoryView?.pendingWerewolfCount ?? 0)
+      : (activeMemoryView?.pendingInfluenceCount ?? 0);
+  const modeApprovedMemory = (
+    gameKind === "werewolf"
+      ? (activeMemoryView?.notebook.werewolfPlaybook ?? [])
+      : (activeMemoryView?.notebook.influencePlaybook ?? [])
+  ).length;
+
   return (
     <OwnerLearningEntryView
       eligible={eligible}
@@ -276,16 +332,38 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       preflightPending={preflightPending}
       preflightFailed={preflightFailed}
       startPending={startPending}
+      startPhase={startPhase}
       notice={notice}
+      totalPendingMemoryCount={totalPendingMemory}
+      modePendingMemoryCount={activeMemoryView?.entitled ? modePendingMemory : 0}
+      modeApprovedMemoryCount={activeMemoryView?.entitled ? modeApprovedMemory : 0}
+      includePendingMemory={includePendingMemory}
+      onToggleIncludePendingMemory={(next) => {
+        if (startPending) return;
+        setIncludePendingMemory(next);
+        startIdentity.current = null;
+      }}
+      memoryPanel={
+        <AgentBrainMemoryPanel
+          key={selectedProfileId}
+          agentId={selectedProfileId}
+          gameKind={gameKind}
+          profileHref={agent?.profileHref}
+          onViewLoaded={handleMemoryViewLoaded}
+        />
+      }
       onChangeGameKind={changeGameKind}
       onChangeProfile={(id) => changeProfile(id)}
       onToggleGame={toggleGame}
       onRetryPreflight={retryPreflight}
       onChangeReviewScope={(nextScope) => {
+        if (startPending) return;
         setReviewScope(nextScope);
         startIdentity.current = null;
       }}
       onChangeModelTier={(nextTier) => {
+        if (startPending) return;
+        userChoseModelTierRef.current = true;
         setModelTier(nextTier);
         startIdentity.current = null;
       }}

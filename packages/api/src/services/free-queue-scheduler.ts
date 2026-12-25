@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { and, desc, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import {
   DEFAULT_CONVERSATION_POLICY,
   DEFAULT_FORMAT_MANIFEST,
@@ -13,6 +13,11 @@ import { gameOwnerClaimErrorBody } from "../lib/game-owner-claim-response.js";
 import { generateUniqueSlug } from "../lib/slug.js";
 import { enqueueSeasonalDrawNotificationsInTransaction } from "./browser-notifications.js";
 import { dailyFreeModelRouting } from "./daily-provider-manifest.js";
+import {
+  checkGameCanonicalOutcomeForDestructiveCleanup,
+  prelockGameCreditWalletsInTransaction,
+  refundFrontierSeatsOnGameCancelled,
+} from "./frontier-seat-billing.js";
 import { validateGameStartReadiness } from "./game-lifecycle.js";
 import { requestGameStart } from "./game-ownership.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
@@ -212,7 +217,7 @@ export async function executeFreeGameDraw(
     const shuffled = [...eligibleEntries].sort(() => Math.random() - 0.5);
     const picked = shuffled.slice(0, maxPlayers);
     const pickedOwnerIds = picked.map((entry) => entry.userId);
-    const suspendedGames = pickedOwnerIds.length === 0 ? [] : await tx
+    const candidateSuspendedGames = pickedOwnerIds.length === 0 ? [] : await tx
       .selectDistinct({ id: schema.games.id })
       .from(schema.games)
       .innerJoin(schema.gamePlayers, eq(schema.gamePlayers.gameId, schema.games.id))
@@ -225,12 +230,33 @@ export async function executeFreeGameDraw(
         eq(schema.games.trackType, "free"),
         eq(schema.games.status, "suspended"),
         inArray(schema.gamePlayers.userId, pickedOwnerIds),
-        or(
-          isNull(schema.gameCompletionSettlements.id),
-          eq(schema.gameCompletionSettlements.state, "completed"),
-        ),
+        isNull(schema.gameCompletionSettlements.id),
       ));
-    const supersededGameIds = suspendedGames.map((game) => game.id);
+    const candidateIds = [...new Set(candidateSuspendedGames.map((game) => game.id))].sort();
+    const supersededGameIds: string[] = [];
+    for (const candidateId of candidateIds) {
+      // Lock each candidate game row and verify canonical history has neither a recorded
+      // outcome nor unreadable history before revoking ownership, cancelling, or refunding (F-007).
+      const [lockedGame] = await tx
+        .select({ id: schema.games.id, status: schema.games.status, gameKind: schema.games.gameKind })
+        .from(schema.games)
+        .where(eq(schema.games.id, candidateId))
+        .for("update");
+      if (!lockedGame || lockedGame.status !== "suspended") continue;
+      const outcomeCheck = await checkGameCanonicalOutcomeForDestructiveCleanup(
+        tx,
+        lockedGame.id,
+        lockedGame.gameKind,
+      );
+      if (outcomeCheck === "no_outcome") {
+        supersededGameIds.push(lockedGame.id);
+      } else {
+        console.warn("[free-queue-scheduler] Skipping supersession for protected suspended game", {
+          gameId: lockedGame.id,
+          reason: outcomeCheck,
+        });
+      }
+    }
     if (supersededGameIds.length > 0) {
       const supersededAt = new Date().toISOString();
       await tx.update(schema.gameRunOwners)
@@ -244,13 +270,40 @@ export async function executeFreeGameDraw(
           inArray(schema.gameRunOwners.gameId, supersededGameIds),
           eq(schema.gameRunOwners.status, "active"),
         ));
-      await tx.update(schema.games)
+      const cancelledGames = await tx.update(schema.games)
         .set({ status: "cancelled", endedAt: supersededAt })
         .where(and(
           inArray(schema.games.id, supersededGameIds),
           eq(schema.games.status, "suspended"),
-        ));
-      supersededGameCount = supersededGameIds.length;
+        ))
+        .returning({ id: schema.games.id });
+      const cancelledIds = cancelledGames.map((g) => g.id).sort();
+      if (cancelledIds.length > 0) {
+        const openReservationOwners = await tx
+          .select({ userId: schema.creditReservations.userId })
+          .from(schema.creditReservations)
+          .where(
+            and(
+              eq(schema.creditReservations.state, "reserved"),
+              inArray(
+                sql<string>`coalesce(${schema.creditReservations.metadata}->>'activeGameId', ${schema.creditReservations.metadata}->>'gameId')`,
+                cancelledIds,
+              ),
+            ),
+          );
+        if (openReservationOwners.length > 0) {
+          await prelockGameCreditWalletsInTransaction(tx, {
+            userIds: openReservationOwners.map((row) => row.userId),
+          });
+        }
+        for (const cancelledId of cancelledIds) {
+          await refundFrontierSeatsOnGameCancelled(tx, {
+            gameId: cancelledId,
+            reason: "superseded_by_new_draw",
+          });
+        }
+      }
+      supersededGameCount = cancelledIds.length;
     }
     await tx.insert(schema.games).values({
       id: gameId,
@@ -274,6 +327,7 @@ export async function executeFreeGameDraw(
         gameId,
         userId: entry.userId,
         agentProfileId: entry.agentProfileId,
+        reserveFrontierOnJoin: false,
       });
     }
 

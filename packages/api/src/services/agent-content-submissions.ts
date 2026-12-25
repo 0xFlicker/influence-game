@@ -13,7 +13,10 @@ import { schema } from "../db/index.js";
 import type { AgentProfileMutationRead } from "./agent-profile-management.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
-import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
+import {
+  currentPublishedModelPreference,
+  resolvePublishedModelPreferenceFrontierAnchor,
+} from "./model-lifecycle-settings.js";
 import { replaceAgentReadySession } from "./campaign-conversions.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 
@@ -80,7 +83,15 @@ export async function recordContentSubmission(tx: Tx, mutation: AgentProfileMuta
   const assignment = options.voiceId === undefined && voice?.assignment.origin === "selected"
     ? voice.assignment
     : assignPlayerVoice(profile.id, profile.gender, options.voiceId ?? undefined);
-  const snapshot = { ...contentSnapshot(profile), modelPreference: profile.modelPreference, voiceAssignment: assignment, ...(typeof options.sourceReviewId === "string" ? { sourceReviewId: options.sourceReviewId } : {}) };
+  const snapshot = {
+    ...contentSnapshot(profile),
+    modelPreference: profile.modelPreference,
+    ...(typeof profile.modelPreferenceMaxFrontierAnchor === "number"
+      ? { modelPreferenceMaxFrontierAnchor: profile.modelPreferenceMaxFrontierAnchor }
+      : {}),
+    voiceAssignment: assignment,
+    ...(typeof options.sourceReviewId === "string" ? { sourceReviewId: options.sourceReviewId } : {}),
+  };
 
   const [prior] = profile.latestContentRevisionId ? await loadPayloads(tx.select().from(schema.agentContentRevisions).where(eq(schema.agentContentRevisions.id, profile.latestContentRevisionId))) : [];
   const previousAssets = (prior?.snapshot.assets ?? {}) as Record<string, string>;
@@ -94,9 +105,12 @@ export async function recordContentSubmission(tx: Tx, mutation: AgentProfileMuta
     else assets[url] = previousAssets[url]!;
   }
   const fingerprint = sha256StableJson({ ...snapshot, assets });
-  const withoutPreferences = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).filter(([key]) => key !== "modelPreference" && key !== "voiceAssignment" && key !== "sourceReviewId"));
-  const metadataOnly = prior?.id === mutation.profile.contentRevisionId
-    && sha256StableJson(withoutPreferences(prior.snapshot)) === sha256StableJson(withoutPreferences({ ...snapshot, assets }));
+  const withoutPreferences = (value: Record<string, unknown>) => Object.fromEntries(Object.entries(value).filter(([key]) => key !== "modelPreference" && key !== "modelPreferenceMaxFrontierAnchor" && key !== "voiceAssignment" && key !== "sourceReviewId"));
+  const contentUnchanged =
+    Boolean(prior) &&
+    sha256StableJson(withoutPreferences(prior!.snapshot)) ===
+      sha256StableJson(withoutPreferences({ ...snapshot, assets }));
+  const metadataOnly = prior?.id === mutation.profile.contentRevisionId && contentUnchanged;
   let revisionId = prior?.id;
   let reviewId: string | undefined;
   if (prior?.fingerprint === fingerprint) {
@@ -131,9 +145,20 @@ export async function recordContentSubmission(tx: Tx, mutation: AgentProfileMuta
   if (metadataOnly) {
     await tx.insert(schema.agentVoices).values({ agentProfileId: profile.id, assignment }).onConflictDoUpdate({ target: schema.agentVoices.agentProfileId, set: { assignment, updatedAt: new Date() } });
   }
+  const preferenceOnlyUpdate =
+    contentUnchanged &&
+    !mutation.profile.moderationRequired &&
+    (JSON.stringify(profile.modelPreference) !== JSON.stringify(mutation.profile.modelPreference) ||
+      (profile.modelPreferenceMaxFrontierAnchor ?? null) !==
+        (mutation.profile.modelPreferenceMaxFrontierAnchor ?? null));
   const [saved] = await tx.update(schema.agentProfiles).set({
     latestContentRevisionId: revisionId!,
-    ...(metadataOnly ? { modelPreference: profile.modelPreference } : {}),
+    ...(metadataOnly || preferenceOnlyUpdate
+      ? {
+          modelPreference: profile.modelPreference,
+          modelPreferenceMaxFrontierAnchor: profile.modelPreferenceMaxFrontierAnchor ?? null,
+        }
+      : {}),
     contentRevisionId: metadataOnly ? revisionId! : mutation.profile.contentRevisionId,
     moderationVersion: profile.moderationVersion + 1,
     updatedAt: new Date().toISOString(),
@@ -236,7 +261,36 @@ export async function latestSubmittedProfile(db: Pick<DrizzleDB, "select">, prof
   if (!profile.latestContentRevisionId || profile.latestContentRevisionId === profile.contentRevisionId) return profile;
   const content = await readOwnerContent(db, profile);
   if (!content.submitted) throw new ContentSubmissionConflict("The submitted draft is unavailable. Reload before submitting.");
-  return { ...profile, ...content.submitted.content };
+  const [latest] = await loadPayloads(
+    db
+      .select({ snapshot: schema.agentContentRevisions.snapshot })
+      .from(schema.agentContentRevisions)
+      .where(eq(schema.agentContentRevisions.id, profile.latestContentRevisionId)),
+  );
+  const rawSubmittedPreference = latest
+    ? normalizeModelPreference(
+        latest.snapshot.modelPreference ?? profile.modelPreference,
+      )
+    : profile.modelPreference;
+  const effectivePreference = content.submitted.content.modelPreference;
+  const draftAnchor = resolvePublishedModelPreferenceFrontierAnchor({
+    savedPreference: profile.modelPreference,
+    savedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+    submittedPreference: rawSubmittedPreference,
+    publishedPreference: effectivePreference,
+    snapshotAnchor:
+      latest &&
+      typeof (latest.snapshot as Record<string, unknown>)
+        .modelPreferenceMaxFrontierAnchor === "number"
+        ? ((latest.snapshot as Record<string, unknown>)
+            .modelPreferenceMaxFrontierAnchor as number)
+        : undefined,
+  });
+  return {
+    ...profile,
+    ...content.submitted.content,
+    modelPreferenceMaxFrontierAnchor: draftAnchor,
+  };
 }
 
 /** Capture the already usable legacy version before its first enforced edit. Never invent past revisions. */

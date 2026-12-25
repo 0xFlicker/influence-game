@@ -7,15 +7,25 @@ import {
   isOpenAIAuthConfigured,
   listLlmClientModelIds,
   MODEL_REASONING_POLICIES,
-  MODEL_CATALOG, FREE_MODEL_CATALOG_IDS, PROVIDER_PROFILES,
+  MODEL_CATALOG, PROVIDER_PROFILES,
   modelCatalogEntryById,
   preferredClaudeCatalogId,
   isKatanaGrokSelection,
+  modelPricingTier,
+  frontierAnchorCredits,
+  frontierSeatCreditSchedule,
+  isModelEntitled,
   type ProviderProfileId,
 } from "@influence/engine";
+import {
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+} from "../services/frontier-seat-billing.js";
 import type { DrizzleDB } from "../db/index.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import { readModelLifecycle } from "../services/model-lifecycle-settings.js";
+import { readModelPolicy } from "../services/model-policy-settings.js";
+import { hasActiveGameMasterSubscription } from "../services/stripe-billing.js";
 
 function providerConfigured(
   providerProfileId: string,
@@ -53,16 +63,45 @@ export function createProviderModelRoutes(
 
   app.get("/api/provider-models", requireAuth(db), async (c) => {
     const privileged = c.get("userRoles").some(role => role === "admin" || role === "sysop");
-    const inventory = await providerModelInventory(env, privileged, listModelIds, db);
+    const hasGameMasterPass = privileged || (await hasActiveGameMasterSubscription(db, c.get("user").id));
+    const inventory = await providerModelInventory(env, { privileged, hasGameMasterPass }, listModelIds, db);
     c.header("Cache-Control", "no-store");
     return c.json(inventory);
   });
 
   app.patch("/api/agent-profiles/:id/model-preference", requireAuth(db), async c => {
     const body = await c.req.json().catch(() => null);
-    if (!body || Object.keys(body).some(key => key !== "modelPreference") || !Object.hasOwn(body, "modelPreference")) return c.json({ error: "Provide modelPreference" }, 400);
-    try { return c.json(await saveModelPreference(db, c.get("user").id, c.req.param("id"), body.modelPreference)); }
-    catch (error) { return c.json({ error: error instanceof Error ? error.message : "Invalid preference" }, error instanceof GameModelRoutingError ? error.status : 400); }
+    if (
+      !body ||
+      typeof body !== "object" ||
+      Array.isArray(body) ||
+      Object.keys(body).some(key => key !== "modelPreference" && key !== "acceptedMaxFrontierAnchor") ||
+      !Object.hasOwn(body, "modelPreference")
+    ) {
+      return c.json({ error: "Provide modelPreference" }, 400);
+    }
+    let acceptedMaxFrontierAnchor: number | undefined;
+    if (body.acceptedMaxFrontierAnchor !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(body.acceptedMaxFrontierAnchor)) {
+        return c.json(
+          { error: `acceptedMaxFrontierAnchor must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}` },
+          400,
+        );
+      }
+      acceptedMaxFrontierAnchor = body.acceptedMaxFrontierAnchor;
+    }
+    try {
+      return c.json(
+        await saveModelPreference(db, c.get("user").id, c.req.param("id"), body.modelPreference, {
+          acceptedMaxFrontierAnchor,
+        }),
+      );
+    } catch (error) {
+      return c.json(
+        { error: error instanceof Error ? error.message : "Invalid preference" },
+        error instanceof GameModelRoutingError ? error.status : 400,
+      );
+    }
   });
   app.get("/api/model-routing/games/:id", requireAuth(db), async c => {
     try { return c.json(await readGameModelRouting(db, c.get("user").id, c.req.param("id"))); }
@@ -89,7 +128,14 @@ async function listConfiguredProviderModelIds(
   return await listLlmClientModelIds(llm.client);
 }
 
-export async function providerModelInventory(env: NodeJS.ProcessEnv, privileged: boolean, listModelIds = listConfiguredProviderModelIds, db?: Pick<DrizzleDB, "select">) {
+export async function providerModelInventory(
+  env: NodeJS.ProcessEnv,
+  access: boolean | { privileged: boolean; hasGameMasterPass?: boolean },
+  listModelIds = listConfiguredProviderModelIds,
+  db?: Pick<DrizzleDB, "select">,
+) {
+    const privileged = typeof access === "boolean" ? access : access.privileged;
+    const hasGameMasterPass = typeof access === "boolean" ? access : (privileged || Boolean(access.hasGameMasterPass));
     const staticCatalog = MODEL_CATALOG;
     const configuredProviderIds = Object.values(PROVIDER_PROFILES).map(profile => profile.id).filter(id => providerConfigured(id, env));
     const listings = await Promise.all(configuredProviderIds.map(async (providerProfileId) => {
@@ -131,13 +177,21 @@ export async function providerModelInventory(env: NodeJS.ProcessEnv, privileged:
         }
       }
     }
+    const [settings, modelPolicy] = db
+      ? await Promise.all([readModelLifecycle(db), readModelPolicy(db)])
+      : [{ cutoffs: {}, defaultManifest: undefined }, null];
+    const tierOverrides = modelPolicy?.tierOverrides;
     const catalog = [...catalogById.values()].filter(entry => entry.capabilities.supportsStructuredOutput
       && preferredClaudeCatalogId(entry.id) === entry.id
       && !isKatanaGrokSelection(entry.id)
-      && (privileged || FREE_MODEL_CATALOG_IDS.some(id => id === entry.id)));
+      && (privileged || modelPricingTier(entry.id, tierOverrides) !== "operator"));
     const models = catalog.map((entry) => {
       const configured = providerConfigured(entry.providerProfileId, env);
       const listing = listingByProvider.get(entry.providerProfileId);
+      const pricingTier = modelPricingTier(entry.id, tierOverrides);
+      const entitled = isModelEntitled({ catalogId: entry.id }, { privileged, hasGameMasterPass, allowFrontier: true }, tierOverrides);
+      const anchorCredits = frontierAnchorCredits(entry.id, tierOverrides);
+      const frontierSeatCredits = frontierSeatCreditSchedule(entry.id, tierOverrides);
       return {
       catalogId: entry.id,
       providerProfileId: entry.providerProfileId,
@@ -156,9 +210,29 @@ export async function providerModelInventory(env: NodeJS.ProcessEnv, privileged:
       experimental: entry.evaluationStatus !== "game-ready",
       capabilityEvidence: entry.capabilityEvidence,
       metadata: entry.metadata,
+      pricingTier,
+      entitled,
+      frontierAnchorCredits: anchorCredits,
+      frontierSeatCredits,
     };
     });
-  const settings = db ? await readModelLifecycle(db) : { cutoffs: {}, defaultManifest: undefined };
   const cutoffs = Object.fromEntries(Object.entries(settings.cutoffs).map(([id, { cutoffDate, replacementCatalogId }]) => [id, { cutoffDate, replacementCatalogId }]));
-  return { status, providers, models, cutoffs, defaultManifest: settings.defaultManifest };
+  return {
+    status,
+    providers,
+    models,
+    cutoffs,
+    defaultManifest: modelPolicy?.globalDefault ?? settings.defaultManifest,
+    ...(modelPolicy
+      ? {
+          gameDefaults: {
+            influence: modelPolicy.influenceDefault,
+            influenceHouse: modelPolicy.influenceHouse,
+            werewolf: modelPolicy.werewolfDefault,
+            werewolfHouse: modelPolicy.werewolfHouse,
+          },
+        }
+      : {}),
+    entitlements: { privileged, hasGameMasterPass },
+  };
 }

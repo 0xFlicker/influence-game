@@ -1,8 +1,10 @@
 import { and, desc, eq, inArray, isNull, sql } from "drizzle-orm";
 import { Hono } from "hono";
 import { isSignupCampaignLanding } from "@influence/engine/house-share-target";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
+import { authStateUnavailableResponse, databaseWakingResponse } from "../middleware/database-wake.js";
 import { containsEmailLike, hasSafePublicDisplayName, isEmailLike } from "../lib/display-name.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import {
@@ -14,6 +16,9 @@ import {
 } from "../lib/public-player-identity.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { requirePermission, requireRole, type AuthEnv } from "../middleware/auth.js";
+import {
+  refreshCancelledWaitingLobbiesPostCommit,
+} from "../services/account-billing-lifecycle.js";
 import {
   AccountBanError,
   banAccountInTransaction,
@@ -59,6 +64,12 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
   app.onError((error, c) => {
     if (error instanceof AccountBanError) {
       return c.json({ error: error.message, code: error.code }, error.status);
+    }
+    if (isTransientDatabaseWakeError(error)) {
+      return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
     }
     console.error("[admin-accounts] Request failed");
     return c.json({ error: "Account administration is temporarily unavailable." }, 500);
@@ -306,20 +317,28 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     const [target] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId));
     if (!target) return c.json({ error: "Account not found." }, 404);
     const result = await db.transaction(tx => banAccountInTransaction(tx, { userId: target.id, actorId, reason }));
-    await syncUserAuthSnapshotToCloud(db, target.id, {
-      revokedBeforeMs: Date.now(),
-      clearOwnerLearningMcp: true,
-    });
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "player_visibility_changed",
-      ...result.projectionTarget,
-    });
-    await bestEffortRevokeClerkSessions(result.clerkSubjects);
+    const [syncOutcome] = await Promise.allSettled([
+      syncUserAuthSnapshotToCloud(db, target.id, {
+        revokedBeforeMs: Date.now(),
+        clearOwnerLearningMcp: true,
+      }),
+      refreshPublicProjectionsBestEffort(db, {
+        kind: "player_visibility_changed",
+        ...result.projectionTarget,
+      }),
+      refreshCancelledWaitingLobbiesPostCommit(db, result.cancelledWaitingGames),
+      bestEffortRevokeClerkSessions(result.clerkSubjects),
+    ]);
+    if (syncOutcome.status === "rejected") {
+      throw syncOutcome.reason;
+    }
     return c.json({
       bannedAt: result.bannedAt,
       banReason: result.banReason,
       archivedAgentCount: result.archivedAgentCount,
       bannedIdentitiesCount: result.bannedIdentitiesCount,
+      cancelledSubscriptionsCount: result.cancelledSubscriptionsCount,
+      cancelledWaitingGamesCount: result.cancelledWaitingGames.length,
     });
   });
 
@@ -330,11 +349,16 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
     const [target] = await db.select({ id: schema.users.id }).from(schema.users).where(eq(schema.users.publicId, publicId));
     if (!target) return c.json({ error: "Account not found." }, 404);
     const result = await db.transaction(tx => unbanAccountInTransaction(tx, { userId: target.id, actorId }));
-    await syncUserAuthSnapshotToCloud(db, target.id);
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "player_visibility_changed",
-      ...result.projectionTarget,
-    });
+    const [syncOutcome] = await Promise.allSettled([
+      syncUserAuthSnapshotToCloud(db, target.id),
+      refreshPublicProjectionsBestEffort(db, {
+        kind: "player_visibility_changed",
+        ...result.projectionTarget,
+      }),
+    ]);
+    if (syncOutcome.status === "rejected") {
+      throw syncOutcome.reason;
+    }
     return c.json({ unbanned: result.unbanned });
   });
 
@@ -446,7 +470,11 @@ export function createAdminAccountRoutes(db: DrizzleDB) {
       return { ok: true as const, removed };
     });
     if (!outcome.ok) return outcome.response;
-    await finalizeDeletedAccountPostCommit(db, outcome.removed.projectionTarget);
+    await finalizeDeletedAccountPostCommit(
+      db,
+      outcome.removed.projectionTarget,
+      outcome.removed.cancelledWaitingGames,
+    );
     return c.json({ deletedAt: outcome.removed.deletedAt, status: "deleted", providerCleanup: "pending" }, 202);
   });
 

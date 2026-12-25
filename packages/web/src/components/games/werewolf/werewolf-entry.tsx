@@ -22,10 +22,15 @@ import {
 } from "@/lib/episode-media";
 import { gameHref, gameReplayHref, gameResultsHref, gameHighlightsHref } from "@/lib/game-links";
 import { CastingHero } from "@/components/casting/casting-hero";
+import { CustomGameHostControls } from "@/components/billing/custom-game-host-controls";
 import { AgentSelector } from "@/components/casting/agent-selector";
 import { useAgentAvatarUrl } from "@/components/agent-avatar";
 import { useAuth } from "@/hooks/use-auth";
+import { useCanUpgradeMedia } from "@/hooks/use-can-upgrade-media";
 import { usePermissions } from "@/hooks/use-permissions";
+import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
+import { useHouseNextAction } from "@/components/cta/house-next-action-context";
+import { isMediaUpgradeable } from "@/lib/production-upgrade-api";
 import { getPersonaLabel } from "@/lib/personas";
 import { agentProfileHref } from "@/components/agent-profile-link";
 import { getWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, startWerewolfLobby, stopWerewolf, type WerewolfLobbyData } from "@/lib/werewolf-api";
@@ -77,6 +82,10 @@ function WerewolfEntryLoaded({
   const [mediaPollPaused, setMediaPollPaused] = useState(false);
   const [mediaRefreshNonce, setMediaRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
+  const [upgradeOpenOwnerId, setUpgradeOpenOwnerId] = useState<string | null>(null);
+  const { canUpgrade, ownerId } = useCanUpgradeMedia();
+  const nextAction = useHouseNextAction();
+  const upgradeOpen = Boolean(ownerId && upgradeOpenOwnerId === ownerId);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
 
@@ -201,8 +210,38 @@ function WerewolfEntryLoaded({
       )}
       notice={notice}
       share={<HouseShareButton href={gameHref(game.slug)} label={readyMedia ? "Share trailer" : "Share game"} title={title} text={description} />}
-      actions={<><div className="w-full sm:w-[304px]"><WerewolfWatchChoices slug={game.slug}/></div>{game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}{game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}</>}
-      information={<p>{game.playerCount} players · {game.modelLabel}</p>} /></GameSiteEntry>;
+      actions={
+        <>
+          <div className="w-full sm:w-[332px]"><WerewolfWatchChoices slug={game.slug} className="episode-landing-watch-choice"/></div>
+          {game.status === "completed" && <Link className="influence-button-secondary" href={gameResultsHref(game.slug)}>View results · Spoilers</Link>}
+          {game.status === "completed" && <Link className="influence-button-secondary" href={gameHighlightsHref(game.slug)}>House Cuts</Link>}
+          {game.status === "completed" && canUpgrade && isMediaUpgradeable(game.mediaProduction) && (
+            <button
+              type="button"
+              className="influence-button-secondary"
+              data-testid="game-upgrade-trigger"
+              onClick={() => {
+                if (ownerId) setUpgradeOpenOwnerId(ownerId);
+              }}
+            >
+              {game.mediaProduction?.active ? "✨ Producing…" : "✨ Add visuals / audio"}
+            </button>
+          )}
+        </>
+      }
+      information={<p>{game.playerCount} players · {game.modelLabel}</p>} />
+      {upgradeOpen && ownerId && (
+        <ProductionUpgradeModal
+          key={ownerId}
+          gameId={game.id}
+          gameSlug={game.slug}
+          gameTitle={title}
+          onClose={() => setUpgradeOpenOwnerId(null)}
+          onSubmitted={() => void query.refetch()}
+          onOpenTasks={nextAction?.openProductionTasks}
+        />
+      )}
+    </GameSiteEntry>;
   }
   return <GameSiteEntry><section className="mx-auto flex min-h-[80dvh] max-w-3xl flex-col justify-center px-6 py-12">
     <Link href="/games" className="mb-10 text-sm text-white/60">← All games</Link>
@@ -251,6 +290,11 @@ export function WerewolfWaitingGame({ game, refresh, refreshError }: { game: Wer
       {canStart && <div className="mt-5"><button disabled={busy || openSeats > 0} className="pre-show-join" onClick={() => void act(() => startWerewolfLobby(game.id))}>{busy ? "Updating…" : "Start Werewolf"}</button><p className="pre-show-notice">{openSeats ? "Fill all seats before starting." : "The village is ready."} Roles and strategies freeze at the start.</p></div>}
       {hasPermission("fill_game") && openSeats > 0 && <button disabled={busy} className="pre-show-join mt-4" onClick={() => void act(() => fillWerewolfLobby(game.id))}>Fill AI</button>}
       {hasPermission("stop_game") && <button className="mt-4 text-sm text-red-300" disabled={busy} onClick={() => void act(() => stopWerewolf(game.id))}>Cancel game</button>}
+      <CustomGameHostControls
+        gameId={game.id}
+        slug={game.slug}
+        onUpdated={refresh}
+      />
       {error && <p role="alert" className="pre-show-notice">{error}</p>}
     </CastingHero>
     <CastingRoster eyebrow="The village" description="Select a portrait to take a closer look. Roles are assigned when the game starts."
@@ -263,8 +307,8 @@ export function WerewolfWaitingGame({ game, refresh, refreshError }: { game: Wer
 
     <footer className="pre-show-footer"><p>{game.visibility === "unlisted" ? "Unlisted game" : "Public game"} <span>/</span> {game.playerCount} agents <span>/</span> {game.modelLabel}</p><p>Share this page to invite the rest of the village.</p></footer>
     {refreshError && <p role="alert">Cast refresh failed. {refreshError}</p>}
-    {choosing && canJoin && <AgentSelector gameKind="werewolf" intent={{ flow: "join_game", gameId: game.id }} description={`Join ${game.slug} · ${game.players.length}/${game.playerCount} agents`} createHref={createHref}
+    {choosing && canJoin && <AgentSelector gameKind="werewolf" playerCount={game.playerCount} intent={{ flow: "join_game", gameId: game.id }} description={`Join ${game.slug} · ${game.players.length}/${game.playerCount} agents`} createHref={createHref}
       excludedIds={game.players.flatMap(player => player.agentProfileId ? [player.agentProfileId] : [])} onClose={() => setChoosing(false)} submitLabel="Join game" pendingLabel="Joining…"
-      onSelect={async agent => { await joinWerewolfLobby(game.id, agent.id); await refresh(); setChoosing(false); }} />}
+      onSelect={async (agent, opts) => { await joinWerewolfLobby(game.id, agent.id, opts); await refresh(); setChoosing(false); }} />}
   </section></GameSiteEntry>;
 }

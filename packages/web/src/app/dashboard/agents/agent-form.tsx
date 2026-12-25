@@ -534,6 +534,11 @@ export function AgentForm({
   const [modelPreference, setModelPreference] = useState<ModelPreference>(
     initialSnapshot.modelPreference ?? "default",
   );
+  const [acceptedMaxFrontierAnchor, setAcceptedMaxFrontierAnchor] = useState<
+    number | undefined
+  >(undefined);
+  const [modelAuthorizationTouched, setModelAuthorizationTouched] =
+    useState(false);
   const [strategyStyle, setStrategyStyle] = useState(
     initialSnapshot.strategyStyle,
   );
@@ -726,7 +731,9 @@ export function AgentForm({
   latestConversationRef.current = conversation;
   const latestInitialGuidedRef = useRef(initialGuided);
   latestInitialGuidedRef.current = initialGuided;
-  const dirty = !sameSnapshot(currentSnapshot, initialSnapshot);
+  const dirty =
+    !sameSnapshot(currentSnapshot, initialSnapshot) ||
+    modelAuthorizationTouched;
   useEffect(() => {
     if (reviewOpen && !dirty) setReviewOpen(false);
   }, [reviewOpen, dirty]);
@@ -917,6 +924,8 @@ export function AgentForm({
           setStrategyStyle(merged.strategyStyle);
           setWerewolfStrategyStyle(merged.werewolfStrategyStyle);
           setModelPreference(merged.modelPreference ?? "default");
+          setAcceptedMaxFrontierAnchor(undefined);
+          setModelAuthorizationTouched(false);
           setPerformanceInstructions(merged.performanceInstructions);
           setFullBodyReferenceUrl(merged.fullBodyReferenceUrl);
           setPersonaKey(merged.personaKey);
@@ -1106,6 +1115,8 @@ export function AgentForm({
     setStrategyStyle(merged.strategyStyle);
     setWerewolfStrategyStyle(merged.werewolfStrategyStyle);
     setModelPreference(merged.modelPreference ?? "default");
+    setAcceptedMaxFrontierAnchor(undefined);
+    setModelAuthorizationTouched(false);
     setPerformanceInstructions(merged.performanceInstructions);
     setFullBodyReferenceUrl(merged.fullBodyReferenceUrl);
     setPersonaKey(merged.personaKey);
@@ -1283,6 +1294,8 @@ export function AgentForm({
     setBackstory(initialSnapshot.backstory);
     setPersonality(initialSnapshot.personality);
     setModelPreference(initialSnapshot.modelPreference ?? "default");
+    setAcceptedMaxFrontierAnchor(undefined);
+    setModelAuthorizationTouched(false);
     setStrategyStyle(initialSnapshot.strategyStyle);
     setWerewolfStrategyStyle(initialSnapshot.werewolfStrategyStyle);
     setPerformanceInstructions(initialSnapshot.performanceInstructions);
@@ -2422,9 +2435,19 @@ export function AgentForm({
         ? selectArtwork(suggested, currentSnapshot, true)
         : { ...currentSnapshot, ...confirmedPortrait };
       if (suggested && !(await decideCandidate("selected", true, suggested))) return;
+      const shouldSubmitModelPreference =
+        !isEditing ||
+        modelAuthorizationTouched ||
+        JSON.stringify(modelPreference) !==
+          JSON.stringify(initialSnapshot.modelPreference);
       const params: AgentProfileWriteParams = {
-        ...(!isEditing || JSON.stringify(modelPreference) !== JSON.stringify(initialSnapshot.modelPreference)
-          ? { modelPreference }
+        ...(shouldSubmitModelPreference
+          ? {
+              modelPreference,
+              ...(acceptedMaxFrontierAnchor !== undefined
+                ? { acceptedMaxFrontierAnchor }
+                : {}),
+            }
           : {}),
         voiceId,
         name: name.trim(),
@@ -2547,10 +2570,12 @@ export function AgentForm({
     !personality.trim() && "personality",
     !gender && "gender",
   ].filter((field): field is string => Boolean(field));
-  const hasProfileChanges = ([
-    "name", "gender", "personaKey", "personality", "backstory", "strategyStyle",
-    "werewolfStrategyStyle", "performanceInstructions", "visualDesign", "modelPreference", "voiceId",
-  ] as const).some((field) => JSON.stringify(currentSnapshot[field]) !== JSON.stringify(initialSnapshot[field]));
+  const hasProfileChanges =
+    modelAuthorizationTouched ||
+    ([
+      "name", "gender", "personaKey", "personality", "backstory", "strategyStyle",
+      "werewolfStrategyStyle", "performanceInstructions", "visualDesign", "modelPreference", "voiceId",
+    ] as const).some((field) => JSON.stringify(currentSnapshot[field]) !== JSON.stringify(initialSnapshot[field]));
   const artworkOnly = isEditing && !hasProfileChanges;
   const artworkBlocked = Boolean(
     referenceError && ["discard", "reload"].includes(referenceError.recovery),
@@ -3235,7 +3260,11 @@ export function AgentForm({
       <ModelPreferencePicker
         compact
         value={modelPreference}
-        onChange={setModelPreference}
+        onChange={(next, meta) => {
+          setModelPreference(next);
+          setAcceptedMaxFrontierAnchor(meta?.acceptedMaxFrontierAnchor);
+          setModelAuthorizationTouched(true);
+        }}
         disabled={submitting || draftRecovering}
       />
       <AgentVoicePicker
@@ -3363,7 +3392,11 @@ export function AgentForm({
           voiceId={voiceId}
           onVoiceChange={setVoiceId}
           modelPreference={modelPreference}
-          onModelPreferenceChange={setModelPreference}
+          onModelPreferenceChange={(next, meta) => {
+            setModelPreference(next);
+            setAcceptedMaxFrontierAnchor(meta?.acceptedMaxFrontierAnchor);
+            setModelAuthorizationTouched(true);
+          }}
           paused={revealStagePaused}
           onAccept={async () => {
             const acceptResolved = async (resolved: CharacterImageDraft) => {
@@ -3758,6 +3791,10 @@ export function AgentForm({
                       setVisualDesign(next.visualDesign);
                       setPerformanceInstructions(next.performanceInstructions);
                       setModelPreference(next.modelPreference ?? "default");
+                      if (field === "modelPreference") {
+                        setAcceptedMaxFrontierAnchor(undefined);
+                        setModelAuthorizationTouched(false);
+                      }
                       setVoiceId(next.voiceId ?? null);
                       setPersonaKey(next.personaKey);
                       setGender(next.gender);
@@ -5086,18 +5123,21 @@ export function AgentForm({
                     <ins className={field !== "name" && field !== "gender" && field !== "personaKey" ? "ph-no-capture" : undefined} data-analytics-mask={field !== "name" && field !== "gender" && field !== "personaKey" ? "" : undefined}>{reviewFieldValue(field, currentSnapshot[field], "Cleared")}</ins>
                   </div>
                 ))}
-              {JSON.stringify(modelPreference) !==
-                JSON.stringify(initialSnapshot.modelPreference) && (
+              {(JSON.stringify(modelPreference) !==
+                JSON.stringify(initialSnapshot.modelPreference) ||
+                modelAuthorizationTouched) && (
                 <div className={styles.change}>
                   <header>
                     <strong>Preferred model</strong>
                     <button
                       type="button"
-                      onClick={() =>
+                      onClick={() => {
                         setModelPreference(
                           initialSnapshot.modelPreference ?? "default",
-                        )
-                      }
+                        );
+                        setAcceptedMaxFrontierAnchor(undefined);
+                        setModelAuthorizationTouched(false);
+                      }}
                     >
                       Undo
                     </button>

@@ -16,6 +16,7 @@ import { gameDisplayName } from "@/lib/game-identity";
 import { playerProfileHref } from "@/lib/player-profile-links";
 import { getPersonaLabel } from "@/lib/personas";
 import { CastingHero } from "@/components/casting/casting-hero";
+import { CustomGameHostControls } from "@/components/billing/custom-game-host-controls";
 
 export function GamePreShow({ game, onGameUpdated }: {
   game: GameDetail;
@@ -32,7 +33,11 @@ export function GamePreShow({ game, onGameUpdated }: {
   const refreshRef = useRef<((afterMutation?: boolean) => Promise<void>) | null>(null);
   const openSeats = Math.max(0, game.playerCount - game.players.length);
   const { inCast, canJoin, createHref } = gamePreShowJoinState(game, account);
-  const canRemove = authenticated && !game.castLocked && account?.roles.some(role => ["admin", "sysop", "producer"].includes(role));
+  const isOperator = authenticated && (account?.roles.some(role => ["admin", "sysop", "producer"].includes(role)) ?? false);
+  const canRemovePlayer = (player: GamePlayer) =>
+    authenticated &&
+    !game.castLocked &&
+    (isOperator || (!!account?.publicId && player.currentAgent?.owner?.publicId === account.publicId));
 
   // Waiting games have no live observer socket. Read the canonical roster and
   // status until the game starts, then let the viewer take over.
@@ -119,6 +124,13 @@ export function GamePreShow({ game, onGameUpdated }: {
         chooseLabel={inCast ? "Add another agent" : "Join with an agent"} rulesHref="/rules">
         {inCast && <p className="pre-show-notice" role="status">Your agent is in. Stay for the opening move.</p>}
         <PreGameControls game={game} onGameUpdated={onGameUpdated} />
+        <CustomGameHostControls
+          gameId={game.id}
+          slug={game.slug}
+          onUpdated={async () => {
+            await refreshRef.current?.(true);
+          }}
+        />
       </CastingHero>
 
       <CastingRoster eyebrow="The competitors" description={game.players.length ? "Select a portrait to take a closer look." : "Every rivalry starts with an introduction."}
@@ -130,7 +142,7 @@ export function GamePreShow({ game, onGameUpdated }: {
             src={resolveAgentAvatarUrl(model.avatarUrl, player.persona, player.name, player.personaKey)}
             eyebrow={player.currentAgent?.role?.label ?? getPersonaLabel(model.personaKey)}
             detail={castRecord(player)} profileHref={player.currentAgent?.profileHref} onInspect={() => setSelectedPlayer(player)}
-            action={canRemove && <CastRemoveButton name={player.name} disabled={removing} onRemove={() => void remove(player.id)} />} />;
+            action={canRemovePlayer(player) && <CastRemoveButton name={player.name} disabled={removing} onRemove={() => void remove(player.id)} />} />;
         })}
       </CastingRoster>
       {removeError && <p role="alert" className="pre-show-notice">{removeError}</p>}

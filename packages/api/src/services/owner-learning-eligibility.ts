@@ -13,11 +13,19 @@ import {
   type OwnerLearningStage,
 } from "./owner-learning-contracts.js";
 import {
+  OWNER_LEARNING_EXTRA_BALANCED_CREDITS,
+  OWNER_LEARNING_FLAGSHIP_CREDITS,
+  OWNER_LEARNING_FREE_ROLLING_HOURS,
+  OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS,
+  OWNER_LEARNING_HIGH_CRAFT_CREDITS,
   OWNER_LEARNING_PUBLIC_MODEL_TIERS,
   type OwnerLearningPublicModelTier,
 } from "./owner-learning-models.js";
+import { readHouseCreditWallet } from "./house-credits.js";
+import { hasActiveGameMasterSubscription } from "./stripe-billing.js";
 
-const OWNER_LEARNING_ROLLING_START_MS = 24 * 60 * 60 * 1_000;
+const OWNER_LEARNING_ROLLING_START_MS = OWNER_LEARNING_FREE_ROLLING_HOURS * 60 * 60 * 1_000;
+const OWNER_LEARNING_GAME_MASTER_ROLLING_START_MS = OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS * 60 * 60 * 1_000;
 const SUPPORTED_WEREWOLF_RULES_VERSIONS = new Set<number>([7, 8, 9, 10, 11, 12, 13, 14]);
 type OwnerLearningEligibilityDB = Pick<DrizzleDB, "select">;
 
@@ -168,11 +176,24 @@ export interface OwnerLearningOpenReviewSummary {
   analysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
 }
 
+export interface OwnerLearningReviewPricing {
+  hasGameMasterPass: boolean;
+  privileged: boolean;
+  houseCreditBalance: number;
+  rollingCooldownHours: number;
+  tiers: {
+    balanced: { includedWithEarned: boolean; extraReviewCredits: number };
+    high_craft: { includedWithEarned: boolean; creditCost: number };
+    flagship: { includedWithEarned: boolean; creditCost: number };
+  };
+}
+
 export interface OwnerLearningEligibleInputs {
   eligibilityPolicyVersion: typeof OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION;
   credit: OwnerLearningPublishedCredit;
   canSelectModelTier: boolean;
   modelTiers: readonly OwnerLearningPublicModelTier[];
+  reviewPricing: OwnerLearningReviewPricing;
   profiles: OwnerLearningEligibleProfile[];
   recommendedAgentProfileId: string | null;
   prompt: {
@@ -224,7 +245,9 @@ export async function getOwnerLearningEligibleInputs(
     openReviewRows,
     successfulReviewGameRows,
     unlimited,
-    canSelectModelTier,
+    privileged,
+    hasGameMasterPass,
+    wallet,
   ] = await Promise.all([
     db.select().from(schema.agentProfiles)
       .where(eq(schema.agentProfiles.userId, input.ownerUserId)),
@@ -266,7 +289,10 @@ export async function getOwnerLearningEligibleInputs(
       )),
     userHasRole(db, input.ownerUserId, "sysop"),
     userHasAnyRole(db, input.ownerUserId, ["admin", "sysop"]),
+    hasActiveGameMasterSubscription(db, input.ownerUserId),
+    readHouseCreditWallet(db, input.ownerUserId, { ledgerLimit: 0 }),
   ]);
+  const canSelectModelTier = privileged || hasGameMasterPass;
 
   const werewolfRows = await loadOwnedWerewolfSeatRows(db, input.ownerUserId);
   const admittedRows = [...seatRows, ...werewolfRows].filter(ownerLearningGameEligibilityPolicy.admits);
@@ -308,17 +334,20 @@ export async function getOwnerLearningEligibleInputs(
     ? { completionAt: entitlement.dismissedCompletionAt, gameId: entitlement.dismissedGameId }
     : null;
 
+  const rollingWindowMs = hasGameMasterPass
+    ? OWNER_LEARNING_GAME_MASTER_ROLLING_START_MS
+    : OWNER_LEARNING_ROLLING_START_MS;
   const lastStartMs = entitlement?.lastPaidReviewStartedAt
     ? Date.parse(entitlement.lastPaidReviewStartedAt)
     : Number.NaN;
   const nextEligibleMs = Number.isFinite(lastStartMs)
-    ? lastStartMs + OWNER_LEARNING_ROLLING_START_MS
+    ? lastStartMs + rollingWindowMs
     : null;
   const nextAvailableAt = nextEligibleMs != null && now.getTime() < nextEligibleMs
     ? new Date(nextEligibleMs).toISOString()
     : null;
   let credit: OwnerLearningPublishedCredit;
-  if (unlimited) {
+  if (unlimited || hasGameMasterPass) {
     credit = { ...earnedCredit, mode: "unlimited", balance: null, nextAvailableAt: null };
   } else if (earnedCredit.balance === 0) {
     credit = { ...earnedCredit, mode: "metered", balance: 0, nextAvailableAt: null };
@@ -510,6 +539,28 @@ export async function getOwnerLearningEligibleInputs(
     credit,
     canSelectModelTier,
     modelTiers: OWNER_LEARNING_PUBLIC_MODEL_TIERS,
+    reviewPricing: {
+      hasGameMasterPass,
+      privileged,
+      houseCreditBalance: wallet.totalCredits,
+      rollingCooldownHours: hasGameMasterPass || privileged
+        ? 0
+        : OWNER_LEARNING_FREE_ROLLING_HOURS,
+      tiers: {
+        balanced: {
+          includedWithEarned: true,
+          extraReviewCredits: privileged || hasGameMasterPass ? 0 : OWNER_LEARNING_EXTRA_BALANCED_CREDITS,
+        },
+        high_craft: {
+          includedWithEarned: privileged || hasGameMasterPass,
+          creditCost: privileged || hasGameMasterPass ? 0 : OWNER_LEARNING_HIGH_CRAFT_CREDITS,
+        },
+        flagship: {
+          includedWithEarned: privileged,
+          creditCost: privileged ? 0 : OWNER_LEARNING_FLAGSHIP_CREDITS,
+        },
+      },
+    },
     profiles,
     recommendedAgentProfileId: nudgeableProfile?.agentProfileId ?? profiles[0]?.agentProfileId ?? null,
     prompt: {

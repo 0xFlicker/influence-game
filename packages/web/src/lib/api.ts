@@ -687,6 +687,19 @@ export interface PublicAgentPreview {
   };
 }
 
+export interface PublicAgentImpressionQuote {
+  id: string;
+  opponentName: string;
+  opponentAvatarUrl: string | null;
+  opponentProfileHref: string | null;
+  gameSlug: string;
+  gameTitle: string | null;
+  gameKind: "influence" | "werewolf";
+  stance: "helped" | "hindered";
+  quote: string;
+  createdAt: string;
+}
+
 export interface PublicAgentProfile extends PublicAgentPreview {
   profileHref: string;
   fullBodyImageUrl: string | null;
@@ -694,6 +707,7 @@ export interface PublicAgentProfile extends PublicAgentPreview {
   werewolfRecord: import("@influence/engine/house-participation").WerewolfParticipationRecord;
   awards: import("./championship").PublicAward[];
   recentResults: import("@influence/engine/house-participation").HouseParticipation[];
+  publicImpressions?: PublicAgentImpressionQuote[];
 }
 
 export interface PublicRosterAgent extends PublicAgentPreview {
@@ -943,12 +957,26 @@ export interface ProviderModelInventoryEntry extends Pick<
   allowedReasoningPolicies: ModelReasoningPolicy[];
   experimental: boolean;
   notes: string | null;
+  pricingTier?: import("@influence/engine/game-model-routing").ModelPricingTier;
+  entitled?: boolean;
+  frontierAnchorCredits?: number | null;
+  frontierSeatCredits?: import("@influence/engine/game-model-routing").FrontierSeatCreditSchedule | null;
 }
 
 export interface ProviderModelInventory {
   status: "complete" | "partial" | "unavailable";
   cutoffs?: import("@influence/engine/model-route-metadata").HouseModelCutoffs;
   defaultManifest?: import("@influence/engine/model-catalog").GameProviderManifest;
+  gameDefaults?: {
+    influence: import("@influence/engine/model-catalog").GameProviderManifest;
+    influenceHouse: import("@influence/engine/model-catalog").GameProviderManifest;
+    werewolf: import("@influence/engine/model-catalog").GameProviderManifest;
+    werewolfHouse: import("@influence/engine/model-catalog").GameProviderManifest;
+  };
+  entitlements?: {
+    privileged: boolean;
+    hasGameMasterPass: boolean;
+  };
   providers: Array<{
     providerProfileId: ProviderModelInventoryEntry["providerProfileId"];
     displayName: string;
@@ -979,6 +1007,7 @@ export interface GameSummary {
   episode?: EpisodePresentation;
   audioMode?: boolean;
   visualMode?: boolean;
+  mediaProduction?: import("@influence/engine/house-participation").GameMediaProductionFlags;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
   visualFallbackImageModel?: VisualFallbackImageModelId;
@@ -2744,7 +2773,11 @@ export async function adminRefillInviteCodes(minCodes: number, minAgeDays?: numb
 // Player types
 // ---------------------------------------------------------------------------
 
-export type JoinGameConfig = { agentProfileId: string };
+export type JoinGameConfig = {
+  agentProfileId: string;
+  acceptedMaxFrontierCredits?: number;
+  useDefaultModel?: boolean;
+};
 
 export type PlayerGameResult = HouseParticipation;
 
@@ -2861,6 +2894,7 @@ export interface AgentProfileWriteParams {
   entryIntent?: Exclude<import("./agent-entry").AgentEntryIntent,{flow:"update"}>;
   voiceId?: string | null;
   modelPreference?: ModelPreference;
+  acceptedMaxFrontierAnchor?: number;
   submissionId?: string;
   expectedContentRevisionId?: string | null;
   visualDesign?: string | null;
@@ -2991,11 +3025,24 @@ export type OwnerLearningEligibleGameSummary =
       eliminationDay: number | null;
     };
 
+export interface OwnerLearningReviewPricing {
+  hasGameMasterPass: boolean;
+  privileged: boolean;
+  houseCreditBalance: number;
+  rollingCooldownHours: number;
+  tiers: {
+    balanced: { includedWithEarned: boolean; extraReviewCredits: number };
+    high_craft: { includedWithEarned: boolean; creditCost: number };
+    flagship: { includedWithEarned: boolean; creditCost: number };
+  };
+}
+
 export interface OwnerLearningEligibleInputs {
   eligibilityPolicyVersion: string;
   credit: OwnerLearningCredit;
   canSelectModelTier?: boolean;
   modelTiers?: OwnerLearningPublicModelTier[];
+  reviewPricing?: OwnerLearningReviewPricing;
   profiles: Array<{
     gameKind: "influence" | "werewolf";
     agentProfileId: string;
@@ -3393,6 +3440,8 @@ export async function startOwnerLearningReview(input: {
   idempotencyKey: string;
   reviewScope?: OwnerLearningReviewScope;
   modelTier?: OwnerLearningModelTier;
+  useHouseCredits?: boolean;
+  includePendingMemory?: boolean;
 }): Promise<OwnerLearningStartResult> {
   return apiFetch("/api/agent-learning/reviews", {
     method: "POST",
@@ -3760,6 +3809,7 @@ export interface GameDetail {
   episode?: EpisodePresentation;
   audioMode?: boolean;
   visualMode?: boolean;
+  mediaProduction?: import("@influence/engine/house-participation").GameMediaProductionFlags;
   visualFailurePolicy?: "best_effort" | "require_visuals";
   visualImageModel?: VisualImageModelId;
   visualFallbackImageModel?: VisualFallbackImageModelId;

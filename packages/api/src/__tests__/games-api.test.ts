@@ -2138,7 +2138,8 @@ describe("Game REST API", () => {
       const { id: otherId } = await createTestGame(app, adminToken);
       expect((await app.request(`/api/games/${otherId}/seats/${playerId}`, removeAsAdmin)).status).toBe(404);
       expect((await app.request(path, { method: "DELETE" })).status).toBe(401);
-      expect((await app.request(path, { ...authPost(userToken), method: "DELETE" })).status).toBe(403);
+      // Ordinary players cannot remove House seats or another player's seat
+      expect((await app.request(`/api/games/${id}/seats/${housePlayers[0]!.id}`, { ...authPost(userToken), method: "DELETE" })).status).toBe(403);
 
       const removed = await app.request(path, removeAsAdmin);
       expect(removed.status).toBe(200);
@@ -2151,6 +2152,14 @@ describe("Game REST API", () => {
       expect((await app.request(path, removeAsAdmin)).status).toBe(404);
       const rejoin = await app.request(`/api/games/${id}/join`, json({ agentProfileId }, userToken));
       expect(rejoin.status).toBe(201);
+      const { playerId: rejoinedSeatId } = await rejoin.json() as { playerId: string };
+      // Seat owner can leave their own waiting seat
+      const selfLeave = await app.request(`/api/games/${id}/seats/${rejoinedSeatId}`, {
+        ...authPost(userToken),
+        method: "DELETE",
+      });
+      expect(selfLeave.status).toBe(200);
+      expect(await selfLeave.json()).toEqual({ removed: true });
     });
 
     test("protects the cast once the game has started", async () => {

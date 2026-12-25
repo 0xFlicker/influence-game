@@ -165,6 +165,49 @@ describe("owner learning activation", () => {
     expect(adminHtml).toContain("Balanced");
     expect(adminHtml).toContain("High-Craft");
     expect(adminHtml).toContain("Flagship");
+
+    const passHtml = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={eligibleFixture({
+          canSelectModelTier: true,
+          modelTiers: [
+            { tier: "balanced", label: "Balanced", tagline: "Standard coaching", description: "Fast" },
+            { tier: "high_craft", label: "High-Craft", tagline: "Sharper synthesis", description: "Deeper" },
+            { tier: "flagship", label: "Flagship", tagline: "Maximum depth", description: "Deepest" },
+          ],
+          reviewPricing: {
+            hasGameMasterPass: true,
+            privileged: false,
+            houseCreditBalance: 1900,
+            rollingCooldownHours: 6,
+            tiers: {
+              balanced: { includedWithEarned: true, extraReviewCredits: 20 },
+              high_craft: { includedWithEarned: true, creditCost: 35 },
+              flagship: { includedWithEarned: false, creditCost: 75 },
+            },
+          },
+        })}
+        agent={null}
+        selectedProfileId="agent-1"
+        selectedGameIds={["game-1", "game-3"]}
+        reviewScope="strategy_only"
+        modelTier="flagship"
+        preflight={preflightFixture("evidence_rich")}
+        preflightPending={false}
+        preflightFailed={false}
+        startPending={false}
+        notice={null}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onChangeReviewScope={() => undefined}
+        onChangeModelTier={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+    expect(passHtml).toContain("Game Master");
+    expect(passHtml).toContain("Pass included");
+    expect(passHtml).toContain("75 cr");
+    expect(passHtml).toContain("Start 2-game review (75 cr)");
   });
 
   test("shows evidence-loading activity with stable geometry reservations", () => {
@@ -468,6 +511,59 @@ describe("owner learning activation", () => {
     expect(emptyInfluenceHtml).toContain('data-testid="owner-learning-mode-empty"');
     expect(emptyInfluenceHtml).toContain("No eligible Influence games for Milo Hartwell yet.");
     expect(emptyInfluenceHtml).toContain("Review Werewolf (2 games)");
+  });
+
+  test("keeps requested agent memory panel accessible with zero eligible games and during an open review (F-007)", () => {
+    const eligibleWithOpen = eligibleFixture({
+      openReview: {
+        id: "open-rev-9",
+        agentProfileId: "agent-1",
+        analysisStatus: "running",
+        stage: "scanning_narratives",
+        analysisTrack: "evidence_rich",
+      },
+    });
+    const html = renderToStaticMarkup(
+      <OwnerLearningEntryView
+        eligible={eligibleWithOpen}
+        gameKind="influence"
+        agent={{
+          id: "agent-no-games",
+          name: "Newcomer",
+          personaKey: "strategic",
+          personality: "Calm",
+          backstory: "",
+          strategyStyle: "",
+          gamesPlayed: 0,
+          gamesWon: 0,
+          avatarUrl: null,
+          contentRevisionId: "rev-new",
+          createdAt: "2026-08-01T00:00:00.000Z",
+          updatedAt: "2026-08-01T00:00:00.000Z",
+        }}
+        selectedProfileId="agent-no-games"
+        selectedGameIds={[]}
+        preflight={null}
+        preflightPending={false}
+        preflightFailed={false}
+        startPending={false}
+        notice={null}
+        totalPendingMemoryCount={2}
+        memoryPanel={<div data-testid="newcomer-memory-panel">Newcomer Memory Controls</div>}
+        onChangeProfile={() => undefined}
+        onToggleGame={() => undefined}
+        onStart={() => undefined}
+      />,
+    );
+    expect(html).toContain("Newcomer");
+    expect(html).toContain("Newcomer Memory Controls");
+    expect(html).toContain('data-testid="owner-learning-open-review-banner"');
+    expect(html).toContain("Resume open review");
+    expect(html).toContain('href="/dashboard/agents/agent-no-games/review"');
+    // F-016: The agent selector includes and selects the zero-game agent alongside eligible agents
+    expect(html).toContain('<option value="agent-no-games" selected="">Newcomer</option>');
+    expect(html).toContain('<option value="agent-1">Atlas</option>');
+    expect(html).toContain('<option value="agent-2">Mira</option>');
   });
 });
 

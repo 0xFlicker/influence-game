@@ -1,5 +1,5 @@
 import { describe, expect, setSystemTime, test } from "bun:test";
-import { actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, contestantManifest, FREE_MODEL_CATALOG_IDS, gameModelPolicy, normalizeGameModelRouting, normalizeModelPreference, sealGameModelRouting } from "../game-model-routing";
+import { actorProviderManifest, assertCurrentGameModelRouting, assertModelEntitlement, computeEarlyExitRebateCredits, contestantManifest, CUSTOM_GAME_RECOVERY_GRACE_HOURS, FREE_MODEL_CATALOG_IDS, FRONTIER_MODEL_CATALOG_IDS, frontierSeatCreditSchedule, gameModelPolicy, modelPricingTier, normalizeGameModelRouting, normalizeModelPreference, PRO_INCLUDED_MODEL_CATALOG_IDS, quoteCustomGameHostCredits, quoteFrontierSeatCredits, sealGameModelRouting, type ModelTierOverrides } from "../game-model-routing";
 import { estimateCost } from "../token-tracker";
 import { estimateRouteCost, modelRateCard } from "../model-route-metadata";
 import { previewModelRoster } from "../mixed-model-simulate";
@@ -209,4 +209,122 @@ test("preferred-route share excludes failed attempts and zero denominators are e
   ]);
   expect(report[0]).toMatchObject({ accepted: 1, preferredRouteShare: 0, failedAttempts: 1 });
   expect(report[1]).toMatchObject({ preferredRouteShare: null, preferredRouteShareLabel: "No accepted model decisions" });
+});
+
+test("3-tier model pricing classifies Free, Pro Included, Frontier, and Operator models and scales Frontier seat fees by player count", () => {
+  for (const id of FREE_MODEL_CATALOG_IDS) {
+    expect(modelPricingTier(id)).toBe("free");
+    expect(quoteFrontierSeatCredits({ catalogId: id, gameKind: "influence", playerCount: 10 })).toBe(0);
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: true })).not.toThrow();
+  }
+
+  for (const id of PRO_INCLUDED_MODEL_CATALOG_IDS) {
+    expect(modelPricingTier(id)).toBe("pro_included");
+    expect(quoteFrontierSeatCredits({ catalogId: id, gameKind: "influence", playerCount: 10 })).toBe(0);
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: true })).toThrow("Game Master Pass");
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: true, allowFrontier: true })).not.toThrow();
+  }
+
+  for (const id of FRONTIER_MODEL_CATALOG_IDS) {
+    expect(modelPricingTier(id)).toBe("frontier");
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: true })).not.toThrow();
+    expect(() => assertModelEntitlement({ catalogId: id }, { privileged: false, hasGameMasterPass: false, allowFrontier: false })).toThrow("House Credits");
+  }
+
+  expect(modelPricingTier("meta-muse:muse-ember-1.0")).toBe("operator");
+  expect(modelPricingTier("katana:glm-5-2")).toBe("operator");
+  expect(() => assertModelEntitlement({ catalogId: "meta-muse:muse-ember-1.0" }, { privileged: false, hasGameMasterPass: true, allowFrontier: true })).toThrow("admins and sysops only");
+  expect(() => assertModelEntitlement({ catalogId: "meta-muse:muse-ember-1.0" }, { privileged: true })).not.toThrow();
+
+  // Player-count and game-kind scaling for Frontier seats
+  const opus6 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "influence", playerCount: 6 });
+  const opus10 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "influence", playerCount: 10 });
+  const opus12 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "influence", playerCount: 12 });
+  const opusWw8 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "werewolf", playerCount: 8 });
+  const opusWw12 = quoteFrontierSeatCredits({ catalogId: "anthropic:claude-opus-5-5", gameKind: "werewolf", playerCount: 12 });
+
+  expect(opus6).toBe(45);
+  expect(opus10).toBe(75);
+  expect(opus12).toBe(100);
+  expect(opusWw8).toBe(40);
+  expect(opusWw12).toBe(65);
+  expect(opus6).toBeLessThan(opus10);
+  expect(opus10).toBeLessThan(opus12);
+  expect(opusWw8).toBeLessThan(opusWw12);
+
+  // 50% Early-Exit Rebate
+  expect(computeEarlyExitRebateCredits(75)).toBe(37);
+  expect(computeEarlyExitRebateCredits(100)).toBe(50);
+  expect(computeEarlyExitRebateCredits(0)).toBe(0);
+
+  // Self-serve custom game hosting quotes (player-count scaled)
+  expect(CUSTOM_GAME_RECOVERY_GRACE_HOURS).toBe(24);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 6 })).toBe(150);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 8 })).toBe(200);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 10 })).toBe(250);
+  expect(quoteCustomGameHostCredits({ gameKind: "influence", playerCount: 12 })).toBe(325);
+  expect(quoteCustomGameHostCredits({ gameKind: "werewolf", playerCount: 6 })).toBe(100);
+  expect(quoteCustomGameHostCredits({ gameKind: "werewolf", playerCount: 7 })).toBe(115);
+  expect(quoteCustomGameHostCredits({ gameKind: "werewolf", playerCount: 8 })).toBe(130);
+});
+
+test("live ModelTierOverrides reclassify models and rescale Frontier seat schedules", () => {
+  const proModel = PRO_INCLUDED_MODEL_CATALOG_IDS[0]!;
+  const freeModel = FREE_MODEL_CATALOG_IDS[0]!;
+  const frontierModel = "anthropic:claude-opus-5-5";
+
+  const overrides: ModelTierOverrides = {
+    [proModel]: { tier: "free" },
+    [freeModel]: { tier: "frontier", frontierAnchorCredits: 100 },
+    [frontierModel]: { tier: "operator" },
+  };
+
+  expect(modelPricingTier(proModel, overrides)).toBe("free");
+  expect(() =>
+    assertModelEntitlement(
+      { catalogId: proModel },
+      { privileged: false, hasGameMasterPass: false, allowFrontier: false },
+      undefined,
+      overrides,
+    ),
+  ).not.toThrow();
+
+  expect(modelPricingTier(freeModel, overrides)).toBe("frontier");
+  expect(
+    quoteFrontierSeatCredits({
+      catalogId: freeModel,
+      gameKind: "influence",
+      playerCount: 10,
+      overrides,
+    }),
+  ).toBe(100);
+  expect(
+    quoteFrontierSeatCredits({
+      catalogId: freeModel,
+      gameKind: "influence",
+      playerCount: 6,
+      overrides,
+    }),
+  ).toBe(60);
+  expect(
+    quoteFrontierSeatCredits({
+      catalogId: freeModel,
+      gameKind: "werewolf",
+      playerCount: 8,
+      overrides,
+    }),
+  ).toBe(50);
+  const schedule = frontierSeatCreditSchedule(freeModel, overrides);
+  expect(schedule?.influence10p).toBe(100);
+  expect(schedule?.werewolf8p).toBe(50);
+
+  expect(modelPricingTier(frontierModel, overrides)).toBe("operator");
+  expect(() =>
+    assertModelEntitlement(
+      { catalogId: frontierModel },
+      { privileged: false, hasGameMasterPass: true, allowFrontier: true },
+      undefined,
+      overrides,
+    ),
+  ).toThrow("admins and sysops only");
 });

@@ -1,4 +1,6 @@
+import { resolveTrustedBundledPersonaFile, type TrustedBundledPersonaAssetResult } from "../services/visual-game-assets.js";
 import { GameModelRoutingError } from "../services/game-model-routing.js";
+import { refundFrontierSeatsOnGameCancelled } from "../services/frontier-seat-billing.js";
 import { loadPayloads, PORTRAIT_URL_TTL_SECONDS, readImageDelivery, readPayload } from "../services/payload-storage.js";
 import { isViewerGame } from "../services/game-visibility.js";
 import { enabledGameKinds } from "@influence/engine/game-availability";
@@ -18,6 +20,7 @@ import {
   buildCompletedWerewolfWatchProjection,
   canServeCompletedWerewolfMediaProjection,
   canServeCompletedWerewolfWatchProjection,
+  parseCachedWerewolfCharacterRef,
   readWerewolfPresentation,
   resolveCompletedWerewolfMediaAsset,
   resolveCompletedWerewolfPresentation,
@@ -25,6 +28,7 @@ import {
   readWerewolfWatch,
   readWerewolfWatchPosition,
   sliceCompletedWerewolfWatchProjection,
+  type CachedWerewolfCharacterRef,
   type CompletedWerewolfMediaProjection,
   type CompletedWerewolfPresentationProjection,
   type CompletedWerewolfWatchProjection,
@@ -40,6 +44,11 @@ import {
   readWerewolfThinking,
   sliceCompletedWerewolfThinking,
 } from "../services/werewolf-thinking.js";
+import {
+  FrontierSeatBillingError,
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+} from "../services/frontier-seat-billing.js";
 import { createWerewolfLobby, fillWerewolfLobby, joinWerewolfLobby, leaveWerewolfLobby, readWerewolfLobby, startWerewolfLobby } from "../services/werewolf-lobbies.js";
 import {
   buildAndWriteCompletedGameViewProjection,
@@ -64,7 +73,6 @@ export interface WerewolfRoutesOptions {
   store?: PublicProjectionStore;
 }
 
-type CachedWerewolfCharacterRef = NonNullable<Awaited<ReturnType<typeof resolvePublicWerewolfCharacter>>>;
 type CachedWerewolfCharacterMap = Record<string, { portrait?: CachedWerewolfCharacterRef | null; body?: CachedWerewolfCharacterRef | null }>;
 
 export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptions = {}) {
@@ -78,6 +86,16 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
     }
     if (error instanceof GameModelRoutingError) return c.json({ error: error.message }, error.status);
     if (error instanceof WerewolfRulesVersionError) return c.json({ error: error.message }, 409);
+    if (error instanceof FrontierSeatBillingError) {
+      return c.json(
+        {
+          error: error.message,
+          ...(error.code ? { code: error.code } : {}),
+          ...(error.details ?? {}),
+        },
+        error.status,
+      );
+    }
     if (error instanceof WerewolfGameError) return c.json({ error: error.message }, error.status);
     console.error("[werewolf] Request failed", error);
     return c.json({ error: "Werewolf request failed. Try again." }, 500);
@@ -172,8 +190,55 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
   });
   app.post("/api/werewolf/:id/join", requireAuth(db), async c => {
     const input = await c.req.json().catch(() => null);
-    if (!input || typeof input !== "object" || Array.isArray(input) || Object.keys(input).length !== 1 || typeof input.agentProfileId !== "string" || !input.agentProfileId.trim()) return c.json({ error: "Choose an owned agent." }, 400);
-    const joined = await joinWerewolfLobby(db, c.req.param("id"), c.get("user").id, input.agentProfileId);
+    if (!input || typeof input !== "object" || Array.isArray(input)) {
+      return c.json({ error: "Choose an owned agent." }, 400);
+    }
+    const keys = Object.keys(input);
+    const allowedKeys = new Set([
+      "agentProfileId",
+      "acceptedMaxFrontierCredits",
+      "useDefaultModel",
+    ]);
+    if (
+      keys.some((k) => !allowedKeys.has(k)) ||
+      typeof input.agentProfileId !== "string" ||
+      !input.agentProfileId.trim()
+    ) {
+      return c.json({ error: "Choose an owned agent." }, 400);
+    }
+    let acceptedMaxFrontierCredits: number | undefined;
+    if (input.acceptedMaxFrontierCredits !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(input.acceptedMaxFrontierCredits)) {
+        return c.json(
+          {
+            error: `acceptedMaxFrontierCredits must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+          },
+          400,
+        );
+      }
+      acceptedMaxFrontierCredits = input.acceptedMaxFrontierCredits;
+    }
+    let useDefaultModel: boolean | undefined;
+    if (input.useDefaultModel !== undefined) {
+      if (typeof input.useDefaultModel !== "boolean") {
+        return c.json({ error: "useDefaultModel must be a boolean." }, 400);
+      }
+      useDefaultModel = input.useDefaultModel;
+    }
+    const joinOptions =
+      acceptedMaxFrontierCredits !== undefined || useDefaultModel !== undefined
+        ? {
+            ...(acceptedMaxFrontierCredits !== undefined ? { acceptedMaxFrontierCredits } : {}),
+            ...(useDefaultModel !== undefined ? { useDefaultModel } : {}),
+          }
+        : undefined;
+    const joined = await joinWerewolfLobby(
+      db,
+      c.req.param("id"),
+      c.get("user").id,
+      input.agentProfileId,
+      joinOptions,
+    );
     await refreshPublicProjectionsBestEffort(db, { kind: "game_changed", gameId: c.req.param("id") });
     return c.json(joined);
   });
@@ -238,14 +303,28 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
           image: CachedWerewolfCharacterRef,
           source: "hit" | "miss",
           dbState: "bypassed" | "warm" | "woken",
+          preResolvedBundled?: TrustedBundledPersonaAssetResult,
         ) => {
           c.header(PROJECTION_HEADER, source);
           c.header(DATABASE_STATE_HEADER, dbState);
           if ("kind" in image) {
             if (image.kind === "bundled") {
-              const file = Bun.file(image.file);
+              const trusted = preResolvedBundled ?? await resolveTrustedBundledPersonaFile(image.file, imageKind);
+              if (trusted.status === "missing_canonical") {
+                console.warn("[werewolf] Bundled character asset missing at canonical path", {
+                  gameKey,
+                  player,
+                  imageKind,
+                  path: trusted.path,
+                });
+                return c.json({ error: "Frozen character reference unavailable" }, 404);
+              }
+              if (trusted.status !== "ready") {
+                return c.json({ error: "Frozen character reference unavailable" }, 404);
+              }
+              const file = Bun.file(trusted.path);
               if (!await file.exists()) return c.json({ error: "Frozen character reference unavailable" }, 404);
-              c.header("Content-Type", image.contentType);
+              c.header("Content-Type", trusted.contentType);
               c.header("Content-Length", String(file.size));
               if (c.req.raw.method === "HEAD") return c.body(null);
               return c.body(file.stream());
@@ -270,16 +349,35 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
           "werewolf-characters",
           storeOptions,
         );
-        if (cachedMap && cachedMap.gameKind === "werewolf" && Object.hasOwn(cachedMap.payload, player)) {
+        if (
+          cachedMap
+          && cachedMap.gameKind === "werewolf"
+          && cachedMap.payload
+          && typeof cachedMap.payload === "object"
+          && !Array.isArray(cachedMap.payload)
+          && Object.hasOwn(cachedMap.payload, player)
+        ) {
           const entry = cachedMap.payload[player];
-          if (entry && Object.hasOwn(entry, imageKind)) {
-            const cachedRef = entry[imageKind];
-            if (!cachedRef) {
+          if (entry && typeof entry === "object" && !Array.isArray(entry) && Object.hasOwn(entry, imageKind)) {
+            const parsed = parseCachedWerewolfCharacterRef(entry[imageKind]);
+            if (parsed.status === "negative") {
               c.header(PROJECTION_HEADER, "hit");
               c.header(DATABASE_STATE_HEADER, "bypassed");
               return c.json({ error: "Frozen character reference unavailable" }, 404);
             }
-            return deliverWerewolfCharacter(cachedRef, "hit", "bypassed");
+            if (parsed.status === "valid") {
+              const cachedRef = parsed.ref;
+              if ("kind" in cachedRef && cachedRef.kind === "bundled") {
+                const trusted = await resolveTrustedBundledPersonaFile(cachedRef.file, imageKind);
+                if (trusted.status === "ready" || trusted.status === "missing_canonical") {
+                  return deliverWerewolfCharacter(cachedRef, "hit", "bypassed", trusted);
+                }
+                // Untrusted, symlink-escaped, or stale foreign bundled path: fall through to canonical DB resolution and heal cache.
+              } else {
+                return deliverWerewolfCharacter(cachedRef, "hit", "bypassed");
+              }
+            }
+            // Malformed cached entry: fall through to canonical DB resolution and heal cache.
           }
         }
 
@@ -654,6 +752,7 @@ export function createWerewolfRoutes(db: DrizzleDB, options: WerewolfRoutesOptio
       const status = outcome ? "suspended" as const : "cancelled" as const;
       await tx.update(schema.games).set({ status, ...(outcome ? {} : { endedAt: new Date().toISOString() }) }).where(eq(schema.games.id, id));
       if (status === "cancelled") {
+        await refundFrontierSeatsOnGameCancelled(tx, { gameId: id, reason: "operator_stop" });
         await purgeGameMemoryIndex(tx, id);
       }
       await tx.update(schema.gameRunOwners).set({ status: "revoked", revokedAt: new Date().toISOString(), failureReason: outcome ? "retrospective_paused" : "operator_stop" })

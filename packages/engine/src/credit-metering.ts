@@ -47,6 +47,24 @@ export const CREDIT_OPERATION_KINDS = [
 ] as const;
 export type CreditOperationKind = typeof CREDIT_OPERATION_KINDS[number];
 
+export const HOUSE_BILLING_OPERATION_KINDS = [
+  "subscription_grant",
+  "credit_pack",
+  "subscription_expiration",
+  "frontier_seat",
+  "custom_game_host",
+  "owner_learning_review",
+  "early_exit_rebate",
+  "admin_grant",
+] as const;
+export type HouseBillingOperationKind = typeof HOUSE_BILLING_OPERATION_KINDS[number];
+
+export const CREDIT_LEDGER_OPERATION_KINDS = [
+  ...CREDIT_OPERATION_KINDS,
+  ...HOUSE_BILLING_OPERATION_KINDS,
+] as const;
+export type CreditLedgerOperationKind = typeof CREDIT_LEDGER_OPERATION_KINDS[number];
+
 export const CREDIT_HOLD_STATES = ["held", "captured", "released", "uncertain"] as const;
 export type CreditHoldState = typeof CREDIT_HOLD_STATES[number];
 
@@ -99,6 +117,10 @@ export function isCreditBillingMode(value: unknown): value is CreditBillingMode 
 
 export function isCreditOperationKind(value: unknown): value is CreditOperationKind {
   return typeof value === "string" && (CREDIT_OPERATION_KINDS as readonly string[]).includes(value);
+}
+
+export function isCreditLedgerOperationKind(value: unknown): value is CreditLedgerOperationKind {
+  return typeof value === "string" && (CREDIT_LEDGER_OPERATION_KINDS as readonly string[]).includes(value);
 }
 
 export function isCreditHoldState(value: unknown): value is CreditHoldState {
@@ -344,6 +366,59 @@ function decodeStudioSessionSpendByKindItem(raw: unknown): StudioSessionSpendByK
     count: nonNegativeSafeInt(record.count, "byKind count"),
     unpricedCount: nonNegativeSafeInt(record.unpricedCount, "byKind unpricedCount"),
     uncertainCount: nonNegativeSafeInt(record.uncertainCount, "byKind uncertainCount"),
+  };
+}
+
+export function normalizeWholeZero(value: number): number {
+  return value === 0 ? 0 : value;
+}
+
+/**
+ * Rounds a signed `(monthlyMillicredits, purchasedMillicredits)` pair to whole credits
+ * such that same-sign splits ALWAYS sum to the rounded total (preventing a 1 cr split
+ * like `-500 mCr` monthly / `-500 mCr` purchased from displaying as `-2 cr`).
+ */
+export function allocateRoundedSplitCredits(
+  monthlyMillicredits: number | null | undefined,
+  purchasedMillicredits: number | null | undefined,
+): { monthly: number; purchased: number } {
+  const m = typeof monthlyMillicredits === "number" && Number.isFinite(monthlyMillicredits)
+    ? monthlyMillicredits
+    : 0;
+  const p = typeof purchasedMillicredits === "number" && Number.isFinite(purchasedMillicredits)
+    ? purchasedMillicredits
+    : 0;
+
+  if (m === 0 && p === 0) return { monthly: 0, purchased: 0 };
+  if (p === 0) {
+    const sign = m < 0 ? -1 : 1;
+    return {
+      monthly: sign * Math.max(1, Math.round(Math.abs(m) / MILLICREDITS_PER_CREDIT)),
+      purchased: 0,
+    };
+  }
+  if (m === 0) {
+    const sign = p < 0 ? -1 : 1;
+    return {
+      monthly: 0,
+      purchased: sign * Math.max(1, Math.round(Math.abs(p) / MILLICREDITS_PER_CREDIT)),
+    };
+  }
+
+  if ((m > 0 && p > 0) || (m < 0 && p < 0)) {
+    const sign = m < 0 ? -1 : 1;
+    const totalAbs = Math.max(1, Math.round(Math.abs(m + p) / MILLICREDITS_PER_CREDIT));
+    const monthlyAbs = Math.min(totalAbs, Math.round(Math.abs(m) / MILLICREDITS_PER_CREDIT));
+    const purchasedAbs = totalAbs - monthlyAbs;
+    return {
+      monthly: normalizeWholeZero(sign * monthlyAbs),
+      purchased: normalizeWholeZero(sign * purchasedAbs),
+    };
+  }
+
+  return {
+    monthly: normalizeWholeZero(Math.round(m / MILLICREDITS_PER_CREDIT)),
+    purchased: normalizeWholeZero(Math.round(p / MILLICREDITS_PER_CREDIT)),
   };
 }
 

@@ -212,3 +212,64 @@ test("credential pairs enforce distinct identities and independently revoke cont
   delete process.env.CHAMPIONSHIP_GAME_LAUNCH_TOKEN;
   expect(() => assertChampionshipLaunchConfigured()).toThrow();
 });
+
+test("F-011: Influence championship start skips Cross-Game Memory injection even for memory-enabled Game Master Pass entrants", async () => {
+  const { db, event } = await fixture();
+  const entries = await db
+    .select()
+    .from(schema.championshipEntries)
+    .where(eq(schema.championshipEntries.eventId, event.id));
+  const entrant = entries[0]!;
+  const now = new Date();
+
+  // Grant the entrant owner an active Game Master Pass, enable memory, and populate a real Influence notebook
+  await db.insert(schema.billingSubscriptions).values({
+    stripeSubscriptionId: `sub_f011_${randomUUID()}`,
+    userId: entrant.ownerId,
+    stripeCustomerId: `cus_f011_${randomUUID()}`,
+    stripeMode: "test",
+    stripeProductId: "prod_gm",
+    stripePriceId: "price_gm",
+    planId: "game_master_monthly",
+    status: "active",
+    currentPeriodStart: now.toISOString(),
+    currentPeriodEnd: new Date(now.getTime() + 30 * 86_400_000).toISOString(),
+  });
+  await db
+    .update(schema.agentProfiles)
+    .set({ memoryEnabled: true })
+    .where(eq(schema.agentProfiles.id, entrant.agentId));
+  const { updateAgentMemoryPlaybook } = await import("../services/agent-memory.js");
+  await updateAgentMemoryPlaybook(db, {
+    agentProfileId: entrant.agentId,
+    actorUserId: entrant.ownerId,
+    gameKind: "influence",
+    notes: ["SECRET_CHAMPIONSHIP_MEMORY_MUST_NEVER_INJECT"],
+  });
+
+  const manifest = await championshipScheduleManifest(db, event.id);
+  const allMatches = await db
+    .select()
+    .from(schema.championshipMatches)
+    .where(eq(schema.championshipMatches.eventId, event.id));
+  const influenceMatchRow = allMatches.find((m) => m.gameKind === "influence")!;
+  const influenceMatch = manifest.matches.find((m) => m.matchId === influenceMatchRow.id)!;
+  const dispatched = await dispatchScheduledChampionshipMatch(db, influenceMatch, {
+    now: "2030-06-01T00:00:00Z",
+    launch: async () => {},
+  });
+  if (!("gameId" in dispatched) || !dispatched.gameId) {
+    throw new Error("Missing accepted championship Influence game");
+  }
+
+  const seats = await db
+    .select()
+    .from(schema.gamePlayers)
+    .where(eq(schema.gamePlayers.gameId, dispatched.gameId));
+  expect(seats.length).toBe(8);
+  for (const seat of seats) {
+    const cfg = JSON.parse(seat.agentConfig) as Record<string, unknown>;
+    expect(cfg.crossGameMemory).toBeUndefined();
+    expect(seat.agentConfig).not.toContain("SECRET_CHAMPIONSHIP_MEMORY_MUST_NEVER_INJECT");
+  }
+});

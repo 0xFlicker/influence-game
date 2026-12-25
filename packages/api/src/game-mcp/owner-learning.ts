@@ -54,12 +54,13 @@ export class OwnerLearningMcpAdapter {
 
   async listInputs(ownerUserId: string, rawArgs: unknown) {
     strictArgs(rawArgs, []);
+    const { reviewPricing: _reviewPricing, ...eligibility } = await getOwnerLearningEligibleInputs(this.db, {
+      ownerUserId,
+      now: this.now(),
+    });
     return {
       schemaVersion: 2 as const,
-      eligibility: await getOwnerLearningEligibleInputs(this.db, {
-        ownerUserId,
-        now: this.now(),
-      }),
+      eligibility,
     };
   }
 

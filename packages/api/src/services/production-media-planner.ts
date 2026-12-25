@@ -1,6 +1,6 @@
-import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { GameState, Phase, selectActiveJury } from "@influence/engine";
-import { PRO_VIEWER_MIN_BILLABLE_MILLICREDITS } from "@influence/engine/credit-metering";
+import { MILLICREDITS_PER_CREDIT, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS } from "@influence/engine/credit-metering";
 import {
   resolveProductionMomentIds,
   type ProductionCatalog,
@@ -22,7 +22,6 @@ import type {
   StudioMediaPlanSceneStatus,
 } from "@influence/engine/production-studio-contracts";
 import {
-  DEFAULT_VISUAL_IMAGE_MODEL,
   visualRoomForPhase,
   type VisualImageModelId,
 } from "@influence/engine/visual-mode";
@@ -33,12 +32,17 @@ import { audioRecipe, audioSourceHash, readAudioSource, type AudioSourceLine } f
 import { AudioTrackConflict, preflightSparseAudioGenerate, queueSparseAudioGenerate } from "./audio-tracks.js";
 import { previewGameVoices } from "./audio-voices.js";
 import {
+  assertOperatorCreditHeadroom,
   combineCreditQuotes,
+  computeFixedAudioUpgradeMillicredits,
+  computeFixedPlayerUpgradeCredits,
+  computeFixedVisualSceneMillicredits,
   CreditAccountPausedError,
   estimateAudioClipsQuote,
   estimateVisualSceneQuote,
   InsufficientCreditsError,
   readStudioSessionSpend,
+  visualScenePanelCount,
 } from "./credit-metering.js";
 import { readLatestDiaryHighlightPublication } from "./diary-highlight-publications.js";
 import { getPersistedGameEvents } from "./game-event-read-model.js";
@@ -49,14 +53,21 @@ import { loadPayloads, readJson } from "./payload-storage.js";
 import { StudioInputError } from "./production-export-selection.js";
 import { replayHuddleForDialogue, replayHuddleSchedules } from "./replay-huddle-staging.js";
 import { sha256StableJson } from "./stable-hash.js";
-import { controlVisualMedia, readVisualSceneSummaries } from "./visual-media-repair.js";
+import {
+  controlVisualMedia,
+  parseVisualWolfFunding,
+  readVisualSceneSummaries,
+  visualWolfFundingKey,
+} from "./visual-media-repair.js";
 import {
   readReplayVisualSceneCatalog,
   renderMissingReplayScene,
   ReplayVisualError,
 } from "./visual-replay-production.js";
 import { readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
+import { readGameVisualImageModel } from "./visual-policy.js";
 import { buildWerewolfProductionSourceSnapshot } from "./werewolf-production-source.js";
+import { WEREWOLF_FORM_REVISION } from "./werewolf-scene-plan.js";
 
 export class StudioMediaPlanConflictError extends Error {
   readonly status = 409 as const;
@@ -69,6 +80,173 @@ export class StudioMediaPlanConflictError extends Error {
 
 type SceneCatalog = Awaited<ReturnType<typeof readReplayVisualSceneCatalog>>;
 type CatalogScene = SceneCatalog["scenes"][number];
+
+function catalogSceneWolfIds(scene: CatalogScene): readonly string[] {
+  return "wolfIds" in scene && Array.isArray(scene.wolfIds) ? scene.wolfIds : [];
+}
+
+function matchesCatalogScene(
+  sceneInput: { key: string; previewHash: string; sceneId?: string | null },
+  catalogScene: CatalogScene | undefined,
+): catalogScene is CatalogScene {
+  if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) return false;
+  if (sceneInput.sceneId !== undefined && sceneInput.sceneId !== null) {
+    return catalogScene.sceneId === sceneInput.sceneId;
+  }
+  return true;
+}
+
+async function readActiveGameWolfFormPlayerIds(
+  db: Pick<DrizzleDB, "select">,
+  game: { id: string; gameKind: string; status: string },
+  catalog: SceneCatalog,
+): Promise<Set<string>> {
+  if (game.gameKind !== "werewolf") return new Set();
+  const [activeJobs, preparingScenes, assetRows] = await Promise.all([
+    db
+      .select({
+        id: schema.visualRepairJobs.id,
+        sceneId: schema.visualRepairJobs.sceneId,
+        plan: schema.visualRepairJobs.plan,
+      })
+      .from(schema.visualRepairJobs)
+      .where(
+        and(
+          eq(schema.visualRepairJobs.gameId, game.id),
+          inArray(schema.visualRepairJobs.status, ["queued", "rendering", "verifying"]),
+        ),
+      ),
+    game.status === "in_progress"
+      ? db
+          .select({ id: schema.visualScenes.id })
+          .from(schema.visualScenes)
+          .where(
+            and(
+              eq(schema.visualScenes.gameId, game.id),
+              eq(schema.visualScenes.status, "preparing"),
+            ),
+          )
+      : Promise.resolve([]),
+    db
+      .select({ cast: schema.visualGameAssets.cast })
+      .from(schema.visualGameAssets)
+      .where(eq(schema.visualGameAssets.gameId, game.id))
+      .limit(1),
+  ]);
+  const frozenRefByPlayer = new Map(
+    (assetRows[0]?.cast ?? []).map((member) => [member.id, member.referenceArtifactId]),
+  );
+  const matchesInitialWolfVariant = (
+    member: {
+      id: string;
+      variant?: { sourceArtifactId: string; revision: string; generation: string } | null;
+    },
+  ): boolean => {
+    if (!member.variant) return false;
+    if (member.variant.revision !== WEREWOLF_FORM_REVISION) return false;
+    if (member.variant.generation !== "initial") return false;
+    const frozenRef = frozenRefByPlayer.get(member.id);
+    return !frozenRef || frozenRef === member.variant.sourceArtifactId;
+  };
+
+  const activeWolfIds = new Set<string>();
+  if (activeJobs.length > 0) {
+    const jobIds = activeJobs.map((j) => j.id);
+    const fundingKeys = jobIds.map((id) => visualWolfFundingKey(id));
+    const [fundingRows, openHolds] = await Promise.all([
+      db
+        .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+        .from(schema.appSettings)
+        .where(inArray(schema.appSettings.key, fundingKeys)),
+      db
+        .select({ targetId: schema.creditHolds.targetId })
+        .from(schema.creditHolds)
+        .where(
+          and(
+            eq(schema.creditHolds.operationKind, "visual_scene"),
+            inArray(schema.creditHolds.targetId, jobIds),
+            inArray(schema.creditHolds.state, ["held", "uncertain"]),
+          ),
+        ),
+    ]);
+    const fundingByKey = new Map(
+      fundingRows.map((row) => [row.key, parseVisualWolfFunding(row.value)]),
+    );
+    const openHoldTargets = new Set(openHolds.map((h) => h.targetId));
+
+    for (const job of activeJobs) {
+      const funding = fundingByKey.get(visualWolfFundingKey(job.id));
+      if (funding) {
+        // Only count explicitly funded wolf variants matching the standard initial generation
+        // and current frozen character artwork while the job's hold is still open; an unfunded
+        // sibling (`wolfIds: []`) or a request-specific producer regeneration (`generation != "initial"`)
+        // must NEVER suppress wolf charges for unresolved initial-generation scenes.
+        if (openHoldTargets.has(job.id)) {
+          const fundedSet = new Set(funding.wolfIds);
+          for (const member of job.plan?.cast ?? []) {
+            if (fundedSet.has(member.id) && matchesInitialWolfVariant(member)) {
+              activeWolfIds.add(member.id);
+            }
+          }
+        }
+        continue;
+      }
+      // Legacy active jobs without a funding record fall back to unresolved initial-generation variants.
+      for (const member of job.plan?.cast ?? []) {
+        if (member.variant && !member.variant.resolved && matchesInitialWolfVariant(member)) {
+          activeWolfIds.add(member.id);
+        }
+      }
+    }
+  }
+
+  const preparingSceneIds = new Set(preparingScenes.map((row) => row.id));
+  if (preparingSceneIds.size > 0) {
+    for (const scene of catalog.scenes) {
+      if (scene.sceneId && preparingSceneIds.has(scene.sceneId)) {
+        for (const wolfId of catalogSceneWolfIds(scene)) activeWolfIds.add(wolfId);
+      }
+    }
+  }
+  return activeWolfIds;
+}
+
+async function readCachedWolfFormPlayerIds(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+): Promise<Set<string>> {
+  const [variantRows, assetRows] = await Promise.all([
+    db
+      .select({
+        playerId: schema.visualCharacterVariants.playerId,
+        sourceArtifactId: schema.visualCharacterVariants.sourceArtifactId,
+      })
+      .from(schema.visualCharacterVariants)
+      .where(
+        and(
+          eq(schema.visualCharacterVariants.gameId, gameId),
+          eq(schema.visualCharacterVariants.revision, WEREWOLF_FORM_REVISION),
+        ),
+      ),
+    db
+      .select({ cast: schema.visualGameAssets.cast })
+      .from(schema.visualGameAssets)
+      .where(eq(schema.visualGameAssets.gameId, gameId))
+      .limit(1),
+  ]);
+  if (variantRows.length === 0) return new Set();
+  const frozenRefByPlayer = new Map(
+    (assetRows[0]?.cast ?? []).map((member) => [member.id, member.referenceArtifactId]),
+  );
+  const cached = new Set<string>();
+  for (const row of variantRows) {
+    const frozenRef = frozenRefByPlayer.get(row.playerId);
+    if (!frozenRef || frozenRef === row.sourceArtifactId) {
+      cached.add(row.playerId);
+    }
+  }
+  return cached;
+}
 
 async function resolveProductionGame(db: Pick<DrizzleDB, "select">, idOrSlug: string) {
   const [game] = await db
@@ -108,48 +286,15 @@ async function readSceneSummariesChunked(
       activeJob: { id: string; status: string; step: string; version: number } | null;
       attention: boolean;
       published: boolean;
-      privatePublishedVersion: number | null;
     }
   >();
   if (uniqueIds.length === 0) return combined;
 
   for (let offset = 0; offset < uniqueIds.length; offset += 50) {
     const chunk = uniqueIds.slice(offset, offset + 50);
-    const [chunkMap, privatePubs] = await Promise.all([
-      readVisualSceneSummaries(db, gameId, chunk),
-      db
-        .selectDistinctOn([schema.visualMediaPublications.sceneId], {
-          sceneId: schema.visualMediaPublications.sceneId,
-          version: schema.visualMediaVersions.version,
-        })
-        .from(schema.visualMediaPublications)
-        .innerJoin(
-          schema.visualMediaVersions,
-          and(
-            eq(schema.visualMediaVersions.id, schema.visualMediaPublications.versionId),
-            eq(schema.visualMediaVersions.gameId, gameId),
-            eq(schema.visualMediaVersions.sceneId, schema.visualMediaPublications.sceneId),
-          ),
-        )
-        .where(
-          and(
-            eq(schema.visualMediaPublications.gameId, gameId),
-            inArray(schema.visualMediaPublications.sceneId, chunk),
-            eq(schema.visualMediaPublications.audience, "private"),
-          ),
-        )
-        .orderBy(
-          asc(schema.visualMediaPublications.sceneId),
-          desc(schema.visualMediaPublications.revision),
-          desc(schema.visualMediaPublications.id),
-        ),
-    ]);
-    const privateByScene = new Map(privatePubs.map(row => [row.sceneId, row.version]));
+    const chunkMap = await readVisualSceneSummaries(db, gameId, chunk);
     for (const [sceneId, summary] of chunkMap.entries()) {
-      combined.set(sceneId, {
-        ...summary,
-        privatePublishedVersion: privateByScene.get(sceneId) ?? null,
-      });
+      combined.set(sceneId, summary);
     }
   }
   return combined;
@@ -165,7 +310,6 @@ function classifySceneStatus(
         activeJob: { id: string; status: string; step: string; version: number } | null;
         attention: boolean;
         published: boolean;
-        privatePublishedVersion: number | null;
       }
     | undefined,
   preparingSceneIds: ReadonlySet<string>,
@@ -173,18 +317,16 @@ function classifySceneStatus(
   if (summary?.activeJob) return "active";
   if (scene.sceneId && preparingSceneIds.has(scene.sceneId)) return "active";
   if (!scene.sceneId) return "missing";
-  if (scene.originalFailed || summary?.attention) return "stale";
+  if (summary?.attention) return "stale";
 
-  const isWerewolfPrivateScene =
-    gameKind === "werewolf" && "purpose" in scene && scene.purpose !== "village";
-  const effectivePublishedVersion = isWerewolfPrivateScene
-    ? (summary?.privatePublishedVersion ?? summary?.publishedVersion ?? null)
-    : (summary?.publishedVersion ?? null);
-  const isAvailable = isWerewolfPrivateScene
-    ? effectivePublishedVersion !== null
-    : gameKind === "werewolf"
-      ? Boolean(summary?.published)
-      : scene.available || Boolean(summary?.published);
+  // Both replay viewers (`publishedWerewolfScenes`) and Studio sources only load
+  // `audience = "public"` publications; Werewolf Mystery vs. Omniscient gating happens
+  // in `bindWerewolfScene`. Historical `audience = "private"` rows remain unpublished.
+  const effectivePublishedVersion = summary?.publishedVersion ?? null;
+  if (scene.originalFailed && effectivePublishedVersion === null) return "stale";
+  const isAvailable = gameKind === "werewolf"
+    ? Boolean(summary?.published)
+    : scene.available || Boolean(summary?.published) || effectivePublishedVersion !== null;
 
   if (!isAvailable && (summary?.latestVersion === null || summary?.latestVersion === undefined)) {
     return "missing";
@@ -542,7 +684,8 @@ export async function planStudioMedia(
     throw new StudioInputError(error instanceof Error ? error.message : "Invalid moment selection");
   }
 
-  const effectiveImageModel: VisualImageModelId = request.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
+  const effectiveImageModel: VisualImageModelId =
+    request.imageModel ?? await readGameVisualImageModel(db, game.id);
 
   const missingScenes: StudioMediaPlanSceneItem[] = [];
   const staleScenes: StudioMediaPlanSceneItem[] = [];
@@ -550,7 +693,6 @@ export async function planStudioMedia(
   const readyScenes: StudioMediaPlanSceneItem[] = [];
   let nonSceneMomentCount = resolvedMoments.length;
 
-  const perSceneQuote = estimateVisualSceneQuote({ imageModel: effectiveImageModel, sceneCount: 1 });
   const zeroVisualQuote = estimateVisualSceneQuote({ imageModel: effectiveImageModel, sceneCount: 0 });
 
   // 1. Visual scene resolution & deduplication (Influence & Werewolf only; Puzzler rooms belong to the competition package)
@@ -588,10 +730,36 @@ export async function planStudioMedia(
     const referencedSceneIds = referencedScenes.flatMap(scene => (scene.sceneId ? [scene.sceneId] : []));
     const summaries = await readSceneSummariesChunked(db, game.id, referencedSceneIds);
 
+    const missingRaw: CatalogScene[] = [];
+    const staleRaw: CatalogScene[] = [];
+    const activeRaw: CatalogScene[] = [];
+    const readyRaw: CatalogScene[] = [];
     for (const scene of referencedScenes) {
       const summary = scene.sceneId ? summaries.get(scene.sceneId) : undefined;
       const status = classifySceneStatus(scene, game.gameKind, summary, preparingSceneIds);
-      const item: StudioMediaPlanSceneItem = {
+      if (status === "missing") missingRaw.push(scene);
+      else if (status === "stale") staleRaw.push(scene);
+      else if (status === "active") activeRaw.push(scene);
+      else readyRaw.push(scene);
+    }
+
+    const [cachedWolfIds, activeWolfIds] =
+      game.gameKind === "werewolf" && (missingRaw.length > 0 || staleRaw.length > 0)
+        ? await Promise.all([
+            readCachedWolfFormPlayerIds(db, game.id),
+            readActiveGameWolfFormPlayerIds(db, game, sceneCatalog),
+          ])
+        : [new Set<string>(), new Set<string>()];
+    const billedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+
+    const buildBillableSceneItem = (
+      scene: CatalogScene,
+      status: "missing" | "stale",
+    ): StudioMediaPlanSceneItem => {
+      const panelCount = visualScenePanelCount(scene.participants.length);
+      const newWolfIds = catalogSceneWolfIds(scene).filter(id => !billedWolfIds.has(id));
+      for (const id of newWolfIds) billedWolfIds.add(id);
+      return {
         key: scene.key,
         previewHash: scene.previewHash,
         sceneId: scene.sceneId,
@@ -600,17 +768,47 @@ export async function planStudioMedia(
         round: scene.round,
         status,
         momentIds: mapped.momentIdsBySceneKey.get(scene.key)!,
-        quote: status === "missing" || status === "stale" ? perSceneQuote : zeroVisualQuote,
+        quote: estimateVisualSceneQuote({
+          imageModel: effectiveImageModel,
+          sceneCount: 1,
+          panelCount,
+          uncachedWolfForms: newWolfIds.length,
+        }),
       };
-      if (status === "missing") missingScenes.push(item);
-      else if (status === "stale") staleScenes.push(item);
-      else if (status === "active") activeScenes.push(item);
-      else readyScenes.push(item);
+    };
+
+    for (const scene of missingRaw) missingScenes.push(buildBillableSceneItem(scene, "missing"));
+    for (const scene of staleRaw) staleScenes.push(buildBillableSceneItem(scene, "stale"));
+    for (const scene of activeRaw) {
+      activeScenes.push({
+        key: scene.key,
+        previewHash: scene.previewHash,
+        sceneId: scene.sceneId,
+        roomId: scene.roomId,
+        roomName: scene.roomName,
+        round: scene.round,
+        status: "active",
+        momentIds: mapped.momentIdsBySceneKey.get(scene.key)!,
+        quote: zeroVisualQuote,
+      });
+    }
+    for (const scene of readyRaw) {
+      readyScenes.push({
+        key: scene.key,
+        previewHash: scene.previewHash,
+        sceneId: scene.sceneId,
+        roomId: scene.roomId,
+        roomName: scene.roomName,
+        round: scene.round,
+        status: "ready",
+        momentIds: mapped.momentIdsBySceneKey.get(scene.key)!,
+        quote: zeroVisualQuote,
+      });
     }
   }
 
-  const visualsQuote = request.visuals
-    ? estimateVisualSceneQuote({ imageModel: effectiveImageModel, sceneCount: missingScenes.length })
+  const visualsQuote = request.visuals && missingScenes.length > 0
+    ? combineCreditQuotes(missingScenes.map(scene => scene.quote))
     : zeroVisualQuote;
 
   // 2. Speakable audio line resolution
@@ -730,11 +928,13 @@ export async function planStudioMedia(
       key: scene.key,
       previewHash: scene.previewHash,
       sceneId: scene.sceneId,
+      quoteMinMillicredits: scene.quote.minMillicredits,
     })),
     staleScenes: staleScenes.map(scene => ({
       key: scene.key,
       previewHash: scene.previewHash,
       sceneId: scene.sceneId,
+      quoteMinMillicredits: scene.quote.minMillicredits,
     })),
     activeScenes: activeScenes.map(scene => ({ key: scene.key, sceneId: scene.sceneId })),
     readyScenes: readyScenes.map(scene => ({ key: scene.key, sceneId: scene.sceneId })),
@@ -772,48 +972,26 @@ export async function planStudioMedia(
 export interface BatchVisualEnqueueOptions {
   studioSessionId?: string;
   isProducer?: boolean;
+  bypassCreditEnforcement?: boolean;
+  forceCreditEnforcement?: boolean;
+  fixedPrice?: boolean;
+  /** Optional lease-ownership fencing check invoked right before each scene admission. */
+  onBeforeUnitDispatch?: () => Promise<void>;
+  /** Optional transactional lease row fence validated with FOR UPDATE inside each admission tx. */
+  leaseFence?: { key: string; token: string };
+  /**
+   * Optional maximum visual reservation authorized by a validated `planStudioMedia` quote.
+   * Rejects the batch with `StudioMediaPlanConflictError` before reserving any credits if an
+   * external wolf-form sponsor disappeared after plan validation and drove the required batch
+   * price above what the caller confirmed.
+   */
+  maxAuthorizedVisualMillicredits?: number;
 }
 
 function effectiveEnforcedHoldMillicredits(rawHoldMillicredits: number): number {
   return rawHoldMillicredits > 0
     ? Math.max(rawHoldMillicredits, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
     : 0;
-}
-
-async function assertOperatorCreditHeadroom(
-  db: DrizzleDB,
-  operatorId: string,
-  requiredMillicredits: number,
-  options: { isProducer?: boolean },
-): Promise<void> {
-  if (requiredMillicredits <= 0) return;
-  const [account] = await db
-    .select()
-    .from(schema.creditAccounts)
-    .where(eq(schema.creditAccounts.userId, operatorId))
-    .limit(1);
-  if (!account) {
-    // Match reserveCreditHold's provisioning policy without mutating credit_accounts on rejection:
-    // non-producers without an account default to credit_enforced with 0 available millicredits.
-    if (options.isProducer === false) {
-      throw new InsufficientCreditsError(
-        `Insufficient credits: 0 mCr available, ${requiredMillicredits} mCr required`,
-        { availableMillicredits: 0, requiredMillicredits },
-      );
-    }
-    return;
-  }
-  if (account.billingMode !== "credit_enforced") return;
-  if (account.paused) {
-    throw new CreditAccountPausedError();
-  }
-  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
-  if (available < requiredMillicredits) {
-    throw new InsufficientCreditsError(
-      `Insufficient credits: ${available} mCr available, ${requiredMillicredits} mCr required`,
-      { availableMillicredits: available, requiredMillicredits },
-    );
-  }
 }
 
 /**
@@ -865,9 +1043,8 @@ export async function enqueueBatchVisuals(
     const sceneRequestId = sceneRequestIds[i]!;
     if (priorByRequestId.has(sceneRequestId)) continue;
     const catalogScene = catalogByKey.get(sceneInput.key);
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
-    if (effectiveSceneId) candidateSceneIds.add(effectiveSceneId);
+    if (!matchesCatalogScene(sceneInput, catalogScene)) continue;
+    if (catalogScene.sceneId) candidateSceneIds.add(catalogScene.sceneId);
   }
   const pendingSceneIds = new Set<string>();
   if (candidateSceneIds.size > 0) {
@@ -902,27 +1079,71 @@ export async function enqueueBatchVisuals(
     for (const row of preparingScenes) pendingSceneIds.add(row.id);
   }
 
-  let newBillableSceneCount = 0;
+  const effectiveImageModel = request.imageModel ?? (await readGameVisualImageModel(db, game.id));
+  const [cachedWolfIds, activeWolfIds] = game.gameKind === "werewolf"
+    ? await Promise.all([
+        readCachedWolfFormPlayerIds(db, game.id),
+        readActiveGameWolfFormPlayerIds(db, game, catalog),
+      ])
+    : [new Set<string>(), new Set<string>()];
+  const headroomWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+  let requiredBatchMillicredits = 0;
+
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
     const sceneRequestId = sceneRequestIds[i]!;
-    if (priorByRequestId.has(sceneRequestId)) continue;
     const catalogScene = catalogByKey.get(sceneInput.key);
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) continue;
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
-    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) continue;
-    newBillableSceneCount++;
+    if (priorByRequestId.has(sceneRequestId)) {
+      // Active/cached coverage is already established by `cachedWolfIds` + `activeWolfIds`;
+      // terminal prior receipts whose jobs failed and released holds must NOT suppress wolf charges.
+      continue;
+    }
+    if (!matchesCatalogScene(sceneInput, catalogScene)) continue;
+    const effectiveSceneId = catalogScene.sceneId;
+    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
+      continue;
+    }
+
+    const panelCount = visualScenePanelCount(catalogScene.participants.length);
+    const newWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !headroomWolfIds.has(id));
+    for (const id of newWolfIds) headroomWolfIds.add(id);
+    const uncachedWolfForms = newWolfIds.length;
+    requiredBatchMillicredits += options.fixedPrice
+      ? computeFixedVisualSceneMillicredits({
+          imageModel: effectiveImageModel,
+          panelCount,
+          uncachedWolfForms,
+        })
+      : effectiveEnforcedHoldMillicredits(
+          estimateVisualSceneQuote({
+            imageModel: effectiveImageModel,
+            sceneCount: 1,
+            panelCount,
+            uncachedWolfForms,
+            mode: "regenerate",
+          }).maxHoldMillicredits,
+        );
   }
-  if (newBillableSceneCount > 0) {
-    const perSceneHold = effectiveEnforcedHoldMillicredits(
-      estimateVisualSceneQuote({
-        imageModel: request.imageModel,
-        sceneCount: 1,
-        mode: "regenerate",
-      }).maxHoldMillicredits,
+  if (
+    options.maxAuthorizedVisualMillicredits !== undefined
+    && requiredBatchMillicredits > options.maxAuthorizedVisualMillicredits
+  ) {
+    throw new StudioMediaPlanConflictError(
+      "Media plan is stale because character form coverage changed before queueing. Re-plan before queueing.",
     );
-    await assertOperatorCreditHeadroom(db, operatorId, perSceneHold * newBillableSceneCount, options);
   }
+  if (requiredBatchMillicredits > 0) {
+    await assertOperatorCreditHeadroom(db, operatorId, requiredBatchMillicredits, options);
+  }
+
+  // Track wolf forms actually funded by cached variants, currently active funded jobs, or newly
+  // accepted dispatches in this loop (never trusting terminal or unfunded sibling jobs).
+  const dispatchedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+  // Subset of wolf forms authorized and funded by THIS batch itself; if an earlier scene in
+  // this batch fails terminally and releases its hold before a later scene acquires the
+  // per-game `visual-media` lock, these IDs may be reallocated within the authorized batch price.
+  const batchAuthorizedWolfIds = new Set<string>();
+  let remainingAuthorizedVisualMc = options.maxAuthorizedVisualMillicredits;
 
   for (let i = 0; i < request.scenes.length; i++) {
     const sceneInput = request.scenes[i]!;
@@ -932,10 +1153,18 @@ export async function enqueueBatchVisuals(
     // Check prior idempotent receipt first so retries after version increments remain idempotent.
     const priorRequest = priorByRequestId.get(sceneRequestId);
     if (priorRequest) {
+      const sameSceneId =
+        sceneInput.sceneId === undefined
+        || sceneInput.sceneId === null
+        || priorRequest.sceneId === sceneInput.sceneId;
+      const sameImageModel =
+        priorRequest.input.imageModel === effectiveImageModel
+        || (request.imageModel === undefined && priorRequest.input.imageModel === undefined);
       const samePreview =
         priorRequest.input.previewKey === sceneInput.key
         && priorRequest.input.previewHash === sceneInput.previewHash
-        && priorRequest.input.imageModel === request.imageModel;
+        && sameImageModel
+        && sameSceneId;
       if (!samePreview) {
         skipped.push({
           sceneKey: sceneInput.key,
@@ -962,7 +1191,7 @@ export async function enqueueBatchVisuals(
       continue;
     }
 
-    if (!catalogScene || catalogScene.previewHash !== sceneInput.previewHash) {
+    if (!matchesCatalogScene(sceneInput, catalogScene)) {
       skipped.push({
         sceneKey: sceneInput.key,
         code: "stale_preview",
@@ -971,7 +1200,43 @@ export async function enqueueBatchVisuals(
       continue;
     }
 
-    const effectiveSceneId = catalogScene.sceneId ?? sceneInput.sceneId ?? null;
+    const effectiveSceneId = catalogScene.sceneId;
+    if (effectiveSceneId && pendingSceneIds.has(effectiveSceneId)) {
+      skipped.push({
+        sceneKey: sceneInput.key,
+        code: "already_pending",
+        message: "A repair is already active for this scene",
+      });
+      continue;
+    }
+    const sceneNewWolfIds = catalogSceneWolfIds(catalogScene).filter(id => !dispatchedWolfIds.has(id));
+    const scenePanelCount = visualScenePanelCount(catalogScene.participants.length);
+    const sceneExpectedReservationMc = options.fixedPrice
+      ? computeFixedVisualSceneMillicredits({
+          imageModel: effectiveImageModel,
+          panelCount: scenePanelCount,
+          uncachedWolfForms: sceneNewWolfIds.length,
+        })
+      : effectiveEnforcedHoldMillicredits(
+          estimateVisualSceneQuote({
+            imageModel: effectiveImageModel,
+            sceneCount: 1,
+            panelCount: scenePanelCount,
+            uncachedWolfForms: sceneNewWolfIds.length,
+            mode: "regenerate",
+          }).maxHoldMillicredits,
+        );
+    if (
+      remainingAuthorizedVisualMc !== undefined
+      && sceneExpectedReservationMc > remainingAuthorizedVisualMc
+    ) {
+      throw new StudioMediaPlanConflictError(
+        "Media plan is stale because character form coverage changed before queueing. Re-plan before queueing.",
+      );
+    }
+    if (options.onBeforeUnitDispatch) {
+      await options.onBeforeUnitDispatch();
+    }
     if (!effectiveSceneId) {
       try {
         const receipt = await renderMissingReplayScene(
@@ -982,15 +1247,32 @@ export async function enqueueBatchVisuals(
             key: sceneInput.key,
             previewHash: sceneInput.previewHash,
             requestId: sceneRequestId,
-            ...(request.imageModel ? { imageModel: request.imageModel } : {}),
+            imageModel: effectiveImageModel,
           },
           {
             studioSessionId: options.studioSessionId,
             autoPublishVerified,
             isProducer: options.isProducer,
+            bypassCreditEnforcement: options.bypassCreditEnforcement,
+            forceCreditEnforcement: options.forceCreditEnforcement,
+            fixedPrice: options.fixedPrice,
+            uncachedWolfFormsOverride: sceneNewWolfIds.length,
+            fundedWolfPlayerIdsOverride: sceneNewWolfIds,
+            authorizedReallocatableWolfIds: Array.from(batchAuthorizedWolfIds),
+            leaseFence: options.leaseFence,
           },
         );
         if (receipt.accepted && receipt.jobId) {
+          for (const id of sceneNewWolfIds) {
+            dispatchedWolfIds.add(id);
+            batchAuthorizedWolfIds.add(id);
+          }
+          if (remainingAuthorizedVisualMc !== undefined) {
+            remainingAuthorizedVisualMc = Math.max(
+              0,
+              remainingAuthorizedVisualMc - sceneExpectedReservationMc,
+            );
+          }
           const [jobRow] = await db
             .select({ sceneId: schema.visualRepairJobs.sceneId })
             .from(schema.visualRepairJobs)
@@ -1055,7 +1337,7 @@ export async function enqueueBatchVisuals(
           sceneId: effectiveSceneId,
           expectedVersion,
           action: "regenerate",
-          ...(request.imageModel ? { imageModel: request.imageModel } : {}),
+          imageModel: effectiveImageModel,
           previewKey: sceneInput.key,
           previewHash: sceneInput.previewHash,
         },
@@ -1063,9 +1345,26 @@ export async function enqueueBatchVisuals(
           studioSessionId: options.studioSessionId,
           autoPublishVerified,
           isProducer: options.isProducer,
+          bypassCreditEnforcement: options.bypassCreditEnforcement,
+          forceCreditEnforcement: options.forceCreditEnforcement,
+          fixedPrice: options.fixedPrice,
+          uncachedWolfFormsOverride: sceneNewWolfIds.length,
+          fundedWolfPlayerIdsOverride: sceneNewWolfIds,
+          authorizedReallocatableWolfIds: Array.from(batchAuthorizedWolfIds),
+          leaseFence: options.leaseFence,
         },
       );
       if (receipt.accepted && receipt.jobId) {
+        for (const id of sceneNewWolfIds) {
+          dispatchedWolfIds.add(id);
+          batchAuthorizedWolfIds.add(id);
+        }
+        if (remainingAuthorizedVisualMc !== undefined) {
+          remainingAuthorizedVisualMc = Math.max(
+            0,
+            remainingAuthorizedVisualMc - sceneExpectedReservationMc,
+          );
+        }
         queued.push({
           sceneKey: sceneInput.key,
           sceneId: effectiveSceneId,
@@ -1117,7 +1416,18 @@ export async function enqueueStudioMedia(
   gameIdOrSlug: string,
   operatorId: string,
   request: StudioMediaEnqueueRequest,
-  options: { studioSessionId?: string; isProducer?: boolean } = {},
+  options: {
+    studioSessionId?: string;
+    isProducer?: boolean;
+    bypassCreditEnforcement?: boolean;
+    forceCreditEnforcement?: boolean;
+    fixedPrice?: boolean;
+    allowResetInterruptedClips?: boolean;
+    onBeforeUnitDispatch?: () => Promise<void>;
+    /** Optional hook invoked immediately after `planHash` validation and before batch admission. */
+    onAfterPlanValidated?: () => Promise<void>;
+    leaseFence?: { key: string; token: string };
+  } = {},
 ): Promise<StudioMediaEnqueueResponse> {
   const game = await resolveProductionGame(db, gameIdOrSlug);
   const currentPlan = await planStudioMedia(db, game.id, {
@@ -1135,6 +1445,9 @@ export async function enqueueStudioMedia(
     throw new StudioMediaPlanConflictError(
       "Media plan is stale because scene or audio state changed. Re-plan before queueing.",
     );
+  }
+  if (options.onAfterPlanValidated) {
+    await options.onAfterPlanValidated();
   }
 
   const targetScenes = request.visuals
@@ -1158,36 +1471,87 @@ export async function enqueueStudioMedia(
       geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
       studioSessionId: options.studioSessionId,
       isProducer: options.isProducer,
+      bypassCreditEnforcement: options.bypassCreditEnforcement,
+      forceCreditEnforcement: options.forceCreditEnforcement,
+      fixedPrice: options.fixedPrice,
+      allowResetInterruptedClips: options.allowResetInterruptedClips,
     });
     requiredAudioMillicredits = audioPreflight.hasExactReplayHold
       ? 0
-      : effectiveEnforcedHoldMillicredits(audioPreflight.requiredRawHoldMillicredits);
+      : options.fixedPrice
+        ? computeFixedAudioUpgradeMillicredits(audioPreflight.requiredMinMillicredits)
+        : effectiveEnforcedHoldMillicredits(audioPreflight.requiredRawHoldMillicredits);
   }
 
+  const effectivePlanImageModel =
+    request.imageModel ?? (await readGameVisualImageModel(db, game.id));
   let requiredVisualMillicredits = 0;
+  let validatedPlanVisualMillicredits = 0;
   if (targetScenes.length > 0) {
+    for (const scene of targetScenes) {
+      validatedPlanVisualMillicredits += options.fixedPrice
+        ? computeFixedPlayerUpgradeCredits(scene.quote.minMillicredits) * MILLICREDITS_PER_CREDIT
+        : effectiveEnforcedHoldMillicredits(scene.quote.maxHoldMillicredits);
+    }
     const sceneRequestIds = targetScenes.map(scene => `${request.requestId}:${scene.key.slice(0, 32)}`);
-    const existingVisualRequests = await db
-      .select({ requestId: schema.visualMediaRequests.requestId })
-      .from(schema.visualMediaRequests)
-      .where(
-        and(
-          eq(schema.visualMediaRequests.gameId, game.id),
-          eq(schema.visualMediaRequests.operatorId, operatorId),
-          inArray(schema.visualMediaRequests.requestId, sceneRequestIds),
+    const existingVisualRequests = await loadPayloads(
+      db
+        .select()
+        .from(schema.visualMediaRequests)
+        .where(
+          and(
+            eq(schema.visualMediaRequests.gameId, game.id),
+            eq(schema.visualMediaRequests.operatorId, operatorId),
+            inArray(schema.visualMediaRequests.requestId, sceneRequestIds),
+          ),
         ),
-      );
-    const existingSet = new Set(existingVisualRequests.map(row => row.requestId));
-    const newSceneCount = sceneRequestIds.filter(reqId => !existingSet.has(reqId)).length;
-    if (newSceneCount > 0) {
-      const perSceneHold = effectiveEnforcedHoldMillicredits(
-        estimateVisualSceneQuote({
-          imageModel: request.imageModel,
-          sceneCount: 1,
-          mode: "regenerate",
-        }).maxHoldMillicredits,
-      );
-      requiredVisualMillicredits = perSceneHold * newSceneCount;
+    );
+    if (existingVisualRequests.length === 0) {
+      requiredVisualMillicredits = validatedPlanVisualMillicredits;
+    } else {
+      // Partial retry: re-allocate uncached wolf forms across only non-existing scenes using live
+      // cached variants + active funded jobs (never crediting terminal failed receipts whose holds released).
+      const priorByReqId = new Map(existingVisualRequests.map(row => [row.requestId, row]));
+      const catalog = await readReplayVisualSceneCatalog(db, game.id);
+      const catalogByKey = new Map(catalog.scenes.map(scene => [scene.key, scene]));
+      const [cachedWolfIds, activeWolfIds] = game.gameKind === "werewolf"
+        ? await Promise.all([
+            readCachedWolfFormPlayerIds(db, game.id),
+            readActiveGameWolfFormPlayerIds(db, game, catalog),
+          ])
+        : [new Set<string>(), new Set<string>()];
+      const billedWolfIds = new Set<string>([...cachedWolfIds, ...activeWolfIds]);
+      for (let i = 0; i < targetScenes.length; i++) {
+        const scene = targetScenes[i]!;
+        const reqId = sceneRequestIds[i]!;
+        if (priorByReqId.has(reqId)) continue;
+        const catalogScene = catalogByKey.get(scene.key);
+        const panelCount = catalogScene ? visualScenePanelCount(catalogScene.participants.length) : 1;
+        const newWolfIds = catalogScene
+          ? catalogSceneWolfIds(catalogScene).filter(id => !billedWolfIds.has(id))
+          : [];
+        for (const id of newWolfIds) billedWolfIds.add(id);
+        requiredVisualMillicredits += options.fixedPrice
+          ? computeFixedVisualSceneMillicredits({
+              imageModel: effectivePlanImageModel,
+              panelCount,
+              uncachedWolfForms: newWolfIds.length,
+            })
+          : effectiveEnforcedHoldMillicredits(
+              estimateVisualSceneQuote({
+                imageModel: effectivePlanImageModel,
+                sceneCount: 1,
+                panelCount,
+                uncachedWolfForms: newWolfIds.length,
+                mode: "regenerate",
+              }).maxHoldMillicredits,
+            );
+      }
+      if (requiredVisualMillicredits > validatedPlanVisualMillicredits) {
+        throw new StudioMediaPlanConflictError(
+          "Media plan is stale because character form coverage changed before queueing. Re-plan before queueing.",
+        );
+      }
     }
   }
 
@@ -1213,12 +1577,18 @@ export async function enqueueStudioMedia(
           previewHash: scene.previewHash,
           sceneId: scene.sceneId,
         })),
-        ...(request.imageModel !== undefined ? { imageModel: request.imageModel } : {}),
+        imageModel: effectivePlanImageModel,
         autoPublishVerified: request.autoPublishVerified ?? false,
       },
       {
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
+        onBeforeUnitDispatch: options.onBeforeUnitDispatch,
+        leaseFence: options.leaseFence,
+        maxAuthorizedVisualMillicredits: validatedPlanVisualMillicredits,
       },
     );
     for (const item of batchResult.queued) {
@@ -1243,6 +1613,9 @@ export async function enqueueStudioMedia(
   let audioError: StudioMediaEnqueueAudioError | undefined;
 
   if (willQueueAudio) {
+    if (options.onBeforeUnitDispatch) {
+      await options.onBeforeUnitDispatch();
+    }
     try {
       const audioResult = await queueSparseAudioGenerate(db, game.id, operatorId, {
         requestId: request.requestId,
@@ -1253,6 +1626,11 @@ export async function enqueueStudioMedia(
         geminiDeliveryMode: request.geminiDeliveryMode ?? "standard",
         studioSessionId: options.studioSessionId,
         isProducer: options.isProducer,
+        bypassCreditEnforcement: options.bypassCreditEnforcement,
+        forceCreditEnforcement: options.forceCreditEnforcement,
+        fixedPrice: options.fixedPrice,
+        allowResetInterruptedClips: options.allowResetInterruptedClips,
+        leaseFence: options.leaseFence,
       });
       audioTrackId = audioResult.trackId;
       audioCoverage = audioResult.coverage;

@@ -6,7 +6,7 @@ import { audioReadySequence, isCompletedGameAudioSettled } from "../services/aud
 import { readGamePresentation } from "../services/game-presentation.js";
 import { allianceSessionPresentation } from "@influence/engine/alliance-introductions";
 import { CURRENT_EMPOWER_REVOTE_VERSION, resolveEmpowerRevoteVersion } from "@influence/engine/empower-revote-rules";
-import { creationModelRouting, GameModelRoutingError } from "../services/game-model-routing.js";
+import { creationModelRouting, GameModelRoutingError, stripSeatModelOverrideFromConfig } from "../services/game-model-routing.js";
 import { DEFAULT_CONVERSATION_POLICY } from "@influence/engine";
 import { isSpectatorHuddleSpeech } from "@influence/engine";
 import { HistoryPageUnavailable, parseHistoryCursor, readHouseParticipation, readHouseParticipationPage } from "../services/house-participation.js";
@@ -18,7 +18,16 @@ import { getPersistedGameProjection } from "../services/game-projection-read-mod
 import { enabledGameKinds } from "@influence/engine/game-availability";
 import { createEpisodeRoutes } from "./episodes.js";
 import { readEpisodePresentations } from "../services/episode-presentation.js";
+import { readGamesMediaProductionFlags } from "../services/production-upgrade.js";
 import { purgeGameMemoryIndex } from "../services/game-memory-index.js";
+import {
+  FrontierSeatBillingError,
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+  refundFrontierSeatOnLeaveInTransaction,
+  refundFrontierSeatsOnGameCancelled,
+} from "../services/frontier-seat-billing.js";
+import { userHasAnyRole } from "../db/rbac.js";
 import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
 import {
   DEFAULT_VISUAL_IMAGE_MODEL,
@@ -184,6 +193,7 @@ export async function buildInfluenceGameDetailProjection(
     episodeMap,
     castLocked,
     kernelHealth,
+    mediaProductionByGameId,
   ] = await Promise.all([
     getGameCompletionSettlementState(readDb, game.id),
     resultPromise,
@@ -198,11 +208,14 @@ export async function buildInfluenceGameDetailProjection(
       ? (game.startedAt ? Promise.resolve(true) : isChampionshipGame(readDb, game.id))
       : Promise.resolve(false),
     getRedactedKernelHealth(readDb, game.id),
+    readGamesMediaProductionFlags(readDb, [game]),
   ]);
 
   const episode = episodeMap.get(game.id);
+  const mediaProduction = mediaProductionByGameId.get(game.id);
   const detail = {
     episode,
+    ...(mediaProduction ? { mediaProduction } : {}),
     id: game.id,
     slug: game.slug,
     status: game.status,
@@ -708,9 +721,28 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       return c.json({ error: "Invalid JSON body" }, 400);
     }
 
-    const { agentProfileId } = body;
+    const { agentProfileId, acceptedMaxFrontierCredits, useDefaultModel } = body;
     if (typeof agentProfileId !== "string" || !agentProfileId.trim()) {
       return c.json({ error: "agentProfileId is required" }, 400);
+    }
+    let validatedMaxFrontierCredits: number | undefined;
+    if (acceptedMaxFrontierCredits !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(acceptedMaxFrontierCredits)) {
+        return c.json(
+          {
+            error: `acceptedMaxFrontierCredits must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}`,
+          },
+          400,
+        );
+      }
+      validatedMaxFrontierCredits = acceptedMaxFrontierCredits;
+    }
+    let validatedUseDefaultModel: boolean | undefined;
+    if (useDefaultModel !== undefined) {
+      if (typeof useDefaultModel !== "boolean") {
+        return c.json({ error: "useDefaultModel must be a boolean" }, 400);
+      }
+      validatedUseDefaultModel = useDefaultModel;
     }
 
     const joinUser = c.get("user");
@@ -764,9 +796,25 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           agentProfileId: profile.id,
           playerId,
           overrides: { temperature: 0.9 },
+          ...(validatedMaxFrontierCredits !== undefined
+            ? { acceptedMaxFrontierCredits: validatedMaxFrontierCredits }
+            : {}),
+          ...(validatedUseDefaultModel !== undefined
+            ? { useDefaultModel: validatedUseDefaultModel }
+            : {}),
         });
       });
     } catch (error) {
+      if (error instanceof FrontierSeatBillingError) {
+        return c.json(
+          {
+            error: error.message,
+            ...(error.code ? { code: error.code } : {}),
+            ...(error.details ?? {}),
+          },
+          error.status,
+        );
+      }
       if (error instanceof OwnedSeatProjectionError) {
         if (error.reason === "owner_seat_limit") {
           return c.json({ error: error.message, code: error.reason }, 403);
@@ -791,21 +839,46 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     return c.json({ playerId: admitted.seat.id }, admitted.replayed ? 200 : 201);
   });
 
-  app.delete("/api/games/:id/seats/:playerId", requireAuth(db), requireRole("admin", "sysop", "producer"), async (c) => {
+  app.delete("/api/games/:id/seats/:playerId", requireAuth(db), async (c) => {
     const gameId = c.req.param("id");
     const playerId = c.req.param("playerId");
+    const userId = c.get("user")!.id;
     try {
       const outcome = await db.transaction(async (tx) => {
         const game = await lockWaitingGameForRosterWrite(tx, gameId);
         if (game.gameKind !== "influence" || !isViewerGame(game)) return "game_not_found";
         if (await isChampionshipGame(tx, game.id)) return "cast_locked";
-        const [removed] = await tx.delete(schema.gamePlayers)
-          .where(and(eq(schema.gamePlayers.gameId, game.id), eq(schema.gamePlayers.id, playerId)))
-          .returning({ id: schema.gamePlayers.id });
-        return removed ? "removed" : "seat_not_found";
+        const [seat] = await tx
+          .select({
+            id: schema.gamePlayers.id,
+            userId: schema.gamePlayers.userId,
+          })
+          .from(schema.gamePlayers)
+          .where(and(eq(schema.gamePlayers.gameId, game.id), eq(schema.gamePlayers.id, playerId)));
+        if (!seat) return "seat_not_found";
+        const isOperator = await userHasAnyRole(tx, userId, ["admin", "sysop", "producer"]);
+        if (seat.userId !== userId && !isOperator) {
+          return "forbidden";
+        }
+        await tx.delete(schema.gamePlayers)
+          .where(and(eq(schema.gamePlayers.gameId, game.id), eq(schema.gamePlayers.id, playerId)));
+        const cleanedConfig = stripSeatModelOverrideFromConfig(game.config, seat.id);
+        if (cleanedConfig !== null) {
+          await tx
+            .update(schema.games)
+            .set({ config: cleanedConfig })
+            .where(eq(schema.games.id, game.id));
+        }
+        await refundFrontierSeatOnLeaveInTransaction(tx, {
+          gameId: game.id,
+          seatId: seat.id,
+          reason: seat.userId === userId ? "left_waiting_lobby" : "removed_from_waiting_lobby",
+        });
+        return "removed";
       });
       if (outcome === "game_not_found") return c.json({ error: "Game not found" }, 404);
       if (outcome === "seat_not_found") return c.json({ error: "Cast member not found" }, 404);
+      if (outcome === "forbidden") return c.json({ error: "You can only remove your own agent." }, 403);
       if (outcome === "cast_locked") return c.json({ error: "The championship cast is locked." }, 409);
     } catch (error) {
       if (error instanceof OwnedSeatProjectionError) {
@@ -1058,6 +1131,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       await tx.update(schema.games)
         .set({ status: "cancelled", endedAt })
         .where(eq(schema.games.id, gameId));
+      await refundFrontierSeatsOnGameCancelled(tx, { gameId, reason: reasonCode });
       await purgeGameMemoryIndex(tx, gameId);
       return { outcome: "cancelled" as const, wasSuspended, reasonCode };
     });

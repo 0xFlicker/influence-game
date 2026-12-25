@@ -1,6 +1,6 @@
 import { audioReadySequence, isCompletedGameAudioSettled } from "./audio-frontier.js";
 import { readRetrospectivePresentation } from "./retrospective-retakes.js";
-import { readPayload, type StoredPayload } from "./payload-storage.js";
+import { assertStoredPayload, readPayload, type StoredPayload } from "./payload-storage.js";
 import { werewolfVisualPause } from "./werewolf-visual-policy.js";
 import { isViewerGame } from "./game-visibility.js";
 import { inArray, and, desc, eq, isNotNull, isNull, lte, or } from "drizzle-orm";
@@ -22,6 +22,7 @@ import { resolveOptionalPublicObjectDeliveryUrl } from "../lib/storage.js";
 import { readWerewolfEvents, readWerewolfNarratedEvents, WerewolfGameError } from "./werewolf-games.js";
 import { werewolfReferenceMetadata, WEREWOLF_AUTO_PUBLISHER } from "./werewolf-production.js";
 import { readVisualProfileImage, visualProfileImageSource } from "./visual-game-assets.js";
+import { isValidLocalStorageKey, ownedPublicObjectStorageKey, resolvePublicObjectDeliveryUrl } from "../lib/storage.js";
 import { draftImageHash, readAgentDraftImageReference } from "./agent-draft-images.js";
 import { gamePlayerModelPreference } from "./game-player-model-preference.js";
 
@@ -69,6 +70,64 @@ async function readWerewolfOpeningPlayers(db: Pick<DrizzleDB, "select">, gameId:
     throw new Error("Invalid frozen Werewolf cast");
   }
   return event.payload.players;
+}
+
+export type CachedWerewolfCharacterRef = NonNullable<Awaited<ReturnType<typeof resolvePublicWerewolfCharacter>>>;
+
+export type ParsedCachedWerewolfCharacterRef =
+  | { status: "negative" }
+  | { status: "valid"; ref: CachedWerewolfCharacterRef }
+  | { status: "malformed" };
+
+/**
+ * Strictly validates a persisted `werewolf-characters` entry before delivery or warmer merge.
+ * Reserves authoritative negative hits for explicit `null`, validates discriminated source refs,
+ * and requires binary `assertStoredPayload` invariants for private payload references.
+ */
+export function parseCachedWerewolfCharacterRef(raw: unknown): ParsedCachedWerewolfCharacterRef {
+  if (raw === null) return { status: "negative" };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { status: "malformed" };
+  const candidate = raw as Record<string, unknown>;
+  if ("kind" in candidate) {
+    if (candidate.kind === "bundled") {
+      if (typeof candidate.file !== "string" || typeof candidate.contentType !== "string") {
+        return { status: "malformed" };
+      }
+      return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+    }
+    if (candidate.kind === "local") {
+      if (typeof candidate.key !== "string" || !isValidLocalStorageKey(candidate.key)) return { status: "malformed" };
+      return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+    }
+    if (candidate.kind === "public") {
+      if (typeof candidate.key !== "string" || !candidate.key || typeof candidate.url !== "string" || !candidate.url) {
+        return { status: "malformed" };
+      }
+      try {
+        const ownedKey = ownedPublicObjectStorageKey(candidate.url);
+        if (!ownedKey || ownedKey !== candidate.key || resolvePublicObjectDeliveryUrl(candidate.url) !== candidate.url) {
+          return { status: "malformed" };
+        }
+      } catch {
+        return { status: "malformed" };
+      }
+      return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+    }
+    return { status: "malformed" };
+  }
+  try {
+    assertStoredPayload(raw);
+    if (
+      raw.codec !== "binary"
+      || raw.byteLength !== raw.storedByteLength
+      || raw.sha256 !== raw.storedSha256
+    ) {
+      return { status: "malformed" };
+    }
+    return { status: "valid", ref: raw as CachedWerewolfCharacterRef };
+  } catch {
+    return { status: "malformed" };
+  }
 }
 
 export async function resolvePublicWerewolfCharacter(db: Pick<DrizzleDB, "select">, id: string, playerId: string, image: "portrait" | "body") {

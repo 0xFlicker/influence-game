@@ -105,10 +105,23 @@ const werewolfResult = {
   eliminationDay: nullableNumberSchema,
   days: {type:"number"},
 };
+const mediaProductionSchema = closedObject(
+  ["visualsReady", "audioReady", "active"],
+  {
+    visualsReady: { type: "boolean" },
+    audioReady: { type: "boolean" },
+    active: { type: "boolean" },
+  },
+);
 const resultSchema = {
   anyOf: Object.entries({influence:influenceResult, werewolf:werewolfResult}).map(([kind,fields]) => closedObject(
     [...Object.keys(participationIdentity), "gameKind", "result"],
-    {...participationIdentity, gameKind:{type:"string",const:kind}, result:{anyOf:[closedObject(Object.keys(fields),fields),{type:"null"}]}},
+    {
+      ...participationIdentity,
+      mediaProduction: mediaProductionSchema,
+      gameKind:{type:"string",const:kind},
+      result:{anyOf:[closedObject(Object.keys(fields),fields),{type:"null"}]},
+    },
   )),
 };
 
@@ -359,7 +372,26 @@ function assertCurrentSeason(value: unknown): void {
 
 function assertResult(value: unknown, index: number): void {
   const path = `profile.recentResults[${index}]`;
-  const entry = exactObject(value, [...Object.keys(participationIdentity), "gameKind", "result"], path);
+  const requiredKeys = [...Object.keys(participationIdentity), "gameKind", "result"];
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`${path} must be an object`);
+  }
+  const raw = value as Record<string, unknown>;
+  const keys = Object.keys(raw);
+  const allowed = new Set([...requiredKeys, "mediaProduction"]);
+  for (const key of keys) {
+    if (!allowed.has(key)) throw new Error(`${path} contains unexpected key: ${key}`);
+  }
+  for (const key of requiredKeys) {
+    if (!(key in raw)) throw new Error(`${path} is missing required key: ${key}`);
+  }
+  const entry = raw;
+  if (entry.mediaProduction !== undefined) {
+    const media = exactObject(entry.mediaProduction, ["visualsReady", "audioReady", "active"], `${path}.mediaProduction`);
+    booleanValue(media.visualsReady, `${path}.mediaProduction.visualsReady`);
+    booleanValue(media.audioReady, `${path}.mediaProduction.audioReady`);
+    booleanValue(media.active, `${path}.mediaProduction.active`);
+  }
   for (const field of ["gameId", "gameSlug", "gameTitle", "playerId", "agentName", "completedAt"]) stringValue(entry[field], `${path}.${field}`);
   nullableString(entry.agentProfileId, `${path}.agentProfileId`);
   numberValue(entry.totalPlayers, `${path}.totalPlayers`);

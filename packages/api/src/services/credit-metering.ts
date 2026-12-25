@@ -1,10 +1,11 @@
-import { and, desc, eq, inArray, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, ne, sql } from "drizzle-orm";
 import {
   computeRenderCostMicrousd,
   emptyStudioSessionSpendSummary,
   isCreditOperationKind,
   isValidStudioSessionId,
   microusdToMillicredits,
+  MILLICREDITS_PER_CREDIT,
   PRO_VIEWER_MIN_BILLABLE_MILLICREDITS,
   STUDIO_SESSION_ID_HEADER,
   type CreditLedgerEntryType,
@@ -22,6 +23,161 @@ import {
 } from "./audio-provider.js";
 
 export { STUDIO_SESSION_ID_HEADER };
+
+const HOLD_TRANSFER_TRANCHES_KEY_PREFIX = "credit-hold-transfer-tranches:v1:";
+
+interface CreditHoldTransferTranche {
+  createdAt: string;
+  millicredits: number;
+}
+
+function holdTransferTranchesKey(holdId: string): string {
+  return `${HOLD_TRANSFER_TRANCHES_KEY_PREFIX}${holdId}`;
+}
+
+function parseHoldTransferTranches(raw: unknown): CreditHoldTransferTranche[] {
+  let decoded: unknown = raw;
+  if (typeof raw === "string") {
+    try {
+      decoded = JSON.parse(raw);
+    } catch {
+      return [];
+    }
+  }
+  if (!Array.isArray(decoded)) return [];
+  const parsed: CreditHoldTransferTranche[] = [];
+  for (const item of decoded) {
+    if (!item || typeof item !== "object") continue;
+    const rec = item as Record<string, unknown>;
+    if (
+      typeof rec.createdAt === "string"
+      && Number.isFinite(Date.parse(rec.createdAt))
+      && typeof rec.millicredits === "number"
+      && Number.isSafeInteger(rec.millicredits)
+      && rec.millicredits > 0
+    ) {
+      parsed.push({ createdAt: rec.createdAt, millicredits: rec.millicredits });
+    }
+  }
+  parsed.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+  return parsed;
+}
+
+function normalizeHoldTransferTranches(
+  tranches: readonly CreditHoldTransferTranche[],
+): CreditHoldTransferTranche[] {
+  const byTs = new Map<string, number>();
+  for (const tranche of tranches) {
+    if (!Number.isSafeInteger(tranche.millicredits) || tranche.millicredits <= 0) continue;
+    byTs.set(tranche.createdAt, (byTs.get(tranche.createdAt) ?? 0) + tranche.millicredits);
+  }
+  return Array.from(byTs.entries())
+    .map(([createdAt, millicredits]) => ({ createdAt, millicredits }))
+    .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+}
+
+async function readHoldTransferTranchesMap(
+  tx: CreditMeteringTx,
+  holdIds: readonly string[],
+): Promise<Map<string, CreditHoldTransferTranche[]>> {
+  const result = new Map<string, CreditHoldTransferTranche[]>();
+  if (holdIds.length === 0) return result;
+  const keyToHoldId = new Map(holdIds.map((id) => [holdTransferTranchesKey(id), id]));
+  const rows = await tx
+    .select({ key: schema.appSettings.key, value: schema.appSettings.value })
+    .from(schema.appSettings)
+    .where(inArray(schema.appSettings.key, Array.from(keyToHoldId.keys())));
+  for (const row of rows) {
+    const holdId = keyToHoldId.get(row.key);
+    if (!holdId) continue;
+    const tranches = parseHoldTransferTranches(row.value);
+    if (tranches.length > 0) result.set(holdId, tranches);
+  }
+  return result;
+}
+
+async function writeHoldTransferTranches(
+  tx: CreditMeteringTx,
+  holdId: string,
+  tranches: readonly CreditHoldTransferTranche[],
+): Promise<void> {
+  const key = holdTransferTranchesKey(holdId);
+  const normalized = normalizeHoldTransferTranches(tranches);
+  if (normalized.length === 0) {
+    await tx.delete(schema.appSettings).where(eq(schema.appSettings.key, key));
+    return;
+  }
+  const serialized = JSON.stringify(normalized);
+  const updatedAt = new Date().toISOString();
+  await tx
+    .insert(schema.appSettings)
+    .values({ key, value: serialized, updatedAt })
+    .onConflictDoUpdate({
+      target: schema.appSettings.key,
+      set: { value: serialized, updatedAt },
+    });
+}
+
+function computeHoldPreCutoffHeldMillicredits(
+  hold: { heldMillicredits: number; createdAt: Date },
+  tranches: readonly CreditHoldTransferTranche[],
+  cutoff: Date | null,
+): number {
+  if (hold.heldMillicredits <= 0) return 0;
+  if (cutoff === null) return hold.heldMillicredits;
+  const cutoffMs = cutoff.getTime();
+  let remaining = hold.heldMillicredits;
+  let eligible = 0;
+  for (const tranche of tranches) {
+    if (remaining <= 0) break;
+    const take = Math.min(remaining, tranche.millicredits);
+    remaining -= take;
+    const ts = Date.parse(tranche.createdAt);
+    if (Number.isFinite(ts) && ts <= cutoffMs) {
+      eligible += take;
+    }
+  }
+  if (remaining > 0 && hold.createdAt.getTime() <= cutoffMs) {
+    eligible += remaining;
+  }
+  return eligible;
+}
+
+async function sumRemainingPreCutoffHeldMillicredits(
+  tx: CreditMeteringTx,
+  userId: string,
+  excludeHoldId: string,
+  cutoff: Date,
+): Promise<number> {
+  const otherOpenHolds = await tx
+    .select({
+      id: schema.creditHolds.id,
+      heldMillicredits: schema.creditHolds.heldMillicredits,
+      createdAt: schema.creditHolds.createdAt,
+    })
+    .from(schema.creditHolds)
+    .where(
+      and(
+        eq(schema.creditHolds.userId, userId),
+        ne(schema.creditHolds.id, excludeHoldId),
+        inArray(schema.creditHolds.state, ["held", "uncertain"]),
+      ),
+    );
+  if (otherOpenHolds.length === 0) return 0;
+  const tranchesByHoldId = await readHoldTransferTranchesMap(
+    tx,
+    otherOpenHolds.map((h) => h.id),
+  );
+  let total = 0;
+  for (const openHold of otherOpenHolds) {
+    total += computeHoldPreCutoffHeldMillicredits(
+      openHold,
+      tranchesByHoldId.get(openHold.id) ?? [],
+      cutoff,
+    );
+  }
+  return total;
+}
 
 export type CreditMeteringTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 export type CreditMeteringDb = DrizzleDB | CreditMeteringTx;
@@ -243,6 +399,24 @@ export interface ReserveCreditHoldInput {
    * existing `credit_enforced` account (evaluated atomically under the account row lock).
    */
   preserveExistingBillingMode?: boolean;
+  /**
+   * When true, bypasses credit balance/pause enforcement and settles as `admin_telemetry`
+   * with 0 billed millicredits without mutating the account's `billingMode`.
+   */
+  bypassCreditEnforcement?: boolean;
+  /**
+   * When true (and not bypassing), enforces credit balance/pause checks and debits on settlement
+   * even if the account's `billingMode` was previously auto-provisioned as `admin_metered` by
+   * Studio, while still preserving intentionally configured `exempt` accounts.
+   */
+  forceCreditEnforcement?: boolean;
+  /**
+   * When true (and not bypassing), treats `holdMillicredits` as a fixed upfront player price:
+   * prefixes the hold key with `fixed:`, enforces credit balance/pause checks (including on
+   * demoted `admin_metered` accounts), settles for the exact fixed hold on success while
+   * preserving actual `providerCostMicrousd` for COGS, and releases 100% on terminal failure.
+   */
+  fixedPrice?: boolean;
   /** Default true: enforces `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` on billable `credit_enforced` holds. */
   enforceMinBillable?: boolean;
 }
@@ -261,8 +435,14 @@ export async function assertOperatorCreditHeadroom(
   db: Pick<DrizzleDB, "select">,
   userId: string,
   requiredMillicredits: number,
-  options: { isProducer?: boolean; enforceMinBillable?: boolean } = {},
+  options: {
+    isProducer?: boolean;
+    enforceMinBillable?: boolean;
+    bypassCreditEnforcement?: boolean;
+    forceCreditEnforcement?: boolean;
+  } = {},
 ): Promise<void> {
+  if (options.bypassCreditEnforcement) return;
   const requested = assertNonNegativeSafeInt(requiredMillicredits, "requiredMillicredits");
   if (requested <= 0) return;
   const effectiveRequired = options.enforceMinBillable === false
@@ -275,7 +455,7 @@ export async function assertOperatorCreditHeadroom(
     .where(eq(schema.creditAccounts.userId, normalizedUserId))
     .limit(1);
   if (!account) {
-    if (options.isProducer === false) {
+    if (options.isProducer === false || options.forceCreditEnforcement) {
       throw new InsufficientCreditsError(
         `Insufficient credits: 0 mCr available, ${effectiveRequired} mCr required`,
         { availableMillicredits: 0, requiredMillicredits: effectiveRequired },
@@ -283,11 +463,25 @@ export async function assertOperatorCreditHeadroom(
     }
     return;
   }
-  if (account.billingMode !== "credit_enforced") return;
+  const enforceCredits =
+    account.billingMode === "credit_enforced"
+    || (Boolean(options.forceCreditEnforcement) && account.billingMode === "admin_metered");
+  if (!enforceCredits) return;
   if (account.paused) {
     throw new CreditAccountPausedError();
   }
-  const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+  const protectedExpired = Math.min(
+    account.grantMillicredits,
+    Math.max(0, account.protectedExpiredGrantMillicredits),
+  );
+  const spendableGrant = Math.max(0, account.grantMillicredits - protectedExpired);
+  const available = Math.max(
+    0,
+    Math.min(
+      account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits,
+      account.purchasedMillicredits + spendableGrant,
+    ),
+  );
   if (available < effectiveRequired) {
     throw new InsufficientCreditsError(
       `Insufficient credits: ${available} mCr available, ${effectiveRequired} mCr required`,
@@ -304,7 +498,19 @@ export async function reserveCreditHold(
   dbOrTx: CreditMeteringDb,
   input: ReserveCreditHoldInput,
 ): Promise<ReserveCreditHoldResult> {
-  const idempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
+  const rawIdempotencyKey = assertNonEmptyString(input.idempotencyKey, "idempotencyKey", 256);
+  const bypassCreditEnforcement = Boolean(input.bypassCreditEnforcement);
+  const fixedPrice = !bypassCreditEnforcement && Boolean(input.fixedPrice);
+  const forceCreditEnforcement =
+    !bypassCreditEnforcement && (fixedPrice || Boolean(input.forceCreditEnforcement));
+  const idempotencyKey =
+    bypassCreditEnforcement && !rawIdempotencyKey.startsWith("opexempt:")
+      ? `opexempt:${rawIdempotencyKey}`
+      : fixedPrice && !rawIdempotencyKey.startsWith("fixed:")
+        ? `fixed:${rawIdempotencyKey}`
+        : forceCreditEnforcement && !rawIdempotencyKey.startsWith("enforced:") && !rawIdempotencyKey.startsWith("fixed:")
+          ? `enforced:${rawIdempotencyKey}`
+          : rawIdempotencyKey;
   const userId = assertNonEmptyString(input.userId, "userId", 200);
   const targetId = assertNonEmptyString(input.targetId, "targetId", 256);
   const requestedHold = assertNonNegativeSafeInt(input.holdMillicredits, "holdMillicredits");
@@ -315,10 +521,13 @@ export async function reserveCreditHold(
   }
 
   return dbOrTx.transaction(async (tx) => {
+    // When `bypassCreditEnforcement` is used for a role-authorized post-game upgrade,
+    // keep the exemption scoped strictly to this `opexempt:` hold and never auto-provision
+    // `admin_metered` on `credit_accounts` (so a demoted operator does not retain free billing).
     const account = await ensureCreditAccount(tx, userId, {
-      isProducer: input.isProducer,
+      isProducer: bypassCreditEnforcement ? false : input.isProducer,
       lockForUpdate: true,
-      preserveExistingBillingMode: input.preserveExistingBillingMode,
+      preserveExistingBillingMode: bypassCreditEnforcement || input.preserveExistingBillingMode,
     });
 
     const [existing] = await tx
@@ -337,15 +546,30 @@ export async function reserveCreditHold(
       return { hold: existing, account, created: false };
     }
 
-    let effectiveHold = requestedHold;
-    if (account.billingMode === "credit_enforced") {
+    let effectiveHold = bypassCreditEnforcement ? 0 : requestedHold;
+    const enforceBalance =
+      !bypassCreditEnforcement
+      && (account.billingMode === "credit_enforced"
+        || (forceCreditEnforcement && account.billingMode === "admin_metered"));
+    if (enforceBalance) {
       if (account.paused) {
         throw new CreditAccountPausedError();
       }
       if (requestedHold > 0 && input.enforceMinBillable !== false) {
         effectiveHold = Math.max(requestedHold, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS);
       }
-      const available = account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits;
+      const protectedExpired = Math.min(
+        account.grantMillicredits,
+        Math.max(0, account.protectedExpiredGrantMillicredits),
+      );
+      const spendableGrant = Math.max(0, account.grantMillicredits - protectedExpired);
+      const available = Math.max(
+        0,
+        Math.min(
+          account.purchasedMillicredits + account.grantMillicredits - account.heldMillicredits,
+          account.purchasedMillicredits + spendableGrant,
+        ),
+      );
       if (available < effectiveHold) {
         throw new InsufficientCreditsError(
           `Insufficient credits: ${available} mCr available, ${effectiveHold} mCr required`,
@@ -354,7 +578,9 @@ export async function reserveCreditHold(
       }
     }
 
-    const now = new Date();
+    const nowMs = Date.now();
+    const cutoffMs = account.protectedExpiredGrantCutoffAt?.getTime() ?? null;
+    const now = cutoffMs !== null && nowMs <= cutoffMs ? new Date(cutoffMs + 1) : new Date(nowMs);
     const [hold] = await tx
       .insert(schema.creditHolds)
       .values({
@@ -400,6 +626,8 @@ function holdWhere(lookup: HoldLookup) {
 export type SettleCreditHoldInput = HoldLookup & {
   /** True provider COGS in integer micro-USD, or `null` when provider pricing is unknown (`unpriced: true`). */
   providerCostMicrousd: number | null;
+  /** Explicit pricing-incompleteness flag (true whenever any attempt lacked a known cost, even if known subtotal >= 0). */
+  unpriced?: boolean;
   pricingSource: string;
   /**
    * Optional billable cap in millicredits for `credit_enforced` preemption/retry 1x billing protection.
@@ -477,28 +705,114 @@ export async function settleCreditHold(
       throw new CreditMeteringInputError("Cannot settle a released credit hold");
     }
 
-    const unpriced = providerCostMicrousd === null;
-    const rawBilled = unpriced ? 0 : microusdToMillicredits(providerCostMicrousd);
+    const hasKnownCost = providerCostMicrousd !== null;
+    const unpriced = input.unpriced ?? !hasKnownCost;
+    const rawBilled = !hasKnownCost ? 0 : microusdToMillicredits(providerCostMicrousd);
+
+    const now = new Date();
+    const otherHeldMc = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
 
     let billedMillicredits: number;
     let entryType: "debit" | "admin_telemetry";
     let nextGrant = account.grantMillicredits;
     let nextPurchased = account.purchasedMillicredits;
+    let fromGrant = 0;
+    let fromPurchased = 0;
+    const initialProtectedExpiredMc = Math.min(
+      account.grantMillicredits,
+      Math.max(0, account.protectedExpiredGrantMillicredits),
+    );
+    let remainingProtectedExpiredMc = initialProtectedExpiredMc;
 
-    if (account.billingMode === "credit_enforced") {
+    const holdTranchesMap =
+      remainingProtectedExpiredMc > 0 && account.protectedExpiredGrantCutoffAt !== null
+        ? await readHoldTransferTranchesMap(tx, [hold.id])
+        : new Map<string, CreditHoldTransferTranche[]>();
+    const holdTranches = holdTranchesMap.get(hold.id) ?? [];
+    const holdOwnPreCutoff =
+      account.protectedExpiredGrantCutoffAt === null
+      || hold.createdAt.getTime() <= account.protectedExpiredGrantCutoffAt.getTime();
+    const holdTransferredPreCutoffMc =
+      remainingProtectedExpiredMc > 0 && !holdOwnPreCutoff
+        ? computeHoldPreCutoffHeldMillicredits(
+            hold,
+            holdTranches,
+            account.protectedExpiredGrantCutoffAt,
+          )
+        : 0;
+    // Normal pre-cutoff holds retain full protected-expired eligibility (including metered
+    // overruns bounded by other active holds). Post-cutoff holds that received a transferred
+    // pre-cutoff portion can consume protected expired grant ONLY up to that transferred amount,
+    // keeping their own post-cutoff base strictly subject to the cutoff.
+    const maxProtectedForHoldMc =
+      remainingProtectedExpiredMc <= 0
+        ? 0
+        : holdOwnPreCutoff
+          ? remainingProtectedExpiredMc
+          : Math.min(remainingProtectedExpiredMc, holdTransferredPreCutoffMc);
+
+    const operatorExemptHold = hold.idempotencyKey.startsWith("opexempt:");
+    const fixedHold = hold.idempotencyKey.startsWith("fixed:");
+    const enforcedHold = fixedHold || hold.idempotencyKey.startsWith("enforced:");
+    if (
+      !operatorExemptHold
+      && (account.billingMode === "credit_enforced"
+        || (enforcedHold && account.billingMode === "admin_metered"))
+    ) {
       entryType = "debit";
-      const minApplied = rawBilled > 0 && input.enforceMinBillable !== false
-        ? Math.max(rawBilled, PRO_VIEWER_MIN_BILLABLE_MILLICREDITS)
-        : rawBilled;
-      billedMillicredits = maxBilledMillicredits !== undefined
-        ? Math.min(minApplied, maxBilledMillicredits)
+      const minApplied = fixedHold
+        ? roundMillicreditsToWholeCredit(hold.heldMillicredits, {
+            enforceMinOne: hold.heldMillicredits > 0,
+          })
+        : rawBilled > 0
+          ? roundMillicreditsToWholeCredit(rawBilled, {
+              enforceMinOne: input.enforceMinBillable !== false,
+            })
+          : 0;
+      const wholeMaxBilled = maxBilledMillicredits !== undefined
+        ? Math.floor(maxBilledMillicredits / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT
+        : undefined;
+      const requestedBilled = wholeMaxBilled !== undefined
+        ? Math.min(minApplied, wholeMaxBilled)
         : minApplied;
 
-      const fromGrant = Math.min(nextGrant, billedMillicredits);
-      nextGrant -= fromGrant;
+      // Never raid funds backing sibling active holds (`otherHeldMc`), and never let a
+      // post-cancellation hold consume expired grant credits beyond any transferred pre-cutoff
+      // tranche. Full `providerCostMicrousd` is still preserved on the ledger row for COGS accounting.
+      const spendableActiveGrantMc = Math.max(0, nextGrant - remainingProtectedExpiredMc);
+      const rawMaxCollectibleMc = Math.max(
+        0,
+        Math.min(
+          nextGrant + nextPurchased - otherHeldMc,
+          spendableActiveGrantMc + maxProtectedForHoldMc + nextPurchased,
+        ),
+      );
+      const maxCollectibleMc =
+        Math.floor(rawMaxCollectibleMc / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT;
+      billedMillicredits = Math.min(requestedBilled, maxCollectibleMc);
+
+      // Consume protected expired grant first ONLY up to `maxProtectedForHoldMc`, then active
+      // monthly grant, then purchased credits.
+      const fromProtectedExpired = Math.min(maxProtectedForHoldMc, billedMillicredits);
+      remainingProtectedExpiredMc -= fromProtectedExpired;
+      nextGrant -= fromProtectedExpired;
+
+      const remainingAfterProtected = billedMillicredits - fromProtectedExpired;
+      const availableActiveGrantAfterProtected = Math.max(
+        0,
+        nextGrant - remainingProtectedExpiredMc,
+      );
+      const fromActiveGrant = Math.min(
+        availableActiveGrantAfterProtected,
+        remainingAfterProtected,
+      );
+      nextGrant -= fromActiveGrant;
+      fromGrant = fromProtectedExpired + fromActiveGrant;
+
       const remaining = billedMillicredits - fromGrant;
-      const fromPurchased = Math.min(nextPurchased, remaining);
+      fromPurchased = Math.min(nextPurchased, remaining);
       nextPurchased -= fromPurchased;
+      billedMillicredits = fromGrant + fromPurchased;
     } else if (account.billingMode === "exempt") {
       entryType = "admin_telemetry";
       billedMillicredits = 0;
@@ -508,8 +822,33 @@ export async function settleCreditHold(
       billedMillicredits = rawBilled;
     }
 
-    const now = new Date();
-    const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
+    const nextHeld = otherHeldMc;
+
+    // Sweep any protected expired grant millicredits no longer needed to back remaining
+    // pre-cancellation holds. Because `protectedExpiredGrantMillicredits` is tracked separately
+    // with a cancellation cutoff, resubscription and post-cancel holds can neither revive
+    // expired funds nor strip backing from open pre-cancellation holds.
+    let sweptExpiredGrantMc = 0;
+    let nextProtectedExpiredMc = remainingProtectedExpiredMc;
+    if (remainingProtectedExpiredMc > 0) {
+      let remainingPreCutoffHeldMc = nextHeld;
+      if (account.protectedExpiredGrantCutoffAt !== null) {
+        remainingPreCutoffHeldMc = await sumRemainingPreCutoffHeldMillicredits(
+          tx,
+          hold.userId,
+          hold.id,
+          account.protectedExpiredGrantCutoffAt,
+        );
+      }
+      nextProtectedExpiredMc = Math.min(
+        remainingProtectedExpiredMc,
+        remainingPreCutoffHeldMc,
+      );
+      sweptExpiredGrantMc = remainingProtectedExpiredMc - nextProtectedExpiredMc;
+      nextGrant -= sweptExpiredGrantMc;
+    }
+    const nextProtectedCutoffAt =
+      nextProtectedExpiredMc > 0 ? account.protectedExpiredGrantCutoffAt : null;
 
     const [updatedHold] = await tx
       .update(schema.creditHolds)
@@ -519,6 +858,7 @@ export async function settleCreditHold(
       })
       .where(eq(schema.creditHolds.id, hold.id))
       .returning();
+    await writeHoldTransferTranches(tx, hold.id, []);
 
     const [updatedAccount] = await tx
       .update(schema.creditAccounts)
@@ -526,6 +866,8 @@ export async function settleCreditHold(
         grantMillicredits: nextGrant,
         purchasedMillicredits: nextPurchased,
         heldMillicredits: nextHeld,
+        protectedExpiredGrantMillicredits: nextProtectedExpiredMc,
+        protectedExpiredGrantCutoffAt: nextProtectedCutoffAt,
         version: account.version + 1,
         updatedAt: now,
       })
@@ -546,9 +888,32 @@ export async function settleCreditHold(
         billedMillicredits,
         unpriced,
         pricingSource,
+        monthlyDeltaMillicredits: -fromGrant,
+        purchasedDeltaMillicredits: -fromPurchased,
+        grantBalanceAfterMillicredits: nextGrant + sweptExpiredGrantMc,
+        purchasedBalanceAfterMillicredits: nextPurchased,
         createdAt: now,
       })
       .returning();
+
+    if (sweptExpiredGrantMc > 0) {
+      await tx.insert(schema.creditLedgerEntries).values({
+        userId: hold.userId,
+        operationKind: "subscription_expiration",
+        targetId: hold.id,
+        entryType: "adjustment",
+        billedMillicredits: -sweptExpiredGrantMc,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        idempotencyKey: `hold-expire:${hold.id}`,
+        description: "Expired remaining monthly allowance after Studio hold settled",
+        monthlyDeltaMillicredits: -sweptExpiredGrantMc,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: nextPurchased,
+        createdAt: now,
+      });
+    }
 
     return {
       hold: updatedHold!,
@@ -559,7 +924,18 @@ export async function settleCreditHold(
   });
 }
 
-export type ReleaseCreditHoldInput = HoldLookup;
+export type ReleaseCreditHoldInput = HoldLookup & {
+  /**
+   * Optional internal COGS telemetry to record atomically when releasing a failed fixed-price
+   * hold (0 mCr charged to the player while preserving incurred provider costs in ledger COGS).
+   */
+  cogsRecord?: {
+    providerCostMicrousd: number | null;
+    /** Explicit pricing incompleteness flag (true whenever any attempt lacked a known cost). */
+    unpriced?: boolean;
+    pricingSource: string;
+  };
+};
 
 export interface ReleaseCreditHoldResult {
   hold: CreditHoldRow;
@@ -602,6 +978,33 @@ export async function releaseCreditHold(
     const now = new Date();
     const nextHeld = Math.max(0, account.heldMillicredits - hold.heldMillicredits);
 
+    let nextGrant = account.grantMillicredits;
+    let sweptExpiredGrantMc = 0;
+    const initialProtectedExpiredMc = Math.min(
+      account.grantMillicredits,
+      Math.max(0, account.protectedExpiredGrantMillicredits),
+    );
+    let nextProtectedExpiredMc = initialProtectedExpiredMc;
+    if (initialProtectedExpiredMc > 0) {
+      let remainingPreCutoffHeldMc = nextHeld;
+      if (account.protectedExpiredGrantCutoffAt !== null) {
+        remainingPreCutoffHeldMc = await sumRemainingPreCutoffHeldMillicredits(
+          tx,
+          hold.userId,
+          hold.id,
+          account.protectedExpiredGrantCutoffAt,
+        );
+      }
+      nextProtectedExpiredMc = Math.min(
+        initialProtectedExpiredMc,
+        remainingPreCutoffHeldMc,
+      );
+      sweptExpiredGrantMc = initialProtectedExpiredMc - nextProtectedExpiredMc;
+      nextGrant -= sweptExpiredGrantMc;
+    }
+    const nextProtectedCutoffAt =
+      nextProtectedExpiredMc > 0 ? account.protectedExpiredGrantCutoffAt : null;
+
     const [updatedHold] = await tx
       .update(schema.creditHolds)
       .set({
@@ -610,16 +1013,68 @@ export async function releaseCreditHold(
       })
       .where(eq(schema.creditHolds.id, hold.id))
       .returning();
+    await writeHoldTransferTranches(tx, hold.id, []);
 
     const [updatedAccount] = await tx
       .update(schema.creditAccounts)
       .set({
+        grantMillicredits: nextGrant,
         heldMillicredits: nextHeld,
+        protectedExpiredGrantMillicredits: nextProtectedExpiredMc,
+        protectedExpiredGrantCutoffAt: nextProtectedCutoffAt,
         version: account.version + 1,
         updatedAt: now,
       })
       .where(eq(schema.creditAccounts.userId, account.userId))
       .returning();
+
+    if (sweptExpiredGrantMc > 0) {
+      await tx.insert(schema.creditLedgerEntries).values({
+        userId: hold.userId,
+        operationKind: "subscription_expiration",
+        targetId: hold.id,
+        entryType: "adjustment",
+        billedMillicredits: -sweptExpiredGrantMc,
+        unpriced: false,
+        pricingSource: "stripe_subscription",
+        idempotencyKey: `hold-release-expire:${hold.id}`,
+        description: "Expired remaining monthly allowance after Studio hold released",
+        monthlyDeltaMillicredits: -sweptExpiredGrantMc,
+        purchasedDeltaMillicredits: 0,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: account.purchasedMillicredits,
+        createdAt: now,
+      });
+    }
+
+    if (input.cogsRecord) {
+      const cogsMicrousd = input.cogsRecord.providerCostMicrousd === null
+        ? null
+        : assertNonNegativeSafeInt(input.cogsRecord.providerCostMicrousd, "providerCostMicrousd");
+      const isUnpriced = input.cogsRecord.unpriced ?? (cogsMicrousd === null);
+      if (isUnpriced || cogsMicrousd === null || cogsMicrousd > 0) {
+        await tx.insert(schema.creditLedgerEntries).values({
+          userId: hold.userId,
+          studioSessionId: hold.studioSessionId,
+          holdId: hold.id,
+          gameId: hold.gameId,
+          operationKind: hold.operationKind,
+          targetId: hold.targetId,
+          entryType: "admin_telemetry",
+          providerCostMicrousd: cogsMicrousd,
+          billedMillicredits: 0,
+          unpriced: isUnpriced,
+          pricingSource: assertNonEmptyString(input.cogsRecord.pricingSource, "pricingSource", 128),
+          idempotencyKey: `hold-release-cogs:${hold.id}`,
+          description: "Refunded failed fixed-price upgrade (provider COGS recorded)",
+          monthlyDeltaMillicredits: 0,
+          purchasedDeltaMillicredits: 0,
+          grantBalanceAfterMillicredits: nextGrant,
+          purchasedBalanceAfterMillicredits: account.purchasedMillicredits,
+          createdAt: now,
+        });
+      }
+    }
 
     return {
       hold: updatedHold!,
@@ -717,6 +1172,7 @@ export async function settleActiveCreditHoldForTarget(
     operationKind: CreditOperationKind;
     targetId: string;
     providerCostMicrousd: number | null;
+    unpriced?: boolean;
     pricingSource: string;
     maxBilledMillicredits?: number;
     enforceMinBillable?: boolean;
@@ -727,6 +1183,7 @@ export async function settleActiveCreditHoldForTarget(
   return settleCreditHold(dbOrTx, {
     holdId: active.id,
     providerCostMicrousd: input.providerCostMicrousd,
+    ...(input.unpriced !== undefined ? { unpriced: input.unpriced } : {}),
     pricingSource: input.pricingSource,
     ...(input.maxBilledMillicredits !== undefined ? { maxBilledMillicredits: input.maxBilledMillicredits } : {}),
     ...(input.enforceMinBillable !== undefined ? { enforceMinBillable: input.enforceMinBillable } : {}),
@@ -737,10 +1194,109 @@ export async function releaseActiveCreditHoldForTarget(
   dbOrTx: CreditMeteringDb,
   operationKind: CreditOperationKind,
   targetId: string,
+  options?: { cogsRecord?: ReleaseCreditHoldInput["cogsRecord"] },
 ): Promise<ReleaseCreditHoldResult | null> {
   const active = await findActiveCreditHoldForTarget(dbOrTx, operationKind, targetId);
   if (!active) return null;
-  return releaseCreditHold(dbOrTx, { holdId: active.id });
+  return releaseCreditHold(dbOrTx, {
+    holdId: active.id,
+    ...(options?.cogsRecord ? { cogsRecord: options.cogsRecord } : {}),
+  });
+}
+
+/**
+ * Atomically transfers a portion of `held_millicredits` from one open hold to another open hold
+ * owned by the same user (leaving `credit_accounts.held_millicredits` invariant). Used when a
+ * fixed-price visual scene holding shared wolf-form funding fails terminally while an active
+ * sibling scene in the same batch still needs those wolf forms.
+ */
+export async function transferCreditHoldPortion(
+  dbOrTx: CreditMeteringDb,
+  input: {
+    fromHoldId: string;
+    toHoldId: string;
+    transferMillicredits: number;
+  },
+): Promise<{ transferredMillicredits: number }> {
+  const requested = assertNonNegativeSafeInt(input.transferMillicredits, "transferMillicredits");
+  if (requested === 0 || input.fromHoldId === input.toHoldId) {
+    return { transferredMillicredits: 0 };
+  }
+  return dbOrTx.transaction(async (tx) => {
+    const [peekFrom] = await tx
+      .select({ userId: schema.creditHolds.userId })
+      .from(schema.creditHolds)
+      .where(eq(schema.creditHolds.id, input.fromHoldId));
+    if (!peekFrom) return { transferredMillicredits: 0 };
+
+    // Strict global lock order: credit_accounts -> credit_holds (ordered by ascending id).
+    await ensureCreditAccount(tx, peekFrom.userId, { lockForUpdate: true });
+    const orderedIds = [input.fromHoldId, input.toHoldId].sort();
+    const lockedHolds = await tx
+      .select()
+      .from(schema.creditHolds)
+      .where(inArray(schema.creditHolds.id, orderedIds))
+      .orderBy(asc(schema.creditHolds.id))
+      .for("update");
+    const fromHold = lockedHolds.find((h) => h.id === input.fromHoldId);
+    const toHold = lockedHolds.find((h) => h.id === input.toHoldId);
+    if (
+      !fromHold
+      || !toHold
+      || fromHold.userId !== toHold.userId
+      || (fromHold.state !== "held" && fromHold.state !== "uncertain")
+      || toHold.state !== "held"
+    ) {
+      return { transferredMillicredits: 0 };
+    }
+    const transferMc = Math.min(requested, fromHold.heldMillicredits);
+    if (transferMc <= 0) return { transferredMillicredits: 0 };
+
+    const existingTranches = await readHoldTransferTranchesMap(tx, [fromHold.id, toHold.id]);
+    const fromTranches = existingTranches.get(fromHold.id) ?? [];
+    const toTranches = existingTranches.get(toHold.id) ?? [];
+    const fromTrancheTotal = fromTranches.reduce((sum, t) => sum + t.millicredits, 0);
+    const fromOwnMc = Math.max(0, fromHold.heldMillicredits - fromTrancheTotal);
+    const fromBuckets: Array<{ createdAt: string; millicredits: number; isOwn: boolean }> = [
+      ...fromTranches.map((t) => ({ ...t, isOwn: false })),
+      ...(fromOwnMc > 0
+        ? [{ createdAt: fromHold.createdAt.toISOString(), millicredits: fromOwnMc, isOwn: true }]
+        : []),
+    ].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
+    let toTake = transferMc;
+    const transferredTranches: CreditHoldTransferTranche[] = [];
+    const remainingFromTranches: CreditHoldTransferTranche[] = [];
+    for (const bucket of fromBuckets) {
+      const taken = Math.min(toTake, bucket.millicredits);
+      const leftover = bucket.millicredits - taken;
+      if (taken > 0) {
+        transferredTranches.push({ createdAt: bucket.createdAt, millicredits: taken });
+        toTake -= taken;
+      }
+      if (leftover > 0 && !bucket.isOwn) {
+        remainingFromTranches.push({ createdAt: bucket.createdAt, millicredits: leftover });
+      }
+    }
+
+    const toCreatedAtIso = toHold.createdAt.toISOString();
+    const nextToTranches = [
+      ...toTranches,
+      ...transferredTranches.filter((t) => t.createdAt !== toCreatedAtIso),
+    ];
+
+    await tx
+      .update(schema.creditHolds)
+      .set({ heldMillicredits: fromHold.heldMillicredits - transferMc })
+      .where(eq(schema.creditHolds.id, fromHold.id));
+    await tx
+      .update(schema.creditHolds)
+      .set({ heldMillicredits: toHold.heldMillicredits + transferMc })
+      .where(eq(schema.creditHolds.id, toHold.id));
+    await writeHoldTransferTranches(tx, fromHold.id, remainingFromTranches);
+    await writeHoldTransferTranches(tx, toHold.id, nextToTranches);
+    return { transferredMillicredits: transferMc };
+  });
 }
 
 export async function markActiveCreditHoldUncertainForTarget(
@@ -888,6 +1444,10 @@ export async function recordDirectLedgerEntry(
         billedMillicredits,
         unpriced: input.unpriced ?? (providerCostMicrousd === null && (input.entryType === "debit" || input.entryType === "admin_telemetry")),
         pricingSource,
+        monthlyDeltaMillicredits: nextGrant - account.grantMillicredits,
+        purchasedDeltaMillicredits: nextPurchased - account.purchasedMillicredits,
+        grantBalanceAfterMillicredits: nextGrant,
+        purchasedBalanceAfterMillicredits: nextPurchased,
         createdAt: now,
       })
       .returning();
@@ -1011,20 +1571,61 @@ export async function readStudioSessionSpend(
 // Shared Pricing & Quote Estimation Helpers (Wave 2 + Wave 3 Single Pricing Table)
 // ---------------------------------------------------------------------------
 
-/** Conservative per-scene base image generation cost in micro-USD (aligned with `visual-pricing.ts`). */
+/**
+ * Rounds a non-negative millicredit amount to the nearest whole credit (`1,000 mCr`).
+ * When `enforceMinOne` is true (default), any positive non-zero amount rounds to at
+ * least `PRO_VIEWER_MIN_BILLABLE_MILLICREDITS` (`1,000 mCr` = `1 cr`).
+ */
+export function roundMillicreditsToWholeCredit(
+  millicredits: number,
+  options: { enforceMinOne?: boolean } = {},
+): number {
+  const value = assertNonNegativeSafeInt(millicredits, "millicredits");
+  if (value === 0) return 0;
+  const rounded = Math.round(value / MILLICREDITS_PER_CREDIT) * MILLICREDITS_PER_CREDIT;
+  if (options.enforceMinOne === false) return rounded;
+  return Math.max(PRO_VIEWER_MIN_BILLABLE_MILLICREDITS, rounded);
+}
+
+/** Matches `visualRoomCropGroups(plan)` in `@influence/engine/visual-scene-plan`: up to 4 characters per panel. */
+export function visualScenePanelCount(castSize: number): number {
+  const normalized = Number.isFinite(castSize) ? Math.max(0, Math.floor(castSize)) : 0;
+  return Math.max(1, Math.ceil(normalized / 4));
+}
+
+/**
+ * Realistic 1-panel base image generation cost in micro-USD (calibrated from live receipts).
+ * Multi-panel scenes (`panelCount >= 2`) render `panelCount` room crops plus 1 harmonized overview.
+ */
 const VISUAL_MODEL_BASE_SCENE_MICROUSD: Readonly<Record<VisualImageModelId, number>> = {
-  "google:gemini-nano-banana-3": 60_000,
-  "google:gemini-nano-banana-2.1": 60_000,
+  "google:gemini-nano-banana-3": 68_000,
+  "google:gemini-nano-banana-2.1": 68_000,
   "google:gemini-3-pro-image": 180_000,
   "openai:gpt-image-2.6": 120_000,
 };
 
-const VISUAL_VERIFICATION_MICROUSD = 15_000;
+const VISUAL_MODEL_MULTIPANEL_IMAGE_MICROUSD: Readonly<Record<VisualImageModelId, number>> = {
+  "google:gemini-nano-banana-3": 72_000,
+  "google:gemini-nano-banana-2.1": 72_000,
+  "google:gemini-3-pro-image": 180_000,
+  "openai:gpt-image-2.6": 120_000,
+};
+
+/** 2-pass head + identity localization (`gpt-6.2-sol`) per single-panel scene. */
+const VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD = 40_000;
+/** 2-pass head + identity localization per panel crop / harmonized overview on multi-panel scenes. */
+const VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD = 60_000;
+/** Uncached Werewolf character variant (`edit` + 2 verification passes). */
+const VISUAL_WOLF_FORM_VARIANT_MICROUSD = 88_000;
 const VISUAL_FALLBACK_UNPRICED_MICROUSD = 100_000;
 
 export interface VisualSceneQuoteInput {
   imageModel?: VisualImageModelId | string | null;
   sceneCount?: number;
+  /** Number of room crop panels (`visualScenePanelCount(cast.length)`). Defaults to 1. */
+  panelCount?: number;
+  /** Number of distinct uncached wolf-form variants required for this quote. Defaults to 0. */
+  uncachedWolfForms?: number;
   /** Default true: includes head+identity localization verification pass. */
   includeVerification?: boolean;
   /** Repair mode (`verify` skips primary image synthesis; `review` is zero provider cost). */
@@ -1033,7 +1634,10 @@ export interface VisualSceneQuoteInput {
 
 export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): CreditQuote {
   const itemCount = assertNonNegativeSafeInt(input.sceneCount ?? 1, "sceneCount");
-  if (itemCount === 0 || input.mode === "review") {
+  const panelCount = Math.max(1, assertNonNegativeSafeInt(input.panelCount ?? 1, "panelCount"));
+  const uncachedWolfForms = assertNonNegativeSafeInt(input.uncachedWolfForms ?? 0, "uncachedWolfForms");
+
+  if (input.mode === "review" || (itemCount === 0 && uncachedWolfForms === 0)) {
     return {
       minMillicredits: 0,
       maxHoldMillicredits: 0,
@@ -1045,7 +1649,12 @@ export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): Cre
   }
 
   if (input.mode === "verify") {
-    const estimatedProviderCostMicrousd = VISUAL_VERIFICATION_MICROUSD * itemCount;
+    // Saved-candidate verification performs a single localization pass on the candidate image
+    // and derives any group crops locally (`visual-scene-renderer.ts`), never `panelCount + 1` passes.
+    const perSceneVerifyMicrousd = panelCount > 1
+      ? VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD
+      : VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD;
+    const estimatedProviderCostMicrousd = perSceneVerifyMicrousd * itemCount;
     const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
     return {
       minMillicredits,
@@ -1057,15 +1666,53 @@ export function estimateVisualSceneQuote(input: VisualSceneQuoteInput = {}): Cre
     };
   }
 
+  if (input.mode === "forms") {
+    const formCount = input.uncachedWolfForms !== undefined ? uncachedWolfForms : itemCount;
+    const estimatedProviderCostMicrousd = VISUAL_WOLF_FORM_VARIANT_MICROUSD * formCount;
+    const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
+    return {
+      minMillicredits,
+      maxHoldMillicredits: Math.max(minMillicredits, microusdToMillicredits(estimatedProviderCostMicrousd * 2)),
+      estimatedProviderCostMicrousd,
+      unpriced: false,
+      pricingSource: "visual-catalog-2026-12",
+      itemCount: formCount,
+    };
+  }
+
   const modelKey = input.imageModel ?? DEFAULT_VISUAL_IMAGE_MODEL;
   const knownBase = modelKey in VISUAL_MODEL_BASE_SCENE_MICROUSD
     ? VISUAL_MODEL_BASE_SCENE_MICROUSD[modelKey as VisualImageModelId]
     : undefined;
+  const knownMultipanel = modelKey in VISUAL_MODEL_MULTIPANEL_IMAGE_MICROUSD
+    ? VISUAL_MODEL_MULTIPANEL_IMAGE_MICROUSD[modelKey as VisualImageModelId]
+    : undefined;
   const unpriced = knownBase === undefined;
   const baseImageMicrousd = knownBase ?? VISUAL_FALLBACK_UNPRICED_MICROUSD;
-  const verificationMicrousd = input.includeVerification === false ? 0 : VISUAL_VERIFICATION_MICROUSD;
-  const perSceneMicrousd = baseImageMicrousd + verificationMicrousd;
-  const estimatedProviderCostMicrousd = perSceneMicrousd * itemCount;
+  const multipanelImageMicrousd = knownMultipanel ?? VISUAL_FALLBACK_UNPRICED_MICROUSD;
+
+  let perSceneMicrousd: number;
+  if (input.mode === "harmonize") {
+    const verificationMicrousd = input.includeVerification === false
+      ? 0
+      : VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD;
+    perSceneMicrousd = multipanelImageMicrousd + verificationMicrousd;
+  } else if (panelCount >= 2) {
+    // Multi-panel scenes render `panelCount` room crops + 1 harmonized overview, each verified.
+    const imagePasses = panelCount + 1;
+    const verificationPerPass = input.includeVerification === false
+      ? 0
+      : VISUAL_MULTIPANEL_VERIFICATION_PER_PASS_MICROUSD;
+    perSceneMicrousd = (multipanelImageMicrousd + verificationPerPass) * imagePasses;
+  } else {
+    const verificationMicrousd = input.includeVerification === false
+      ? 0
+      : VISUAL_SINGLE_PANEL_VERIFICATION_MICROUSD;
+    perSceneMicrousd = baseImageMicrousd + verificationMicrousd;
+  }
+
+  const wolfFormMicrousd = uncachedWolfForms * VISUAL_WOLF_FORM_VARIANT_MICROUSD;
+  const estimatedProviderCostMicrousd = perSceneMicrousd * itemCount + wolfFormMicrousd;
   const minMillicredits = microusdToMillicredits(estimatedProviderCostMicrousd);
   // Reserve 2x ceiling to cover 1 primary + 1 fallback/retry provider attempt.
   const maxHoldMillicredits = Math.max(minMillicredits, microusdToMillicredits(estimatedProviderCostMicrousd * 2));
@@ -1140,6 +1787,48 @@ export function estimateAudioClipsQuote(input: AudioClipsQuoteInput): CreditQuot
     pricingSource: "audio-provider-rates-2027-01",
     itemCount: items.length,
   };
+}
+
+/**
+ * Player-funded post-game upgrades charge one flat upfront credit price with a 25% retry buffer
+ * over 1-pass retail cost (always credit-positive across occasional internal retries, never
+ * forcing players to over-hold 2x–3x worst-case retry ceilings).
+ */
+export const PLAYER_UPGRADE_BUFFER_MULTIPLIER = 1.25;
+
+export function computeFixedPlayerUpgradeCredits(minMillicredits: number): number {
+  if (!Number.isFinite(minMillicredits) || minMillicredits <= 0) return 0;
+  return Math.max(
+    1,
+    Math.ceil((minMillicredits * PLAYER_UPGRADE_BUFFER_MULTIPLIER) / MILLICREDITS_PER_CREDIT),
+  );
+}
+
+export function computeFixedAudioUpgradeMillicredits(minMillicredits: number): number {
+  return computeFixedPlayerUpgradeCredits(minMillicredits) * MILLICREDITS_PER_CREDIT;
+}
+
+export function computeFixedVisualSceneMillicredits(
+  input?:
+    | VisualImageModelId
+    | {
+        imageModel?: VisualImageModelId;
+        panelCount?: number;
+        uncachedWolfForms?: number;
+        mode?: VisualSceneQuoteInput["mode"];
+      },
+): number {
+  const normalized = typeof input === "string" || input === undefined
+    ? { imageModel: input }
+    : input;
+  const perScene = estimateVisualSceneQuote({
+    imageModel: normalized.imageModel,
+    sceneCount: 1,
+    panelCount: normalized.panelCount,
+    uncachedWolfForms: normalized.uncachedWolfForms,
+    mode: normalized.mode ?? "regenerate",
+  });
+  return computeFixedPlayerUpgradeCredits(perScene.minMillicredits) * MILLICREDITS_PER_CREDIT;
 }
 
 export interface RenderOrderQuoteInput {

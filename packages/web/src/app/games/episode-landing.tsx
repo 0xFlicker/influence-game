@@ -23,6 +23,10 @@ import {
 } from "@/lib/episode-media";
 import { gameDisplayName } from "@/lib/game-identity";
 import { useAuth } from "@/hooks/use-auth";
+import { useCanUpgradeMedia } from "@/hooks/use-can-upgrade-media";
+import { ProductionUpgradeModal } from "@/components/billing/production-upgrade-modal";
+import { useHouseNextAction } from "@/components/cta/house-next-action-context";
+import { isMediaUpgradeable } from "@/lib/production-upgrade-api";
 import { EpisodeArtwork, EpisodeTrailer, episodeFallbackFrames } from "./episode-preview";
 import { GamePreShow, gamePreShowJoinState } from "./[slug]/components/game-pre-show";
 
@@ -91,6 +95,10 @@ export function EpisodeLanding({
   const [previewPollPaused, setPreviewPollPaused] = useState(false);
   const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
   const [mediaPlaybackError, setMediaPlaybackError] = useState(false);
+  const [upgradeOpenOwnerId, setUpgradeOpenOwnerId] = useState<string | null>(null);
+  const { canUpgrade, ownerId } = useCanUpgradeMedia();
+  const nextAction = useHouseNextAction();
+  const upgradeOpen = Boolean(ownerId && upgradeOpenOwnerId === ownerId);
   const intent = useRef<boolean | null>(null);
   const [autoplay, setAutoplay] = useState(false);
 
@@ -232,6 +240,18 @@ export function EpisodeLanding({
                 House Highlights
               </Link>
             )}
+            {game.status === "completed" && canUpgrade && isMediaUpgradeable(game.mediaProduction) && (
+              <button
+                type="button"
+                className="influence-button-secondary"
+                data-testid="game-upgrade-trigger"
+                onClick={() => {
+                if (ownerId) setUpgradeOpenOwnerId(ownerId);
+              }}
+              >
+                {game.mediaProduction?.active ? "✨ Producing…" : "✨ Add visuals / audio"}
+              </button>
+            )}
           </>
         }
         information={
@@ -240,6 +260,17 @@ export function EpisodeLanding({
           </p>
         }
       />
+      {upgradeOpen && ownerId && (
+        <ProductionUpgradeModal
+          key={ownerId}
+          gameId={game.id}
+          gameSlug={game.slug}
+          gameTitle={title}
+          onClose={() => setUpgradeOpenOwnerId(null)}
+          onSubmitted={() => setAttempt((value) => value + 1)}
+          onOpenTasks={nextAction?.openProductionTasks}
+        />
+      )}
     </GameSiteEntry>
   );
 }

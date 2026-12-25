@@ -1548,6 +1548,62 @@
       "when": 1797663000000,
       "tag": "0220_admin_ops_activity_indexes",
       "breakpoints": true
+    },
+    {
+      "idx": 221,
+      "version": "7",
+      "when": 1797664000000,
+      "tag": "0221_stripe_billing_and_credits",
+      "breakpoints": true
+    },
+    {
+      "idx": 222,
+      "version": "7",
+      "when": 1797665000000,
+      "tag": "0222_agent_memory_notebooks",
+      "breakpoints": true
+    },
+    {
+      "idx": 223,
+      "version": "7",
+      "when": 1797666000000,
+      "tag": "0223_agent_memory_v2_and_public_quotes",
+      "breakpoints": true
+    },
+    {
+      "idx": 224,
+      "version": "7",
+      "when": 1797667000000,
+      "tag": "0224_agent_memory_public_quote_opponents",
+      "breakpoints": true
+    },
+    {
+      "idx": 225,
+      "version": "7",
+      "when": 1797668000000,
+      "tag": "0225_agent_memory_v2_writer_fence",
+      "breakpoints": true
+    },
+    {
+      "idx": 226,
+      "version": "7",
+      "when": 1797669000000,
+      "tag": "0226_account_deletion_stripe_tasks",
+      "breakpoints": true
+    },
+    {
+      "idx": 227,
+      "version": "7",
+      "when": 1797670000000,
+      "tag": "0227_billing_and_memory_indexes",
+      "breakpoints": true
+    },
+    {
+      "idx": 228,
+      "version": "7",
+      "when": 1797671000000,
+      "tag": "0228_admin_comp_passes",
+      "breakpoints": true
     }
   ]
 }

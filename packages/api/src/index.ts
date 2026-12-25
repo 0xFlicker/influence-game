@@ -51,6 +51,15 @@ import { createGameEntryRoutes } from "./routes/game-entries.js";
 import { createWerewolfRoutes } from "./routes/werewolf.js";
 import { createGameAssetRoutes } from "./routes/game-assets.js";
 import { createAccountInferenceRoutes } from "./routes/account-inference.js";
+import { createBillingRoutes } from "./routes/billing.js";
+import { createCustomGameRoutes } from "./routes/custom-games.js";
+import { createAgentMemoryRoutes } from "./routes/agent-memory.js";
+import {
+  createOpenAIAgentMemoryCompactionProvider,
+  startAgentMemoryCompactionWorker,
+} from "./services/agent-memory.js";
+import { createModelPolicyRoutes } from "./routes/model-policy.js";
+import { createProductionUpgradeRoutes } from "./routes/production-upgrade.js";
 import { createModerationRoutes } from "./routes/moderation.js";
 import { startEpisodeWorker } from "./services/episode-presentation.js";
 import { startVisualMediaWorker } from "./services/visual-media-worker.js";
@@ -559,6 +568,19 @@ async function finishBackgroundRuntimeStartup(
   const agentScreeningWorker = gameExecutionWorker && !localEvaluation && openAIAuthConfigured && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
     ? startAgentScreeningWorker(db, createAgentScreeningProvider(), () => runtimeActivation.canClaimWork()) : null;
   if (gameExecutionWorker && !openAIAuthConfigured) console.warn("[agent-screening] OpenAI credentials missing; shadow work remains pending");
+  // Local/non-SQS compaction poller on game-worker (AWS uses SQS -> async-job-runner with zero idle Aurora polling).
+  const agentMemoryCompactionWorker =
+    gameExecutionWorker
+    && !configuredAsyncJobsQueueUrl()
+    && !localEvaluation
+    && openAIAuthConfigured
+    && process.env.INFLUENCE_API_TEST_MOCK_RUNNER !== "true"
+      ? startAgentMemoryCompactionWorker(
+          db,
+          createOpenAIAgentMemoryCompactionProvider(),
+          () => !isStopping() && runtimeActivation.canClaimWork() && gameExecutionWorker.canClaimGames(),
+        )
+      : null;
   assertNotAborted();
   const ownerLearningFailureReconciliation = startOwnerLearningFailureReconciliationLoop(db, {
     canClaimWork: () => runtimeActivation.canClaimWork(),
@@ -683,6 +705,7 @@ async function finishBackgroundRuntimeStartup(
             visualMediaWorker?.stop(),
             localRenderPrepareDispatcher?.stop(),
             agentScreeningWorker?.stop(),
+            agentMemoryCompactionWorker?.stop(),
             puzzlerLibraryWorker?.stop(),
             accountDeletionWork ?? Promise.resolve(),
             conversionDeliveryWork ?? Promise.resolve(),
@@ -869,8 +892,9 @@ app.route("/", createWerewolfAdminRoutes(db));
 // Shared assets enforce their own access policy before the Influence-only game guard.
 app.route("/", createGameAssetRoutes(db, undefined, wakeRouteOptions));
 app.route("/", createCharacterCutoutRoutes(db));
-// Cross-format audio handles its own game visibility and audience checks.
+// Cross-format audio and post-game production upgrades handle their own game visibility and kind checks.
 app.route("/", createAudioRoutes(db, wakeRouteOptions));
+app.route("/", createProductionUpgradeRoutes(db));
 const gameRoutes = createGameRoutes(db, wakeRouteOptions);
 app.route("/", gameRoutes);
 
@@ -907,6 +931,10 @@ app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));
 app.route("/", createModerationRoutes(db));
 app.route("/", createAccountInferenceRoutes(db));
+app.route("/", createBillingRoutes(db, wakeRouteOptions));
+app.route("/", createCustomGameRoutes(db));
+app.route("/", createAgentMemoryRoutes(db));
+app.route("/", createModelPolicyRoutes(db));
 
 const ownerLearningRoutes = createOwnerLearningRoutes(db);
 app.route("/", ownerLearningRoutes);

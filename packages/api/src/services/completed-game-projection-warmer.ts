@@ -34,11 +34,13 @@ import {
 } from "./public-watch-intelligence.js";
 import { readWerewolfLiveView } from "./werewolf-games.js";
 import { readWerewolfLobby } from "./werewolf-lobbies.js";
+import { resolveTrustedBundledPersonaFile } from "./visual-game-assets.js";
 import {
   buildCompletedWerewolfMediaProjection,
   buildCompletedWerewolfPresentationProjection,
   buildCompletedWerewolfWatchPositionsProjection,
   buildCompletedWerewolfWatchProjection,
+  parseCachedWerewolfCharacterRef,
   resolvePublicWerewolfCharacter,
 } from "./werewolf-presentation.js";
 import { buildCompletedWerewolfDecisionsProjection } from "./werewolf-decisions.js";
@@ -829,7 +831,32 @@ export async function warmCompletedGameProjections(
                 if (!Object.hasOwn(nextEntry, imageKind)) continue;
                 const value = nextEntry[imageKind];
                 if (Object.hasOwn(current, imageKind)) {
-                  if (current[imageKind] !== null || value === null) continue;
+                  const parsedExisting = parseCachedWerewolfCharacterRef(current[imageKind]);
+                  const existingBundled =
+                    parsedExisting.status === "valid"
+                    && "kind" in parsedExisting.ref
+                    && parsedExisting.ref.kind === "bundled"
+                      ? parsedExisting.ref
+                      : null;
+                  const existingBundledTrusted = existingBundled
+                    ? await resolveTrustedBundledPersonaFile(existingBundled.file, imageKind)
+                    : null;
+                  const valueIsBundled =
+                    value !== null
+                    && typeof value === "object"
+                    && "kind" in value
+                    && (value as { kind?: unknown }).kind === "bundled"
+                    && "file" in value
+                    && typeof (value as { file?: unknown }).file === "string";
+                  const needsBundledHeal =
+                    existingBundled !== null
+                    && (
+                      existingBundled.file.startsWith("file://")
+                      || existingBundledTrusted?.status === "untrusted"
+                      || !valueIsBundled
+                      || existingBundled.file !== (value as { file: string }).file
+                    );
+                  if (parsedExisting.status !== "malformed" && !needsBundledHeal && (parsedExisting.status !== "negative" || value === null)) continue;
                 }
                 if (value === null) {
                   try {

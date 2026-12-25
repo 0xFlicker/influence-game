@@ -23,7 +23,13 @@ import type {
   OwnerLearningTokenReceipt,
 } from "./owner-learning-contracts.js";
 import { enqueueReviewReadyNotificationInTransaction } from "./browser-notifications.js";
+import { loadNotebookDocumentForProfile } from "./agent-memory.js";
+import { normalizePlaybookNoteStatus } from "@influence/engine/agent-memory-contract";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
+import {
+  refundOwnerLearningReviewCredits,
+  settleOwnerLearningReviewCredits,
+} from "./owner-learning-review.js";
 import {
   fingerprintOwnerLearningRequest,
   fingerprintOwnerLearningValue,
@@ -195,17 +201,21 @@ export async function claimOwnerLearningReview(
       id: schema.agentLearningReviews.id,
       status: schema.agentLearningReviews.analysisStatus,
       leaseExpiresAt: schema.agentLearningReviews.leaseExpiresAt,
-    }).from(schema.agentLearningReviews).where(and(
-      sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
-      or(
-        eq(schema.agentLearningReviews.analysisStatus, "queued"),
-        eq(schema.agentLearningReviews.analysisStatus, "retry_queued"),
-        and(
-          eq(schema.agentLearningReviews.analysisStatus, "running"),
-          lte(schema.agentLearningReviews.leaseExpiresAt, nowIso),
+    }).from(schema.agentLearningReviews)
+      .innerJoin(schema.users, eq(schema.users.id, schema.agentLearningReviews.ownerUserId))
+      .where(and(
+        sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
+        sql`${schema.users.deletedAt} IS NULL`,
+        sql`${schema.users.bannedAt} IS NULL`,
+        or(
+          eq(schema.agentLearningReviews.analysisStatus, "queued"),
+          eq(schema.agentLearningReviews.analysisStatus, "retry_queued"),
+          and(
+            eq(schema.agentLearningReviews.analysisStatus, "running"),
+            lte(schema.agentLearningReviews.leaseExpiresAt, nowIso),
+          ),
         ),
-      ),
-    )).orderBy(
+      )).orderBy(
       ...(options.targetReviewId
         ? [sql`CASE WHEN ${schema.agentLearningReviews.id} = ${options.targetReviewId} THEN 0 ELSE 1 END`]
         : []),
@@ -761,7 +771,7 @@ export async function persistOwnerLearningProviderResponse(
         && review.ownerRetryCount === 0
         && terminalRetryDisposition
       ) {
-        await tx.update(schema.agentLearningReviews).set({
+        const disabledRetry = await tx.update(schema.agentLearningReviews).set({
           retryable: false,
           updatedAt: nowIso,
         }).where(and(
@@ -769,7 +779,16 @@ export async function persistOwnerLearningProviderResponse(
           eq(schema.agentLearningReviews.analysisStatus, "failed"),
           eq(schema.agentLearningReviews.ownerRetryCount, 0),
           sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
-        ));
+        )).returning({ id: schema.agentLearningReviews.id });
+        if (disabledRetry.length === 1) {
+          await refundOwnerLearningReviewCredits(tx, {
+            reviewId: review.id,
+            ownerUserId: review.ownerUserId,
+            reason: recoveredTierMismatch
+              ? "provider_tier_mismatch"
+              : recoveredProviderError?.code ?? "late_terminal_provider_error",
+          });
+        }
       }
       if (
         (review.analysisStatus === "retry_queued" || review.analysisStatus === "running")
@@ -848,6 +867,11 @@ export async function persistOwnerLearningProviderResponse(
           eq(schema.agentLearningReviews.retryTargetAttemptId, call.id),
           sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
         ));
+        await refundOwnerLearningReviewCredits(tx, {
+          reviewId: review.id,
+          ownerUserId: review.ownerUserId,
+          reason: failureCode,
+        });
         cancelActiveRetry = review.analysisStatus === "running";
       }
     }
@@ -1506,6 +1530,10 @@ export async function finalizeOwnerLearningReview(
       eq(schema.agentLearningReviews.checkpointHash, input.expectedCheckpointHash),
     )).returning({ id: schema.agentLearningReviews.id });
     if (updated.length !== 1) return false;
+    await settleOwnerLearningReviewCredits(tx, {
+      reviewId: review.id,
+      ownerUserId: review.ownerUserId,
+    });
     if (noChange) {
       const event = createOwnerLearningEvent("review_resolved", {
         ownerUserId: review.ownerUserId,
@@ -1812,6 +1840,7 @@ export async function runClaimedOwnerLearningReview(
     schemaVersion: schema.agentLearningReviews.schemaVersion,
     providerPolicyVersion: schema.agentLearningReviews.providerPolicyVersion,
     selectedModel: schema.agentLearningReviews.selectedModel,
+    includedMemoryNoteIds: schema.agentLearningReviews.includedMemoryNoteIds,
     reviewedBehaviorSnapshot: schema.agentRevisions.behaviorSnapshot,
     profileName: schema.agentProfiles.name,
     profilePersonaKey: schema.agentProfiles.personaKey,
@@ -1968,6 +1997,24 @@ export async function runClaimedOwnerLearningReview(
       werewolfStrategyStyle: review.profileWerewolfStrategyStyle,
     };
 
+    let memoryNotes: Array<{ status: "approved" | "pending"; note: string }> = [];
+    if (Array.isArray(review.includedMemoryNoteIds) && review.includedMemoryNoteIds.length > 0) {
+      const includedSet = new Set(review.includedMemoryNoteIds);
+      const { document } = await loadNotebookDocumentForProfile(db, review.agentProfileId);
+      const approvedList = review.gameKind === "werewolf"
+        ? document.werewolfPlaybook
+        : document.influencePlaybook;
+      const pendingList = review.gameKind === "werewolf"
+        ? (document.pendingWerewolfPlaybook ?? [])
+        : (document.pendingInfluencePlaybook ?? []);
+      memoryNotes = [...approvedList, ...pendingList]
+        .filter((item) => includedSet.has(item.id))
+        .map((item) => ({
+          status: normalizePlaybookNoteStatus(item),
+          note: item.note,
+        }));
+    }
+
     const harnessCounters = await ownerLearningHarnessStartCounters(db, review);
     const harness = await runOwnerLearningHarness({
       reviewId: review.id,
@@ -1976,6 +2023,7 @@ export async function runClaimedOwnerLearningReview(
       currentStrategyStyle: review.gameKind === "werewolf" ? review.reviewedStrategyStyle : reviewedStrategyStyle(review.reviewedBehaviorSnapshot),
       agentProfileContext,
       priorReviews,
+      ...(memoryNotes.length > 0 ? { memoryNotes } : {}),
       evidence,
       checkpoint: review.checkpoint,
       logicalCallCount: harnessCounters.logicalCallCount,
@@ -3604,6 +3652,13 @@ async function failReviewUnderLease(
     capacitySubstatus: null,
     updatedAt: nowIso,
   }).where(eq(schema.agentLearningReviews.id, review.id));
+  if (!ownerRetryAvailable) {
+    await refundOwnerLearningReviewCredits(tx, {
+      reviewId: review.id,
+      ownerUserId: review.ownerUserId,
+      reason: failureCode,
+    });
+  }
   const event = createOwnerLearningEvent("review_failed", {
     ownerUserId: review.ownerUserId,
     reviewId: review.id,

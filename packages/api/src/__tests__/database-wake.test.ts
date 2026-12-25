@@ -14,6 +14,7 @@ import {
   DATABASE_WAKING_ERROR_CODE,
   createDatabaseWakeController,
   databaseWakingResponse,
+  isDeferredDatabaseWakePath,
   type DatabaseWakeTelemetryEvent,
 } from "../middleware/database-wake.js";
 import { requestDiagnostics } from "../middleware/request-diagnostics.js";
@@ -709,6 +710,15 @@ describe("serverless Aurora database wake middleware", () => {
     expect(probes).toBe(1);
   });
 
+  test("defers proactive Aurora wake for exact POST /api/webhooks/stripe only and gates unauthenticated billing/monetization routes", () => {
+    expect(isDeferredDatabaseWakePath("/api/webhooks/stripe", null, "POST")).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/webhooks/stripe", null, "GET")).toBe(false);
+    expect(isDeferredDatabaseWakePath("/api/webhooks/stripe", null, "HEAD")).toBe(false);
+    expect(isDeferredDatabaseWakePath("/api/webhooks/stripe/", null, "POST")).toBe(false);
+    expect(isDeferredDatabaseWakePath("/api/webhooks/stripe/extra", null, "POST")).toBe(false);
+    expect(isDeferredDatabaseWakePath("/api/billing/summary", null, "GET")).toBe(false);
+  });
+
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {
     const entry = readFileSync(path.resolve(import.meta.dir, "../index.ts"), "utf8");
     expect(entry).toContain("idleTimeout: 60");
@@ -717,5 +727,6 @@ describe("serverless Aurora database wake middleware", () => {
     expect(entry).toContain("onDatabaseWoken:");
     expect(entry).toContain("databaseWakingResponse(c, error)");
     expect(entry).toContain('app.get("/api/wake-status"');
+    expect(entry).toContain("createBillingRoutes(db, wakeRouteOptions)");
   });
 });

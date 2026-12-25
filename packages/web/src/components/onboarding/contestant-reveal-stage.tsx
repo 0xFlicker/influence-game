@@ -9,7 +9,10 @@ import type { ModelPreference } from "@influence/engine/game-model-routing";
 import { modelCatalogEntryById } from "@influence/engine/model-catalog";
 import { apiFetchMedia, type AgentGender } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
-import { ModelPreferencePicker } from "@/components/model-preference-picker";
+import {
+  ModelPreferencePicker,
+  type ModelPreferenceSelectionMeta,
+} from "@/components/model-preference-picker";
 import { OwnedCharacterImage } from "@/components/owned-character-image";
 import { AgentVoicePicker } from "@/app/dashboard/agents/voice-audition-picker";
 import {
@@ -43,7 +46,10 @@ export interface ContestantRevealStageProps {
   voiceId: string | null;
   onVoiceChange: (voiceId: string) => void;
   modelPreference: ModelPreference;
-  onModelPreferenceChange: (value: ModelPreference) => void;
+  onModelPreferenceChange: (
+    value: ModelPreference,
+    meta?: ModelPreferenceSelectionMeta,
+  ) => void;
   paused?: boolean;
   onAccept: () => Promise<void> | void;
   onTryAnotherLook: () => Promise<void> | void;

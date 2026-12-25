@@ -2,6 +2,11 @@ import { PrivyClient } from "@privy-io/server-auth";
 import { and, eq, isNull, sql } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
+import {
+  parseStripeCheckoutExpireTaskTarget,
+  parseStripeSubscriptionTaskTarget,
+} from "./account-billing-lifecycle.js";
+import { createStripeBillingClient, resolveStripeRuntimeConfig } from "./stripe-billing.js";
 
 type Task = typeof schema.accountDeletionTasks.$inferSelect;
 export type AccountDeletionExecutor = (task: Task) => Promise<void>;
@@ -44,12 +49,115 @@ async function eraseProviderAccount(task: Task): Promise<void> {
       await new PrivyClient(process.env.PRIVY_APP_ID, process.env.PRIVY_APP_SECRET).deleteUser(task.target);
     } else if (task.provider === "watch_state") {
       await purgeCloudWatchDataForDeletedAccount(task.target, { throwOnError: true });
+    } else if (task.provider === "stripe_subscription") {
+      await cancelStripeSubscriptionTask(task.target);
     } else {
       await erasePosthogPerson(task.target);
     }
   } catch (error) {
     // A completed DELETE whose response was lost is still complete on retry.
-    if (task.provider !== "posthog" && task.provider !== "watch_state" && error && typeof error === "object" && "status" in error && error.status === 404) return;
+    if (task.provider !== "posthog" && task.provider !== "watch_state" && task.provider !== "stripe_subscription" && error && typeof error === "object" && "status" in error && error.status === 404) return;
+    throw error;
+  }
+}
+
+async function cancelStripeSubscriptionTask(target: string): Promise<void> {
+  const checkoutExpireTarget = parseStripeCheckoutExpireTaskTarget(target);
+  if (checkoutExpireTarget) {
+    const config = resolveStripeRuntimeConfig();
+    if (!config.secretKey) {
+      throw new Error("Stripe cleanup is not configured");
+    }
+    if (checkoutExpireTarget.mode !== config.mode) {
+      throw new Error(
+        `Stripe checkout cleanup mode mismatch: task requires ${checkoutExpireTarget.mode} credentials but worker is configured for ${config.mode}`,
+      );
+    }
+    const client = createStripeBillingClient(config.secretKey);
+    try {
+      await client.expireCheckoutSession(checkoutExpireTarget.stripeSessionId);
+      return;
+    } catch (error) {
+      const statusCode =
+        error && typeof error === "object" && "statusCode" in error
+          ? (error as { statusCode?: number }).statusCode
+          : undefined;
+      const code =
+        error && typeof error === "object" && "code" in error
+          ? (error as { code?: string }).code
+          : undefined;
+      const message = error instanceof Error ? error.message.toLowerCase() : "";
+      if (
+        statusCode === 404 ||
+        code === "resource_missing" ||
+        message.includes("no such checkout.session") ||
+        message.includes("already expired") ||
+        message.includes("status of `complete`") ||
+        message.includes("status of `expired`")
+      ) {
+        return;
+      }
+      if (statusCode === 400) {
+        try {
+          const current = await client.retrieveCheckoutSession(
+            checkoutExpireTarget.stripeSessionId,
+          );
+          if (current.status !== "open") {
+            return;
+          }
+        } catch {
+          // Fall through and rethrow original error for bounded retry.
+        }
+      }
+      throw error;
+    }
+  }
+
+  const { mode, stripeSubscriptionId } = parseStripeSubscriptionTaskTarget(target);
+  if (!stripeSubscriptionId) {
+    throw new Error("Missing Stripe subscription ID");
+  }
+  const config = resolveStripeRuntimeConfig();
+  if (!config.secretKey) {
+    throw new Error("Stripe cleanup is not configured");
+  }
+  if (mode && mode !== config.mode) {
+    // Fail closed and retry rather than silently discarding a live cancellation on a test worker (or vice versa).
+    throw new Error(`Stripe cleanup mode mismatch: task requires ${mode} credentials but worker is configured for ${config.mode}`);
+  }
+  const client = createStripeBillingClient(config.secretKey);
+  try {
+    await client.cancelSubscription(stripeSubscriptionId);
+  } catch (error) {
+    const statusCode =
+      error && typeof error === "object" && "statusCode" in error
+        ? (error as { statusCode?: number }).statusCode
+        : undefined;
+    const code =
+      error && typeof error === "object" && "code" in error
+        ? (error as { code?: string }).code
+        : undefined;
+    const message = error instanceof Error ? error.message.toLowerCase() : "";
+    if (
+      statusCode === 404 ||
+      code === "resource_missing" ||
+      message.includes("no such subscription") ||
+      message.includes("already canceled") ||
+      message.includes("a canceled subscription") ||
+      message.includes("incomplete_expired")
+    ) {
+      return;
+    }
+    if (statusCode === 400) {
+      try {
+        const current = await client.retrieveSubscription(stripeSubscriptionId);
+        if (current.status === "canceled" || current.status === "incomplete_expired") {
+          return;
+        }
+      } catch {
+        // Fall through and rethrow the original cancellation error for bounded retry.
+      }
+    }
     throw error;
   }
 }

@@ -16,6 +16,8 @@ import {
 } from "@/lib/api";
 import { OwnerLearningActivation } from "./review/owner-learning-activation";
 import { OwnerLearningHistory } from "./review/owner-learning-history";
+import { AgentBrainSummaryCard } from "./agent-memory-notebook";
+import { AgentOwnerNav } from "./agent-owner-nav";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 
 interface ReviewOutcomeBanner {
@@ -165,6 +167,8 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
         </div>
       </header>
 
+      <AgentOwnerNav agentId={agentId} activeTab="analysis" />
+
       {reviewBanner && reviewBanner.agentId === agentId && (
         <section
           role="status"
@@ -241,6 +245,8 @@ export function AgentSeasonAnalysisView({ agentId, awards }: { agentId: string; 
       </div>
 
       <OwnerLearningHistory agentId={agentId} agentName={agent?.name} />
+
+      <AgentBrainSummaryCard agentId={agentId} />
 
       {error && <p className="mt-5 rounded-lg border border-red-400/30 bg-red-400/10 px-4 py-3 text-sm text-red-300">{error}</p>}
       {loading ? (

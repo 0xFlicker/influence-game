@@ -1,6 +1,10 @@
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { freezeChampionshipInfluenceRoster } from "./championship-game-roster.js";
 import { authorizedModelPreference } from "./game-model-routing.js";
+import {
+  reserveFrontierSeatOnJoinInTransaction,
+  resolveSeatAuthorizedFrontierCredits,
+} from "./frontier-seat-billing.js";
 import { Hydrated } from "./payload-storage.js";
 import { randomUUID } from "node:crypto";
 import {
@@ -127,6 +131,7 @@ export async function projectOwnedSeatInTransaction(
     userId: string;
     agentProfileId: string;
     overrides?: OwnedSeatOverrides;
+    useDefaultModel?: boolean;
   },
 ): Promise<OwnedSeatProjection> {
   const [competition] = await tx.select({ id: schema.championshipMatchAttempts.gameId }).from(schema.championshipMatchAttempts).where(eq(schema.championshipMatchAttempts.gameId, input.game.id));
@@ -170,7 +175,9 @@ export async function projectOwnedSeatInTransaction(
     }
   }
   const policy = gameConfig.modelRouting ? gameModelPolicy(gameConfig) : null;
-  const preference = existingSeat?.modelPreference ?? profile.modelPreference;
+  const preference = input.useDefaultModel
+    ? ("default" as const)
+    : (existingSeat?.modelPreference ?? profile.modelPreference);
   const resolvedModelSelection = (() => {
     try {
       return policy
@@ -228,6 +235,10 @@ export async function admitOwnedSeatInTransaction(
     agentProfileId: string;
     playerId?: string;
     overrides?: OwnedSeatOverrides;
+    acceptedMaxFrontierCredits?: number;
+    useDefaultModel?: boolean;
+    /** Defaults to true for non-Daily-Free lobbies; Daily Free scheduler passes false. */
+    reserveFrontierOnJoin?: boolean;
   },
 ): Promise<{ game: GameRow; seat: PlayerRow; projection: OwnedSeatProjection; replayed: boolean }> {
   const game = (await lockRosterGamesInTransaction(tx, [input.gameId]))[0];
@@ -287,16 +298,72 @@ export async function admitOwnedSeatInTransaction(
     userId: input.userId,
     agentProfileId: input.agentProfileId,
     overrides: input.overrides,
+    useDefaultModel: input.useDefaultModel,
   });
   assertNameAvailable(players, projection.profile.name, {
     gameId: game.id,
     agentId: input.agentProfileId,
   });
+  const shouldReserveOnJoin = input.reserveFrontierOnJoin ?? game.trackType !== "free";
   let modelPreference;
-  try { modelPreference = await authorizedModelPreference(tx, input.userId, projection.profile.modelPreference); }
-  catch (error) { throw projectionError(error instanceof Error ? error.message : "Model access denied", "rated_roster_invalid", "model_incompatible"); }
+  try {
+    modelPreference = input.useDefaultModel
+      ? ("default" as const)
+      : await authorizedModelPreference(tx, input.userId, projection.profile.modelPreference);
+  } catch (error) {
+    // Scheduled Daily Free draws (where standing queue entries may outlive a Game Master Pass)
+    // gracefully downgrade entitlement-gated model preferences to "default" instead of rolling back
+    // the entire draw for every queued player (F-006). Interactive joins still fail fast.
+    if (!shouldReserveOnJoin && game.trackType === "free") {
+      modelPreference = "default" as const;
+    } else {
+      throw projectionError(
+        error instanceof Error ? error.message : "Model access denied",
+        "rated_roster_invalid",
+        "model_incompatible",
+      );
+    }
+  }
+  const seatId = input.playerId ?? randomUUID();
+  let authorizedFrontierCredits = input.useDefaultModel || modelPreference === "default"
+    ? 0
+    : await resolveSeatAuthorizedFrontierCredits(tx, {
+        modelPreference,
+        profileAuthorizedAnchor: projection.profile.modelPreferenceMaxFrontierAnchor,
+        gameKind: game.gameKind === "werewolf" ? "werewolf" : "influence",
+        maxPlayers: game.maxPlayers,
+        acceptedMaxFrontierCredits: input.acceptedMaxFrontierCredits,
+      });
+
+  if (shouldReserveOnJoin) {
+    const parsedConfig = (() => {
+      try {
+        const parsed = JSON.parse(game.config);
+        return parsed && typeof parsed === "object" && !Array.isArray(parsed)
+          ? (parsed as Record<string, unknown>)
+          : {};
+      } catch {
+        return {};
+      }
+    })();
+    const joinReservation = await reserveFrontierSeatOnJoinInTransaction(tx, {
+      gameId: game.id,
+      seatId,
+      userId: input.userId,
+      agentProfileId: projection.profile.id,
+      gameKind: game.gameKind === "werewolf" ? "werewolf" : "influence",
+      maxPlayers: game.maxPlayers,
+      config: parsedConfig,
+      modelPreference,
+      authorizedFrontierCredits,
+      useDefaultModel: input.useDefaultModel,
+    });
+    modelPreference = joinReservation.modelPreference;
+    authorizedFrontierCredits = joinReservation.authorizedFrontierCredits;
+  }
+
   const seat = (await tx.insert(schema.gamePlayers).values({
-    id: input.playerId ?? randomUUID(),
+    id: seatId,
     gameId: game.id,
     userId: input.userId,
     agentProfileId: projection.profile.id,
@@ -304,6 +371,7 @@ export async function admitOwnedSeatInTransaction(
     persona: projection.persona,
     agentConfig: projection.agentConfig,
     modelPreference,
+    authorizedFrontierCredits,
   }).returning())[0];
   if (!seat) throw new Error("Owned seat insert returned no row");
   return { game, seat, projection, replayed: false };

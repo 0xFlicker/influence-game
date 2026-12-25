@@ -5,6 +5,7 @@ import { isViewerGame, publicGameFilter } from "./game-visibility.js";
 import { readHouseGameResultsSummaryInTransaction } from "./house-game-results.js";
 import { getPersistedGameEventsByGameIds } from "./game-event-read-model.js";
 import { readEpisodePresentations } from "./episode-presentation.js";
+import { readGamesMediaProductionFlags } from "./production-upgrade.js";
 
 type Game = typeof schema.games.$inferSelect;
 type Candidate = { game: Game; playerId: string; agentProfileId: string | null; agentName: string; totalPlayers: number };
@@ -306,7 +307,7 @@ async function readParticipationSnapshot(db: Pick<DrizzleDB, "select" | "selectD
   if (!games.length) return [];
   const influenceGameIds = games.filter(game => game.gameKind === "influence").map(game => game.id);
   const werewolfGameIds = games.filter(game => game.gameKind === "werewolf").map(game => game.id);
-  const [episodes, receipts, influenceEventsByGame, werewolfEventRows] = await Promise.all([
+  const [episodes, receipts, influenceEventsByGame, werewolfEventRows, mediaProductionByGameId] = await Promise.all([
     readEpisodePresentations(db, games, { includeEpisodeNumbers: false }),
     influenceGameIds.length
       ? db.select().from(schema.competitionReceipts).where(and(inArray(schema.competitionReceipts.gameId, influenceGameIds),
@@ -317,6 +318,7 @@ async function readParticipationSnapshot(db: Pick<DrizzleDB, "select" | "selectD
       ? db.select().from(schema.werewolfEvents).where(inArray(schema.werewolfEvents.gameId, werewolfGameIds))
           .orderBy(asc(schema.werewolfEvents.gameId), asc(schema.werewolfEvents.sequence))
       : Promise.resolve([]),
+    readGamesMediaProductionFlags(db, games),
   ]);
   const werewolfRowsByGame = new Map<string, Array<typeof schema.werewolfEvents.$inferSelect>>();
   for (const row of werewolfEventRows) {
@@ -335,8 +337,9 @@ async function readParticipationSnapshot(db: Pick<DrizzleDB, "select" | "selectD
   }
   const points = new Map(receipts.map(r => [`${r.gameId}:${r.agentProfileId}`, r.totalPoints]));
   return selected.map(({ game, playerId, agentProfileId, agentName, totalPlayers }): HouseParticipation => {
+    const mediaProduction = mediaProductionByGameId.get(game.id);
     const identity = { gameId: game.id, gameSlug: game.slug, gameTitle: episodes.get(game.id)?.title ?? game.slug,
-      playerId, agentProfileId, agentName, totalPlayers, completedAt: game.endedAt! };
+      playerId, agentProfileId, agentName, totalPlayers, completedAt: game.endedAt!, ...(mediaProduction ? { mediaProduction } : {}) };
     const read = outcomes.get(game.id)!;
     if (game.gameKind === "werewolf") {
       const result = read.ok && read.gameKind === "werewolf" ? read.results : null;

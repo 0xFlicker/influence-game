@@ -969,6 +969,7 @@ export const APPLY_LEARNING_REVIEW_OUTPUT_SCHEMA = closedObject(
         receipt: agentMutationReceiptOutputSchema(),
         appliedAt: { type: ["string", "null"] },
         replayed: { type: "boolean" },
+        clearedMemoryNoteCount: { type: "integer", minimum: 0 },
       },
     ),
   },

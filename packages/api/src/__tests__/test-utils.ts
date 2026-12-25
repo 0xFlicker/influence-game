@@ -106,6 +106,7 @@ export async function setupTestDB(): Promise<DrizzleDB> {
   }
   const db = createDB(TEST_DATABASE_URL);
   await resetAndSeedTestDB(db);
+  await db.insert(schema.billingCatalogItems).values([...schema.DEFAULT_SANDBOX_BILLING_CATALOG_ITEMS]);
   return db;
 }
 
@@ -242,7 +243,7 @@ export async function submitAcceptedTestProfile(...args:Parameters<typeof import
 /** A saved, accepted character fixture for tests whose subject is enrollment or playback. */
 export async function createAcceptedTestProfile(...args:Parameters<typeof import("../services/agent-profile-management.js").createOwnedAgentProfile>) {
   const {createOwnedAgentProfile}=await import("../services/agent-profile-management.js");
-  const submission=await createOwnedAgentProfile(...args);
+  const submission=await createOwnedAgentProfile(args[0], { ...args[1], bypassRosterLimit: args[1].bypassRosterLimit ?? true }, args[2]);
   const published=await acceptTestAgent(args[0],submission.profile.id);
   if(!published)throw new Error("Fixture character was not accepted");
   return {...submission,...published};

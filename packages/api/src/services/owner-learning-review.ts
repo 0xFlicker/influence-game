@@ -18,9 +18,18 @@ import {
 } from "./owner-learning-contracts.js";
 import {
   getOwnerLearningModelTierSpec,
+  OWNER_LEARNING_REVIEW_RESERVATION_REASON,
+  ownerLearningReviewReservationId,
   parseOwnerLearningModelTier,
+  quoteOwnerLearningReviewCredits,
   type OwnerLearningModelTier,
 } from "./owner-learning-models.js";
+import {
+  HouseCreditsError,
+  refundHouseCredits,
+  reserveHouseCredits,
+  settleHouseCredits,
+} from "./house-credits.js";
 import type { OwnerLearningEvidenceProjection } from "./owner-learning-evidence.js";
 import {
   materializeOwnerLearningEvidenceProjection,
@@ -37,6 +46,7 @@ import {
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { readMatchNarrativePage } from "./match-narrative-read-model.js";
+import { readAgentMemoryPlaybookSummaryForReview } from "./agent-memory.js";
 
 export const OWNER_LEARNING_MODEL = "openai:gpt-6.1-terra";
 export const OWNER_LEARNING_MODEL_ID = "gpt-6.1-terra";
@@ -48,8 +58,8 @@ export const OWNER_LEARNING_REVIEW_INSTRUCTIONS = [
 
 export class OwnerLearningStartError extends Error {
   constructor(
-    readonly code: "model_tier_forbidden" | "invalid_input",
-    readonly statusCode: 400 | 403,
+    readonly code: "model_tier_forbidden" | "invalid_input" | "insufficient_credits",
+    readonly statusCode: 400 | 402 | 403,
     message: string,
   ) {
     super(message);
@@ -91,6 +101,62 @@ export interface StartOwnerLearningReviewInput {
   idempotencyKey: unknown;
   reviewScope?: unknown;
   modelTier?: unknown;
+  useHouseCredits?: boolean;
+  includePendingMemory?: boolean;
+}
+
+type ReviewCreditTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
+
+/** Settles any House Credit reservation held for a completed Owner Learning Review. */
+export async function settleOwnerLearningReviewCredits(
+  tx: ReviewCreditTx,
+  input: { reviewId: string; ownerUserId: string },
+): Promise<boolean> {
+  const reservationId = ownerLearningReviewReservationId(input.reviewId);
+  const [reservation] = await tx
+    .select({ id: schema.creditReservations.id, state: schema.creditReservations.state })
+    .from(schema.creditReservations)
+    .where(
+      and(
+        eq(schema.creditReservations.id, reservationId),
+        eq(schema.creditReservations.userId, input.ownerUserId),
+      ),
+    )
+    .limit(1);
+  if (!reservation || reservation.state !== "reserved") return false;
+  const settled = await settleHouseCredits(tx, {
+    reservationId,
+    userId: input.ownerUserId,
+    rebateCredits: 0,
+    metadata: { reviewId: input.reviewId },
+  });
+  return settled.changed;
+}
+
+/** Refunds 100% of any House Credit reservation held for a terminally failed or dismissed review. */
+export async function refundOwnerLearningReviewCredits(
+  tx: ReviewCreditTx,
+  input: { reviewId: string; ownerUserId: string; reason: string },
+): Promise<boolean> {
+  const reservationId = ownerLearningReviewReservationId(input.reviewId);
+  const [reservation] = await tx
+    .select({ id: schema.creditReservations.id, state: schema.creditReservations.state })
+    .from(schema.creditReservations)
+    .where(
+      and(
+        eq(schema.creditReservations.id, reservationId),
+        eq(schema.creditReservations.userId, input.ownerUserId),
+      ),
+    )
+    .limit(1);
+  if (!reservation || reservation.state !== "reserved") return false;
+  const refunded = await refundHouseCredits(tx, {
+    reservationId,
+    userId: input.ownerUserId,
+    description: `100% refund for incomplete Owner Learning Review (${input.reason})`,
+    metadata: { reviewId: input.reviewId, reason: input.reason },
+  });
+  return refunded.refunded;
 }
 
 export interface StartOwnerLearningReviewOptions {
@@ -246,20 +312,31 @@ export async function startOwnerLearningReview(
       ownerUserId: input.ownerUserId,
       now,
     });
-    if (modelTier !== "balanced" && !eligibleInputs.canSelectModelTier) {
+    const hasEarnedReview =
+      eligibleInputs.credit.mode === "unlimited" || eligibleInputs.credit.balance === 1;
+    const creditQuote = quoteOwnerLearningReviewCredits({
+      modelTier,
+      hasEarnedReview,
+      privileged: eligibleInputs.reviewPricing.privileged,
+      hasGameMasterPass: eligibleInputs.reviewPricing.hasGameMasterPass,
+    });
+
+    if (creditQuote.requiresExplicitCreditOptIn && input.useHouseCredits !== true) {
+      if (!hasEarnedReview && modelTier === "balanced") {
+        return {
+          status: eligibleInputs.credit.nextAvailableAt ? "rolling_limited" as const : "no_credit" as const,
+          reviewId: null,
+          preflight: injectedPreflight,
+          nextEligibleAt: eligibleInputs.credit.nextAvailableAt,
+        };
+      }
       throw new OwnerLearningStartError(
         "model_tier_forbidden",
         403,
-        "Admin access is required to choose a non-default review tier",
+        modelTier === "flagship"
+          ? "Flagship reviews require House Credits (pass useHouseCredits: true) or admin access."
+          : "Game Master Pass or House Credits (pass useHouseCredits: true) is required to choose this review tier.",
       );
-    }
-    if (eligibleInputs.credit.mode === "metered" && eligibleInputs.credit.balance === 0) {
-      return {
-        status: eligibleInputs.credit.nextAvailableAt ? "rolling_limited" as const : "no_credit" as const,
-        reviewId: null,
-        preflight: injectedPreflight,
-        nextEligibleAt: eligibleInputs.credit.nextAvailableAt,
-      };
     }
 
     let paidAnalysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
@@ -291,11 +368,52 @@ export async function startOwnerLearningReview(
     }
 
     const reviewId = idFactory();
+    if (creditQuote.credits > 0) {
+      try {
+        await reserveHouseCredits(tx, {
+          reservationId: ownerLearningReviewReservationId(reviewId),
+          userId: input.ownerUserId,
+          amount: creditQuote.credits,
+          reason: OWNER_LEARNING_REVIEW_RESERVATION_REASON,
+          description: `Owner Learning Review (${modelSpec.label}, ${modelSpec.catalogId})`,
+          metadata: {
+            reviewId,
+            agentProfileId: input.agentProfileId,
+            modelTier,
+            catalogId: modelSpec.catalogId,
+            gameIds,
+          },
+        });
+      } catch (error) {
+        if (error instanceof HouseCreditsError && error.code === "insufficient_credits") {
+          throw new OwnerLearningStartError("insufficient_credits", 402, error.message);
+        }
+        throw error;
+      }
+    }
     const selectedGameFingerprint = fingerprintOwnerLearningValue({
       agentProfileId: input.agentProfileId,
       reviewedRevisionId: liveSelection.currentRevisionId,
       gameIds,
     });
+    const memoryEntitled =
+      eligibleInputs.reviewPricing.hasGameMasterPass || eligibleInputs.reviewPricing.privileged;
+    let includedMemoryNoteIds: string[] | null = null;
+    if (memoryEntitled) {
+      const memorySummary = await readAgentMemoryPlaybookSummaryForReview(tx, {
+        agentProfileId: input.agentProfileId,
+        gameKind: liveSelection.gameKind,
+      });
+      const collected = [
+        ...memorySummary.approved.map((n) => n.id),
+        ...(input.includePendingMemory === true
+          ? memorySummary.pending.map((n) => n.id)
+          : []),
+      ];
+      if (collected.length > 0) {
+        includedMemoryNoteIds = collected;
+      }
+    }
     await tx.insert(schema.agentLearningReviews).values({
       id: reviewId,
       ownerUserId: input.ownerUserId,
@@ -317,6 +435,7 @@ export async function startOwnerLearningReview(
       analysisTrack: paidAnalysisTrack,
       analysisStatus: "queued",
       stage: initialStage,
+      includedMemoryNoteIds,
       startedAt: nowIso,
       createdAt: nowIso,
       updatedAt: nowIso,
@@ -330,7 +449,7 @@ export async function startOwnerLearningReview(
         createdAt: nowIso,
       })),
     );
-    if (eligibleInputs.credit.mode === "metered") {
+    if (eligibleInputs.credit.mode === "metered" && creditQuote.consumesEarnedCredit) {
       const watermark = eligibleInputs.credit.latestEligibleCompletion;
       if (!watermark) throw new Error("Owner learning credit is missing its completion watermark");
       await tx.update(schema.agentLearningReviewEntitlements).set({
@@ -347,7 +466,7 @@ export async function startOwnerLearningReview(
       agentProfileId: input.agentProfileId,
       reviewId,
       analysisTrack: paidAnalysisTrack,
-      creditConsumed: eligibleInputs.credit.mode === "metered",
+      creditConsumed: eligibleInputs.credit.mode === "metered" && creditQuote.consumesEarnedCredit,
     });
     return {
       status: "started" as const,

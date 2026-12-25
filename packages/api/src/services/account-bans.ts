@@ -1,9 +1,19 @@
 import { randomUUID } from "node:crypto";
-import { and, eq, inArray, isNull, or, sql } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull, or, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
 import type { BannedIdentityKind } from "../db/schema.js";
 import { getPermissionsForUser } from "../db/rbac.js";
+import {
+  applyLockedWaitingGamesTeardownInTransaction,
+  discoverAccountWaitingGameIds,
+  lockAccountWaitingGamesInTransaction,
+  refreshCancelledWaitingLobbiesPostCommit,
+  restoreAccountBillingOnUnbanInTransaction,
+  teardownAccountSubscriptionsAndWalletInTransaction,
+  type CancelledWaitingLobbyRef,
+  type LockedWaitingGameRow,
+} from "./account-billing-lifecycle.js";
 import { countSysops, type DeletedAccountProjectionTarget } from "./account-deletion.js";
 import type { AuthenticationProviderName } from "./authentication-providers.js";
 import { fireAndForgetDiscordRoleSync } from "./cloud-job-dispatcher.js";
@@ -15,6 +25,12 @@ type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type Reader = Pick<DrizzleDB, "select">;
 
 const ZERO_WALLET = "0x0000000000000000000000000000000000000000";
+
+class BanWaitingGamesRetryError extends Error {
+  constructor(public readonly missedGameIds: string[]) {
+    super("Additional waiting lobbies appeared before profile locks settled");
+  }
+}
 
 export class AccountBanError extends Error {
   constructor(
@@ -31,6 +47,8 @@ export interface BanAccountResult {
   banReason: string;
   archivedAgentCount: number;
   bannedIdentitiesCount: number;
+  cancelledSubscriptionsCount: number;
+  cancelledWaitingGames: CancelledWaitingLobbyRef[];
   clerkSubjects: string[];
   projectionTarget: DeletedAccountProjectionTarget;
 }
@@ -190,11 +208,68 @@ export async function banAccountInTransaction(
     throw new AccountBanError("protected_account", "Service accounts are protected.", 403);
   }
 
-  const ownedAgents = await tx
-    .select()
-    .from(schema.agentProfiles)
-    .where(eq(schema.agentProfiles.userId, user.id))
-    .for("update");
+  // Acquire locks in strict global order: `games (sorted by ID) -> agent_profiles (sorted by ID)`
+  // BEFORE any wallet/refund mutations (`credit_accounts`), matching paid roster admission to prevent
+  // deadlocks (F-003). Re-check waiting membership after locking profiles inside a savepoint and
+  // retry with the expanded game set if a concurrent join committed a new seat (F-023).
+  const candidateGameIds = new Set<string>();
+  let lockedGames: LockedWaitingGameRow[] = [];
+  let ownedAgents: Array<typeof schema.agentProfiles.$inferSelect> = [];
+
+  const MAX_LOCK_ATTEMPTS = 5;
+  let locksConverged = false;
+  for (let attempt = 0; attempt < MAX_LOCK_ATTEMPTS; attempt += 1) {
+    const discovered = await discoverAccountWaitingGameIds(tx, {
+      userId: user.id,
+      includeGuestSeats: true,
+    });
+    for (const id of discovered) candidateGameIds.add(id);
+    const attemptIds = [...candidateGameIds].sort();
+    try {
+      await tx.transaction(async (sp) => {
+        const spLockedGames = await lockAccountWaitingGamesInTransaction(sp, attemptIds);
+        const spOwnedAgents = await sp
+          .select()
+          .from(schema.agentProfiles)
+          .where(eq(schema.agentProfiles.userId, user.id))
+          .orderBy(asc(schema.agentProfiles.id))
+          .for("update");
+        const afterLockIds = await discoverAccountWaitingGameIds(sp, {
+          userId: user.id,
+          includeGuestSeats: true,
+        });
+        const missed = afterLockIds.filter((id) => !candidateGameIds.has(id));
+        if (missed.length > 0) {
+          throw new BanWaitingGamesRetryError(missed);
+        }
+        lockedGames = spLockedGames;
+        ownedAgents = spOwnedAgents;
+      });
+      locksConverged = true;
+      break;
+    } catch (error) {
+      if (error instanceof BanWaitingGamesRetryError) {
+        for (const id of error.missedGameIds) candidateGameIds.add(id);
+        continue;
+      }
+      throw error;
+    }
+  }
+  if (!locksConverged) {
+    throw new AccountBanError(
+      "concurrent_roster_change",
+      "A concurrent lobby join raced this ban; retry the ban.",
+      409,
+    );
+  }
+
+  // Both waiting `games` and owned `agent_profiles` are now locked in canonical order;
+  // execute lobby cancellations, seat removals, override stripping, and Frontier refunds now.
+  const waitingGamesTeardown = await applyLockedWaitingGamesTeardownInTransaction(tx, lockedGames, {
+    userId: user.id,
+    reason: "account_banned",
+    removeWaitingGuestSeats: true,
+  });
 
   const projectionTarget: DeletedAccountProjectionTarget = {
     userId: user.id,
@@ -378,11 +453,18 @@ export async function banAccountInTransaction(
     });
   }
 
+  const subWalletTeardown = await teardownAccountSubscriptionsAndWalletInTransaction(tx, {
+    userId: user.id,
+    reason: "account_banned",
+  });
+
   return {
     bannedAt,
     banReason: reason,
     archivedAgentCount,
     bannedIdentitiesCount,
+    cancelledSubscriptionsCount: subWalletTeardown.enqueuedSubscriptionCancellations.length,
+    cancelledWaitingGames: waitingGamesTeardown.cancelledWaitingGames,
     clerkSubjects,
     projectionTarget,
   };
@@ -411,6 +493,13 @@ export async function unbanAccountInTransaction(
     previousHandle: user.handle,
     agentIds: ownedAgents.map((agent) => agent.id),
   };
+  if (user.deletedAt) {
+    throw new AccountBanError(
+      "account_closed",
+      "Deleted accounts cannot be unbanned.",
+      409,
+    );
+  }
   if (!user.bannedAt) {
     return { unbanned: false, projectionTarget };
   }
@@ -431,6 +520,8 @@ export async function unbanAccountInTransaction(
       eq(schema.bannedIdentities.userId, user.id),
       isNull(schema.bannedIdentities.revokedAt),
     ));
+
+  await restoreAccountBillingOnUnbanInTransaction(tx, user.id);
 
   return { unbanned: true, projectionTarget };
 }
@@ -457,6 +548,7 @@ export async function banProviderIdentity(
   }
 
   let projectionTarget: DeletedAccountProjectionTarget | null = null;
+  let cancelledWaitingGames: CancelledWaitingLobbyRef[] = [];
   let clerkSubjects: string[] = input.provider === "clerk" ? [subject] : [];
 
   const outcome = await db.transaction(async (tx) => {
@@ -496,6 +588,7 @@ export async function banProviderIdentity(
         accountBanned = true;
         archivedAgentCount = banned.archivedAgentCount;
         projectionTarget = banned.projectionTarget;
+        cancelledWaitingGames = banned.cancelledWaitingGames;
         clerkSubjects = [...new Set([...clerkSubjects, ...banned.clerkSubjects])];
       }
     }
@@ -527,18 +620,26 @@ export async function banProviderIdentity(
     };
   });
 
+  const postCommitTasks: Promise<unknown>[] = [];
   if (projectionTarget) {
     const target = projectionTarget as DeletedAccountProjectionTarget;
-    await syncUserAuthSnapshotToCloud(db, target.userId, {
-      revokedBeforeMs: Date.now(),
-      clearOwnerLearningMcp: true,
-    });
-    await refreshPublicProjectionsBestEffort(db, {
-      kind: "player_visibility_changed",
-      ...target,
-    });
+    postCommitTasks.push(
+      syncUserAuthSnapshotToCloud(db, target.userId, {
+        revokedBeforeMs: Date.now(),
+        clearOwnerLearningMcp: true,
+      }),
+      refreshPublicProjectionsBestEffort(db, {
+        kind: "player_visibility_changed",
+        ...target,
+      }),
+      refreshCancelledWaitingLobbiesPostCommit(db, cancelledWaitingGames),
+    );
   }
-  await bestEffortRevokeClerkSessions(clerkSubjects);
+  postCommitTasks.push(bestEffortRevokeClerkSessions(clerkSubjects));
+  const settled = await Promise.allSettled(postCommitTasks);
+  if (projectionTarget && settled[0]?.status === "rejected") {
+    throw settled[0].reason;
+  }
 
   return outcome;
 }

@@ -3,6 +3,13 @@ import { championshipGameRoster } from "./championship-game-roster.js";
 import { providerRetryPending } from "./provider-game-retry.js";
 import {freezeLiveVoices} from "./audio-voices.js";
 import { sealRosterModelRouting, GameModelRoutingError } from "./game-model-routing.js";
+import {
+  FrontierSeatBillingError,
+  parseCustomHostBilling,
+  prelockGameCreditWalletsInTransaction,
+  reserveCustomGameHostCreditsInTransaction,
+} from "./frontier-seat-billing.js";
+import { buildFrozenCrossGameMemoryBySeat } from "./agent-memory.js";
 import { queueEpisodeCopy } from "./episode-presentation.js";
 import { releaseWerewolfOwner } from "./werewolf-games.js";
 import { and, eq, sql } from "drizzle-orm";
@@ -102,10 +109,13 @@ export type GameOwnerClaimResult =
   | {
     ok: false;
     error: string;
-    statusCode: 400 | 404 | 409 | 503;
+    statusCode: 400 | 402 | 403 | 404 | 409 | 503;
     code?:
       | RosterFreezeErrorCode
       | "stale_owner"
+      | "insufficient_credits"
+      | "credit_account_paused"
+      | "operator_exemption_revoked"
       | "deployment_admission_closed"
       | "deployment_admission_unavailable"
       | "provider_admission_closed"
@@ -743,12 +753,53 @@ async function transitionWaitingGameToInProgress(
       });
       const seats = await tx.select().from(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, gameId));
       const competitionRoster = await championshipGameRoster(tx, gameId);
+      const parsedGameConfig = JSON.parse(game.config) as Record<string, unknown>;
+      const customHostBilling = parseCustomHostBilling(parsedGameConfig);
+      if (customHostBilling || (!competitionRoster && seats.some((s) => s.agentProfileId))) {
+        await prelockGameCreditWalletsInTransaction(tx, {
+          userIds: customHostBilling ? [customHostBilling.hostUserId] : [],
+          agentProfileIds: competitionRoster ? [] : seats.map((s) => s.agentProfileId),
+        });
+      }
+      if (customHostBilling) {
+        await reserveCustomGameHostCreditsInTransaction(tx, {
+          gameId,
+          billing: customHostBilling,
+        });
+      }
       const sealedConfig = competitionRoster
         ? { ...competitionRoster.execution.influence, modelRouting: competitionRoster.modelRouting }
-        : await sealRosterModelRouting(tx, JSON.parse(game.config), seats);
+        : await sealRosterModelRouting(tx, parsedGameConfig, seats, undefined, {
+            gameId,
+            gameKind: "influence",
+            playerCount: seats.length,
+            fallbackUnfundedSeats: true,
+            onSeatDowngraded: async (downgraded) => {
+              for (const item of downgraded) {
+                await tx
+                  .update(schema.gamePlayers)
+                  .set({ modelPreference: "default" })
+                  .where(eq(schema.gamePlayers.id, item.seatId));
+              }
+            },
+          });
+      const frozenCrossGameMemoryBySeat = competitionRoster
+        ? new Map<string, string>()
+        : await buildFrozenCrossGameMemoryBySeat(tx, {
+            gameKind: "influence",
+            seats,
+          });
       for (const seat of seats) {
-        const { model: _oldModel, ...settings } = JSON.parse(seat.agentConfig);
-        await tx.update(schema.gamePlayers).set({ agentConfig: JSON.stringify(settings) }).where(eq(schema.gamePlayers.id, seat.id));
+        const { model: _oldModel, crossGameMemory: _oldMemory, ...settings } = JSON.parse(seat.agentConfig);
+        const crossGameMemory = frozenCrossGameMemoryBySeat.get(seat.id);
+        await tx
+          .update(schema.gamePlayers)
+          .set({
+            agentConfig: JSON.stringify(
+              crossGameMemory ? { ...settings, crossGameMemory } : settings,
+            ),
+          })
+          .where(eq(schema.gamePlayers.id, seat.id));
       }
       const updated = await tx.update(schema.games)
         .set({
@@ -782,6 +833,23 @@ async function transitionWaitingGameToInProgress(
     });
     return claim;
   } catch (error) {
+    if (error instanceof FrontierSeatBillingError) {
+      const mappedCode =
+        error.code === "credit_account_paused"
+        || error.code === "operator_exemption_revoked"
+        || error.code === "insufficient_credits"
+          ? error.code
+          : error.status === 402
+            ? "insufficient_credits"
+            : undefined;
+      return {
+        ok: false,
+        error: error.message,
+        statusCode: error.status,
+        code: mappedCode,
+        retryable: false,
+      };
+    }
     if (error instanceof GameModelRoutingError) return { ok: false, error: error.message, statusCode: 400, code: "rated_roster_invalid", retryable: false };
     const freezeError = toRosterFreezeError(error);
     if (error instanceof GameOwnerTransitionError) {

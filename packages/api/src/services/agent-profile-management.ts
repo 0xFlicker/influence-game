@@ -3,6 +3,11 @@ import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js
 import { recordAgentCreated, recordAgentReady } from "./campaign-conversions.js";
 import { parseAgentEntryIntent, saveAgentEntryIntent } from "./agent-entry-intents.js";
 import { authorizedModelPreference, GameModelRoutingError } from "./game-model-routing.js";
+import {
+  isValidAuthorizedFrontierCredits,
+  MAX_AUTHORIZED_FRONTIER_CREDITS,
+  resolveProfileAuthorizedFrontierAnchor,
+} from "./frontier-seat-billing.js";
 import { normalizeModelPreference, type ModelPreference } from "@influence/engine";
 import { loadPayloads } from "./payload-storage.js";
 import { currentReviewIdentity, reviewStrategyField } from "./owner-learning-game.js";
@@ -49,6 +54,7 @@ import {
 import { abortActiveOwnerLearningReview } from "./owner-learning-worker.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { isReservedAgentProfileName } from "./agent-profile-names.js";
+import { resolveUserAgentRosterQuota } from "./stripe-billing.js";
 
 type DrizzleTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type DatabaseExecutor = DrizzleDB | DrizzleTransaction;
@@ -66,6 +72,7 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3
 const CREATE_AGENT_FIELDS = new Set([
   "creationRequestId",
   "modelPreference",
+  "acceptedMaxFrontierAnchor",
   "voiceId",
   "entryIntent",
   "displayName",
@@ -88,6 +95,7 @@ const CREATE_AGENT_FIELDS = new Set([
 const UPDATE_AGENT_FIELDS = new Set([
   "agentId",
   "modelPreference",
+  "acceptedMaxFrontierAnchor",
   "voiceId",
   "entryIntent",
   "displayName",
@@ -165,6 +173,8 @@ export interface AgentProfileManagementContext {
   avatarChangeSource?: AvatarChangeSource;
   avatarGenerationRequestId?: string;
   contentAssets?: ContentAssetEvidence;
+  /** Internal fixture-only bypass; never exposed via HTTP or MCP routes. */
+  bypassRosterLimit?: boolean;
 }
 
 export interface ListOwnedAgentsInput extends AgentProfileManagementContext {
@@ -185,6 +195,7 @@ export type UpdateOwnedAgentInput = Record<string, unknown>;
 
 export interface CreateAgentProfileMutationInput {
   modelPreference?: unknown;
+  acceptedMaxFrontierAnchor?: unknown;
   voiceId?: unknown;
   entryIntent?: unknown;
   name: unknown;
@@ -207,6 +218,7 @@ export interface CreateAgentProfileMutationInput {
 
 export interface UpdateAgentProfileMutationInput {
   modelPreference?: unknown;
+  acceptedMaxFrontierAnchor?: unknown;
   voiceId?: unknown;
   entryIntent?: unknown;
   name?: unknown;
@@ -593,10 +605,30 @@ export async function createOwnedAgentProfile(
   input: CreateAgentProfileMutationInput,
 ): Promise<AgentProfileMutationRead> {
   await getAccountRating(db, context.userId);
-  try { await authorizedModelPreference(db, context.userId, input.modelPreference); }
+  let authorizedPreference: ModelPreference;
+  try { authorizedPreference = await authorizedModelPreference(db, context.userId, input.modelPreference); }
   catch (error) { if (error instanceof GameModelRoutingError) throw new AgentProfileManagementError("invalid_agent_input", error.message, error.status); throw error; }
+  let acceptedMaxFrontierAnchor: number | undefined;
+  if (input.acceptedMaxFrontierAnchor !== undefined) {
+    if (!isValidAuthorizedFrontierCredits(input.acceptedMaxFrontierAnchor)) {
+      throw new AgentProfileManagementError(
+        "invalid_agent_input",
+        `acceptedMaxFrontierAnchor must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+        400,
+      );
+    }
+    acceptedMaxFrontierAnchor = input.acceptedMaxFrontierAnchor;
+  }
+  const modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(
+    db,
+    authorizedPreference,
+    acceptedMaxFrontierAnchor,
+  );
   validateEntryIntent(input.entryIntent);
-  const values = prepareAgentProfileCreate(context, input);
+  const values = {
+    ...prepareAgentProfileCreate(context, input),
+    modelPreferenceMaxFrontierAnchor,
+  };
   if (context.avatarGenerationRequestId) throw new AgentProfileManagementError("invalid_agent_input", "Select the completed portrait before submitting.", 400);
   if (values.creationRequestId) {
     const replay = await findIdempotentCreatedAgent(
@@ -612,6 +644,38 @@ export async function createOwnedAgentProfile(
   values.headPosition = await confirmProfileHead(values, null, context.userId, contentAssets, context.publicBaseUrl);
   try {
     const result = await db.transaction(async (tx) => {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('agent_roster:' || ${context.userId}))`,
+      );
+      if (values.creationRequestId) {
+        const lockedReplay = await findIdempotentCreatedAgent(
+          tx,
+          context.userId,
+          values.creationRequestId,
+          values.creationPayloadFingerprint ?? null,
+        );
+        if (lockedReplay) return lockedReplay;
+      }
+      if (!context.bypassRosterLimit) {
+        const quota = await resolveUserAgentRosterQuota(tx, context.userId);
+        if (!quota.canCreate && quota.limit !== null) {
+          const message =
+            quota.planId === "game_master"
+              ? `Game Master Pass supports up to ${quota.limit} active agents. Archive an existing agent to create a new one.`
+              : `Free accounts can create up to ${quota.limit} active agents. Upgrade to Game Master Pass for up to 10 agents, or archive an existing agent first.`;
+          throw new AgentProfileManagementError(
+            "account_limit_reached",
+            message,
+            403,
+            {
+              activeCount: quota.activeCount,
+              limit: quota.limit,
+              planId: quota.planId,
+              grandfatheredOverLimit: quota.grandfatheredOverLimit,
+            },
+          );
+        }
+      }
       const created = await createAgentProfileInTransaction(tx, values);
       if (created.profile.avatarUrl) {
         const source = context.avatarChangeSource ?? "mcp_provided_avatar";
@@ -658,7 +722,7 @@ export async function createOwnedAgentProfile(
 }
 
 async function findIdempotentCreatedAgent(
-  db: DrizzleDB,
+  db: DatabaseExecutor,
   userId: string,
   creationRequestId: string,
   expectedPayloadFingerprint: string | null,
@@ -885,9 +949,26 @@ export async function updateOwnedAgentProfileInLockedTransaction(
   const updates = prepareAgentProfileUpdates(input.context, input.input, draft);
   updates.headPosition = await confirmProfileHead({ ...draft, ...updates }, draft, input.context.userId, input.context.contentAssets, input.context.publicBaseUrl);
   let modelPreference = draft.modelPreference;
+  let modelPreferenceMaxFrontierAnchor = draft.modelPreferenceMaxFrontierAnchor;
   if (input.input.modelPreference !== undefined) {
     try { modelPreference = await authorizedModelPreference(tx, input.context.userId, input.input.modelPreference); }
     catch (error) { if (error instanceof GameModelRoutingError) throw new AgentProfileManagementError("invalid_agent_input", error.message, error.status); throw error; }
+    let acceptedMaxFrontierAnchor: number | undefined;
+    if (input.input.acceptedMaxFrontierAnchor !== undefined) {
+      if (!isValidAuthorizedFrontierCredits(input.input.acceptedMaxFrontierAnchor)) {
+        throw new AgentProfileManagementError(
+          "invalid_agent_input",
+          `acceptedMaxFrontierAnchor must be an integer between 0 and ${MAX_AUTHORIZED_FRONTIER_CREDITS}.`,
+          400,
+        );
+      }
+      acceptedMaxFrontierAnchor = input.input.acceptedMaxFrontierAnchor;
+    }
+    modelPreferenceMaxFrontierAnchor = await resolveProfileAuthorizedFrontierAnchor(
+      tx,
+      modelPreference,
+      acceptedMaxFrontierAnchor,
+    );
   }
   const [current] = await loadPayloads(tx.select().from(schema.agentRevisions).where(eq(schema.agentRevisions.id, existing.currentRevisionId!)));
   if (!current) throw new AgentProfileManagementError("agent_update_conflict", "The active revision is unavailable.", 409);
@@ -896,7 +977,7 @@ export async function updateOwnedAgentProfileInLockedTransaction(
   const posthogSessionId = channel === "web" ? input.context.posthogSessionId : undefined;
   const submitted = await recordContentSubmission(tx, profileMutationRead(existing, revision, await describeAgentMutationReceipt(tx,existing,revision)), {
     id: submissionId(input.input.submissionId), requestHash: sha256StableJson(input.input), assets: input.context.contentAssets,
-    candidate: { ...draft, ...updates, modelPreference },
+    candidate: { ...draft, ...updates, modelPreference, modelPreferenceMaxFrontierAnchor },
     voiceId: input.input.voiceId,
     avatarChangeSource:input.context.avatarChangeSource,
     sourceReviewId: input.input.sourceReviewId,

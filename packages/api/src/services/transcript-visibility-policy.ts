@@ -375,16 +375,22 @@ export function ownedMembershipTokens(
   return tokens;
 }
 
-function classifySystemRow(row: TranscriptRowAuthInput): TranscriptVisibilityClass | null {
-  if (row.safeContext?.allianceIntroduction || row.safeContext?.diaryHighlight) return null;
+export function isAuthorizedSystemTranscriptRow(
+  row: Pick<TranscriptRowAuthInput, "safeContext" | "captureVersion" | "dialogueKind">,
+): boolean {
+  if (row.safeContext?.allianceIntroduction || row.safeContext?.diaryHighlight) return false;
   // Version-0 / null capture has no trustworthy safe-kind discriminator (KTD10).
   if (row.captureVersion == null || row.captureVersion < 1) {
-    return null;
+    return false;
   }
   if (!row.dialogueKind || !isViewerSafeDialogueKind(row.dialogueKind)) {
-    return null;
+    return false;
   }
-  return "system";
+  return true;
+}
+
+function classifySystemRow(row: TranscriptRowAuthInput): TranscriptVisibilityClass | null {
+  return isAuthorizedSystemTranscriptRow(row) ? "system" : null;
 }
 
 function isModernDialogueRow(row: TranscriptRowAuthInput): boolean {

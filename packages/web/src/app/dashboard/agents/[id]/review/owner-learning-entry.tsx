@@ -1,9 +1,10 @@
 "use client";
 
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import Link from "next/link";
 import { WerewolfLearningFacts, werewolfLearningFacts, type WerewolfFacts } from "./werewolf-learning-facts";
 import { AgentAvatar } from "@/components/agent-avatar";
+import { AgentOwnerNav } from "../agent-owner-nav";
 import type {
   OwnerLearningEligibleGameSummary,
   OwnerLearningEligibleInputs,
@@ -16,6 +17,7 @@ import {
   activityRows,
   canonicalFacts,
   formatAvailabilityTimestamp,
+  reviewPath,
   selectedPreflightGame,
 } from "./owner-learning-model";
 
@@ -31,7 +33,14 @@ interface OwnerLearningEntryViewProps {
   preflightPending: boolean;
   preflightFailed: boolean;
   startPending: boolean;
+  startPhase?: "idle" | "starting" | "opening";
   notice: string | null;
+  totalPendingMemoryCount?: number;
+  modePendingMemoryCount?: number;
+  modeApprovedMemoryCount?: number;
+  includePendingMemory?: boolean;
+  onToggleIncludePendingMemory?: (include: boolean) => void;
+  memoryPanel?: ReactNode;
   onChangeGameKind?: (gameKind: "influence" | "werewolf") => void;
   onChangeProfile: (profileId: string) => void;
   onToggleGame: (gameId: string) => void;
@@ -54,7 +63,14 @@ export function OwnerLearningEntryView({
   preflightPending,
   preflightFailed,
   startPending,
+  startPhase,
   notice,
+  totalPendingMemoryCount = 0,
+  modePendingMemoryCount = 0,
+  modeApprovedMemoryCount = 0,
+  includePendingMemory = true,
+  onToggleIncludePendingMemory,
+  memoryPanel,
   onChangeGameKind,
   onChangeProfile,
   onToggleGame,
@@ -65,11 +81,13 @@ export function OwnerLearningEntryView({
   onDismiss,
 }: OwnerLearningEntryViewProps) {
   const [showOlderGames, setShowOlderGames] = useState(false);
+  const resolvedStartPhase: "idle" | "starting" | "opening" =
+    startPhase ?? (startPending ? "starting" : "idle");
+  const isStarting = startPending || resolvedStartPhase !== "idle";
+  const isOpening = resolvedStartPhase === "opening";
 
-  const uniqueAgents = dedupeAgentOptions(eligible.profiles);
-  const resolvedAgentId = eligible.profiles.some((entry) => entry.agentProfileId === selectedProfileId)
-    ? selectedProfileId
-    : (eligible.profiles[0]?.agentProfileId ?? selectedProfileId);
+  // Keep the explicitly selected agent anchored even if it has zero eligible coaching games (F-007).
+  const resolvedAgentId = selectedProfileId || eligible.profiles[0]?.agentProfileId || "";
   const influenceProfile = eligible.profiles.find(
     (entry) => entry.agentProfileId === resolvedAgentId && entry.gameKind === "influence",
   ) ?? null;
@@ -80,19 +98,58 @@ export function OwnerLearningEntryView({
     ?? (influenceProfile ?? werewolfProfile ?? eligible.profiles[0])?.gameKind
     ?? "influence";
   const profile = activeGameKind === "werewolf" ? werewolfProfile : influenceProfile;
-  const agentIdentity = profile ?? influenceProfile ?? werewolfProfile ?? eligible.profiles[0] ?? null;
+  const agentIdentity =
+    profile
+    ?? influenceProfile
+    ?? werewolfProfile
+    ?? (agent
+      ? {
+          agentProfileId: resolvedAgentId,
+          name: agent.name,
+          currentRevisionId: agent.contentRevisionId ?? "",
+          gameKind: activeGameKind,
+        }
+      : null);
+  const uniqueAgents = dedupeAgentOptions(eligible.profiles, agentIdentity);
+
+  const openReviewBanner = eligible.openReview ? (
+    <section
+      role="status"
+      data-testid="owner-learning-open-review-banner"
+      className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-amber-300/40 bg-amber-300/10 px-4 py-3 text-xs text-amber-100"
+    >
+      <span>
+        You have an open coaching review in progress. Resume or resolve it before starting another review — your agent’s memory and public cast notes remain editable below.
+      </span>
+      <Link
+        href={reviewPath(eligible.openReview.agentProfileId, eligible.openReview.id)}
+        className="shrink-0 rounded-lg bg-amber-300 px-3 py-1.5 font-semibold text-black hover:bg-amber-200"
+      >
+        Resume open review →
+      </Link>
+    </section>
+  ) : null;
 
   if (!agentIdentity) {
     return (
-      <section className="olm-empty" data-testid="owner-learning-empty">
-        <p className="olm-kicker">Coaching review</p>
-        <h1>No eligible games yet.</h1>
-        <p>Once one of your agents completes a Daily Free Influence game or a Werewolf match, its recorded play can anchor a private coaching review.</p>
-        <div className="olm-button-row">
-          <Link href="/seasons" className="olm-button olm-button-primary">Go to Seasons</Link>
-          <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
-        </div>
-      </section>
+      <div className="olm-enter" data-testid="owner-learning-entry">
+        <AgentOwnerNav
+          agentId={resolvedAgentId}
+          activeTab="brain"
+          pendingMemoryCount={totalPendingMemoryCount}
+        />
+        {openReviewBanner}
+        <section className="olm-empty mt-6" data-testid="owner-learning-empty">
+          <p className="olm-kicker">🧠 Agent Brain · Coaching review</p>
+          <h1>No eligible games yet.</h1>
+          <p>Once one of your agents completes a Daily Free Influence game or a Werewolf match, its recorded play can anchor a private coaching review.</p>
+          <div className="olm-button-row">
+            <Link href="/seasons" className="olm-button olm-button-primary">Go to Seasons</Link>
+            <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
+          </div>
+        </section>
+        {memoryPanel}
+      </div>
     );
   }
 
@@ -114,6 +171,7 @@ export function OwnerLearningEntryView({
             role="tab"
             aria-selected={!isWerewolf}
             data-active={!isWerewolf}
+            disabled={isStarting}
             onClick={() => onChangeGameKind?.("influence")}
           >
             <span>Influence</span>
@@ -124,6 +182,7 @@ export function OwnerLearningEntryView({
             role="tab"
             aria-selected={isWerewolf}
             data-active={isWerewolf}
+            disabled={isStarting}
             onClick={() => onChangeGameKind?.("werewolf")}
           >
             <span>Werewolf</span>
@@ -134,7 +193,11 @@ export function OwnerLearningEntryView({
         {uniqueAgents.length > 1 && (
           <label className="olm-agent-switcher">
             <span>Change agent</span>
-            <select value={agentIdentity.agentProfileId} onChange={(event) => onChangeProfile(event.target.value)}>
+            <select
+              value={agentIdentity.agentProfileId}
+              disabled={isStarting}
+              onChange={(event) => onChangeProfile(event.target.value)}
+            >
               {uniqueAgents.map((entry) => (
                 <option key={entry.agentProfileId} value={entry.agentProfileId}>{entry.name}</option>
               ))}
@@ -151,7 +214,7 @@ export function OwnerLearningEntryView({
         <Link href="/dashboard">Dashboard</Link><span>/</span>
         <Link href="/dashboard/agents">Agents</Link><span>/</span>
         <Link href={`/dashboard/agents/${encodeURIComponent(agentIdentity.agentProfileId)}`}>{agentIdentity.name}</Link><span>/</span>
-        <span>Review</span>
+        <span>Brain</span>
       </nav>
 
       <header className="olm-agent-head">
@@ -166,13 +229,20 @@ export function OwnerLearningEntryView({
             />
           </div>
           <div>
-            <p className="olm-kicker">Coaching review</p>
+            <p className="olm-kicker">🧠 Agent Brain</p>
             <h1>{agentIdentity.name}</h1>
             <p>{isWerewolf ? "Werewolf profile" : `Influence profile · ${shortRevision(agentIdentity.currentRevisionId)}`}</p>
           </div>
         </div>
         <span className="olm-credit"><i aria-hidden="true" />{reviewCreditLabel(eligible)}</span>
       </header>
+
+      <AgentOwnerNav
+        agentId={agentIdentity.agentProfileId}
+        activeTab="brain"
+        pendingMemoryCount={totalPendingMemoryCount}
+      />
+      {openReviewBanner}
     </>
   );
 
@@ -214,6 +284,7 @@ export function OwnerLearningEntryView({
               <Link href="/games" className="olm-button olm-button-secondary">Browse Games</Link>
             </div>
           </section>
+        {memoryPanel}
         <McpEntryCallout />
       </div>
     );
@@ -243,6 +314,19 @@ export function OwnerLearningEntryView({
     + sumVotes(game.actionsAgainstAgent.empowerVotesReceivedByRound)
     + sumVotes(game.actionsAgainstAgent.exposeVotesReceivedByRound)
     + sumVotes(game.actionsAgainstAgent.councilVotesReceived), 0);
+  const tierCreditCost = resolveReviewTierCreditCost(eligible, modelTier);
+  const showModelTierPicker = Boolean(
+    onChangeModelTier
+    && eligible.modelTiers
+    && eligible.modelTiers.length > 0
+    && (
+      eligible.canSelectModelTier
+      || (
+        eligible.reviewPricing != null
+        && eligible.reviewPricing.houseCreditBalance >= eligible.reviewPricing.tiers.balanced.extraReviewCredits
+      )
+    ),
+  );
   const startState = startAvailability(
     eligible,
     preflight,
@@ -250,8 +334,16 @@ export function OwnerLearningEntryView({
     preflightPending,
     preflightFailed,
     isWerewolf,
+    tierCreditCost,
   );
-  const showSpinner = startPending || startState.loadingEvidence;
+  const showSpinner = isStarting || startState.loadingEvidence;
+  const decisionStatusDetail = isOpening
+    ? "Opening coaching workspace…"
+    : isStarting
+      ? tierCreditCost > 0
+        ? `Reserving ${tierCreditCost} House Credits and starting review…`
+        : "Starting coaching review…"
+      : startState.detail;
 
   return (
     <div className="olm-enter" data-testid="owner-learning-entry">
@@ -286,13 +378,12 @@ export function OwnerLearningEntryView({
             className="olm-decision-status"
             role="status"
             aria-live="polite"
-            aria-busy={showSpinner}
           >
-            {startState.detail}
+            {decisionStatusDetail}
           </p>
 
           {onChangeReviewScope && (
-            <fieldset className="olm-option-group">
+            <fieldset className="olm-option-group" disabled={isStarting}>
               <legend>Update scope</legend>
               <div className="olm-segmented" role="radiogroup" aria-label="Review update scope">
                 <button
@@ -300,6 +391,7 @@ export function OwnerLearningEntryView({
                   role="radio"
                   aria-checked={reviewScope === "strategy_only"}
                   data-active={reviewScope === "strategy_only"}
+                  disabled={isStarting}
                   onClick={() => onChangeReviewScope("strategy_only")}
                 >
                   <strong>Strategy only</strong>
@@ -310,6 +402,7 @@ export function OwnerLearningEntryView({
                   role="radio"
                   aria-checked={reviewScope === "full_profile"}
                   data-active={reviewScope === "full_profile"}
+                  disabled={isStarting}
                   onClick={() => onChangeReviewScope("full_profile")}
                 >
                   <strong>Full profile</strong>
@@ -319,41 +412,91 @@ export function OwnerLearningEntryView({
             </fieldset>
           )}
 
-          {eligible.canSelectModelTier && eligible.modelTiers && eligible.modelTiers.length > 0 && onChangeModelTier && (
-            <fieldset className="olm-option-group">
+          {showModelTierPicker && eligible.modelTiers && onChangeModelTier && (
+            <fieldset className="olm-option-group" disabled={isStarting}>
               <legend>
-                Coach depth <span className="olm-admin-pill">Admin</span>
+                Coach depth{" "}
+                <span className="olm-admin-pill">
+                  {eligible.reviewPricing?.privileged
+                    ? "Admin"
+                    : eligible.reviewPricing?.hasGameMasterPass
+                      ? "Game Master"
+                      : eligible.reviewPricing
+                        ? "House Credits"
+                        : "Admin"}
+                </span>
               </legend>
               <div className="olm-tier-grid" role="radiogroup" aria-label="Coaching model tier">
-                {eligible.modelTiers.map((tierOption) => (
-                  <button
-                    key={tierOption.tier}
-                    type="button"
-                    role="radio"
-                    aria-checked={modelTier === tierOption.tier}
-                    data-active={modelTier === tierOption.tier}
-                    onClick={() => onChangeModelTier(tierOption.tier)}
-                    title={tierOption.description}
-                  >
-                    <strong>{tierOption.label}</strong>
-                    <span>{tierOption.tagline}</span>
-                  </button>
-                ))}
+                {eligible.modelTiers.map((tierOption) => {
+                  const optionCost = resolveReviewTierCreditCost(eligible, tierOption.tier);
+                  const costHint = formatReviewTierCostHint(eligible, tierOption.tier, optionCost);
+                  return (
+                    <button
+                      key={tierOption.tier}
+                      type="button"
+                      role="radio"
+                      aria-checked={modelTier === tierOption.tier}
+                      data-active={modelTier === tierOption.tier}
+                      disabled={isStarting}
+                      onClick={() => onChangeModelTier(tierOption.tier)}
+                      title={tierOption.description}
+                    >
+                      <strong>{tierOption.label}</strong>
+                      <span>{costHint ? `${tierOption.tagline} · ${costHint}` : tierOption.tagline}</span>
+                    </button>
+                  );
+                })}
               </div>
             </fieldset>
           )}
 
+          {modePendingMemoryCount > 0 && onToggleIncludePendingMemory && (
+            <label className="mt-3 flex cursor-pointer items-start gap-2.5 rounded-xl border border-amber-300/30 bg-amber-300/[0.06] px-3 py-2.5 text-xs text-text-secondary">
+              <input
+                type="checkbox"
+                checked={includePendingMemory}
+                disabled={isStarting}
+                onChange={(e) => onToggleIncludePendingMemory(e.target.checked)}
+                className="mt-0.5 h-4 w-4 shrink-0 rounded accent-amber-300"
+              />
+              <span>
+                <strong className="font-semibold text-amber-100">
+                  Include {modePendingMemoryCount} pending memory suggestion
+                  {modePendingMemoryCount === 1 ? "" : "s"}
+                </strong>{" "}
+                in this review{" "}
+                <span className="text-text-muted">
+                  (if you apply the update, included suggestions
+                  {modeApprovedMemoryCount > 0
+                    ? ` and ${modeApprovedMemoryCount} active memory note${modeApprovedMemoryCount === 1 ? "" : "s"}`
+                    : ""}{" "}
+                  are compacted and cleared).
+                </span>
+              </span>
+            </label>
+          )}
+          {modePendingMemoryCount === 0 && modeApprovedMemoryCount > 0 && (
+            <p className="mt-3 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-xs text-text-muted">
+              Includes {modeApprovedMemoryCount} active memory note
+              {modeApprovedMemoryCount === 1 ? "" : "s"} (compacted and cleared if you apply the update).
+            </p>
+          )}
+
           {notice && <p className="olm-notice" role="status">{notice}</p>}
-          <div className="olm-button-row">
+          <div className="olm-button-row" aria-busy={showSpinner}>
             <button
               type="button"
               className="olm-button olm-button-primary"
-              disabled={!startState.available || startPending}
+              disabled={!startState.available || isStarting || Boolean(eligible.openReview)}
               onClick={onStart}
             >
-              {startPending
-                ? "Starting review…"
-                : `Start ${selectedGameIds.length}-game review`}
+              {isOpening
+                ? "Opening review…"
+                : isStarting
+                  ? "Starting review…"
+                  : tierCreditCost > 0
+                    ? `Start ${selectedGameIds.length}-game review (${tierCreditCost} cr)`
+                    : `Start ${selectedGameIds.length}-game review`}
               {showSpinner
                 ? (
                   <span
@@ -367,19 +510,29 @@ export function OwnerLearningEntryView({
               <button
                 type="button"
                 className="olm-button olm-button-secondary"
+                disabled={isStarting}
                 onClick={onRetryPreflight}
               >
                 Retry
               </button>
             )}
             {onDismiss && (
-              <button type="button" className="olm-button olm-button-quiet" onClick={onDismiss}>Not now</button>
+              <button
+                type="button"
+                className="olm-button olm-button-quiet"
+                disabled={isStarting}
+                onClick={onDismiss}
+              >
+                Not now
+              </button>
             )}
           </div>
           <p className="olm-purchase-copy">
-            {eligible.credit.mode === "unlimited"
-              ? "Once started, the review stays open until resolved. Nothing changes on your agent until you approve an update."
-              : "Uses your available review slot. Nothing changes on your agent until you approve an update."}
+            {tierCreditCost > 0
+              ? `Reserves ${tierCreditCost} House Credits (${(eligible.reviewPricing?.houseCreditBalance ?? 0).toLocaleString()} available). Refunded 100% if analysis fails. Nothing changes on your agent until you approve an update.`
+              : eligible.credit.mode === "unlimited"
+                ? "Once started, the review stays open until resolved. Nothing changes on your agent until you approve an update."
+                : "Uses your available review slot. Nothing changes on your agent until you approve an update."}
           </p>
         </aside>
       </div>
@@ -423,7 +576,7 @@ export function OwnerLearningEntryView({
         {freshGames.length > 0 && (
           <div className="olm-filmstrip">
             {freshGames.map((game) =>
-              renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame),
+              renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame, isStarting),
             )}
           </div>
         )}
@@ -443,7 +596,7 @@ export function OwnerLearningEntryView({
             {visibleOlderGames && (
               <div className="olm-filmstrip">
                 {olderGames.map((game) =>
-                  renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame),
+                  renderGameCard(game, profile.gameKind, selectedGameIds, visiblePreflight, wolfFactsByGameId, onToggleGame, isStarting),
                 )}
               </div>
             )}
@@ -465,6 +618,7 @@ export function OwnerLearningEntryView({
       )}
 
       {wolfFacts.map((entry) => <WerewolfLearningFacts key={entry.game.id} facts={entry} />)}
+      {memoryPanel}
       <McpEntryCallout />
     </div>
   );
@@ -477,6 +631,7 @@ function renderGameCard(
   visiblePreflight: OwnerLearningPreflight | null,
   wolfFactsByGameId: Map<string, WerewolfFacts>,
   onToggleGame: (gameId: string) => void,
+  selectionLocked: boolean,
 ) {
   const selected = selectedGameIds.includes(game.gameId);
   const projected = selectedPreflightGame(visiblePreflight, game.gameId);
@@ -500,7 +655,7 @@ function renderGameCard(
         data-older={game.olderThanLastReview ? "true" : "false"}
         aria-pressed={selected}
         onClick={() => onToggleGame(game.gameId)}
-        disabled={!selected && selectedGameIds.length >= 3}
+        disabled={selectionLocked || (!selected && selectedGameIds.length >= 3)}
       >
         <span className="olm-game-top">
           <span className="olm-game-kind-tag">{gameKind === "werewolf" ? "Werewolf" : "Influence"}</span>
@@ -665,9 +820,14 @@ function describeGameCard(
 
 function dedupeAgentOptions(
   profiles: OwnerLearningEligibleInputs["profiles"],
+  activeAgent?: { agentProfileId: string; name: string } | null,
 ): Array<{ agentProfileId: string; name: string }> {
   const seen = new Set<string>();
   const options: Array<{ agentProfileId: string; name: string }> = [];
+  if (activeAgent?.agentProfileId) {
+    seen.add(activeAgent.agentProfileId);
+    options.push({ agentProfileId: activeAgent.agentProfileId, name: activeAgent.name });
+  }
   for (const profile of profiles) {
     if (seen.has(profile.agentProfileId)) continue;
     seen.add(profile.agentProfileId);
@@ -705,6 +865,39 @@ function McpEntryCallout() {
   );
 }
 
+export function resolveReviewTierCreditCost(
+  eligible: OwnerLearningEligibleInputs,
+  modelTier: OwnerLearningModelTier,
+): number {
+  const pricing = eligible.reviewPricing;
+  if (!pricing || pricing.privileged) return 0;
+  if (modelTier === "flagship") {
+    return pricing.tiers.flagship.creditCost;
+  }
+  if (pricing.hasGameMasterPass) {
+    return 0;
+  }
+  const hasEarned = eligible.credit.mode === "unlimited" || eligible.credit.balance === 1;
+  if (modelTier === "high_craft") {
+    return pricing.tiers.high_craft.creditCost;
+  }
+  return hasEarned ? 0 : pricing.tiers.balanced.extraReviewCredits;
+}
+
+function formatReviewTierCostHint(
+  eligible: OwnerLearningEligibleInputs,
+  tier: OwnerLearningModelTier,
+  creditCost: number,
+): string | null {
+  const pricing = eligible.reviewPricing;
+  if (!pricing || pricing.privileged) return null;
+  if (creditCost > 0) return `${creditCost} cr`;
+  if (pricing.hasGameMasterPass) {
+    return tier === "high_craft" ? "Pass included · Unlimited" : "Unlimited";
+  }
+  return "Included";
+}
+
 function startAvailability(
   eligible: OwnerLearningEligibleInputs,
   preflight: OwnerLearningPreflight | null,
@@ -712,21 +905,33 @@ function startAvailability(
   pending: boolean,
   failed: boolean,
   isWerewolf: boolean,
+  tierCreditCost: number,
 ): { available: boolean; detail: string; loadingEvidence: boolean } {
   if (selectedGameIds.length === 0) {
     return { available: false, detail: "Choose at least one eligible game.", loadingEvidence: false };
   }
-  if (eligible.credit.mode === "metered" && eligible.credit.balance === 0 && !eligible.credit.nextAvailableAt) {
-    return {
-      available: false,
-      detail: "Your next review unlocks after another completed qualifying game.",
-      loadingEvidence: false,
-    };
-  }
-  if (eligible.credit.mode === "metered" && eligible.credit.balance === 0 && eligible.credit.nextAvailableAt) {
+  const houseBalance = eligible.reviewPricing?.houseCreditBalance ?? 0;
+  const canFundWithHouseCredits =
+    eligible.reviewPricing != null && tierCreditCost > 0 && houseBalance >= tierCreditCost;
+
+  if (eligible.credit.mode === "metered" && eligible.credit.balance === 0 && !canFundWithHouseCredits) {
+    if (!eligible.credit.nextAvailableAt) {
+      return {
+        available: false,
+        detail: "Your next review unlocks after another completed qualifying game.",
+        loadingEvidence: false,
+      };
+    }
     return {
       available: false,
       detail: `Your next review can start ${formatAvailabilityTimestamp(eligible.credit.nextAvailableAt)}. Your recorded facts stay visible here.`,
+      loadingEvidence: false,
+    };
+  }
+  if (tierCreditCost > 0 && houseBalance < tierCreditCost) {
+    return {
+      available: false,
+      detail: `This coach depth needs ${tierCreditCost} House Credits (${houseBalance.toLocaleString()} available).`,
       loadingEvidence: false,
     };
   }
@@ -761,6 +966,13 @@ function startAvailability(
     return {
       available: false,
       detail: "The selected early exits do not yet contain enough evidence for coaching analysis.",
+      loadingEvidence: false,
+    };
+  }
+  if (canFundWithHouseCredits && eligible.credit.mode === "metered" && eligible.credit.balance === 0) {
+    return {
+      available: true,
+      detail: `Ready to start an extra credit-funded review (${tierCreditCost} House Credits).`,
       loadingEvidence: false,
     };
   }

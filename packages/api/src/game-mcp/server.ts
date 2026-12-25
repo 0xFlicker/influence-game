@@ -13,6 +13,7 @@ import {
 import type {RenderExecution} from "@influence/engine/render-execution-config";
 import {editorialToolNames,editorialInputSchemas,editorialOutputSchemas,editorialContent,type EditorialToolName} from "./production-editorial-contracts.js";
 import { readGameModelRouting, saveModelPreference } from "../services/game-model-routing.js";
+import { MAX_AUTHORIZED_FRONTIER_CREDITS } from "../services/frontier-seat-billing.js";
 import { providerModelInventory } from "../routes/provider-models.js";
 import { userHasAnyRole } from "../db/rbac.js";
 import {guardInfluenceInspection} from "../services/house-game-kind-guard.js";
@@ -1830,7 +1831,7 @@ function productionGameMcpTools(
     tool({
       name: "publish_production_image",
       title: "Publish a verified Studio scene image",
-      description: "Publish an inspected verified scene version to the explicit audience. Use read_production_scene for the exact version ID and revision guards. Reuse the request ID after an ambiguous response.",
+      description: "Publish an inspected verified scene version to public playback (Werewolf Mystery playback automatically excludes pack and hunt scenes). The audience argument selects scene inventory; use read_production_scene for the exact version ID and revision guards, and reuse the request ID after an ambiguous response.",
       inputSchema: productionMediaInputs.publish_production_image,
       outputSchema: productionMediaOutputs.publish_production_image,
       scopes: productionMediaScopes,
@@ -2403,11 +2404,17 @@ function userAgentWriteTools(): GameMcpToolDescriptor[] {
     tool({
       name: "join_queue",
       title: "Enroll an agent in Daily Free or an open game",
-      description: "Set the user's standing Daily Free agent, or enroll an owned agent in a waiting open game. For queueType=daily-free, retrying the same agent is idempotent and choosing another owned agent switches the standing entry. Requires agents:read and agents:write. Side effect: creates or updates enrollment.",
+      description: "Set the user's standing Daily Free agent, or enroll an owned agent in a waiting open game. For queueType=daily-free, retrying the same agent is idempotent and choosing another owned agent switches the standing entry. For queueType=open-game, enrolling an agent configured with an authorized Frontier model immediately reserves House Credits (refunded 100% if the seat leaves or the game does not finish); pass useDefaultModel=true to join with the room default model for 0 credits, or acceptedMaxFrontierCredits to authorize up to that seat credit cap. Requires agents:read and agents:write. Side effect: creates or updates enrollment and may reserve House Credits for Frontier open-game seats.",
       properties: {
         queueType: { type: "string", enum: ["daily-free", "open-game"] },
         agentId: { type: "string" },
         gameIdOrSlug: { type: "string" },
+        useDefaultModel: { type: "boolean" },
+        acceptedMaxFrontierCredits: {
+          type: "integer",
+          minimum: 0,
+          maximum: MAX_AUTHORIZED_FRONTIER_CREDITS,
+        },
       },
       required: ["queueType", "agentId"],
       scopes: writeScopes,

@@ -654,8 +654,9 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         .where(eq(schema.games.id, GAME_UUID));
       const wolf = await createCompletedPublicWerewolfGame();
 
-      // Strip personaKey & avatarUrl on one opening Werewolf player to exercise negative
-      // (portrait: null, body: null) character slot pre-warming during backfill.
+      // Give one opening Werewolf player an owned agentProfileId with no frozen revision
+      // to exercise negative (portrait: null, body: null) character slot pre-warming,
+      // while keeping the remaining bundled house bots intact to verify positive 200 hits.
       const wolfStartRows = await db
         .select()
         .from(schema.werewolfEvents)
@@ -663,12 +664,25 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       const wolfStartEvent = wolfStartRows[0]!.event;
       if (wolfStartEvent.type !== "werewolf.started") throw new Error("Expected werewolf.started");
       const nullArtPlayer = wolfStartEvent.payload.players[0]!;
+      const bundledArtPlayer = wolfStartEvent.payload.players[1]!;
+      const legacyFileUrlPlayer = wolfStartEvent.payload.players[2]!;
+      const stalePathPlayer = wolfStartEvent.payload.players[3]!;
+      const malformedPublicPlayer = wolfStartEvent.payload.players[4]!;
       const strippedStartEvent = {
         ...wolfStartEvent,
         payload: {
           ...wolfStartEvent.payload,
           players: wolfStartEvent.payload.players.map((p, idx) =>
-            idx === 0 ? { ...p, personaKey: undefined, avatarUrl: null } : p,
+            idx === 0
+              ? {
+                  ...p,
+                  agentProfileId: "00000000-0000-4000-8000-000000000099",
+                  contentRevisionId: undefined,
+                  personaKey: undefined,
+                  avatarUrl: null,
+                  fullBodyReferenceUrl: undefined,
+                }
+              : p,
           ),
         },
       };
@@ -676,6 +690,47 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         .update(schema.werewolfEvents)
         .set({ event: strippedStartEvent })
         .where(and(eq(schema.werewolfEvents.gameId, wolf.id), eq(schema.werewolfEvents.sequence, 1)));
+      // Seed pre-existing werewolf-characters entries covering:
+      // - source-kind change: stale bundled path + inconsistent binary stored payload on a player whose canonical resolution is now null,
+      // - an already-valid canonical entry (must be preserved),
+      // - legacy serialized file:// URLs (must be repaired by warmer),
+      // - stale plain filesystem paths from a foreign worktree (must be repaired by warmer),
+      // - malformed public image reference (must be repaired by warmer).
+      const preWarmedRaw = await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-characters"));
+      expect(preWarmedRaw).not.toBeNull();
+      const preWarmedMap = (JSON.parse(preWarmedRaw!.body) as { payload: Record<string, Record<string, unknown>> }).payload;
+      const validBundledEntry = preWarmedMap[bundledArtPlayer.id];
+      expect(validBundledEntry).toBeDefined();
+      const [wolfRow] = await db.select().from(schema.games).where(eq(schema.games.id, wolf.id)).limit(1);
+      await mergeCompletedGameViewMapProjection(db, wolfRow!, "werewolf-characters", () => ({
+        // Exercise source-kind change: an allowlisted current bundled path (portrait) and inconsistent binary payload (body)
+        // on a player whose canonical resolution is now null must both be replaced with null.
+        [nullArtPlayer.id]: {
+          portrait: validBundledEntry!.portrait,
+          body: {
+            storage: "private-payload-v1",
+            key: `payloads/v1/binary/${"c".repeat(64)}`,
+            codec: "binary",
+            sha256: "c".repeat(64),
+            byteLength: 100,
+            storedSha256: "c".repeat(64),
+            storedByteLength: 99,
+          },
+        },
+        [bundledArtPlayer.id]: validBundledEntry!,
+        [legacyFileUrlPlayer.id]: {
+          portrait: { kind: "bundled", file: "file:///legacy-host/packages/web/public/avatars/personas/honest.png", contentType: "image/png" },
+          body: { kind: "bundled", file: "file:///legacy-host/packages/web/public/avatars/personas/full-body-v1/honest.webp", contentType: "image/webp" },
+        },
+        [stalePathPlayer.id]: {
+          portrait: { kind: "bundled", file: "/stale-worktree/packages/web/public/avatars/personas/strategic.png", contentType: "image/png" },
+          body: { kind: "bundled", file: "/stale-worktree/packages/web/public/avatars/personas/full-body-v1/strategic.webp", contentType: "image/webp" },
+        },
+        [malformedPublicPlayer.id]: {
+          portrait: { kind: "public", key: "pfp/x.png", url: "https://evil.example/api/uploads/local?key=pfp/x.png" },
+          body: { kind: "public", key: "pfp/y.webp", url: "https://evil.example/api/upload/local?key=pfp/y.webp" },
+        },
+      }), { store });
 
       const summary = await runBackfillPublicProjections(db, { store });
       expect(summary.core.updatedKeys).toBeGreaterThan(0);
@@ -766,6 +821,22 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/decisions?audience=omniscient&cursor=${sampleCue.cursor}&actorId=${encodeURIComponent(sampleActorId)}`, 200],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}`, 404],
         [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}?image=body`, 404],
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(bundledArtPlayer.id)}`, 200],
+        ...(bundledArtPlayer.fullBodyReferenceUrl
+          ? [[createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(bundledArtPlayer.id)}?image=body`, 200] as const]
+          : []),
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(legacyFileUrlPlayer.id)}`, 200],
+        ...(legacyFileUrlPlayer.fullBodyReferenceUrl
+          ? [[createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(legacyFileUrlPlayer.id)}?image=body`, 200] as const]
+          : []),
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(stalePathPlayer.id)}`, 200],
+        ...(stalePathPlayer.fullBodyReferenceUrl
+          ? [[createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(stalePathPlayer.id)}?image=body`, 200] as const]
+          : []),
+        [createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(malformedPublicPlayer.id)}`, 200],
+        ...(malformedPublicPlayer.fullBodyReferenceUrl
+          ? [[createWerewolfRoutes(zeroDb, wakeOpts), `/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(malformedPublicPlayer.id)}?image=body`, 200] as const]
+          : []),
         [createHouseShareRoutes(zeroDb, wakeOpts), "/api/share-links/G2kM9pQ3rT", 200],
         [createAgentProfileRoutes(zeroDb, wakeOpts), `/api/agent-profiles/images/${publicRef.sha256}`, 200],
       ] as const) {
@@ -774,6 +845,33 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         expect([path, res.headers.get(PROJECTION_HEADER)]).toEqual([path, "hit"]);
         expect([path, res.headers.get(DATABASE_STATE_HEADER)]).toEqual([path, "bypassed"]);
       }
+
+      // Verify warmer replaced legacy file:// and stale plain paths with current canonical paths and supports zero-DB HEAD.
+      const repairedRaw = await store.get(PROJECTION_KEYS.completedGameView(wolf.slug, "werewolf-characters"));
+      expect(repairedRaw).not.toBeNull();
+      const repairedMap = (JSON.parse(repairedRaw!.body) as { payload: Record<string, { portrait?: { file?: string } | null; body?: { file?: string } | null }> }).payload;
+      expect(repairedMap[nullArtPlayer.id]).toEqual({ portrait: null, body: null });
+      expect(repairedMap[bundledArtPlayer.id]).toEqual(validBundledEntry as { portrait?: { file?: string } | null; body?: { file?: string } | null });
+      expect(repairedMap[legacyFileUrlPlayer.id]?.portrait?.file?.startsWith("file://")).toBe(false);
+      expect(repairedMap[legacyFileUrlPlayer.id]?.portrait?.file).not.toContain("/legacy-host/");
+      expect(repairedMap[stalePathPlayer.id]?.portrait?.file).not.toContain("/stale-worktree/");
+      expect(repairedMap[malformedPublicPlayer.id]?.portrait?.file).toBeDefined();
+      for (const repairedId of [legacyFileUrlPlayer.id, stalePathPlayer.id, malformedPublicPlayer.id]) {
+        const headRes = await createWerewolfRoutes(zeroDb, wakeOpts).request(
+          `http://localhost/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(repairedId)}`,
+          { method: "HEAD" },
+        );
+        expect(headRes.status).toBe(200);
+        expect(headRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(headRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      }
+      const negHead = await createWerewolfRoutes(zeroDb, wakeOpts).request(
+        `http://localhost/api/werewolf/${wolf.slug}/characters/${encodeURIComponent(nullArtPlayer.id)}`,
+        { method: "HEAD" },
+      );
+      expect(negHead.status).toBe(404);
+      expect(negHead.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(negHead.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     } finally {
       if (prevJwtSecret === undefined) delete process.env.JWT_SECRET;
       else process.env.JWT_SECRET = prevJwtSecret;

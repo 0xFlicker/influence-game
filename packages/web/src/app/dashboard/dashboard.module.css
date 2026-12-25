@@ -26,6 +26,10 @@
 .mastheadSubline::after { content: attr(data-reserve-b); }
 .mastheadSublineText { min-height: 1.65rem; display: flex; align-items: center; }
 .mastheadWakeInline { display: grid; grid-template-columns: 1.65rem minmax(0, 1fr); align-items: center; gap: 10px; min-height: 1.65rem; color: #ebd2a2; }
+.mastheadWallet { margin-top: 10px; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: #e9d1aa; }
+.mastheadWalletAmount { font-variant-numeric: tabular-nums; font-weight: 600; color: #f4dfbd; }
+.mastheadWalletSep { color: #8a765a; }
+.mastheadWalletPass { color: #d6b579; }
 .skeletonAvatar { display: block; width: 64px; height: 64px; border-radius: 999px; background: #26211b; }
 .skeletonStack { display: grid; gap: 8px; min-width: 0; }
 .skeletonTitle { display: block; width: min(170px, 72%); height: 22px; border-radius: 4px; background: #2b251e; }
@@ -33,3 +37,13 @@
 .skeletonAction { display: block; width: 56px; height: 44px; border-radius: 3px; background: #221d18; border: 1px solid #3c3328; }
 .skeletonKind { display: block; width: 130px; height: 12px; border-radius: 4px; background: #27211a; }
 .skeletonHistoryTitle { display: block; width: min(260px, 82%); height: 20px; margin: 8px 0 7px; border-radius: 4px; background: #2d261f; }
+.agentActions { display: inline-flex; align-items: stretch; gap: 10px; flex-shrink: 0; }
+.edit, .brainButton { display: inline-flex; align-items: center; justify-content: center; gap: 6px; min-height: 44px; line-height: 1; transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
+.brainButton { min-width: 44px; padding: 10px 13px; border: 1px solid #8a765a; background: #17130de6; color: #e9d1aa; font-size: 14px; }
+.edit:hover, .brainButton:hover { border-color: #d6b579; background: #241d14; color: #f7efe2; }
+.brainBadge { display: inline-flex; min-width: 18px; height: 18px; align-items: center; justify-content: center; border-radius: 999px; background: #f2be5c; padding: 0 5px; font-size: 10px; font-weight: 700; line-height: 1; color: #16120c; font-variant-numeric: tabular-nums; }
+@media (max-width: 480px) {
+  .agent { grid-template-columns: auto minmax(0, 1fr); }
+  .agentActions { grid-column: 1 / -1; justify-content: flex-end; }
+  .skeletonAction { grid-column: 1 / -1; justify-self: end; }
+}

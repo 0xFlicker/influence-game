@@ -1,6 +1,7 @@
 "use client";
 
 import { AccountInferencePanel } from "./account-inference-panel";
+import { AdminBillingMarginPanel } from "./admin-billing-margin-panel";
 import { AdminPanel } from "./admin-panel";
 import { UserDirectory } from "./user-account-panel";
 import { SignupSettings, SignupCampaigns } from "./signup-admin-panel";
@@ -12,6 +13,7 @@ import { FreeQueuePanel } from "./free-queue-panel";
 import { AdminOwnerLearningReviews } from "./admin-owner-learning-reviews";
 import { AdminProviderHealth } from "./admin-provider-health-view";
 import { AdminModelLifecycle } from "./admin-model-lifecycle";
+import { AdminModelsPanel } from "./admin-models-panel";
 import { ShareAttributionPanel } from "./share-attribution-panel";
 import { type AdminTab } from "./admin-sections";
 
@@ -20,8 +22,10 @@ export function AdminTabs({ activeTab }: { activeTab: AdminTab }) {
     <div>
       {/* Tab content */}
       {activeTab === "inference" && <AccountInferencePanel />}
+      {activeTab === "billing" && <AdminBillingMarginPanel />}
       {activeTab === "games" && <AdminPanel />}
-      {activeTab === "providers" && <><AdminModelLifecycle /><AdminProviderHealth /></>}
+      {activeTab === "models" && <><AdminModelsPanel /><AdminModelLifecycle /></>}
+      {activeTab === "providers" && <AdminProviderHealth />}
       {activeTab === "reviews" && <AdminOwnerLearningReviews />}
       {activeTab === "seasons" && <SeasonAdminPanel />}
       {activeTab === "championships" && <ChampionshipAdminPanel />}

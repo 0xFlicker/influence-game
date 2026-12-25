@@ -3,11 +3,13 @@ import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
 import { apiFetch, listAgents, deleteAgent, type SavedAgent } from "@/lib/api";
+import { getAgentRosterQuota } from "@/lib/billing-api";
 import { useQuery } from "@tanstack/react-query";
 import { useAuth } from "@/hooks/use-auth";
 import { agentPreparationHref } from "@/lib/agent-entry";
 import { withManagementReturn } from "./agent-management-navigation";
 import { AgentList, agentNeedsAttention, agentActivity, agentHasFullBody } from "./agent-list";
+import { getAgentMemoryBadges, type AgentMemoryPendingBadge } from "@/lib/agent-memory-api";
 import styles from "./agent-workspace.module.css";
 import { AgentWorkspacePanel } from "./agent-workspace-panel";
 import { AgentGenerations, useAgentGenerations } from "./agent-generations";
@@ -45,6 +47,12 @@ export function AgentsContent() {
       return hasInFlightAgentWork || hasActiveGenerations ? 5000 : false;
     },
     refetchIntervalInBackground: false,
+    retry: false,
+  });
+  const rosterQuota = useQuery({
+    queryKey: ["agent-roster-quota", account?.id],
+    enabled: authenticated,
+    queryFn: ({ signal }) => getAgentRosterQuota(signal),
     retry: false,
   });
   const hadActiveGenerations = useRef(false);
@@ -86,6 +94,21 @@ export function AgentsContent() {
     drafts = collection.data?.drafts ?? [],
     loading = collection.isPending,
     error = collection.error?.message ?? generations.error?.message;
+  const [memoryBadges, setMemoryBadges] = useState<Record<string, AgentMemoryPendingBadge>>({});
+  useEffect(() => {
+    if (!authenticated) return;
+    let active = true;
+    getAgentMemoryBadges()
+      .then((badges) => {
+        if (active) setMemoryBadges(badges);
+      })
+      .catch(() => {
+        if (active) setMemoryBadges({});
+      });
+    return () => {
+      active = false;
+    };
+  }, [authenticated, agents.length]);
   const attention = agents.filter(agentNeedsAttention);
   const query = params.get("q") ?? "",
     attentionOnly = params.get("attention") === "1" && attention.length > 0;
@@ -106,7 +129,7 @@ export function AgentsContent() {
   }
   async function fetchAgents() {
     generations.refresh();
-    await collection.refetch();
+    await Promise.all([collection.refetch(), rosterQuota.refetch()]);
   }
   const restored = useRef(false);
   useEffect(() => {
@@ -261,7 +284,22 @@ export function AgentsContent() {
     <section className={styles.collection}>
       <Link href="/dashboard">← Dashboard</Link>
       <header className={styles.masthead}>
-        <h1>Your agents</h1>
+        <div className="flex flex-wrap items-baseline gap-3">
+          <h1>Your agents</h1>
+          {rosterQuota.data && !rosterQuota.data.unlimited && rosterQuota.data.limit !== null && (
+            <span className="text-xs font-mono text-text-secondary">
+              {rosterQuota.data.activeCount} / {rosterQuota.data.limit} slots
+              {!rosterQuota.data.canCreate && rosterQuota.data.planId === "free" && (
+                <>
+                  {" · "}
+                  <Link href="/pricing" className="influence-link font-sans">
+                    Upgrade for 10
+                  </Link>
+                </>
+              )}
+            </span>
+          )}
+        </div>
         {activityCount > 0 && (
           <button
             type="button"
@@ -328,6 +366,7 @@ export function AgentsContent() {
           <AgentList
             agents={filtered}
             returnPath={returnPath}
+            memoryBadges={memoryBadges}
             onEdit={edit}
             onDelete={(agent) => {
               setActionError(null);

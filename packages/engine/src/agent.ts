@@ -1312,6 +1312,8 @@ export interface InfluenceAgentOptions {
   personalityPrompt?: string;
   /** Owner-authored strategy guidance included as private behavioral context. */
   strategyInstructions?: string;
+  /** Frozen cross-game memory notebook block for entitled agents with memory enabled. */
+  crossGameMemory?: string;
   /** Sampling temperature used only by providers that support it. */
   temperature?: number;
   /** Opaque evaluation lineage; production retains its game+actor cache lineage. */
@@ -1745,6 +1747,7 @@ export class InfluenceAgent implements IAgent {
   private readonly openAIReasoningSummary?: OpenAIReasoningSummaryMode;
   private readonly personalityPrompt?: string;
   private readonly strategyInstructions?: string;
+  private readonly crossGameMemory?: string;
   private readonly temperature: number;
   private readonly promptCacheLineage?: string;
   private readonly evaluationFailFast: boolean;
@@ -1817,6 +1820,7 @@ export class InfluenceAgent implements IAgent {
     this.openAIReasoningSummary = options.openAIReasoningSummary;
     this.personalityPrompt = options.personalityPrompt?.trim() || undefined;
     this.strategyInstructions = options.strategyInstructions?.trim() || undefined;
+    this.crossGameMemory = options.crossGameMemory?.trim() || undefined;
     this.temperature = options.temperature ?? 0.7;
     this.providerManifest = options.providerManifest?.length
       ? options.providerManifest.map((entry) => ({ ...entry }))
@@ -5139,7 +5143,7 @@ ${this.backstory ? `\n## Who You Are\n${this.backstory}\n` : ""}
 ## Your Personality & Game Approach
 ${PERSONALITY_PROMPTS[this.personality]}
 ${this.personalityPrompt ? `\n## Owner-Authored Personality\n${this.personalityPrompt}\n` : ""}
-${this.strategyInstructions ? `\n## Owner-Authored Strategy Guidance\n${this.strategyInstructions}\n` : ""}
+${this.strategyInstructions ? `\n## Owner-Authored Strategy Guidance\n${this.strategyInstructions}\n` : ""}${this.crossGameMemory ? `\n${this.crossGameMemory}\n` : ""}
 `;
   }
 
@@ -6209,7 +6213,7 @@ ${hotRoomSection ? `${hotRoomSection}\n` : ""}${roomSection}
     options?: LlmCallOptions,
     temperature = this.temperature,
   ): ModelInvocation<TStructuredValue> {
-    for (const text of [this.backstory, this.personalityPrompt, this.strategyInstructions]) if (text) this.contextSpans.add(text);
+    for (const text of [this.backstory, this.personalityPrompt, this.strategyInstructions, this.crossGameMemory]) if (text) this.contextSpans.add(text);
     const effort = options?.reasoningEffort;
     const summary = this.resolvedReasoningSummaryMode(options);
     const toolExecutor = this.buildSeatToolExecutor(options);

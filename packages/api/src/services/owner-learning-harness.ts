@@ -97,6 +97,11 @@ export interface OwnerLearningPriorReviewSummary {
   appliedFields: string[];
 }
 
+export interface OwnerLearningMemoryNoteInput {
+  status: "approved" | "pending";
+  note: string;
+}
+
 export interface RunOwnerLearningHarnessInput {
   reviewId: string;
   analysisTrack: Exclude<OwnerLearningAnalysisTrack, "awaiting_evidence">;
@@ -104,6 +109,7 @@ export interface RunOwnerLearningHarnessInput {
   currentStrategyStyle: string | null;
   agentProfileContext?: OwnerLearningAgentProfileContext | null;
   priorReviews?: readonly OwnerLearningPriorReviewSummary[];
+  memoryNotes?: readonly OwnerLearningMemoryNoteInput[];
   evidence: OwnerLearningEvidenceProjection;
   checkpoint?: OwnerLearningCheckpoint | null;
   logicalCallCount?: number;
@@ -153,6 +159,7 @@ export async function runOwnerLearningHarness(
     reviewScope,
     ...(input.agentProfileContext ? { agentProfileContext: input.agentProfileContext } : {}),
     ...(input.priorReviews && input.priorReviews.length > 0 ? { priorReviews: input.priorReviews } : {}),
+    ...(input.memoryNotes && input.memoryNotes.length > 0 ? { memoryNotes: input.memoryNotes } : {}),
   };
 
   if (checkpoint.lastCompletedStage === "evidence_ready") {

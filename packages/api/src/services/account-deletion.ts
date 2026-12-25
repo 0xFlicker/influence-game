@@ -6,6 +6,11 @@ import { syncUserAuthSnapshotToCloud } from "./auth-state-sync.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import { isCloudWatchStateActive } from "../lib/aws-dynamodb-watch-state.js";
 import { purgeCloudWatchDataForDeletedAccount } from "./watch-tracking.js";
+import {
+  refreshCancelledWaitingLobbiesPostCommit,
+  teardownAccountBillingInTransaction,
+  type CancelledWaitingLobbyRef,
+} from "./account-billing-lifecycle.js";
 
 /** Close the account without archiving characters or changing accepted entries. */
 type Transaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -29,6 +34,7 @@ export async function countSysops(db: Pick<DrizzleDB, "execute">) {
 export async function finalizeDeletedAccountPostCommit(
   db: DrizzleDB,
   projectionTarget: DeletedAccountProjectionTarget,
+  cancelledWaitingGames: readonly CancelledWaitingLobbyRef[],
 ): Promise<void> {
   await Promise.all([
     syncUserAuthSnapshotToCloud(db, projectionTarget.userId, {
@@ -40,6 +46,7 @@ export async function finalizeDeletedAccountPostCommit(
       ...projectionTarget,
     }),
     purgeCloudWatchDataForDeletedAccount(projectionTarget.userId),
+    refreshCancelledWaitingLobbiesPostCommit(db, cancelledWaitingGames),
   ]);
 }
 
@@ -52,7 +59,7 @@ export async function deleteAccount(db: DrizzleDB, userId: string) {
     }
     return deleteAccountInTransactionWithProjectionTarget(tx, userId);
   });
-  await finalizeDeletedAccountPostCommit(db, outcome.projectionTarget);
+  await finalizeDeletedAccountPostCommit(db, outcome.projectionTarget, outcome.cancelledWaitingGames);
   return { deletedAt: outcome.deletedAt };
 }
 
@@ -65,7 +72,11 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   tx: Transaction,
   userId: string,
   operatorId?: string,
-): Promise<{ deletedAt: string; projectionTarget: DeletedAccountProjectionTarget }> {
+): Promise<{
+  deletedAt: string;
+  projectionTarget: DeletedAccountProjectionTarget;
+  cancelledWaitingGames: CancelledWaitingLobbyRef[];
+}> {
   const [user] = await tx.select().from(schema.users).where(eq(schema.users.id, userId)).for("no key update");
   if (!user) throw new Error("Account not found");
   const ownedAgents = await tx
@@ -78,7 +89,7 @@ export async function deleteAccountInTransactionWithProjectionTarget(
     previousHandle: user.handle,
     agentIds: ownedAgents.map((agent) => agent.id),
   };
-  if (user.deletedAt) return { deletedAt: user.deletedAt, projectionTarget };
+  if (user.deletedAt) return { deletedAt: user.deletedAt, projectionTarget, cancelledWaitingGames: [] };
   const [service] = await tx.select().from(schema.servicePrincipals).where(eq(schema.servicePrincipals.userId, userId));
   if (service) throw new ProtectedAccountError("Service accounts cannot use account deletion.");
   const deletedAt = new Date().toISOString();
@@ -137,7 +148,16 @@ export async function deleteAccountInTransactionWithProjectionTarget(
   await tx.update(schema.competitionReceipts).set({ ownerDisplayNameSnapshot: null }).where(eq(schema.competitionReceipts.ownerId, userId));
   await tx.update(schema.seasonHonors).set({ agentChampionOwnerNameSnapshot: null }).where(eq(schema.seasonHonors.agentChampionOwnerId, userId));
   await tx.update(schema.seasonHonors).set({ architectChampionOwnerNameSnapshot: null }).where(eq(schema.seasonHonors.architectChampionOwnerId, userId));
+  const billingTeardown = await teardownAccountBillingInTransaction(tx, {
+    userId,
+    reason: "account_deleted",
+    removeWaitingGuestSeats: false,
+  });
   fireAndForgetAsyncJob("account_deletion", userId, { delaySeconds: 2 });
   fireAndForgetDiscordRoleSync(userId, { delaySeconds: 2 });
-  return { deletedAt, projectionTarget };
+  return {
+    deletedAt,
+    projectionTarget,
+    cancelledWaitingGames: billingTeardown.cancelledWaitingGames,
+  };
 }

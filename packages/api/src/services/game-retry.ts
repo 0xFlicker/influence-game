@@ -10,6 +10,10 @@ import { getPersistedGameProjection } from "./game-projection-read-model.js";
 import { readWerewolfEvents } from "./werewolf-games.js";
 import { enqueueDiscordAnnouncement } from "./discord-announcement-jobs.js";
 import { purgeGameMemoryIndex } from "./game-memory-index.js";
+import {
+  refundFrontierSeatsOnGameCancelled,
+  transferGameCreditReservationsOnRetry,
+} from "./frontier-seat-billing.js";
 import { currentCaptureVersionFields, initialGameTranscriptStateValues } from "./transcript-capture.js";
 import { requestGameStart } from "./game-ownership.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
@@ -45,6 +49,24 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
       if (currentMatch?.gameId !== old.id) throw new ChampionshipError("This championship attempt has already been replaced; use the current match", 409);
     }
     if (!["suspended", "cancelled"].includes(old.status)) throw new ChampionshipError("Only failed or void games can be retried", 409);
+    if (!match && old.status === "cancelled") {
+      const refundedReservations = await tx
+        .select({ id: schema.creditReservations.id })
+        .from(schema.creditReservations)
+        .where(
+          and(
+            eq(schema.creditReservations.state, "refunded"),
+            sql`coalesce(${schema.creditReservations.metadata}->>'activeGameId', ${schema.creditReservations.metadata}->>'gameId') = ${old.id}`,
+          ),
+        )
+        .limit(1);
+      if (refundedReservations.length > 0) {
+        throw new ChampionshipError(
+          "This cancelled game's House Credits were already refunded; create a new game instead of retrying.",
+          409,
+        );
+      }
+    }
     const [sealed] = await tx.select().from(schema.gameCompletionSettlements).where(eq(schema.gameCompletionSettlements.gameId, old.id));
     const [result] = await tx.select().from(schema.gameResults).where(eq(schema.gameResults.gameId, old.id));
     if (sealed || result) throw new ChampionshipError("Gameplay already has a result. Retry settlement instead of replaying gameplay.", 409);
@@ -70,6 +92,7 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
     await purgeGameMemoryIndex(tx, old.id);
     let replacementGameId: string;
     if (match) {
+      await refundFrontierSeatsOnGameCancelled(tx, { gameId: old.id, reason: "game_retry" });
       if (match.status === "completed") throw new ChampionshipError("Scored matches require result correction", 409);
       await tx.update(schema.championshipMatches).set({ gameId: null, status: "scheduled" }).where(eq(schema.championshipMatches.id, match.id));
       await tx.insert(schema.championshipMatchAttempts).values({ gameId: old.id, matchId: match.id, seatPrefix: match.id }).onConflictDoNothing();
@@ -109,9 +132,15 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
           const { id: _id, agentProfileId: _profile, contentRevisionId: _revision, ...houseCharacter } = originalPlayer;
           return { id: player.id, gameId: replacementGameId, agentProfileId: player.agentProfileId ?? null,
             modelPreference: originalSeat?.modelPreference ?? "default",
+            authorizedFrontierCredits: originalSeat?.authorizedFrontierCredits ?? null,
             houseCharacter: player.agentProfileId ? null : houseCharacter };
         }));
       } else await tx.insert(schema.gameTranscriptStates).values(initialGameTranscriptStateValues(replacementGameId));
+      await transferGameCreditReservationsOnRetry(tx, {
+        originalGameId: old.id,
+        replacementGameId,
+        seatIdMap: ids,
+      });
       await queueEpisodeCopy(tx, replacementGameId);
     }
     const [record] = await tx.insert(schema.gameRetries).values({ originalGameId, replacementGameId, actorId, createdAt: now }).returning();

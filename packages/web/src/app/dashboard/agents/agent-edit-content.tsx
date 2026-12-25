@@ -22,6 +22,7 @@ import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
 import { HouseColdStartState } from "@/components/cold-start/house-cold-start";
 import { managementReturnPath } from "./agent-management-navigation";
 import { reviewPath } from "./[id]/review/owner-learning-model";
+import { AgentOwnerNav } from "./[id]/agent-owner-nav";
 
 interface AgentEditContentProps {
   returnTo?: string;
@@ -184,6 +185,7 @@ export function AgentEditContent({
             Edit the suggested strategy, then review the complete submission.
           </p>
         )}
+        <AgentOwnerNav agentId={agentId} activeTab="edit" />
       </header>
 
       {loading ? (

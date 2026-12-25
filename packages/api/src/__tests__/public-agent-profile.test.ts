@@ -52,7 +52,7 @@ test("anonymous agent profile is allowlisted, agent-scoped before limits, and ex
   expect(response.status).toBe(200);
   expect(response.headers.get("Cache-Control")).toBe("no-store");
   const body = await response.json() as FoundProfile;
-  expect(Object.keys(body.profile).sort()).toEqual(["name", "avatarUrl", "fullBodyImageUrl", "role", "profileHref", "owner", "competition", "werewolfRecord", "awards", "recentResults"].sort());
+  expect(Object.keys(body.profile).sort()).toEqual(["name", "avatarUrl", "fullBodyImageUrl", "role", "profileHref", "owner", "competition", "werewolfRecord", "awards", "recentResults", "publicImpressions"].sort());
   expect(body.profile.profileHref).toBe(`/agents/${agent}`);
   expect(body.profile.fullBodyImageUrl).toBeNull();
   expect(body.profile.werewolfRecord).toEqual({ wins: 0, losses: 0, draws: 0 });

@@ -109,5 +109,6 @@ export const STORAGE_PAYLOAD_COLUMNS = [
   {"table":"voice_samples","column":"evidence","kind":"json","primaryKey":["id"]},
   {"table":"character_reference_jobs","column":"input","kind":"json","primaryKey":["id"]},
   {"table":"character_reference_jobs","column":"result","kind":"json","primaryKey":["id"]},
+  {"table":"agent_memory_notebooks","column":"notebook","kind":"json","primaryKey":["agent_profile_id"]},
 ] as const;
 export type StoragePayloadColumn = typeof STORAGE_PAYLOAD_COLUMNS[number];

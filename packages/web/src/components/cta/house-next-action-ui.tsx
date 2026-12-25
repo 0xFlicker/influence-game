@@ -3,6 +3,8 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { reviewEntryPath, reviewPath } from "@/app/dashboard/agents/[id]/review/owner-learning-model";
+import { formatProductionTaskSummary } from "@/components/billing/production-tasks-modal";
+import { gameReplayHref } from "@/lib/game-links";
 import { captureProductEvent } from "@/lib/product-analytics";
 import {
   detectPushEnvironment,
@@ -10,13 +12,13 @@ import {
   type PushPermissionState,
 } from "@/lib/browser-notifications";
 import type { HouseNextAction } from "./house-next-action-model";
-import { useHouseNextAction } from "./house-next-action-provider";
+import { useHouseNextAction } from "./house-next-action-context";
 import { NotificationPermissionOverlay } from "./notification-permission-overlay";
 import styles from "./house-next-action.module.css";
 
 type OptInPhase = "idle" | "priming" | "quiet_blocked" | "subscribed" | "denied" | "ios_steps" | "error";
 
-function HouseNextActionCard({
+export function HouseNextActionCard({
   action,
   placement,
   onOpenSettings,
@@ -36,9 +38,12 @@ function HouseNextActionCard({
   const permissionBeforeAttemptRef = useRef<PushPermissionState>("default");
   const shownRef = useRef<string | null>(null);
 
-  const actionKey = action.kind === "coaching_review"
-    ? `${action.kind}:${action.agentProfileId}:${action.gameKind}`
-    : action.kind;
+  const actionKey =
+    action.kind === "coaching_review"
+      ? `${action.kind}:${action.agentProfileId}:${action.gameKind}`
+      : action.kind === "production_tasks"
+        ? action.dismissKey
+        : action.kind;
 
   useEffect(() => {
     if (shownRef.current === actionKey) return;
@@ -80,6 +85,145 @@ function HouseNextActionCard({
   }, [action.kind, ctx, optInPhase]);
 
   const containerClass = placement === "dock" ? styles.dock : styles.inline;
+
+  if (action.kind === "production_tasks") {
+    const task = action.primaryTask;
+    const otherActiveCount = Math.max(0, action.activeCount - 1);
+    const summaryText = formatProductionTaskSummary(task);
+
+    if (task.status === "active") {
+      return (
+        <section
+          ref={sectionRef}
+          className={containerClass}
+          data-testid={`house-cta-${placement}`}
+          data-cta-kind={action.kind}
+          data-variant="prominent"
+          role="status"
+          aria-live="polite"
+        >
+          <div className={styles.copy}>
+            <p className={styles.eyebrow}>✨ Production in progress</p>
+            <h2 className={styles.title}>
+              {task.gameTitle}
+              {otherActiveCount > 0 ? ` (+${otherActiveCount} more)` : ""}
+            </h2>
+            <p className={styles.body}>{summaryText}</p>
+          </div>
+          <div className={styles.actions}>
+            <button
+              type="button"
+              className={styles.primary}
+              onClick={() => {
+                captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, state: "active" });
+                ctx?.openProductionTasks();
+              }}
+            >
+              {action.totalCount > 1 ? `View tasks (${action.totalCount})` : "View tasks"}
+            </button>
+          </div>
+        </section>
+      );
+    }
+
+    if (task.status === "ready") {
+      return (
+        <section
+          ref={sectionRef}
+          className={containerClass}
+          data-testid={`house-cta-${placement}`}
+          data-cta-kind={action.kind}
+          data-variant="prominent"
+          role="status"
+          aria-live="polite"
+        >
+          <div className={styles.copy}>
+            <p className={styles.eyebrow}>✨ Production ready</p>
+            <h2 className={styles.title}>{task.gameTitle} is ready to watch</h2>
+            <p className={styles.body}>{summaryText}</p>
+          </div>
+          <div className={styles.actions}>
+            <Link
+              href={gameReplayHref(task.gameSlug)}
+              className={styles.primary}
+              onClick={() => {
+                captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, state: "ready" });
+                ctx?.dismissAction(action);
+              }}
+            >
+              Watch replay →
+            </Link>
+            {action.totalCount > 1 && (
+              <button
+                type="button"
+                className={styles.secondary}
+                onClick={() => {
+                  captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, state: "tasks" });
+                  ctx?.openProductionTasks();
+                }}
+              >
+                View tasks
+              </button>
+            )}
+            <button
+              type="button"
+              className={styles.secondary}
+              onClick={() => ctx?.dismissAction(action)}
+            >
+              Dismiss
+            </button>
+          </div>
+        </section>
+      );
+    }
+
+    // task.status === "failed" (or reconciling)
+    return (
+      <section
+        ref={sectionRef}
+        className={containerClass}
+        data-testid={`house-cta-${placement}`}
+        data-cta-kind={action.kind}
+        data-variant="prominent"
+        role="status"
+        aria-live="polite"
+      >
+        <div className={styles.copy}>
+          <p className={styles.eyebrow}>
+            {task.reconciling ? "✨ Production reconciling" : "✨ Production incomplete"}
+          </p>
+          <h2 className={styles.title}>{task.gameTitle}</h2>
+          <p className={styles.body}>
+            {summaryText} ·{" "}
+            {task.reconciling
+              ? "Checking final status."
+              : task.refundedAutomatically
+                ? "Credits refunded automatically."
+                : "Open tasks to inspect or retry."}
+          </p>
+        </div>
+        <div className={styles.actions}>
+          <button
+            type="button"
+            className={styles.primary}
+            onClick={() => {
+              captureProductEvent("house_cta_clicked", { cta_id: action.kind, placement, state: "failed" });
+              ctx?.openProductionTasks();
+            }}
+          >
+            View tasks
+          </button>
+          <button
+            type="button"
+            className={styles.secondary}
+            onClick={() => ctx?.dismissAction(action)}
+          >
+            Dismiss
+          </button>
+        </div>
+      </section>
+    );
+  }
 
   if (optInPhase === "subscribed") {
     return (

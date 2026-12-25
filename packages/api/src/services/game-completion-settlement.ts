@@ -20,6 +20,11 @@ import {
 } from "./competition-completion.js";
 import { ensureWaitingPostgameMediaRow } from "./postgame-media-coordinator.js";
 import { purgeGameMemoryIndex } from "./game-memory-index.js";
+import { settleFrontierSeatsOnGameCompleted } from "./frontier-seat-billing.js";
+import {
+  dispatchAgentMemoryCompactionWakeups,
+  enqueueAgentMemoryCompactionsInTransaction,
+} from "./agent-memory.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { serializeTranscriptEntry } from "./transcript-serialization.js";
 import {
@@ -855,6 +860,7 @@ export async function settleCapturedGameCompletion(
 ): Promise<SettleCapturedGameCompletionResult> {
   try {
     let completedOwnerUserIds: string[] = [];
+    let compactionJobIds: string[] = [];
     const txOutcome: SettleCapturedGameCompletionResult = await db.transaction(async (tx): Promise<SettleCapturedGameCompletionResult> => {
       const settlement = (await tx.select()
         .from(schema.gameCompletionSettlements)
@@ -1183,6 +1189,8 @@ export async function settleCapturedGameCompletion(
         );
       }
 
+      await settleFrontierSeatsOnGameCompleted(tx, { gameId, gameKind: "influence" });
+      compactionJobIds = await enqueueAgentMemoryCompactionsInTransaction(tx, { gameId, gameKind: "influence" });
       await purgeGameMemoryIndex(tx, gameId);
       await enqueueDiscordAnnouncement(tx, gameId, "finish");
       const notificationHook = await enqueueInfluenceCompletionNotificationsInTransaction(tx, {
@@ -1279,6 +1287,9 @@ export async function settleCapturedGameCompletion(
         }),
       };
     });
+    if (compactionJobIds.length > 0) {
+      dispatchAgentMemoryCompactionWakeups(compactionJobIds);
+    }
     if (completedOwnerUserIds.length > 0) {
       await maybeEnqueueThreeGameReviewReminders(db, {
         gameId,

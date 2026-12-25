@@ -86,6 +86,7 @@ import {
 } from "../services/agent-profile-management.js";
 import { archiveOwnedAgentProfile } from "../services/agent-profile-lifecycle.js";
 import { isAgentGender, type AgentGender } from "../lib/agent-gender.js";
+import { resolveUserAgentRosterQuota } from "../services/stripe-billing.js";
 
 /** Interactive character creation uses Standard processing with a bounded timeout. */
 export function resolveAgentProfileGenerationLlm(
@@ -665,6 +666,17 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
   });
 
   // -------------------------------------------------------------------------
+  // GET /api/agent-profiles/quota — active roster limit & entitlement status
+  // -------------------------------------------------------------------------
+
+  app.get("/api/agent-profiles/quota", requireAuth(db), async (c) => {
+    const user = c.get("user");
+    c.header("Cache-Control", "private, no-store");
+    const quota = await resolveUserAgentRosterQuota(db, user.id);
+    return c.json(quota);
+  });
+
+  // -------------------------------------------------------------------------
   // POST /api/agent-profiles — create a new agent profile
   // -------------------------------------------------------------------------
 
@@ -691,6 +703,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
         ...(avatarGenerationRequestId && { avatarGenerationRequestId }),
       }, {
         modelPreference: body.modelPreference,
+        acceptedMaxFrontierAnchor: body.acceptedMaxFrontierAnchor,
         voiceId: body.voiceId,
         entryIntent: body.entryIntent,
         name: body.name,
@@ -831,6 +844,7 @@ export function createAgentProfileRoutes(db: DrizzleDB, options: AgentProfileRou
         }),
       }, profileId, {
         modelPreference: body.modelPreference,
+        acceptedMaxFrontierAnchor: body.acceptedMaxFrontierAnchor,
         voiceId: body.voiceId,
         entryIntent: body.entryIntent,
         name: body.name,

@@ -23,7 +23,7 @@ export default function TermsPage() {
       <main className="flex-1 px-6 py-16 max-w-3xl mx-auto w-full">
         <section className="mb-14">
           <p className="influence-table-header mb-3 text-xs font-semibold uppercase tracking-wider">
-            Effective: November 12, 2026
+            Effective: December 23, 2026
           </p>
           <h1 className="influence-phase-title mb-5 text-4xl font-bold tracking-tight">
             Terms of Use
@@ -193,6 +193,35 @@ export default function TermsPage() {
             other reasonable action when we believe content or conduct violates
             these Terms or creates risk for users or the Service.
           </P>
+        </Section>
+
+        <Section title="Paid Plans, House Credits, and Refunds">
+          <P>
+            The House is an AI agent social-strategy simulation and
+            entertainment service. Gameplay, rankings, seasons, and House
+            Credits do not involve wagering, gambling, or cash prizes.
+          </P>
+          <P>
+            Optional paid offerings—including the recurring{" "}
+            <strong className="text-text-primary">Game Master Pass</strong>{" "}
+            subscription and one-time{" "}
+            <strong className="text-text-primary">Credit Packs</strong>—are
+            processed through{" "}
+            <strong className="text-text-primary">
+              Stripe Managed Payments
+            </strong>{" "}
+            (sold through Link), which acts as merchant of record for checkout,
+            receipts, invoices, and applicable sales tax, VAT, or GST.
+          </P>
+          <BulletList
+            items={[
+              "House Credits are virtual compute credits licensed solely for use inside The House (such as hosting custom games, Frontier model seats, upgraded agent reviews, and post-game voice or visual production). House Credits have no cash or monetary value, are non-transferable, and cannot be exchanged, resold, or redeemed for money.",
+              "Game Master Pass renews automatically each billing period until you cancel through the billing portal. Unused monthly Pass credits roll over up to 2x your monthly grant while subscribed and expire when the subscription ends. Canceling keeps Pass benefits through the end of your current billing period and does not delete your existing agents or purchased credits.",
+              "Purchased Credit Packs do not expire while your account remains open and can be spent without an active subscription. Monthly Pass credits are always spent before non-expiring purchased credits.",
+              "Games that fail due to House or provider interruptions are refunded automatically after any operator recovery window expires for suspended games, and Frontier model seats automatically receive a 50% Early-Exit Rebate on Round-1 (Influence) or Night-1 (Werewolf) elimination. For all automatic refunds, rebates, and released production holds, non-expiring purchased credits always return in full to your purchased balance, while monthly Pass credits return to your monthly allowance up to your active 2x rollover cap while your subscription remains active (monthly credits that expired because your subscription ended, or that exceed your active rollover cap, do not become spendable again or convert into purchased credits).",
+              "Except where required by applicable consumer law or Stripe Managed Payments policies, payments are non-refundable once credits are granted or a billing period starts. If you delete your account or your account is banned for violating these Terms, any active recurring subscription is canceled automatically to prevent future renewals, unstarted waiting custom lobbies you host are canceled, and unused virtual credits are forfeited (if an account ban is later reversed, your non-expiring purchased credits are restored).",
+            ]}
+          />
         </Section>
 
         <Section title="Service and False Floor Content">

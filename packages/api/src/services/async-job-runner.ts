@@ -89,6 +89,11 @@ import {
   syncUserAuthSnapshotToCloud,
 } from "./auth-state-sync.js";
 import { claimVisualMediaJob, executeVisualMediaJob } from "./visual-media-worker.js";
+import {
+  claimAgentMemoryCompactionJob,
+  createOpenAIAgentMemoryCompactionProvider,
+  runClaimedAgentMemoryCompactionJobWithHeartbeat,
+} from "./agent-memory.js";
 
 const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   ...puzzlerLibraryJobKinds,
@@ -118,6 +123,7 @@ const VALID_JOB_KINDS = new Set<AsyncJobKind>([
   "auth_state_snapshot_sync",
   "auth_state_owner_learning_sync",
   "web_push_delivery",
+  "agent_memory_compaction",
   "watch_state_flush",
 ]);
 
@@ -624,16 +630,28 @@ export async function executeAsyncJob(
         await enqueueAsyncJobIfConfigured("visual_repair", activeLease.id, { delaySeconds });
       } else {
         const [remaining] = await db
-          .select({ id: schema.visualRepairJobs.id })
+          .select({
+            id: schema.visualRepairJobs.id,
+            status: schema.visualRepairJobs.status,
+            leaseUntil: schema.visualRepairJobs.leaseUntil,
+          })
           .from(schema.visualRepairJobs)
           .where(
             sql`${schema.visualRepairJobs.status} = 'queued' OR (${schema.visualRepairJobs.status} IN ('rendering', 'verifying') AND (${schema.visualRepairJobs.leaseUntil} IS NULL OR ${schema.visualRepairJobs.leaseUntil}::timestamptz <= now()))`,
           )
-          .orderBy(asc(schema.visualRepairJobs.createdAt), asc(schema.visualRepairJobs.id))
+          .orderBy(
+            sql`CASE WHEN ${schema.visualRepairJobs.status} = 'queued' AND ${schema.visualRepairJobs.leaseUntil} IS NOT NULL AND ${schema.visualRepairJobs.leaseUntil}::timestamptz > now() THEN 1 ELSE 0 END ASC`,
+            sql`CASE WHEN ${schema.visualRepairJobs.status} = 'queued' AND ${schema.visualRepairJobs.leaseUntil} IS NOT NULL AND ${schema.visualRepairJobs.leaseUntil}::timestamptz > now() THEN ${schema.visualRepairJobs.leaseUntil}::timestamptz ELSE ${schema.visualRepairJobs.createdAt}::timestamptz END ASC`,
+            asc(schema.visualRepairJobs.id),
+          )
           .limit(1);
         if (remaining) {
+          const deferredDelay =
+            remaining.status === "queued" && remaining.leaseUntil
+              ? leaseFollowUpDelaySeconds(remaining.leaseUntil)
+              : null;
           await enqueueAsyncJobIfConfigured("visual_repair", remaining.id, {
-            delaySeconds: job ? 1 : 2,
+            delaySeconds: deferredDelay ?? (job ? 1 : 2),
           });
         }
       }
@@ -1516,6 +1534,30 @@ export async function executeAsyncJob(
         kind: envelope.kind,
         targetId: envelope.targetId,
         status: "processed",
+      };
+    }
+
+    case "agent_memory_compaction": {
+      if (!isOpenAIAuthConfigured()) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "disabled_or_unconfigured" };
+      }
+      // Construct provider BEFORE claiming so invalid OIDC configuration fails clearly
+      // without stranding a claimed job under an active lease or consuming an attempt.
+      const provider = createOpenAIAgentMemoryCompactionProvider();
+      const claim = await claimAgentMemoryCompactionJob(db, {
+        targetJobId: envelope.targetId,
+      });
+      if (!claim) {
+        return { kind: envelope.kind, targetId: envelope.targetId, status: "idle" };
+      }
+      const outcome = await runClaimedAgentMemoryCompactionJobWithHeartbeat(db, claim, {
+        provider,
+        signal,
+      });
+      return {
+        kind: envelope.kind,
+        targetId: envelope.targetId,
+        status: outcome.status,
       };
     }
 

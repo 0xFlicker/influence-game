@@ -26,7 +26,10 @@ import {
 } from "./owned-seat-projection.js";
 import { SCREENING_POLICY_VERSION } from "./agent-screening-policy.js";
 import { normalizeModelPreference } from "@influence/engine/game-model-routing";
-import { currentPublishedModelPreference } from "./model-lifecycle-settings.js";
+import {
+  currentPublishedModelPreference,
+  resolvePublishedModelPreferenceFrontierAnchor,
+} from "./model-lifecycle-settings.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
   deriveTransparentAvatarForAcceptedProfile,
@@ -225,12 +228,31 @@ async function publishScreenedAgentOnce(db: DrizzleDB, revisionId: string) {
       .set({ failureCode: null })
       .where(eq(schema.agentScreenings.id, screening.id));
     await publishContentImages(tx, revision.snapshot);
+    const submittedModelPreference = normalizeModelPreference(
+      revision.snapshot.modelPreference ?? profile.modelPreference,
+    );
+    const publishedModelPreference = await currentPublishedModelPreference(
+      tx,
+      profile.modelPreference,
+      submittedModelPreference,
+      revision.createdAt,
+    );
+    const publishedAnchor = resolvePublishedModelPreferenceFrontierAnchor({
+      savedPreference: profile.modelPreference,
+      savedAnchor: profile.modelPreferenceMaxFrontierAnchor,
+      submittedPreference: submittedModelPreference,
+      publishedPreference: publishedModelPreference,
+      snapshotAnchor:
+        typeof (revision.snapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor === "number"
+          ? ((revision.snapshot as Record<string, unknown>).modelPreferenceMaxFrontierAnchor as number)
+          : undefined,
+    });
     const [accepted] = await tx
       .update(schema.agentProfiles)
       .set({
         ...content,
-        modelPreference: await currentPublishedModelPreference(tx, profile.modelPreference,
-          normalizeModelPreference(revision.snapshot.modelPreference ?? profile.modelPreference), revision.createdAt),
+        modelPreference: publishedModelPreference,
+        modelPreferenceMaxFrontierAnchor: publishedAnchor,
         contentRevisionId: revisionId,
         moderationVersion: profile.moderationVersion + 1,
         updatedAt: new Date().toISOString(),
