@@ -6,6 +6,11 @@ import {
   DATABASE_STATE_HEADER,
   databaseWakingResponse,
 } from "../middleware/database-wake.js";
+import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
+import {
+  readPublicBillingCatalogProjection,
+  type PublicProjectionStore,
+} from "../services/public-read-projections.js";
 import { requireAccountAdmin } from "../services/account-spending.js";
 import { GenerationAdmissionError } from "../services/generation-admission-error.js";
 import {
@@ -24,7 +29,6 @@ import {
   createStripeBillingClient,
   grantAdminCompPass,
   handleStripeWebhook,
-  listBillingCatalog,
   readUserBillingSummary,
   resolveStripeRuntimeConfig,
   revokeAdminCompPass,
@@ -39,6 +43,7 @@ export interface BillingRoutesOptions {
   resolveWebBaseUrl?: () => string;
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
   onDatabaseWakeFailure?: () => void;
+  store?: PublicProjectionStore;
 }
 
 function defaultResolveWebBaseUrl(
@@ -150,15 +155,22 @@ export function createBillingRoutes(
   });
 
   // Public catalog read (safe metadata only — zero secrets).
+  // Reads from S3 public projection first (0 DB queries on hit) and combines
+  // with live runtime Stripe config flags.
   app.get("/api/billing/catalog", async (c) => {
     c.header("Cache-Control", "public, max-age=60");
     const config = getConfig();
-    const items = await listBillingCatalog(db, config.mode);
+    const result = await readPublicBillingCatalogProjection(db, config.mode, {
+      ...(options.ensureDatabaseReady ? { ensureDatabaseReady: options.ensureDatabaseReady } : {}),
+      ...(options.store ? { store: options.store } : {}),
+    });
+    c.header(PROJECTION_HEADER, result.source);
+    c.header(DATABASE_STATE_HEADER, result.dbState);
     return c.json({
       stripeConfigured: config.configured,
       checkoutConfigured: config.webhookConfigured,
       stripeMode: config.mode,
-      items,
+      items: result.data,
     });
   });
 
@@ -346,7 +358,12 @@ export function createBillingRoutes(
     await requireAccountAdmin(db, c.get("user").id);
     const config = getConfig();
     const client = getStripeClient(config);
-    const result = await syncBillingCatalogFromStripe(db, client, config.mode);
+    const result = await syncBillingCatalogFromStripe(
+      db,
+      client,
+      config.mode,
+      options.store ? { projectionStore: options.store } : {},
+    );
     return c.json(result);
   });
 

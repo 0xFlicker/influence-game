@@ -128,3 +128,44 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
     return { gameId: game.id, throughSequence, phaseStartSequence, status: game.status, finished, watchState, frames: frames ?? [], messages };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
 }
+
+export type GamePresentationSnapshot = NonNullable<Awaited<ReturnType<typeof readGamePresentation>>>;
+
+/**
+ * Slices a completed-game `afterSequence = 0` presentation snapshot to any
+ * `afterSequence >= 0` with exact field and ordering parity to
+ * `readGamePresentation(db, idOrSlug, afterSequence)`.
+ *
+ * Returns `null` when the snapshot cannot be sliced safely without hitting
+ * PostgreSQL (for example, a non-finished snapshot whose `throughSequence` is
+ * behind `afterSequence`, or a snapshot missing explicit
+ * `firstDurableEventSequence` anchors).
+ */
+export function sliceCompletedGamePresentation(
+  payload: GamePresentationSnapshot,
+  afterSequence: number,
+): GamePresentationSnapshot | null {
+  if (afterSequence === 0) return payload;
+  if (afterSequence > payload.throughSequence) {
+    if (payload.finished) {
+      throw new Error("Presentation cursor is ahead of the released history");
+    }
+    return null;
+  }
+  const hasExplicitMessageSequences = payload.messages.every(
+    (row) =>
+      row.entry.firstDurableEventSequence === null
+      || (typeof row.entry.firstDurableEventSequence === "number"
+        && Number.isSafeInteger(row.entry.firstDurableEventSequence)),
+  );
+  if (!hasExplicitMessageSequences) return null;
+  return {
+    ...payload,
+    frames: payload.frames.filter((frame) => frame.sequence > afterSequence),
+    messages: payload.messages.filter(
+      (row) =>
+        typeof row.entry.firstDurableEventSequence === "number"
+        && row.entry.firstDurableEventSequence > afterSequence,
+    ),
+  };
+}

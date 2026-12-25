@@ -23,6 +23,7 @@ import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createAudioRoutes } from "../routes/audio.js";
 import { createAuthRoutes } from "../routes/auth.js";
+import { createBillingRoutes } from "../routes/billing.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
 import { createEpisodeRoutes } from "../routes/episodes.js";
 import { createFreeQueueRoutes } from "../routes/free-queue.js";
@@ -37,6 +38,7 @@ import { createPublicPlayerRoutes } from "../routes/public-players.js";
 import {
   MUTABLE_PUBLIC_CACHE_CONTROL,
   PROJECTION_HEADER,
+  REPLAY_PUBLIC_CACHE_CONTROL,
 } from "../lib/public-projection-http.js";
 import { createSeasonRoutes } from "../routes/seasons.js";
 import { createVisualRoutes } from "../routes/visual.js";
@@ -93,8 +95,12 @@ import {
 } from "../services/public-read-projections.js";
 import { CognitiveArtifactReadModel } from "../services/cognitive-artifact-read-model.js";
 import { getGameCostDetail } from "../services/provider-cost-accounting";
+import { readGamePresentation } from "../services/game-presentation.js";
 import { retryFailedGame } from "../services/game-retry.js";
 import { getGameWatchReplayFrames } from "../services/game-watch-state.js";
+import { syncBillingCatalogFromStripe, type StripeBillingClient } from "../services/stripe-billing.js";
+import { appendGameEvents } from "../services/game-events.js";
+import { GameState, Phase, projectViewerDecisionEvent } from "@influence/engine";
 import { GAME_WATCH_STATE_SUMMARY_SCHEMA_VERSION, refreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
 import { listHouseGames } from "../services/house-game-access.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
@@ -117,6 +123,7 @@ import {
 } from "../services/werewolf-presentation.js";
 import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { setupTestDB } from "./test-utils.js";
+import { insertOwner } from "./durable-run-test-utils.js";
 
 const GAME_UUID = "11111111-1111-4111-8111-111111111111";
 const WAITING_UUID = "22222222-2222-4222-8222-222222222222";
@@ -4400,5 +4407,615 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(retryOutcome.kind).toBe("public_projection_refresh");
     expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).not.toBeNull();
     expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "episode"))).not.toBeNull();
+  });
+
+  test("warms the full opening-cast card-portraits map on first miss so all 4 players (cutout + portrait) hit S3 with 0 DB queries, and preserves card-portraits on player_profile_updated", async () => {
+    await seedPublicHouseData();
+    const agentId = "aaaa1111-1111-4111-8111-111111111111";
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: "admin-1",
+      name: "Mira Vance",
+      personality: "strategic",
+      personaKey: "strategic",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await db
+      .update(schema.gamePlayers)
+      .set({
+        agentProfileId: agentId,
+        userId: "admin-1",
+        persona: JSON.stringify({
+          name: "Mira Vance",
+          avatarUrl: "/avatars/personas/observer.png",
+          personaKey: "observer",
+        }),
+      })
+      .where(eq(schema.gamePlayers.id, "player-1"));
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "player-2",
+        gameId: GAME_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Dorian Slate",
+          avatarUrl: "/avatars/personas/observer.png",
+          personaKey: "observer",
+        }),
+        joinedAt: "2026-12-01T00:01:00.000Z",
+      },
+      {
+        id: "player-3",
+        gameId: GAME_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Sable Reed", personaKey: "strategic" }),
+        joinedAt: "2026-12-01T00:02:00.000Z",
+      },
+      {
+        id: "player-4",
+        gameId: GAME_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Kestrel Vale", personaKey: "loyalist" }),
+        joinedAt: "2026-12-01T00:03:00.000Z",
+      },
+    ]);
+
+    let wakes = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakes += 1;
+        return "woken" as const;
+      },
+    };
+    const entryApp = createGameEntryRoutes(db, wakeOpts);
+
+    // Single cold miss on player-1 cutout wakes DB once and warms all 8 opening-cast slots.
+    const first = await entryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(first.status).toBe(404);
+    expect(first.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(1);
+
+    // Every remaining player + kind hits S3 with 0 DB queries and 0 wakes.
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), wakeOpts);
+    for (const [playerId, kind, expectedStatus] of [
+      ["player-1", "cutout", 404],
+      ["player-1", "portrait", 200],
+      ["player-2", "cutout", 404],
+      ["player-2", "portrait", 200],
+      ["player-3", "cutout", 404],
+      ["player-3", "portrait", 404],
+      ["player-4", "cutout", 404],
+      ["player-4", "portrait", 404],
+    ] as const) {
+      const url = `http://localhost/api/game-entries/gilded-alibi/card/portrait/${playerId}${kind === "cutout" ? "?kind=cutout" : ""}`;
+      const res = await zeroEntryApp.request(url);
+      expect(res.status).toBe(expectedStatus);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      if (expectedStatus === 200) {
+        expect(res.headers.get("Content-Type")).toBe("image/png");
+        expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(100);
+      }
+    }
+    expect(wakes).toBe(1);
+
+    // Owner display-name edit (player_profile_updated) must NOT purge card-portraits.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "player_profile_updated", userId: "admin-1" },
+      { store },
+    );
+    expect(
+      await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
+    ).not.toBeNull();
+    const afterOwnerRename = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1",
+    );
+    expect(afterOwnerRename.status).toBe(200);
+    expect(afterOwnerRename.headers.get(PROJECTION_HEADER)).toBe("hit");
+
+    // Agent profile edit (agent_profile_updated) still purges card-portraits.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "agent_profile_updated", agentId },
+      { store },
+    );
+    expect(
+      await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
+    ).toBeNull();
+
+    // Idle public waiting lobby also warms all opening-cast slots on first miss.
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "wait-p1",
+        gameId: WAITING_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Wait One",
+          avatarUrl: "/avatars/personas/observer.png",
+          personaKey: "observer",
+        }),
+        joinedAt: "2026-12-02T00:00:00.000Z",
+      },
+      {
+        id: "wait-p2",
+        gameId: WAITING_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Wait Two", personaKey: "strategic" }),
+        joinedAt: "2026-12-02T00:01:00.000Z",
+      },
+    ]);
+    const idleFirst = await entryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p1?kind=cutout",
+    );
+    expect(idleFirst.status).toBe(404);
+    expect(wakes).toBe(2);
+
+    const idlePortraitHit = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p1",
+    );
+    expect(idlePortraitHit.status).toBe(200);
+    expect(idlePortraitHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(idlePortraitHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const idleSiblingHit = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p2?kind=cutout",
+    );
+    expect(idleSiblingHit.status).toBe(404);
+    expect(idleSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(wakes).toBe(2);
+  });
+
+  test("serves completed /api/games/:id/presentation and /replay-watch-frames for afterSequence > 0 (+ compact=1 + limit) from S3 with exact Postgres parity and 0 DB queries", async () => {
+    await seedPublicHouseData();
+    const formatGameId = "77777777-7777-4777-8777-777777777771";
+    const formatSlug = "silver-velvet-crown";
+    await db.insert(schema.games).values({
+      id: formatGameId,
+      slug: formatSlug,
+      gameKind: "influence",
+      gameKernel: "format",
+      status: "completed",
+      trackType: "custom",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-05T10:00:00.000Z",
+      endedAt: "2026-12-05T11:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "fp-a",
+        gameId: formatGameId,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Aurelia",
+          personality: "Calculated strategist",
+          personaKey: "strategic",
+        }),
+        joinedAt: "2026-12-05T10:00:01.000Z",
+      },
+      {
+        id: "fp-b",
+        gameId: formatGameId,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Bastian",
+          personality: "Charming diplomat",
+          personaKey: "diplomatic",
+        }),
+        joinedAt: "2026-12-05T10:00:02.000Z",
+      },
+    ]);
+    const ownerEpoch = await insertOwner(db, formatGameId);
+    const turnId = "77777777-7777-4777-8777-777777777772";
+    const hash = `sha256:${"2".repeat(64)}`;
+    const emptyObj = JSON.stringify(await storeJson({}));
+    await db.execute(sql`INSERT INTO game_turns (id,game_id,turn_sequence,status,planned_owner_epoch,committed_owner_epoch,base_event_sequence,base_dialogue_sequence,base_publication_sequence,intent_object,intent_hash,effect_hash,commit_result_object,committed_at)
+      VALUES (${turnId},${formatGameId},1,'committed',${ownerEpoch},${ownerEpoch},0,0,0,${emptyObj}::jsonb,${hash},${hash},${emptyObj}::jsonb,now()::text)`);
+
+    const state = new GameState(
+      [{ id: "fp-a", name: "Aurelia" }, { id: "fp-b", name: "Bastian" }],
+      { gameId: formatGameId },
+    );
+    state.startRound();
+    state.recordFormatMenu("fp-a", ["save_or_eliminate", "vote_bomb"]);
+    state.recordFormatSelected("fp-a", "save_or_eliminate");
+    state.recordPhaseEntered(Phase.FORMAT_MINGLE);
+    const mingleSeq = state.getCanonicalEvents().at(-1)!.sequence;
+    state.recordPhaseEntered(Phase.FORMAT_RESOLVE);
+    const resolveBoundarySeq = state.getCanonicalEvents().at(-1)!.sequence;
+    state.recordFormatBallot({ formatId: "save_or_eliminate", voterId: "fp-a", targetId: "fp-b", polarity: "save" });
+    state.recordFormatBallot({ formatId: "save_or_eliminate", voterId: "fp-b", targetId: "fp-a", polarity: "save" });
+    state.recordFormatResolution({
+      formatId: "save_or_eliminate",
+      empoweredId: "fp-a",
+      eliminatedId: "fp-b",
+      resolutionKind: "clear",
+      tiedPlayerIds: ["fp-a", "fp-b"],
+      tiebreakerId: "fp-a",
+      aggregate: { capability: "sealed_polarity", nets: { "fp-a": 1, "fp-b": 1 }, savesReceived: { "fp-a": 1, "fp-b": 1 }, eliminateReceived: { "fp-a": 0, "fp-b": 0 } },
+    });
+    const resolveSeq = state.getCanonicalEvents().at(-1)!.sequence;
+    state.recordPhaseEntered(Phase.LOBBY);
+    const allEvents = [...state.getCanonicalEvents()];
+    await appendGameEvents(db, { gameId: formatGameId, ownerEpoch, events: allEvents });
+
+    let pubSeq = 0;
+    for (const event of allEvents) {
+      if (!projectViewerDecisionEvent(event)) continue;
+      pubSeq += 1;
+      await db.insert(schema.gamePublications).values({
+        gameId: formatGameId,
+        turnId,
+        turnSequence: 1,
+        turnPublicationOrdinal: pubSeq,
+        publicationSequence: pubSeq,
+        kind: "canonical_event",
+        payload: { version: 1, kind: "canonical_event", eventSequence: event.sequence },
+        availableAt: "2026-01-01T00:00:00Z",
+      });
+    }
+    await db.insert(schema.transcripts).values([
+      {
+        gameId: formatGameId,
+        round: 0,
+        phase: Phase.INTRODUCTION,
+        fromPlayerId: "fp-a",
+        scope: "public",
+        text: "Legacy unanchored intro",
+        timestamp: 1000,
+        captureVersion: null,
+      },
+      {
+        gameId: formatGameId,
+        round: 1,
+        phase: Phase.FORMAT_MINGLE,
+        fromPlayerId: "fp-a",
+        speakerPlayerId: "fp-a",
+        scope: "mingle",
+        text: "Opening mingle speech",
+        timestamp: 2000,
+        entrySequence: 1,
+        firstDurableEventSequence: mingleSeq,
+        audiencePlayerIds: ["fp-a", "fp-b"],
+        captureVersion: 1,
+        dialogueKind: "mingle_speech",
+        safeContext: { version: 1 },
+        gameTurnId: turnId,
+        gameTurnTranscriptOrdinal: 1,
+      },
+      {
+        gameId: formatGameId,
+        round: 1,
+        phase: Phase.FORMAT_RESOLVE,
+        fromPlayerId: "fp-a",
+        speakerPlayerId: "fp-a",
+        scope: "public",
+        text: "Tiebreak speech",
+        timestamp: 3000,
+        entrySequence: 2,
+        firstDurableEventSequence: resolveSeq,
+        audiencePlayerIds: ["fp-a", "fp-b"],
+        captureVersion: 1,
+        dialogueKind: "public_speech",
+        safeContext: { version: 1, decisionSpeech: { actorId: "fp-a", action: "format-tiebreak" } },
+        gameTurnId: turnId,
+        gameTurnTranscriptOrdinal: 2,
+      },
+    ]);
+    for (const ordinal of [1, 2]) {
+      pubSeq += 1;
+      await db.insert(schema.gamePublications).values({
+        gameId: formatGameId,
+        turnId,
+        turnSequence: 1,
+        turnPublicationOrdinal: pubSeq,
+        publicationSequence: pubSeq,
+        kind: "transcript_entry",
+        payload: { version: 1, kind: "transcript_entry", turnId, transcriptOrdinal: ordinal },
+        availableAt: "2026-01-01T00:00:00Z",
+      });
+    }
+
+    let wakes = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakes += 1;
+        return "woken" as const;
+      },
+    };
+    const dbGamesApp = createGameRoutes(db, wakeOpts);
+    const dbOnlyApp = createGameRoutes(db, {
+      store: {
+        backend: "disabled",
+        async get() { return null; },
+        async put(_k, body) { return { etag: `"${body.length}"` }; },
+        async delete() {},
+      },
+    });
+    const zeroGamesApp = createGameRoutes(throwingDbProxy(), wakeOpts);
+
+    // 1. Even a first cold miss with afterSequence > 0 populates the full presentation snapshot in S3.
+    const firstPresMiss = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${resolveBoundarySeq}&compact=1`,
+    );
+    expect(firstPresMiss.status).toBe(200);
+    expect(firstPresMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(firstPresMiss.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+    expect(wakes).toBe(1);
+
+    const fullExpected = await readGamePresentation(db, formatSlug, 0);
+    expect(fullExpected).not.toBeNull();
+    const endSeq = fullExpected!.throughSequence;
+
+    // 2. Verify exact JSON parity on S3 hits with 0 DB queries across afterSequence=0, mid, end, and compact=0|1.
+    for (const cursor of [0, mingleSeq, resolveBoundarySeq, endSeq]) {
+      for (const compact of [false, true]) {
+        const qs = `afterSequence=${cursor}${compact ? "&compact=1" : ""}`;
+        const [s3Res, pgRes] = await Promise.all([
+          zeroGamesApp.request(`http://localhost/api/games/${formatSlug}/presentation?${qs}`),
+          dbOnlyApp.request(`http://localhost/api/games/${formatSlug}/presentation?${qs}`),
+        ]);
+        expect(s3Res.status).toBe(200);
+        expect(pgRes.status).toBe(200);
+        expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+        expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+        expect(await s3Res.json()).toEqual(await pgRes.json());
+      }
+    }
+    expect(wakes).toBe(1);
+
+    // 3. Cursor ahead of finished game's throughSequence fails cleanly without waking DB.
+    const aheadRes = await zeroGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${endSeq + 100}`,
+    );
+    expect(aheadRes.status).toBe(500);
+    expect(wakes).toBe(1);
+
+    // 4. replay-watch-frames: first miss with afterSequence > 0 + limit populates S3, and all slices match Postgres byte-for-byte with 0 DB queries.
+    for (const presentationOnly of [false, true]) {
+      const presParam = presentationOnly ? "&presentationOnly=true" : "";
+      const missRes = await dbGamesApp.request(
+        `http://localhost/api/games/${formatSlug}/replay-watch-frames?afterSequence=${mingleSeq}&limit=2${presParam}`,
+      );
+      expect(missRes.status).toBe(200);
+      expect(missRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+      expect(missRes.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+
+      for (const cursor of [0, mingleSeq, resolveBoundarySeq, endSeq]) {
+        for (const limit of [undefined, 1, 2]) {
+          for (const compact of [false, true]) {
+            const params = new URLSearchParams({ afterSequence: String(cursor) });
+            if (presentationOnly) params.set("presentationOnly", "true");
+            if (limit !== undefined) params.set("limit", String(limit));
+            if (compact) params.set("compact", "1");
+            const [s3Res, pgRes] = await Promise.all([
+              zeroGamesApp.request(`http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`),
+              dbOnlyApp.request(`http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`),
+            ]);
+            expect(s3Res.status).toBe(200);
+            expect(pgRes.status).toBe(200);
+            expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+            expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+            expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+            expect(await s3Res.json()).toEqual(await pgRes.json());
+          }
+        }
+      }
+    }
+    expect(wakes).toBe(3); // 1 presentation + 2 replay-frames views total, 0 wakes on any S3 hit!
+  });
+
+  test("resolves season UUIDs and unknown bundle slugs from S3 seasons/index.json with 0 DB queries, with clean fallback on miss", async () => {
+    await seedPublicHouseData();
+    await db
+      .update(schema.seasons)
+      .set({ status: "final", finalizedAt: "2026-10-01T00:00:00.000Z" })
+      .where(eq(schema.seasons.id, "season-1"));
+    const s1Uuid = "03d98fa2-51b7-452e-a05c-ffe4b908673d";
+    const s0Uuid = "6fbf8671-ef4d-45fa-9f6d-0fe6034d04c7";
+    await db.insert(schema.seasons).values([
+      {
+        id: s1Uuid,
+        slug: "season-1-3588af22",
+        name: "Season One UUID",
+        status: "active",
+        ratedPool: "free",
+        createdAt: "2026-12-02T00:00:00.000Z",
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      },
+      {
+        id: s0Uuid,
+        slug: "season-0-543d919f",
+        name: "Season Zero UUID",
+        status: "final",
+        ratedPool: "free",
+        finalizedAt: "2026-11-05T02:43:34.436Z",
+        createdAt: "2026-11-01T00:00:00.000Z",
+        updatedAt: "2026-11-05T02:43:34.436Z",
+      },
+    ]);
+
+    let wakes = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakes += 1;
+        return "woken" as const;
+      },
+    };
+    const dbSeasonsApp = createSeasonRoutes(db, wakeOpts);
+    const zeroSeasonsApp = createSeasonRoutes(throwingDbProxy(), wakeOpts);
+
+    // 1. Cold miss by UUID wakes DB once, returns dashboard, and populates both index & by-slug bundle.
+    const coldUuidRes = await dbSeasonsApp.request(`http://localhost/api/seasons/${s0Uuid}`);
+    expect(coldUuidRes.status).toBe(200);
+    expect(coldUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const coldUuidBody = (await coldUuidRes.json()) as { season: { id: string; slug: string } };
+    expect(coldUuidBody.season).toMatchObject({ id: s0Uuid, slug: "season-0-543d919f" });
+    expect(wakes).toBe(1);
+
+    // 2. Second request by UUID and by slug both hit S3 with 0 DB queries!
+    const warmUuidRes = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s0Uuid}`);
+    expect(warmUuidRes.status).toBe(200);
+    expect(warmUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(warmUuidRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await warmUuidRes.json()).toEqual(coldUuidBody);
+
+    const warmSlugRes = await zeroSeasonsApp.request("http://localhost/api/seasons/season-0-543d919f");
+    expect(warmSlugRes.status).toBe(200);
+    expect(warmSlugRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmSlugRes.json()).toEqual(coldUuidBody);
+
+    const warmUuidGamesRes = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s0Uuid}/games`);
+    expect(warmUuidGamesRes.status).toBe(200);
+    expect(warmUuidGamesRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmUuidGamesRes.json()).toMatchObject({ seasonId: s0Uuid, games: [], nextCursor: null });
+
+    // 3. Warm all seasons; verify /api/seasons/bundle?season=<UUID> and ?season=<unknown> hit S3 with 0 DB queries!
+    await refreshPublicProjectionsForTransition(db, { kind: "season_changed" }, { store });
+    const wakesAfterWarm = wakes;
+
+    const bundleByUuid = await zeroSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s0Uuid}`);
+    expect(bundleByUuid.status).toBe(200);
+    expect(bundleByUuid.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(bundleByUuid.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await bundleByUuid.json()) as { selectedSlug: string }).toMatchObject({
+      selectedSlug: "season-0-543d919f",
+    });
+
+    const bundleByUnknown = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=legacy-unknown-slug",
+    );
+    expect(bundleByUnknown.status).toBe(200);
+    expect(bundleByUnknown.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(bundleByUnknown.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await bundleByUnknown.json()) as { selectedSlug: string }).toMatchObject({
+      selectedSlug: "season-1-3588af22",
+    });
+    expect(wakes).toBe(wakesAfterWarm);
+
+    // 4. Nonexistent season UUID on /api/seasons/:idOrSlug falls back to DB cleanly and returns 404.
+    const missingRes = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/99999999-9999-4999-8999-999999999999",
+    );
+    expect(missingRes.status).toBe(404);
+    expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(wakesAfterWarm + 1);
+  });
+
+  test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {
+    let wakes = 0;
+    const ensureReady = async () => {
+      wakes += 1;
+      return "woken" as const;
+    };
+    let runtimeConfig = {
+      configured: true,
+      webhookConfigured: true,
+      secretKey: "sk_test_mock",
+      webhookSecret: "whsec_test_mock",
+      mode: "test" as const,
+    };
+
+    const dbBillingApp = createBillingRoutes(db, {
+      store,
+      ensureDatabaseReady: ensureReady,
+      resolveConfig: () => runtimeConfig,
+    });
+    const zeroBillingApp = createBillingRoutes(throwingDbProxy(), {
+      store,
+      ensureDatabaseReady: ensureReady,
+      resolveConfig: () => runtimeConfig,
+    });
+
+    // 1. Cold miss wakes DB once, populates billing/catalog-test.json, and returns active test items.
+    const firstRes = await dbBillingApp.request("http://localhost/api/billing/catalog");
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(firstRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(firstRes.headers.get("Cache-Control")).toBe("public, max-age=60");
+    const firstBody = (await firstRes.json()) as {
+      stripeConfigured: boolean;
+      checkoutConfigured: boolean;
+      stripeMode: string;
+      items: Array<{ catalogKey: string; unitAmountCents: number }>;
+    };
+    expect(firstBody.stripeConfigured).toBe(true);
+    expect(firstBody.checkoutConfigured).toBe(true);
+    expect(firstBody.stripeMode).toBe("test");
+    expect(firstBody.items.length).toBeGreaterThan(0);
+    expect(wakes).toBe(1);
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();
+
+    // 2. Subsequent call hits S3 with 0 DB queries & 0 wakes while reflecting live runtime config flags.
+    runtimeConfig = { ...runtimeConfig, webhookConfigured: false, webhookSecret: null as unknown as string };
+    const hitRes = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await hitRes.json()).toEqual({
+      stripeConfigured: true,
+      checkoutConfigured: false,
+      stripeMode: "test",
+      items: firstBody.items,
+    });
+    expect(wakes).toBe(1);
+
+    // 3. syncBillingCatalogFromStripe automatically refreshes the S3 catalog projection!
+    const fakeStripeClient = {
+      async listActiveProductsWithPrices() {
+        return [
+          {
+            id: "prod_updated_pack",
+            object: "product",
+            active: true,
+            livemode: false,
+            name: "Updated Credit Pack",
+            description: "Freshly synced pack",
+            metadata: {
+              app: "the-house",
+              catalog_key: "credit_pack_1000",
+              kind: "credit_pack",
+              credits: "1000",
+              sort_order: "5",
+            },
+            default_price: {
+              id: "price_updated_1000",
+              object: "price",
+              active: true,
+              currency: "usd",
+              unit_amount: 1200,
+              recurring: null,
+            },
+          },
+        ];
+      },
+    } as unknown as StripeBillingClient;
+
+    await syncBillingCatalogFromStripe(db, fakeStripeClient, "test", { projectionStore: store });
+
+    const afterSyncHit = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(afterSyncHit.status).toBe(200);
+    expect(afterSyncHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(afterSyncHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const afterSyncBody = (await afterSyncHit.json()) as typeof firstBody;
+    expect(afterSyncBody.items).toHaveLength(1);
+    expect(afterSyncBody.items[0]).toMatchObject({
+      catalogKey: "credit_pack_1000",
+      name: "Updated Credit Pack",
+      unitAmountCents: 1200,
+    });
+    expect(wakes).toBe(1);
+
+    // 4. `all` transition (used by backfill-public-projections) warms both test & live catalog projections.
+    store.clear();
+    await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store });
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("live"))).not.toBeNull();
   });
 });

@@ -19,6 +19,10 @@ import {
 import { enqueueStripeSubscriptionCancellationInTransaction } from "./account-billing-lifecycle.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
+import {
+  refreshPublicProjectionsBestEffort,
+  type PublicProjectionStore,
+} from "./public-read-projections.js";
 
 export const STRIPE_API_VERSION = "2026-11-18.endive" as const;
 export const STRIPE_INTEGRATION_IDENTIFIER = "hosted_web_0001" as const;
@@ -763,6 +767,7 @@ export async function syncBillingCatalogFromStripe(
   db: DrizzleDB,
   client: StripeBillingClient,
   mode: StripeMode,
+  options: { projectionStore?: PublicProjectionStore } = {},
 ): Promise<SyncBillingCatalogResult> {
   const products = await client.listActiveProductsWithPrices();
   const expectedLive = mode === "live";
@@ -952,6 +957,11 @@ export async function syncBillingCatalogFromStripe(
   });
 
   const items = await listBillingCatalog(db, mode);
+  await refreshPublicProjectionsBestEffort(
+    db,
+    { kind: "billing_catalog_changed", stripeMode: mode },
+    options.projectionStore ? { store: options.projectionStore } : {},
+  );
   return {
     stripeMode: mode,
     syncedCount: parsedItems.length,

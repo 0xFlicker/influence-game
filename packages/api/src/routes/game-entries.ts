@@ -18,32 +18,16 @@ import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { canAccessPuzzler, hasPuzzlerAccess } from "../services/puzzler/access";
 import { isViewerGame } from "../services/game-visibility.js";
 import { readEpisodeCast } from "../services/episode-presentation.js";
-import { readVisualProfileImage } from "../services/visual-game-assets.js";
 import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
 import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
-import sharp from "sharp";
+import {
+  renderGameCardPortraitPng,
+  warmOpeningCastCardPortraits,
+} from "../services/game-card-portraits.js";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
 
-export async function renderGameCardPortraitPng(
-  db: DrizzleDB,
-  game: { id: string; gameKind: typeof schema.games.$inferSelect.gameKind; status: string },
-  player: { id: string; name: string; avatarUrl: string | null; personaKey: string | null },
-  kind: "portrait" | "cutout",
-): Promise<Buffer | null> {
-  if (!isOrdinaryGameKind(game.gameKind)) return null;
-  if (kind === "portrait" && !player.avatarUrl && (game.gameKind !== "werewolf" || game.status === "waiting")) {
-    return null;
-  }
-  if (kind === "cutout") {
-    return readGameCardCutout(db, { ...game, gameKind: game.gameKind }, player.id);
-  }
-  const bytes = game.gameKind === "werewolf" && game.status !== "waiting"
-    ? await readWerewolfCharacter(db, game.id, player.id)
-    : await readVisualProfileImage(player.avatarUrl, { name: player.name, personaKey: player.personaKey ?? "" });
-  if (!bytes) return null;
-  return sharp(bytes, { limitInputPixels: 40_000_000 }).rotate().resize(360, 360, { fit: "cover" }).png().toBuffer();
-}
+export { renderGameCardPortraitPng };
 
 export interface GameEntryRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
@@ -215,24 +199,28 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           return { ...existing, [portraitKey]: null };
         };
         try {
-          if (isCompleted) {
-            await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
-              db,
-              game!,
-              "card-portraits",
-              mergeMissing,
-              storeOptions,
-            );
-          } else {
-            await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
-              db,
-              game!,
-              mergeMissing,
-              storeOptions,
-            );
+          const wrote = isCompleted
+            ? await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+                db,
+                game!,
+                "card-portraits",
+                mergeMissing,
+                storeOptions,
+              )
+            : await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+                db,
+                game!,
+                mergeMissing,
+                storeOptions,
+              );
+          if (wrote) {
+            await warmOpeningCastCardPortraits(db, game!, cast, {
+              ...storeOptions,
+              skipKeys: new Set([portraitKey]),
+            });
           }
         } catch {
-          // Best-effort negative cache; never block returning 404.
+          // Best-effort negative cache and sibling warm; never block returning 404.
         }
       };
       if (kind === "portrait" && !player.avatarUrl && (game!.gameKind !== "werewolf" || game!.status === "waiting")) {
@@ -322,7 +310,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       if (current!.status === "completed") {
         try {
           const stored = await storeImage(png);
-          await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+          const wrote = await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
             db,
             current!,
             "card-portraits",
@@ -334,13 +322,19 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             },
             storeOptions,
           );
+          if (wrote) {
+            await warmOpeningCastCardPortraits(db, current!, cast, {
+              ...storeOptions,
+              skipKeys: new Set([portraitKey]),
+            });
+          }
         } catch {
-          // Best-effort cache backfill; never block serving the portrait.
+          // Best-effort cache backfill and sibling warm; never block serving the portrait.
         }
       } else if (isCacheableIdlePublicNonCompletedGame(current!)) {
         try {
           const stored = await storeImage(png);
-          await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+          const wrote = await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
             db,
             current!,
             async (existing, tx) => {
@@ -351,8 +345,14 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             },
             storeOptions,
           );
+          if (wrote) {
+            await warmOpeningCastCardPortraits(db, current!, cast, {
+              ...storeOptions,
+              skipKeys: new Set([portraitKey]),
+            });
+          }
         } catch {
-          // Best-effort cache backfill; never block serving the portrait.
+          // Best-effort cache backfill and sibling warm; never block serving the portrait.
         }
       }
       c.header("Content-Type", "image/png");

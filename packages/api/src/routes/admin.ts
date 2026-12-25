@@ -137,6 +137,8 @@ export function createAdminRoutes(
     privateTraceReadModel?: Pick<PrivateTraceReadModel, "readProviderAttemptContent">;
     readOwnerLearningFailureEvidence?: typeof readOwnerLearningFailureEvidence;
     executeProviderHealthProbe?: typeof executeProviderHealthProbe;
+    ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+    onDatabaseWakeFailure?: () => void;
   } = {},
 ) {
   const app = new Hono<AuthEnv>();
@@ -256,7 +258,14 @@ export function createAdminRoutes(
   });
 
   // All admin routes require authentication. Permissions are applied per-route.
-  app.use("/api/admin/*", requireAuth(db));
+  app.use(
+    "/api/admin/*",
+    requireAuth(db, {
+      ...(dependencies.ensureDatabaseReady
+        ? { ensureDatabaseReady: dependencies.ensureDatabaseReady }
+        : {}),
+    }),
+  );
   app.route("/", createAdminAccountRoutes(db));
 
   app.get("/api/admin/puzzler/access", requirePermission("manage_competitions"), c => c.json({ allowed: true }));

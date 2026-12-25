@@ -1833,11 +1833,17 @@ function parsePublicProjectionTransition(
       ? rawViews
       : undefined;
   const rewarmCompleted = payload?.rewarmCompleted === true;
+  const stripeMode =
+    payload?.stripeMode === "test" || payload?.stripeMode === "live"
+      ? payload.stripeMode
+      : null;
   switch (kind) {
     case "queue_changed":
       return { kind: "queue_changed" };
     case "award_definitions_changed":
       return { kind: "award_definitions_changed" };
+    case "billing_catalog_changed":
+      return { kind: "billing_catalog_changed", ...(stripeMode ? { stripeMode } : {}) };
     case "auth_settings_changed":
       return { kind: "auth_settings_changed" };
     case "season_changed":

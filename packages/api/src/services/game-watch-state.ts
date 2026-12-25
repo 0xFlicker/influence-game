@@ -437,6 +437,25 @@ export async function getGameWatchReplayFrames(
   return frames;
 }
 
+/**
+ * Slices a completed-game full replay-watch-frames array (`afterSequence = 0`,
+ * unpaged) to any `afterSequence >= 0` and optional `limit` with exact parity
+ * to `getGameWatchReplayFrames(db, idOrSlug, { afterSequence, presentationOnly, limit })`.
+ */
+export function sliceCompletedReplayWatchFrames(
+  frames: readonly GameWatchReplayFrame[],
+  options: { afterSequence?: number; limit?: number } = {},
+): GameWatchReplayFrame[] {
+  const afterSequence = options.afterSequence ?? 0;
+  let sliced = afterSequence > 0
+    ? frames.filter((frame) => frame.sequence > afterSequence)
+    : [...frames];
+  if (options.limit !== undefined) {
+    sliced = sliced.slice(0, options.limit);
+  }
+  return sliced;
+}
+
 export async function loadGameWatchPlayerIdentities(
   db: GameWatchDB,
   gameId: string,

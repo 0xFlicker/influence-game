@@ -940,7 +940,7 @@ const ownerLearningRoutes = createOwnerLearningRoutes(db, wakeRouteOptions);
 app.route("/", ownerLearningRoutes);
 
 // Admin RBAC routes
-const adminRoutes = createAdminRoutes(db);
+const adminRoutes = createAdminRoutes(db, wakeRouteOptions);
 app.route("/", adminRoutes);
 
 // Free game queue routes

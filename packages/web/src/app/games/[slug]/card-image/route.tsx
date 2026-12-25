@@ -22,16 +22,20 @@ function castIdentity(game: PlayerCardGame): string {
   return JSON.stringify([game.gameKind, game.title, game.cast.slice(0, 4).map(({id, name}) => [id, name])]);
 }
 
+/** Total SSR portrait-loading budget: accommodates a cold Aurora wake on the first miss while staying inside CloudFront's 30s origin timeout. */
+const PORTRAIT_FETCH_BUDGET_MS = 22_000;
+
 /** Only our own bounded portrait endpoint is contacted; never fetch a stored URL. */
-async function portrait(slug: string, id: string, cutout: boolean): Promise<string | null> {
+async function portrait(slug: string, id: string, cutout: boolean, deadlineMs: number): Promise<string | null> {
   const path = `/api/game-entries/${encodeURIComponent(slug)}/card/portrait/${encodeURIComponent(id)}${cutout ? "?kind=cutout" : ""}`;
+  const remainingMs = Math.max(1_000, deadlineMs - Date.now());
   let response: Response;
   try {
     response = await fetch(resolveServerApiUrl(path), {
       cache: "no-store",
       headers: { "User-Agent": "HouseWebSSR/1.0", ...getServerApiEdgeHeaders() },
       redirect: "error",
-      signal: AbortSignal.timeout(8_000),
+      signal: AbortSignal.timeout(remainingMs),
     });
   } catch (error) {
     throw new PortraitUnavailableError(`Portrait request failed: ${error instanceof Error ? error.message : "unknown error"}`);
@@ -80,10 +84,11 @@ export async function GET(request: Request, {params}: {params: Promise<{slug: st
     const rendered = await queue.run(`${slug}\0${height}`, async () => {
       const game = await getPlayerCardGame(slug);
       const cast: Array<{id: string; image: string; cutout: boolean}> = [];
+      const portraitDeadlineMs = Date.now() + PORTRAIT_FETCH_BUDGET_MS;
       // Keep one generated card from consuming the whole shared artwork budget.
       for (const player of game.cast.slice(0, 4)) {
-        const cutout = await portrait(game.slug, player.id, true);
-        const image = cutout ?? await portrait(game.slug, player.id, false);
+        const cutout = await portrait(game.slug, player.id, true, portraitDeadlineMs);
+        const image = cutout ?? await portrait(game.slug, player.id, false, portraitDeadlineMs);
         if (image) cast.push({id: player.id, image, cutout: !!cutout});
       }
       // The large, foreground figures occupy the outer edge; draw them last.

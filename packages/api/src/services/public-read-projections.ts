@@ -101,6 +101,7 @@ import {
   buildAndWriteCompletedGameViewToStore,
   buildAndWritePublicNonCompletedGameViewToStore,
   buildPublicAwardDefinitionsSnapshot,
+  buildPublicBillingCatalogSnapshot,
   buildPublicInviteRequiredSnapshot,
   buildPublicLeaderboardSnapshot,
   buildPublicSignupBucketSnapshot,
@@ -128,6 +129,7 @@ import {
   readPublicAgentImagePointerFromStore,
   readOccupiedAgentNamesSnapshotZeroDb,
   readPublicAwardDefinitionsSnapshot as readAwardDefinitionsFromStore,
+  readPublicBillingCatalogSnapshot as readBillingCatalogFromStore,
   readPublicChampionshipSnapshot as readChampionshipFromStore,
   readPublicGamesCatalogSnapshot as readGamesCatalogFromStore,
   readPublicGamesPageSnapshot as readGamesPageFromStore,
@@ -140,6 +142,7 @@ import {
   readPublicSignupBucketSnapshot as readSignupBucketFromStore,
   readVoiceSamplePointerFromStore,
   refreshOccupiedAgentNamesSnapshot,
+  refreshPublicBillingCatalogSnapshot,
   refreshPublicChampionshipSnapshots,
   refreshPublicGamesCatalogSnapshot,
   refreshPublicGamesCollectionSnapshots,
@@ -157,6 +160,8 @@ import {
   type CompletedGameViewEnvelope,
   type CompletedGameViewName,
   type PublicAwardDefinitionsSnapshot,
+  type PublicBillingCatalogItem,
+  type PublicBillingCatalogSnapshot,
   type PublicChampionshipDocumentSnapshot,
   type PublicGamesCatalogSnapshot,
   type PublicGamesCollectionSnapshot,
@@ -167,6 +172,7 @@ import {
   type PublicNonCompletedGameViewName,
   type StoredPayloadPointerDoc,
 } from "./public-game-projections.js";
+import type { StripeMode } from "../db/billing-schema.js";
 
 export {
   assertPublicAgentArtworkSourceSnapshot,
@@ -176,6 +182,7 @@ export {
   buildPublicAgentArtworkSourceSnapshot,
   buildPublicAgentProfileSnapshot,
   buildPublicAwardDefinitionsSnapshot,
+  buildPublicBillingCatalogSnapshot,
   buildPublicLeaderboardSnapshot,
   buildPublicPlayerProfileSnapshot,
   canonicalPublicGamesCollectionKey,
@@ -199,6 +206,8 @@ export {
   type PublicAgentCardEnvelope,
   type PublicAgentProfileSnapshot,
   type PublicAwardDefinitionsSnapshot,
+  type PublicBillingCatalogItem,
+  type PublicBillingCatalogSnapshot,
   type PublicChampionshipDocumentSnapshot,
   type PublicGamesCatalogSnapshot,
   type PublicGamesCollectionSnapshot,
@@ -830,7 +839,9 @@ function pickDefaultSeason(
   seasons: PublicSeasonIdentity[],
   requestedSlug?: string | null,
 ): PublicSeasonIdentity | null {
-  return (requestedSlug ? seasons.find((s) => s.slug === requestedSlug) : undefined)
+  return (requestedSlug
+    ? seasons.find((s) => s.slug === requestedSlug || s.id === requestedSlug)
+    : undefined)
     ?? seasons.find((s) => s.status === "active")
     ?? seasons.find((s) => s.status === "closing")
     ?? seasons.find((s) => Boolean(s.finalizedAt))
@@ -941,7 +952,7 @@ export async function buildPublicSeasonBundleSnapshot(
   const defaultSelected = pickDefaultSeason(seasons, null);
   const selected = pickDefaultSeason(seasons, requestedSlug);
   const matchedRequestedSlug = Boolean(
-    requestedSlug && seasons.some((season) => season.slug === requestedSlug),
+    requestedSlug && seasons.some((season) => season.slug === requestedSlug || season.id === requestedSlug),
   );
   const isDefaultSeason = (selected?.slug ?? null) === (defaultSelected?.slug ?? null);
 
@@ -1523,6 +1534,60 @@ export async function tryReadPublicSeasonBundleFromStore(
   }
 }
 
+/**
+ * Resolves a public season bundle from S3 by either slug OR UUID without
+ * waking PostgreSQL. Checks `seasons/by-slug/<param>.json` first; on miss,
+ * consults `seasons/index.json` to map a season UUID (`season.id === param`)
+ * to its canonical `season.slug`, then loads `seasons/by-slug/<slug>.json`.
+ */
+export async function tryReadPublicSeasonBundleByIdOrSlugFromStore(
+  idOrSlug: string,
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<PublicSeasonBundleSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled") return null;
+  const trimmed = idOrSlug.trim();
+  if (!trimmed) return null;
+  const now = options.now?.() ?? new Date();
+
+  const trySlug = async (slug: string): Promise<PublicSeasonBundleSnapshot | null> => {
+    if (!isValidProjectionSlug(slug)) return null;
+    const cached = await tryStoreGetJson(
+      store,
+      PROJECTION_KEYS.seasonBundleBySlug(slug),
+      isSeasonBundleSnapshot,
+    );
+    if (!cached || isSeasonBundleExpiredByAdmissionBoundary(cached, now.getTime())) {
+      return null;
+    }
+    return applyFreshSeasonBundleClock(cached, now);
+  };
+
+  const direct = await trySlug(trimmed);
+  if (
+    direct?.dashboard
+    && (direct.dashboard.season.slug === trimmed || direct.dashboard.season.id === trimmed)
+  ) {
+    return direct;
+  }
+
+  const seasonsIndex = await tryReadPublicSeasonsIndexFromStore({ store });
+  if (!seasonsIndex) return null;
+  const matched = seasonsIndex.seasons.find(
+    (season) => season.id === trimmed || season.slug === trimmed,
+  );
+  if (!matched || matched.slug === trimmed) return null;
+
+  const resolved = await trySlug(matched.slug);
+  if (
+    resolved?.dashboard
+    && (resolved.dashboard.season.id === trimmed || resolved.dashboard.season.slug === trimmed)
+  ) {
+    return resolved;
+  }
+  return null;
+}
+
 export async function readPublicSeasonBundleSnapshot(
   db: DrizzleDB,
   requestedSlug?: string | null,
@@ -1531,23 +1596,54 @@ export async function readPublicSeasonBundleSnapshot(
   const store = options.store ?? activePublicProjectionStore();
   const now = options.now?.() ?? new Date();
   const trimmedSlug = requestedSlug?.trim() || null;
-  const candidateKey = trimmedSlug
-    ? (isValidProjectionSlug(trimmedSlug) ? PROJECTION_KEYS.seasonBundleBySlug(trimmedSlug) : null)
-    : PROJECTION_KEYS.seasonsDefaultBundle;
 
-  if (candidateKey) {
-    const cached = await tryStoreGetJson(store, candidateKey, isSeasonBundleSnapshot);
-    if (cached && !isSeasonBundleExpiredByAdmissionBoundary(cached, now.getTime())) {
-      const fresh = applyFreshSeasonBundleClock(cached, now);
-      const body = JSON.stringify(fresh);
-      return {
-        data: fresh,
-        body,
-        etag: computeProjectionEtag(body),
-        source: "hit",
-        dbState: "bypassed",
-        cacheablePublic: true,
-      };
+  const hitResult = (
+    cached: PublicSeasonBundleSnapshot,
+  ): ProjectionReadResult<PublicSeasonBundleSnapshot> => {
+    const fresh = applyFreshSeasonBundleClock(cached, now);
+    const body = JSON.stringify(fresh);
+    return {
+      data: fresh,
+      body,
+      etag: computeProjectionEtag(body),
+      source: "hit",
+      dbState: "bypassed",
+      cacheablePublic: true,
+    };
+  };
+
+  const readValidBundle = async (key: string): Promise<PublicSeasonBundleSnapshot | null> => {
+    const cached = await tryStoreGetJson(store, key, isSeasonBundleSnapshot);
+    if (!cached || isSeasonBundleExpiredByAdmissionBoundary(cached, now.getTime())) {
+      return null;
+    }
+    return cached;
+  };
+
+  if (!trimmedSlug) {
+    const cached = await readValidBundle(PROJECTION_KEYS.seasonsDefaultBundle);
+    if (cached) return hitResult(cached);
+  } else {
+    if (isValidProjectionSlug(trimmedSlug)) {
+      const cached = await readValidBundle(PROJECTION_KEYS.seasonBundleBySlug(trimmedSlug));
+      if (cached) return hitResult(cached);
+    }
+    // Check seasons/index.json to resolve season UUIDs or serve the default
+    // bundle for unknown/legacy ?season= query params with 0 DB queries.
+    const seasonsIndex = await tryReadPublicSeasonsIndexFromStore({ store });
+    if (seasonsIndex) {
+      const matched = seasonsIndex.seasons.find(
+        (season) => season.id === trimmedSlug || season.slug === trimmedSlug,
+      );
+      if (matched) {
+        if (matched.slug !== trimmedSlug && isValidProjectionSlug(matched.slug)) {
+          const cached = await readValidBundle(PROJECTION_KEYS.seasonBundleBySlug(matched.slug));
+          if (cached) return hitResult(cached);
+        }
+      } else {
+        const cachedDefault = await readValidBundle(PROJECTION_KEYS.seasonsDefaultBundle);
+        if (cachedDefault) return hitResult(cachedDefault);
+      }
     }
   }
 
@@ -1895,6 +1991,15 @@ export async function readPublicAwardDefinitionsProjection(
 ) {
   const store = options.store ?? activePublicProjectionStore();
   return readAwardDefinitionsFromStore(db, { ...options, store });
+}
+
+export async function readPublicBillingCatalogProjection(
+  db: DrizzleDB,
+  mode: StripeMode,
+  options: ReadProjectionOptions = {},
+) {
+  const store = options.store ?? activePublicProjectionStore();
+  return readBillingCatalogFromStore(db, mode, { ...options, store });
 }
 
 export async function readPublicSignupBucketProjection(
@@ -2278,6 +2383,7 @@ export type PublicProjectionTransition =
   | { kind: "season_changed"; seasonId?: string | null; seasonSlug?: string | null }
   | { kind: "championship_changed"; seasonId?: string | null; eventId?: string | null }
   | { kind: "award_definitions_changed" }
+  | { kind: "billing_catalog_changed"; stripeMode?: StripeMode | null }
   | { kind: "auth_settings_changed" }
   | { kind: "game_live_summary_changed"; gameId: string; gameSlug?: string | null; seasonId?: string | null }
   | {
@@ -2472,6 +2578,17 @@ export async function refreshPublicProjectionsForTransition(
       break;
     }
 
+    case "billing_catalog_changed": {
+      const modes: readonly StripeMode[] = transition.stripeMode
+        ? [transition.stripeMode]
+        : ["test", "live"];
+      const refreshed = await Promise.all(
+        modes.map((mode) => refreshPublicBillingCatalogSnapshot(db, store, mode, now)),
+      );
+      updatedKeys.push(...refreshed.flat());
+      break;
+    }
+
     case "auth_settings_changed": {
       await Promise.all([
         withSnapshotProjectionLock(db, "auth-signup-bucket", async (tx) => {
@@ -2517,18 +2634,21 @@ export async function refreshPublicProjectionsForTransition(
         updatedKeys.push(...collectionKeys, ...catalogKeys);
       }
       if (transition.kind === "all") {
-        const [, , defs, signupBucket, inviteReq] = await Promise.all([
+        const [, , defs, signupBucket, inviteReq, testCatalogKeys, liveCatalogKeys] = await Promise.all([
           refreshLeaderboard(),
           refreshPostgameTrailers(),
           buildPublicAwardDefinitionsSnapshot(db, now),
           buildPublicSignupBucketSnapshot(db, now),
           buildPublicInviteRequiredSnapshot(db, now),
+          refreshPublicBillingCatalogSnapshot(db, store, "test", now),
+          refreshPublicBillingCatalogSnapshot(db, store, "live", now),
         ]);
         await Promise.all([
           put(PROJECTION_KEYS.awardDefinitions, defs),
           put(PROJECTION_KEYS.authSignupBucket, signupBucket),
           put(PROJECTION_KEYS.authInviteRequired, inviteReq),
         ]);
+        updatedKeys.push(...testCatalogKeys, ...liveCatalogKeys);
       }
       if (transition.kind === "season_changed") {
         const targetSeasonId =
@@ -2970,6 +3090,7 @@ export async function refreshPublicProjectionsForTransition(
             db,
             store,
             ownedAgents.map((agent) => agent.id),
+            { excludeCardPortraits: true },
           )),
         );
       }
@@ -3061,6 +3182,8 @@ function transitionRetryTargetId(transition: PublicProjectionTransition): string
     case "player_profile_updated":
     case "player_visibility_changed":
       return transition.userPublicId ?? transition.userId ?? transition.kind;
+    case "billing_catalog_changed":
+      return transition.stripeMode ?? transition.kind;
     default:
       return transition.kind;
   }
@@ -3091,6 +3214,9 @@ function serializeTransitionPayload(
     ...("rewarmCompleted" in transition && transition.rewarmCompleted === true
       ? { rewarmCompleted: true }
       : {}),
+    ...("stripeMode" in transition && transition.stripeMode
+      ? { stripeMode: transition.stripeMode }
+      : {}),
   };
 }
 
@@ -3118,7 +3244,14 @@ async function invalidateStaleKeysAfterFailure(
     if (normalized) keys.add(PROJECTION_KEYS.playerHandlePointer(normalized));
   };
 
-  if (transition.kind === "game_live_summary_changed") {
+  if (transition.kind === "billing_catalog_changed") {
+    const modes: readonly StripeMode[] = transition.stripeMode
+      ? [transition.stripeMode]
+      : ["test", "live"];
+    for (const mode of modes) {
+      keys.add(PROJECTION_KEYS.billingCatalog(mode));
+    }
+  } else if (transition.kind === "game_live_summary_changed") {
     keys.add(PROJECTION_KEYS.gamesOverviewDefault);
     keys.add(PROJECTION_KEYS.gamesCatalog);
     for (const spec of defaultCanonicalCollectionSpecs([])) {
@@ -3431,6 +3564,7 @@ async function invalidateStaleKeysAfterFailure(
       if (affectedAgentIds.size > 0) {
         await purgeCompletedGameIdentityViewsForAgents(db, store, [...affectedAgentIds], {
           bestEffort: true,
+          excludeCardPortraits: transition.kind === "player_profile_updated",
         });
         try {
           const quotingRows = await db

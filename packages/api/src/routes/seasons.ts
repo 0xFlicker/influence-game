@@ -34,6 +34,7 @@ import {
   readPublicSeasonsIndexSnapshot,
   refreshPublicProjectionsBestEffort,
   refreshSeasonReceiptTotalsProjection,
+  tryReadPublicSeasonBundleByIdOrSlugFromStore,
   tryReadPublicSeasonBundleFromStore,
   tryReadSeasonReceiptTotalsFromStore,
   type PublicProjectionStore,
@@ -120,19 +121,35 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
     c.header("Cache-Control", "private, no-store");
     const param = c.req.param("seasonIdOrSlug").trim();
     try {
-      if (isValidProjectionSlug(param)) {
-        const bundle = await readPublicSeasonBundleSnapshot(db, param, readOptions);
-        if (bundle.data.dashboard && bundle.data.dashboard.season.slug === param) {
-          c.header(PROJECTION_HEADER, bundle.source);
-          c.header(DATABASE_STATE_HEADER, bundle.dbState);
-          return c.json(bundle.data.dashboard);
-        }
+      const cachedBundle = await tryReadPublicSeasonBundleByIdOrSlugFromStore(param, {
+        ...storeOptions,
+        ...(options.now ? { now: options.now } : {}),
+      });
+      if (cachedBundle?.dashboard) {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json(cachedBundle.dashboard);
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
       const dashboard = await getPublicSeasonDashboard(db, param);
       if (!dashboard) return c.json({ error: "Season not found" }, 404);
+      if (isValidProjectionSlug(dashboard.season.slug)) {
+        const [bundle] = await Promise.all([
+          readPublicSeasonBundleSnapshot(db, dashboard.season.slug, {
+            ...readOptions,
+            ensureDatabaseReady: undefined,
+          }),
+          readPublicSeasonsIndexSnapshot(db, {
+            ...readOptions,
+            ensureDatabaseReady: undefined,
+          }),
+        ]);
+        if (bundle.data.dashboard && bundle.data.dashboard.season.id === dashboard.season.id) {
+          return c.json(bundle.data.dashboard);
+        }
+      }
       const enrollment = await readSeasonEnrollment(db, dashboard.season, false, options.now?.());
       return c.json({ ...dashboard, enrollment });
     } catch (error) {
@@ -252,20 +269,23 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       throw error;
     }
     try {
-      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE && isValidProjectionSlug(param)) {
-        const bundle = await readPublicSeasonBundleSnapshot(db, param, readOptions);
-        if (bundle.data.dashboard && bundle.data.dashboard.season.slug === param) {
-          const nextCursor = bundle.data.gamesNextCursor !== undefined
-            ? bundle.data.gamesNextCursor
-            : bundle.data.games.length < PUBLIC_SEASON_GAME_PAGE_SIZE
+      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE) {
+        const cachedBundle = await tryReadPublicSeasonBundleByIdOrSlugFromStore(param, {
+          ...storeOptions,
+          ...(options.now ? { now: options.now } : {}),
+        });
+        if (cachedBundle?.dashboard) {
+          const nextCursor = cachedBundle.gamesNextCursor !== undefined
+            ? cachedBundle.gamesNextCursor
+            : cachedBundle.games.length < PUBLIC_SEASON_GAME_PAGE_SIZE
               ? null
               : undefined;
           if (nextCursor !== undefined) {
-            c.header(PROJECTION_HEADER, bundle.source);
-            c.header(DATABASE_STATE_HEADER, bundle.dbState);
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
             return c.json({
-              seasonId: bundle.data.dashboard.season.id,
-              games: bundle.data.games,
+              seasonId: cachedBundle.dashboard.season.id,
+              games: cachedBundle.games,
               nextCursor,
             });
           }
@@ -275,7 +295,21 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
       const result = await getPublicSeasonGames(db, param, query);
-      return result ? c.json(result) : c.json({ error: "Season not found" }, 404);
+      if (!result) return c.json({ error: "Season not found" }, 404);
+      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE) {
+        const seasonsIndex = await readPublicSeasonsIndexSnapshot(db, {
+          ...readOptions,
+          ensureDatabaseReady: undefined,
+        });
+        const matched = seasonsIndex.data.seasons.find((s) => s.id === result.seasonId);
+        if (matched && isValidProjectionSlug(matched.slug)) {
+          await readPublicSeasonBundleSnapshot(db, matched.slug, {
+            ...readOptions,
+            ensureDatabaseReady: undefined,
+          });
+        }
+      }
+      return c.json(result);
     } catch (error) {
       if (error instanceof InvalidSeasonGamesQueryError) {
         return c.json({ error: error.message }, 400);
