@@ -16,7 +16,11 @@ export interface TransparentAgentArtwork {
   avatarUrl: string | null;
 }
 
-async function readArtworkSnapshots(db: Pick<DrizzleDB, "select">, ids: string[]) {
+async function readArtworkSnapshots(
+  db: Pick<DrizzleDB, "select">,
+  ids: string[],
+  options?: { signal?: AbortSignal },
+) {
   const revisions = ids.length ? await db.select({
     id: schema.agentContentRevisions.id,
     agentProfileId: schema.agentContentRevisions.agentProfileId,
@@ -24,7 +28,7 @@ async function readArtworkSnapshots(db: Pick<DrizzleDB, "select">, ids: string[]
     snapshot: schema.agentContentRevisions.snapshot,
   }).from(schema.agentContentRevisions).where(inArray(schema.agentContentRevisions.id, ids)) : [];
   return new Map(await Promise.all(revisions.map(async ({ snapshot, ...revision }) => [
-    revision.id, { ...revision, snapshot: await readJson(snapshot) },
+    revision.id, { ...revision, snapshot: await readJson(snapshot, options) },
   ] as const)));
 }
 
@@ -77,11 +81,12 @@ type TransparentArtworkProfile = Pick<Profile, "id" | "contentRevisionId" | "ful
 export async function readAgentTransparentArtwork(
   db: Pick<DrizzleDB, "select">,
   profiles: TransparentArtworkProfile[],
+  options?: { signal?: AbortSignal },
 ): Promise<Map<string, TransparentAgentArtwork>> {
   const missingRevisionIds = [...new Set(
     profiles.flatMap(p => (!p.snapshot && p.contentRevisionId ? [p.contentRevisionId] : [])),
   )];
-  const revisions = await readArtworkSnapshots(db, missingRevisionIds);
+  const revisions = await readArtworkSnapshots(db, missingRevisionIds, options);
   return readTransparentArtworkSources(db, profiles.map(profile => ({
     ...profile,
     snapshot: profile.snapshot ?? revisions.get(profile.contentRevisionId ?? "")?.snapshot,
@@ -89,9 +94,13 @@ export async function readAgentTransparentArtwork(
 }
 
 /** Resolve the accepted body for public and game-entry surfaces. */
-export async function readAgentTransparentBodies(db: Pick<DrizzleDB, "select">, profiles: TransparentBodyProfile[]) {
+export async function readAgentTransparentBodies(
+  db: Pick<DrizzleDB, "select">,
+  profiles: TransparentBodyProfile[],
+  options?: { signal?: AbortSignal },
+) {
   const ids = [...new Set(profiles.flatMap(p => p.contentRevisionId ? [p.contentRevisionId] : []))];
-  const revisions = await readArtworkSnapshots(db, ids);
+  const revisions = await readArtworkSnapshots(db, ids, options);
   const artwork = await readTransparentArtworkSources(db, profiles.map(profile => ({
     ...profile,
     snapshot: revisions.get(profile.contentRevisionId ?? "")?.snapshot,

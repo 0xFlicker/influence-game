@@ -239,7 +239,29 @@ export async function warmOpeningCastCardPortraits(
 
     let changed = false;
     const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
-    const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(game.id) ?? []).slice(0, 4);
+    const castBudget = createSlotBudget();
+    if (castBudget.expired) {
+      return null;
+    }
+    let freshCast: EpisodeCast[];
+    try {
+      freshCast = (
+        (
+          await readEpisodeCast(
+            tx,
+            [freshGame],
+            castBudget.signal ? { signal: castBudget.signal } : undefined,
+          )
+        ).get(game.id) ?? []
+      ).slice(0, 4);
+    } catch {
+      return null;
+    } finally {
+      castBudget.dispose();
+    }
+    if (castBudget.signal?.aborted || (deadlineMs !== null && Date.now() >= deadlineMs)) {
+      return null;
+    }
     const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
     const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
     let freshSeatRows: Array<{ id: string; persona: string }> = [];
@@ -268,7 +290,8 @@ export async function warmOpeningCastCardPortraits(
               lockSigBudget.signal ? { signal: lockSigBudget.signal } : undefined,
             ),
           ]);
-          canValidateCutouts = true;
+          canValidateCutouts =
+            !lockSigBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs);
         } catch {
           canValidateCutouts = false;
         } finally {
@@ -315,14 +338,17 @@ export async function warmOpeningCastCardPortraits(
         const recheckBudget = createSlotBudget();
         if (recheckBudget.expired) continue;
         try {
+          const recheckPng = await renderGameCardPortraitPng(
+            tx,
+            freshGame,
+            freshMember,
+            kind,
+            recheckBudget.signal ? { signal: recheckBudget.signal } : undefined,
+          );
           if (
-            await renderGameCardPortraitPng(
-              tx,
-              freshGame,
-              freshMember,
-              kind,
-              recheckBudget.signal ? { signal: recheckBudget.signal } : undefined,
-            )
+            recheckPng
+            || recheckBudget.signal?.aborted
+            || (deadlineMs !== null && Date.now() >= deadlineMs)
           ) {
             continue;
           }

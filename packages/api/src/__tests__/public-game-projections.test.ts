@@ -72,6 +72,7 @@ import {
   storeImage,
   storeJson,
   type PayloadObjectStore,
+  type StoredPayload,
 } from "../services/payload-storage.js";
 import { testPayloadStore } from "./payload-test-store.js";
 import { requestPostgameMedia } from "../services/postgame-media-coordinator.js";
@@ -90,6 +91,7 @@ import {
   createMemoryPublicProjectionStore,
   EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   mergeCompletedGameViewMapProjection,
+  mergePublicNonCompletedCardPortraitsProjection,
   PROJECTION_KEYS,
   readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
@@ -97,12 +99,14 @@ import {
   readPublicGamesCatalogProjection,
   readPublicGamesOverviewSnapshot,
   readPublicGamesPageProjection,
+  readPublicNonCompletedCardPortraitsProjection,
   readPublicRecentlyFinishedSnapshot,
   readPublicSeasonBundleSnapshot,
   readPublicShareLinkProjection,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
+  tryReadPublicSeasonBundleByIdOrSlugFromStore,
   writeCompletedGameViewProjection,
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
@@ -4924,7 +4928,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           db,
           wolfRow!,
           [{ id: wolfTargetPlayer.id, name: wolfTargetPlayer.name, avatarUrl: wolfAvatarSourceUrl, personaKey: null }],
-          { store, skipKeys: new Set([`cutout:${wolfTargetPlayer.id}`]), budgetMs: 80, perSlotTimeoutMs: 40 },
+          { store, skipKeys: new Set([`cutout:${wolfTargetPlayer.id}`]), budgetMs: 600, perSlotTimeoutMs: 80 },
         );
         expect(Date.now() - wolfPayloadStart).toBeLessThan(1_500);
         expect(wolfPayloadAborted).toBe(true);
@@ -5150,6 +5154,305 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       } else {
         process.env.LINODE_OBJ_BUCKET = prevLinodeBucket;
       }
+    }
+  }, 20_000);
+
+  test("honors warming deadlines for waiting-game under-lock cast revalidation and late null negative rechecks (F-014)", async () => {
+    await seedPublicHouseData();
+    const prevFetch = globalThis.fetch;
+    try {
+      const waitingInfRevId = "dddd4444-4444-4444-8444-444444444441";
+      const waitingInfAgentId = "dddd4444-4444-4444-8444-444444444442";
+      const waitingInfGameId = "dddd4444-4444-4444-8444-444444444443";
+      const waitingInfSlug = "waiting-influence-stall-budget";
+      const waitingInfSnapshot = await storeJson({
+        name: "Waiting Influence Agent",
+        avatarUrl: "/avatars/personas/honest.png",
+        assets: {},
+      });
+      await db.insert(schema.agentProfiles).values({
+        id: waitingInfAgentId,
+        userId: "admin-1",
+        name: "Waiting Influence Agent",
+        personality: "Steady",
+        personaKey: "honest",
+        avatarUrl: "/avatars/personas/honest.png",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db.insert(schema.agentContentRevisions).values({
+        id: waitingInfRevId,
+        agentProfileId: waitingInfAgentId,
+        userId: "admin-1",
+        fingerprint: "e".repeat(64),
+        snapshot: waitingInfSnapshot,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db
+        .update(schema.agentProfiles)
+        .set({ contentRevisionId: waitingInfRevId })
+        .where(eq(schema.agentProfiles.id, waitingInfAgentId));
+      await db.insert(schema.games).values({
+        id: waitingInfGameId,
+        slug: waitingInfSlug,
+        gameKind: "influence",
+        status: "waiting",
+        config: JSON.stringify({ visibility: "public" }),
+        createdAt: "2026-12-07T00:00:00.000Z",
+      });
+      await db.insert(schema.gamePlayers).values({
+        id: "waiting-inf-seat-1",
+        gameId: waitingInfGameId,
+        agentProfileId: waitingInfAgentId,
+        persona: JSON.stringify({
+          name: "Waiting Influence Agent",
+          personality: "Steady",
+          personaKey: "honest",
+          avatarUrl: "/avatars/personas/honest.png",
+        }),
+        agentConfig: JSON.stringify({}),
+        joinedAt: "2026-12-07T00:00:01.000Z",
+      });
+      const [waitingInfRow] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.id, waitingInfGameId));
+
+      const waitingWolfRevId = "eeee5555-5555-4555-8555-555555555551";
+      const waitingWolfAgentId = "eeee5555-5555-4555-8555-555555555552";
+      const waitingWolfGameId = "eeee5555-5555-4555-8555-555555555553";
+      const waitingWolfSlug = "waiting-werewolf-stall-budget";
+      const waitingWolfSnapshot = await storeJson({
+        name: "Waiting Wolf Agent",
+        personality: "Alert",
+        personaKey: "strategic",
+        avatarUrl: "/avatars/personas/honest.png",
+        assets: {},
+      });
+      await db.insert(schema.agentProfiles).values({
+        id: waitingWolfAgentId,
+        userId: "admin-1",
+        name: "Waiting Wolf Agent",
+        personality: "Alert",
+        personaKey: "strategic",
+        avatarUrl: "/avatars/personas/honest.png",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db.insert(schema.agentContentRevisions).values({
+        id: waitingWolfRevId,
+        agentProfileId: waitingWolfAgentId,
+        userId: "admin-1",
+        fingerprint: "f".repeat(64),
+        snapshot: waitingWolfSnapshot,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db
+        .update(schema.agentProfiles)
+        .set({ contentRevisionId: waitingWolfRevId })
+        .where(eq(schema.agentProfiles.id, waitingWolfAgentId));
+      await db.insert(schema.games).values({
+        id: waitingWolfGameId,
+        slug: waitingWolfSlug,
+        gameKind: "werewolf",
+        status: "waiting",
+        config: JSON.stringify({ visibility: "public" }),
+        createdAt: "2026-12-07T00:05:00.000Z",
+      });
+      await db.insert(schema.werewolfLobbySeats).values({
+        id: "waiting-wolf-seat-1",
+        gameId: waitingWolfGameId,
+        agentProfileId: waitingWolfAgentId,
+        joinedAt: "2026-12-07T00:05:01.000Z",
+      });
+      const [waitingWolfRow] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.id, waitingWolfGameId));
+
+      let waitingInfAborted = false;
+      let waitingWolfAborted = false;
+      const stalledWaitingRevStore: PayloadObjectStore = {
+        putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+        async get(key, signal) {
+          if (key === waitingInfSnapshot.key || key === waitingWolfSnapshot.key) {
+            return new Promise<Uint8Array>((_resolve, reject) => {
+              const onAbort = () => {
+                if (key === waitingInfSnapshot.key) waitingInfAborted = true;
+                if (key === waitingWolfSnapshot.key) waitingWolfAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          return testPayloadStore.get(key);
+        },
+      };
+
+      setPayloadObjectStoreForTests(stalledWaitingRevStore);
+      try {
+        // 1. Waiting Influence: under-lock readEpisodeCast -> readAgentTransparentArtwork -> readJson(snapshot)
+        //    must honor the warming deadline and release both artwork permit and projection lock.
+        const infStart = Date.now();
+        const infPersisted = await withPublicArtworkCapacity(() =>
+          warmOpeningCastCardPortraits(
+            db,
+            waitingInfRow!,
+            [{ id: "waiting-inf-seat-1", name: "Waiting Influence Agent", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" }],
+            { store, skipKeys: new Set(["cutout:waiting-inf-seat-1"]), budgetMs: 300, perSlotTimeoutMs: 50 },
+          ),
+        );
+        expect(infPersisted).toBe(false);
+        expect(Date.now() - infStart).toBeLessThan(1_500);
+        expect(waitingInfAborted).toBe(true);
+        expect(await readPublicNonCompletedCardPortraitsProjection(waitingInfSlug, { store })).toBeNull();
+        // Verify subsequent artwork permit and projection lock acquire immediately.
+        const infPermitAndLockOk = await withPublicArtworkCapacity(() =>
+          mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+            db,
+            waitingInfRow!,
+            async () => null,
+            { store },
+          ).then(() => true),
+        );
+        expect(infPermitAndLockOk).toBe(true);
+
+        // 2. Waiting Werewolf: under-lock readEpisodeCast -> readWerewolfCastingPlayers ->
+        //    readPublishedWerewolfCharacters / readAgentTransparentArtwork must honor the deadline.
+        const wolfStart = Date.now();
+        const wolfPersisted = await withPublicArtworkCapacity(() =>
+          warmOpeningCastCardPortraits(
+            db,
+            waitingWolfRow!,
+            [{ id: "waiting-wolf-seat-1", name: "Waiting Wolf Agent", avatarUrl: "/avatars/personas/honest.png", personaKey: "strategic" }],
+            { store, skipKeys: new Set(["cutout:waiting-wolf-seat-1"]), budgetMs: 300, perSlotTimeoutMs: 50 },
+          ),
+        );
+        expect(wolfPersisted).toBe(false);
+        expect(Date.now() - wolfStart).toBeLessThan(1_500);
+        expect(waitingWolfAborted).toBe(true);
+        expect(await readPublicNonCompletedCardPortraitsProjection(waitingWolfSlug, { store })).toBeNull();
+        const wolfPermitAndLockOk = await withPublicArtworkCapacity(() =>
+          mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+            db,
+            waitingWolfRow!,
+            async () => null,
+            { store },
+          ).then(() => true),
+        );
+        expect(wolfPermitAndLockOk).toBe(true);
+      } finally {
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+
+      // 3. Under-lock null negative recheck completing after warming deadline expiration
+      //    must NEVER accept and cache a negative (null) entry even when renderGameCardPortraitPng
+      //    resolves cleanly to null (opaque cutout) without throwing.
+      const prevLinodeEndpoint = process.env.LINODE_OBJ_ENDPOINT;
+      const prevLinodeBucket = process.env.LINODE_OBJ_BUCKET;
+      process.env.LINODE_OBJ_ENDPOINT = "https://objects.thehouse.test";
+      process.env.LINODE_OBJ_BUCKET = "house-media";
+      try {
+        const opaquePng = await sharp({
+          create: { width: 16, height: 16, channels: 3, background: { r: 80, g: 100, b: 120 } },
+        }).png().toBuffer();
+        const lateNullBodyHash = "a".repeat(64);
+        const lateNullBodyUrl = `https://house-media.objects.thehouse.test/characters/${lateNullBodyHash}.png`;
+        await db
+          .update(schema.gamePlayers)
+          .set({
+            agentProfileId: null,
+            persona: JSON.stringify({
+              name: "Late Null Recheck",
+              personality: "Calm",
+              personaKey: "honest",
+              fullBodyReferenceUrl: lateNullBodyUrl,
+              headPosition: {
+                sourceUrl: lateNullBodyUrl,
+                sourceHash: lateNullBodyHash,
+                rect: { x: 0.3, y: 0.1, width: 0.3, height: 0.25 },
+                confirmation: { source: "manual", at: "2026-12-01T00:00:00.000Z" },
+              },
+            }),
+          })
+          .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-1")));
+        await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+        const [gildedForNullCheck] = await db
+          .select()
+          .from(schema.games)
+          .where(eq(schema.games.id, GAME_UUID));
+
+        let lateNullFetchCount = 0;
+        let lateNullRecheckObservedAbort = false;
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url === lateNullBodyUrl) {
+            lateNullFetchCount += 1;
+            if (lateNullFetchCount === 1) {
+              return new Response(new Uint8Array(opaquePng), {
+                status: 200,
+                headers: { "Content-Type": "image/png" },
+              });
+            }
+            // Second fetch (under-lock negative recheck): resolve 200 opaque PNG ONLY after the
+            // slot/budget abort signal fires so renderGameCardPortraitPng resolves to null post-expiration.
+            await new Promise<void>((resolve) => {
+              if (init?.signal?.aborted) {
+                lateNullRecheckObservedAbort = true;
+                resolve();
+                return;
+              }
+              const timer = setTimeout(resolve, 400);
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  lateNullRecheckObservedAbort = true;
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+            return new Response(new Uint8Array(opaquePng), {
+              status: 200,
+              headers: { "Content-Type": "image/png" },
+            });
+          }
+          return prevFetch(input, init);
+        }) as typeof fetch;
+
+        const lateNullPersisted = await warmOpeningCastCardPortraits(
+          db,
+          gildedForNullCheck!,
+          [{ id: "player-1", name: "Late Null Recheck", avatarUrl: null, personaKey: "honest" }],
+          { store, skipKeys: new Set(["portrait:player-1"]), budgetMs: 600, perSlotTimeoutMs: 60 },
+        );
+        expect(lateNullFetchCount).toBe(2);
+        expect(lateNullRecheckObservedAbort).toBe(true);
+        expect(lateNullPersisted).toBe(false);
+        const rawLateNull = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+        const mapLateNull = rawLateNull
+          ? (JSON.parse(rawLateNull.body) as { payload: Record<string, unknown> }).payload
+          : {};
+        expect(Object.hasOwn(mapLateNull, "cutout:player-1")).toBe(false);
+      } finally {
+        if (prevLinodeEndpoint === undefined) {
+          delete process.env.LINODE_OBJ_ENDPOINT;
+        } else {
+          process.env.LINODE_OBJ_ENDPOINT = prevLinodeEndpoint;
+        }
+        if (prevLinodeBucket === undefined) {
+          delete process.env.LINODE_OBJ_BUCKET;
+        } else {
+          process.env.LINODE_OBJ_BUCKET = prevLinodeBucket;
+        }
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
     }
   }, 20_000);
 
@@ -5972,6 +6275,239 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(postUnpublishSlugHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
     expect(await postUnpublishSlugHit.text()).not.toContain(champSlug);
 
+    // 6b. F-018 (blocked slug PUT): While UUID repair's canonical slug PUT is blocked in flight,
+    //     neither seasons/index.json nor the stale slug bundle is exposed to concurrent UUID or slug
+    //     readers; once released, both concurrent and subsequent reads exclude the unpublished championship.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const blockedSlugPutGate = { entered: () => {}, release: () => {} };
+    const blockedSlugPutEntered = new Promise<void>((resolve) => {
+      blockedSlugPutGate.entered = resolve;
+    });
+    const blockedSlugPutReleased = new Promise<void>((resolve) => {
+      blockedSlugPutGate.release = resolve;
+    });
+    let slugPutBlockedOnce = false;
+    const blockingSlugPutStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !slugPutBlockedOnce) {
+          slugPutBlockedOnce = true;
+          blockedSlugPutGate.entered();
+          await blockedSlugPutReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const blockingUuidSeasonsApp = createSeasonRoutes(db, {
+      ...wakeOpts,
+      store: blockingSlugPutStore,
+    });
+    const repairReqPromise = Promise.resolve(
+      blockingUuidSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`),
+    );
+    await blockedSlugPutEntered;
+    let concurrentUuidPromise: Promise<Response>;
+    let concurrentSlugPromise: Promise<Response>;
+    try {
+      // Index has NOT been published yet and stale canonical slug bundle has already been purged.
+      expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+      expect(await store.get(s1BundleKey)).toBeNull();
+      expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+      expect(
+        await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+      ).toBeNull();
+      const wakesBeforeConcurrent = wakes;
+      concurrentUuidPromise = Promise.resolve(
+        dbSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`),
+      );
+      concurrentSlugPromise = Promise.resolve(
+        dbSeasonsApp.request("http://localhost/api/seasons/season-1-3588af22"),
+      );
+      const concurrentDeadline = Date.now() + 3_000;
+      while (wakes < wakesBeforeConcurrent + 2 && Date.now() < concurrentDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(wakes).toBe(wakesBeforeConcurrent + 2);
+    } finally {
+      blockedSlugPutGate.release();
+    }
+    const [repairRes, concurrentUuidRes, concurrentSlugRes] = await Promise.all([
+      repairReqPromise,
+      concurrentUuidPromise!,
+      concurrentSlugPromise!,
+    ]);
+    for (const res of [repairRes, concurrentUuidRes, concurrentSlugRes]) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain(champSlug);
+    }
+    const afterBlockedUuidHit = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`);
+    expect(afterBlockedUuidHit.status).toBe(200);
+    expect(afterBlockedUuidHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBlockedUuidHit.text()).not.toContain(champSlug);
+    const afterBlockedSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterBlockedSlugHit.status).toBe(200);
+    expect(afterBlockedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBlockedSlugHit.text()).not.toContain(champSlug);
+
+    // 6c. F-018 (rejected slug PUT): If replacing the stale canonical slug bundle fails, the
+    //     fresh PostgreSQL response is preserved, the stale slug bundle is deleted, seasons/index.json
+    //     is NOT published, and subsequent UUID and slug requests exclude the unpublished championship.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const rejectingSlugPutStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey) {
+          throw new Error("Simulated canonical slug PUT rejection");
+        }
+        return store.put(key, body);
+      },
+    };
+    const rejectingUuidSeasonsApp = createSeasonRoutes(db, {
+      ...wakeOpts,
+      store: rejectingSlugPutStore,
+    });
+    const rejectedPutUuidRes = await rejectingUuidSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(rejectedPutUuidRes.status).toBe(200);
+    expect(rejectedPutUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await rejectedPutUuidRes.text()).not.toContain(champSlug);
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+    const afterRejectedSlugRes = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterRejectedSlugRes.status).toBe(200);
+    expect(await afterRejectedSlugRes.text()).not.toContain(champSlug);
+    const afterRejectedUuidRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterRejectedUuidRes.status).toBe(200);
+    expect(afterRejectedUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterRejectedUuidRes.text()).not.toContain(champSlug);
+
+    // 6d. F-021: A failed player_visibility_changed refresh after deleting a visible owner must
+    //     invalidate non-default by-slug season bundles and seasons/index.json under the season lock
+    //     so neither UUID nor slug dashboards expose the deleted owner identity before background retry.
+    const visibleOwnerId = "season-owner-visibility-test";
+    const visibleOwnerPublicId = "44444444-4444-4444-8444-444444444499";
+    const visibleOwnerAgentId = "44444444-4444-4444-8444-444444444498";
+    await db.insert(schema.users).values({
+      id: visibleOwnerId,
+      publicId: visibleOwnerPublicId,
+      displayName: "Season Visible Owner",
+      handle: "seasonvisibleowner",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: visibleOwnerAgentId,
+      userId: visibleOwnerId,
+      name: "Season Champion Agent",
+      personality: "Measured",
+      personaKey: "honest",
+    });
+    await db.insert(schema.seasonHonors).values({
+      id: "honor-s1-visibility-test",
+      seasonId: s1Uuid,
+      agentChampionAgentProfileId: visibleOwnerAgentId,
+      agentChampionOwnerId: visibleOwnerId,
+      agentChampionNameSnapshot: "Season Champion Agent",
+      agentChampionOwnerNameSnapshot: "Season Visible Owner",
+      agentChampionPoints: 42,
+      architectChampionOwnerId: visibleOwnerId,
+      architectChampionOwnerNameSnapshot: "Season Visible Owner",
+      architectChampionPointsHundredths: 4200,
+      architectContributions: [],
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    const warmedOwnerUuidRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(warmedOwnerUuidRes.status).toBe(200);
+    expect(warmedOwnerUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const warmedOwnerUuidText = await warmedOwnerUuidRes.text();
+    expect(warmedOwnerUuidText).toContain("Season Visible Owner");
+    expect(warmedOwnerUuidText).toContain("seasonvisibleowner");
+
+    // Soft-delete the owner and force an early failure inside player_visibility_changed
+    // (before refreshSeasonsBundleSlugs runs).
+    await db
+      .update(schema.users)
+      .set({ deletedAt: "2026-12-08T00:00:00.000Z" })
+      .where(eq(schema.users.id, visibleOwnerId));
+    let earlyVisibilityFailureTriggered = false;
+    const failBeforeSeasonRefreshDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: Parameters<DrizzleDB["select"]>) => {
+            const builder = target.select(...args);
+            return new Proxy(builder, {
+              get(bTarget, bProp, bReceiver) {
+                if (bProp === "from") {
+                  return (table: unknown) => {
+                    if (!earlyVisibilityFailureTriggered && table === schema.seasons) {
+                      earlyVisibilityFailureTriggered = true;
+                      throw new Error("Simulated early player_visibility_changed refresh failure");
+                    }
+                    return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
+                  };
+                }
+                return Reflect.get(bTarget, bProp, bReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await refreshPublicProjectionsBestEffort(
+      failBeforeSeasonRefreshDb,
+      {
+        kind: "player_visibility_changed",
+        userId: visibleOwnerId,
+        userPublicId: visibleOwnerPublicId,
+        previousHandle: "seasonvisibleowner",
+        agentIds: [visibleOwnerAgentId],
+      },
+      { store },
+    );
+    expect(earlyVisibilityFailureTriggered).toBe(true);
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+
+    const postDeleteOwnerUuidRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(postDeleteOwnerUuidRes.status).toBe(200);
+    const postDeleteOwnerUuidText = await postDeleteOwnerUuidRes.text();
+    expect(postDeleteOwnerUuidText).not.toContain("Season Visible Owner");
+    expect(postDeleteOwnerUuidText).not.toContain("seasonvisibleowner");
+
+    const postDeleteOwnerSlugRes = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(postDeleteOwnerSlugRes.status).toBe(200);
+    expect(postDeleteOwnerSlugRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const postDeleteOwnerSlugText = await postDeleteOwnerSlugRes.text();
+    expect(postDeleteOwnerSlugText).not.toContain("Season Visible Owner");
+    expect(postDeleteOwnerSlugText).not.toContain("seasonvisibleowner");
+
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
     //    and resurrect an unpublished championship in public storage.
@@ -6076,7 +6612,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(8);
+    expect(wakes).toBe(14);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {

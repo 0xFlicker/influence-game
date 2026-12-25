@@ -6,9 +6,18 @@ import { hasEligibleAgentContent } from "./agent-content-eligibility.js";
 import { readAgentTransparentArtwork } from "./agent-transparent-bodies.js";
 
 /** Resolve approved character revisions in one batch for both admission and public casting. */
-export async function readPublishedWerewolfCharacters(db: Pick<DrizzleDB, "select">, profiles: Array<typeof schema.agentProfiles.$inferSelect>) {
+export async function readPublishedWerewolfCharacters(
+  db: Pick<DrizzleDB, "select">,
+  profiles: Array<typeof schema.agentProfiles.$inferSelect>,
+  options?: { signal?: AbortSignal },
+) {
   const ids = [...new Set(profiles.flatMap(profile => profile.contentRevisionId ? [profile.contentRevisionId] : []))];
-  const revisions = ids.length ? await loadPayloads(db.select().from(schema.agentContentRevisions).where(inArray(schema.agentContentRevisions.id, ids))) : [];
+  const revisions = ids.length
+    ? await loadPayloads(
+        db.select().from(schema.agentContentRevisions).where(inArray(schema.agentContentRevisions.id, ids)),
+        options,
+      )
+    : [];
   const byId = new Map(revisions.map(revision => [revision.id, revision]));
   return profiles.map(profile => {
     if (!hasEligibleAgentContent(profile)) throw new Error("This agent is archived or awaiting review. Remove them from the cast before starting.");
@@ -30,7 +39,11 @@ export interface WerewolfCastingPlayer {
 }
 
 /** Saved seats expose approved public identity only, shared by lobby and producer reads. */
-export async function readWerewolfCastingPlayers(db: Pick<DrizzleDB, "select">, gameIds: string[]) {
+export async function readWerewolfCastingPlayers(
+  db: Pick<DrizzleDB, "select">,
+  gameIds: string[],
+  options?: { signal?: AbortSignal },
+) {
   const byGame = new Map<string, WerewolfCastingPlayer[]>();
   if (!gameIds.length) return byGame;
   const rows = await db.select({ seat: schema.werewolfLobbySeats, profile: schema.agentProfiles, ownerPublicId: schema.users.publicId, ownerDeletedAt: schema.users.deletedAt })
@@ -41,8 +54,8 @@ export async function readWerewolfCastingPlayers(db: Pick<DrizzleDB, "select">, 
     .orderBy(asc(schema.werewolfLobbySeats.joinedAt), asc(schema.werewolfLobbySeats.id));
   const profiles = [...new Map(rows.filter((row): row is typeof row & { profile: Profile } => row.profile !== null && hasEligibleAgentContent(row.profile)).map(row => [row.profile.id, row.profile])).values()];
   const [characters, transparentArtwork] = await Promise.all([
-    readPublishedWerewolfCharacters(db, profiles),
-    readAgentTransparentArtwork(db, profiles),
+    readPublishedWerewolfCharacters(db, profiles, options),
+    readAgentTransparentArtwork(db, profiles, options),
   ]);
   const byId = new Map(characters.map((character, i) => [profiles[i]!.id, character]));
   for (const row of rows) {
