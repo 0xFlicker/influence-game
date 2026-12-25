@@ -22,6 +22,10 @@ const homeCssSource = readFileSync(
   join(import.meta.dir, "../components/home/homepage.module.css"),
   "utf8",
 );
+const nextActionCssSource = readFileSync(
+  join(import.meta.dir, "../components/cta/house-next-action.module.css"),
+  "utf8",
+);
 
 describe("homepage broadcast revamp contract", () => {
   it("preserves approved minimal copy and MCP link without exposing raw protocol paths", () => {
@@ -169,5 +173,36 @@ describe("homepage broadcast revamp contract", () => {
 
     const actorDriftRule = homeCssSource.match(/^\.stageActorDrift\s*\{[^}]*\}/m)?.[0] ?? "";
     expect(actorDriftRule).toContain("transform-origin: center center");
+  });
+
+  it("keeps the homepage hero compositor-only at idle with zero offscreen filter/backdrop-filter render passes and sync preloaded paint", () => {
+    // Avoid Chromium/Metal offscreen RenderPass thrashing and disappearing-layer glitches on macOS:
+    // no backdrop-filter readback passes over the hero stage or overlapping fixed/sticky docks,
+    // and no CSS filter blur/drop-shadow passes on stage layers or actors.
+    expect(homeCssSource).not.toContain("backdrop-filter:");
+    expect(homeCssSource).not.toMatch(/^\s*filter\s*:/m);
+    expect(homeCssSource).not.toContain("drop-shadow(");
+    expect(homeCssSource).not.toContain("actorIdleA");
+    expect(homeCssSource).not.toContain("actorIdleB");
+    expect(homeCssSource).not.toContain("actorIdleC");
+    expect(homeCssSource).not.toContain("stageDrift");
+
+    const nextActionDockRule = nextActionCssSource.match(/^\.dock\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(nextActionDockRule).not.toContain("backdrop-filter:");
+
+    // Scene/beat entrance animations release their promoted layers on completion (`backwards`)
+    // and never blank the cast to opacity 0 on scene switches.
+    for (const keyframeName of ["actorEnterLeft", "actorEnterRight", "actorEnterCenter"]) {
+      const kfBlock = homeCssSource.match(new RegExp(`@keyframes\\s+${keyframeName}\\s*\\{[\\s\\S]*?\\n\\}`))?.[0] ?? "";
+      expect(kfBlock).not.toMatch(/opacity:\s*0\s*;/);
+      expect(homeCssSource).toMatch(new RegExp(`animation:\\s*${keyframeName}\\s+[^;]+\\bbackwards\\s*;`));
+    }
+    expect(homeCssSource).toMatch(/animation:\s*bubblePopIn\s+[^;]+\bbackwards\s*;/);
+    expect(homeCssSource).toMatch(/animation:\s*beatFadeIn\s+[^;]+\bbackwards\s*;/);
+
+    // Live stage backdrop and cast <img> elements decode synchronously so pre-decoded bitmaps paint
+    // without an async-decode blank frame on swap.
+    expect(stageSource).not.toContain('decoding="async"');
+    expect(stageSource).toContain('decoding="sync"');
   });
 });

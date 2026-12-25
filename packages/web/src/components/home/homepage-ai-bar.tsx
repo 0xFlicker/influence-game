@@ -259,10 +259,20 @@ export function HomepageAiBar({
     const prevScrollPaddingBottom =
       typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
     let lastMeasuredDockHeight = 0;
+    let lastPublishedDockHeight = "";
+    let lastPublishedScrollPaddingBottom = "";
+    let lastConsentBannerHeightRaw =
+      typeof document !== "undefined"
+        ? document.documentElement.style.getPropertyValue("--consent-banner-height")
+        : "";
     let prevUsableBottom: number | null = null;
     let prevViewportWidth: number | null = null;
 
     const syncDockLayout = () => {
+      if (typeof document !== "undefined") {
+        lastConsentBannerHeightRaw =
+          document.documentElement.style.getPropertyValue("--consent-banner-height");
+      }
       let measured = Math.ceil(dockEl.getBoundingClientRect().height);
       const dialogEl = ideasDialogRef.current;
       if (
@@ -275,7 +285,11 @@ export function HomepageAiBar({
       }
       if (measured > 0) {
         lastMeasuredDockHeight = measured;
-        host.style.setProperty("--ai-dock-height", `${measured}px`);
+        const nextDockHeight = `${measured}px`;
+        if (lastPublishedDockHeight !== nextDockHeight) {
+          lastPublishedDockHeight = nextDockHeight;
+          host.style.setProperty("--ai-dock-height", nextDockHeight);
+        }
       }
 
       if (typeof window !== "undefined" && window.innerHeight > 0 && measured > 0) {
@@ -307,7 +321,14 @@ export function HomepageAiBar({
         dockFlowRef.current = nextFlow;
 
         if (typeof document !== "undefined") {
-          document.documentElement.style.scrollPaddingBottom = `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`;
+          const nextScrollPaddingBottom = `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`;
+          if (
+            lastPublishedScrollPaddingBottom !== nextScrollPaddingBottom
+            || document.documentElement.style.scrollPaddingBottom !== nextScrollPaddingBottom
+          ) {
+            lastPublishedScrollPaddingBottom = nextScrollPaddingBottom;
+            document.documentElement.style.scrollPaddingBottom = nextScrollPaddingBottom;
+          }
         }
 
         if (fitsSticky) {
@@ -376,9 +397,18 @@ export function HomepageAiBar({
     const resizeObserver =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncDockLayout) : null;
     resizeObserver?.observe(dockEl);
+    const onRootStyleMutation = () => {
+      const nextConsentHeightRaw =
+        typeof document !== "undefined"
+          ? document.documentElement.style.getPropertyValue("--consent-banner-height")
+          : "";
+      if (nextConsentHeightRaw === lastConsentBannerHeightRaw) return;
+      lastConsentBannerHeightRaw = nextConsentHeightRaw;
+      syncDockLayout();
+    };
     const consentObserver =
       typeof MutationObserver !== "undefined" && typeof document !== "undefined"
-        ? new MutationObserver(syncDockLayout)
+        ? new MutationObserver(onRootStyleMutation)
         : null;
     if (consentObserver && document.documentElement) {
       consentObserver.observe(document.documentElement, {

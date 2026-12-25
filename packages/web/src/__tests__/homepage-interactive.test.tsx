@@ -5555,4 +5555,94 @@ describe("HomepageAiBar", () => {
       }
     }
   });
+
+  test("ignores unrelated root style mutations and skips redundant dock style writes", () => {
+    let observerCallback: (() => void) | null = null;
+    const prevMutationObserver = globalThis.MutationObserver;
+    const prevResizeObserver = globalThis.ResizeObserver;
+    const prevInnerWidth = window.innerWidth;
+    const prevInnerHeight = window.innerHeight;
+    let resizeCallback: (() => void) | null = null;
+
+    globalThis.MutationObserver = class MockMutationObserver {
+      constructor(cb: MutationCallback) {
+        observerCallback = () => cb([], this as unknown as MutationObserver);
+      }
+      observe() {}
+      disconnect() {}
+      takeRecords() { return []; }
+    } as unknown as typeof MutationObserver;
+
+    globalThis.ResizeObserver = class MockResizeObserver {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallback = () => cb([], this as unknown as ResizeObserver);
+      }
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+
+    try {
+      const view = render(
+        <main>
+          <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+            <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: false })}>
+              <HomepageAiBar />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        </main>,
+      );
+
+      const mainEl = view.container.querySelector("main") as HTMLElement;
+      const origSetProperty = mainEl.style.setProperty.bind(mainEl.style);
+      let dockHeightWrites = 0;
+      mainEl.style.setProperty = (prop: string, val: string | null, priority?: string) => {
+        if (prop === "--ai-dock-height") dockHeightWrites += 1;
+        origSetProperty(prop, val, priority);
+      };
+
+      const dockEl = view.container.querySelector("main > div") as HTMLElement;
+      dockEl.getBoundingClientRect = () =>
+        ({ left: 0, top: 818, width: 1440, height: 82, right: 1440, bottom: 900, x: 0, y: 818, toJSON: () => ({}) }) as DOMRect;
+
+      act(() => {
+        resizeCallback?.();
+      });
+      expect(dockHeightWrites).toBe(1);
+      expect(document.documentElement.style.scrollPaddingBottom).toBe("98px");
+
+      // Re-firing ResizeObserver with unchanged dock height skips redundant --ai-dock-height writes.
+      act(() => {
+        resizeCallback?.();
+      });
+      expect(dockHeightWrites).toBe(1);
+
+      // An external root style mutation (e.g. HouseNextActionDock writing scrollPaddingBottom)
+      // must NOT trigger HomepageAiBar's consentObserver or overwrite it.
+      document.documentElement.style.scrollPaddingBottom = "calc(180px + env(safe-area-inset-bottom))";
+      act(() => {
+        observerCallback?.();
+      });
+      expect(document.documentElement.style.scrollPaddingBottom).toBe("calc(180px + env(safe-area-inset-bottom))");
+      expect(dockHeightWrites).toBe(1);
+
+      // Changing --consent-banner-height DOES trigger syncDockLayout as expected.
+      document.documentElement.style.setProperty("--consent-banner-height", "120px");
+      act(() => {
+        observerCallback?.();
+      });
+      expect(document.documentElement.style.scrollPaddingBottom).toBe("218px");
+
+      document.documentElement.style.removeProperty("--consent-banner-height");
+      view.unmount();
+    } finally {
+      globalThis.MutationObserver = prevMutationObserver;
+      globalThis.ResizeObserver = prevResizeObserver;
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight });
+    }
+  });
 });
