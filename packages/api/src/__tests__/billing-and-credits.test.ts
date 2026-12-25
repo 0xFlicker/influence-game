@@ -11,8 +11,10 @@ import { createDatabaseWakeController } from "../middleware/database-wake.js";
 import { createBillingRoutes } from "../routes/billing.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createCustomGameRoutes } from "../routes/custom-games.js";
+import { createGameRoutes } from "../routes/games.js";
 import { createLambdaSqsEventRoutes } from "../routes/lambda-sqs-events.js";
 import { createOwnerLearningRoutes } from "../routes/owner-learning.js";
+import { readWerewolfLobby } from "../services/werewolf-lobbies.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import {
   refundOwnerLearningReviewCredits,
@@ -1663,6 +1665,14 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     };
     expect(created.quotedCredits).toBe(150);
     expect(created.status).toBe("waiting");
+    const gameRoutesApp = new Hono();
+    gameRoutesApp.route("/", createGameRoutes(db));
+    const detailRes = await gameRoutesApp.request(`/api/games/${created.id}`);
+    expect(detailRes.status).toBe(200);
+    const detailJson = (await detailRes.json()) as { trackType?: string; hasCustomHost?: boolean };
+    expect(detailJson.trackType).toBe("custom");
+    expect(detailJson.hasCustomHost).toBe(true);
+    expect(JSON.stringify(detailJson)).not.toContain(hostUser.id);
     // Balance untouched while waiting
     expect((await readHouseCreditWallet(db, hostUser.id)).totalCredits).toBe(500);
 
@@ -1716,6 +1726,9 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
     expect(wwCreateRes.status).toBe(201);
     const wwCreated = (await wwCreateRes.json()) as { id: string; quotedCredits: number };
     expect(wwCreated.quotedCredits).toBe(130);
+    const wwLobby = await readWerewolfLobby(db, wwCreated.id);
+    expect(wwLobby).toMatchObject({ trackType: "custom", hasCustomHost: true });
+    expect(JSON.stringify(wwLobby)).not.toContain(hostUser.id);
 
     expect(
       (

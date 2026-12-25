@@ -15,10 +15,12 @@ import {
 export function CustomGameHostControls({
   gameId,
   slug,
+  enabled = true,
   onUpdated,
 }: {
   gameId: string;
   slug: string;
+  enabled?: boolean;
   onUpdated: () => Promise<void> | void;
 }) {
   const router = useRouter();
@@ -31,7 +33,7 @@ export function CustomGameHostControls({
 
   const loadStatus = useCallback(
     async (signal?: AbortSignal) => {
-      if (!authenticated || !accountId) return;
+      if (!enabled || !authenticated || !accountId) return;
       try {
         const next = await getCustomGameHostStatus(gameId, signal);
         if (!signal?.aborted) setStatus(next);
@@ -39,17 +41,17 @@ export function CustomGameHostControls({
         if (!signal?.aborted) setStatus(null);
       }
     },
-    [authenticated, accountId, gameId],
+    [enabled, authenticated, accountId, gameId],
   );
 
   useEffect(() => {
-    if (!authenticated || !accountId) return;
+    if (!enabled || !authenticated || !accountId) return;
     const controller = new AbortController();
     void loadStatus(controller.signal);
     return () => controller.abort();
-  }, [authenticated, accountId, loadStatus]);
+  }, [enabled, authenticated, accountId, loadStatus]);
 
-  const activeStatus = authenticated && accountId ? status : null;
+  const activeStatus = enabled && authenticated && accountId ? status : null;
   if (!activeStatus?.isHost || activeStatus.status !== "waiting") {
     return null;
   }

@@ -9,6 +9,8 @@ export interface WerewolfLobbyData {
   episode?: import("./api").EpisodePresentation;
   mediaProduction?: import("@influence/engine/house-participation").GameMediaProductionFlags;
   id: string; slug: string; visibility: import("./api").GameVisibility; status: GameStatus; started: boolean; playerCount: number; modelLabel: string; preset: WerewolfPreset;
+  trackType?: import("./api").TrackType;
+  hasCustomHost?: boolean;
   players: Array<{ id: string; agentProfileId: string | null; ownerPublicId: string | null; name: string; avatarUrl: string | null; personaKey: SavedAgent["personaKey"]; available: boolean }>;
 }
 export const listWerewolfGames = (signal?: AbortSignal) => apiFetch<WerewolfGameSummary[]>("/api/werewolf", { cache: "no-store", signal });

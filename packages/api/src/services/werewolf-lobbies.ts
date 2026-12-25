@@ -265,6 +265,6 @@ export async function readWerewolfLobby(db: DrizzleDB, id: string, includeHidden
     const players = game.status === "waiting" ? (await readWerewolfCastingPlayers(tx, [game.id])).get(game.id) ?? [] : [];
     const episode = (await readEpisodePresentations(tx, [game])).get(game.id)!;
     const mediaProduction = (await readGamesMediaProductionFlags(tx, [game])).get(game.id);
-    return { episode, ...(mediaProduction ? { mediaProduction } : {}), id: game.id, slug: game.slug, visibility: storedGameVisibility(game.config), status: game.status, started: game.startedAt !== null, playerCount: game.maxPlayers, modelLabel: modelLabelFromConfig(config), preset: config.preset as WerewolfPreset, players };
+    return { episode, ...(mediaProduction ? { mediaProduction } : {}), id: game.id, slug: game.slug, visibility: storedGameVisibility(game.config), status: game.status, started: game.startedAt !== null, playerCount: game.maxPlayers, modelLabel: modelLabelFromConfig(config), preset: config.preset as WerewolfPreset, trackType: game.trackType, hasCustomHost: game.trackType === "custom" && Boolean(parseCustomHostBilling(config)), players };
   });
 }

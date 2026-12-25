@@ -18,6 +18,8 @@ interface IdentityFixture {
   publicId: string;
   walletAddress: string;
   completeJwt: string;
+  gamerNoPermsJwt: string;
+  gamerManagementJwt: string;
   requiredJwt: string;
   noQueueJwt: string;
   deferrableJwt: string;
@@ -520,7 +522,7 @@ test.describe("local public player identity", () => {
         if (!localStorage.getItem("influence_session")) {
           localStorage.setItem("influence_session", token);
         }
-      }, withJwtClaims(fixture.completeJwt, { roles: ["gamer"], perms: [] }));
+      }, fixture.gamerNoPermsJwt);
       const page = await context.newPage();
       let permissions: string[] = [];
       const full = new Set<string>();
@@ -555,7 +557,7 @@ test.describe("local public player identity", () => {
         permissions = ["start_game", "fill_game", "stop_game", "hide_game"];
         await page.evaluate(
           (token) => localStorage.setItem("influence_session", token),
-          withJwtClaims(fixture.completeJwt, { roles: ["gamer"], perms: permissions }),
+          fixture.gamerManagementJwt,
         );
         await page.reload({ waitUntil: "networkidle" });
         await page.getByLabel("Game category", { exact: true }).selectOption("custom");
@@ -1149,6 +1151,17 @@ test.describe("local public player identity", () => {
       let imageAvailable = false;
       let exported: Record<string, unknown> | null = null;
       try {
+        await page.route("**/api/agent-profiles/quota", route => route.fulfill({
+          json: {
+            activeCount: 1,
+            limit: 2,
+            remaining: 1,
+            canCreate: true,
+            unlimited: false,
+            planId: "free",
+            grandfatheredOverLimit: false,
+          },
+        }));
         await page.route("**/creation-fixture.svg", route => route.fulfill({ contentType: "image/svg+xml", body: '<svg xmlns="http://www.w3.org/2000/svg" width="600" height="900"><rect width="600" height="900" fill="#333950"/><circle cx="300" cy="165" r="85" fill="#8faee0"/><rect x="175" y="270" width="250" height="480" rx="60" fill="#d0a646"/></svg>' }));
         await page.route("**/api/agent-profiles/creation-turn", route => {
           const body = route.request().postDataJSON() as {
@@ -1736,14 +1749,6 @@ async function authenticatedContext(
     localStorage.setItem("influence_session", token);
   }, jwt);
   return context;
-}
-
-function withJwtClaims(token: string, claims: Record<string, unknown>): string {
-  const parts = token.split(".");
-  if (parts.length !== 3) throw new Error("Expected a 3-segment JWT fixture");
-  const payload = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as Record<string, unknown>;
-  const encoded = Buffer.from(JSON.stringify({ ...payload, ...claims }), "utf8").toString("base64url");
-  return `${parts[0]}.${encoded}.${parts[2]}`;
 }
 
 async function routeAuthAccountOverride(

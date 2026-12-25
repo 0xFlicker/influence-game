@@ -127,6 +127,11 @@ export function GamePreShow({ game, onGameUpdated }: {
         <CustomGameHostControls
           gameId={game.id}
           slug={game.slug}
+          enabled={
+            game.hasCustomHost ??
+            (!game.seasonId &&
+              (game.trackType === undefined || game.trackType === "custom"))
+          }
           onUpdated={async () => {
             await refreshRef.current?.(true);
           }}

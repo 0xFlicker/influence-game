@@ -3846,6 +3846,9 @@ export interface GameDetail {
   /** Frozen game configuration; absent only on historical/mock payloads. */
   formatManifest?: EngineLaunchFormatId[];
   seasonId?: string;
+  trackType?: TrackType;
+  /** Non-PII flag indicating whether this game has self-serve custom-host billing metadata. */
+  hasCustomHost?: boolean;
   season?: Pick<SeasonIdentity, "id" | "slug" | "name">;
   rated?: boolean;
   /** Whether a waiting game's cast is already locked. */

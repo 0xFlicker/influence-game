@@ -239,6 +239,7 @@ const AUTH_REQUIRED_EXACT_PATHS = new Set([
 ]);
 
 const AUTH_REQUIRED_PREFIXES = [
+  "/api/account/",
   "/api/admin/",
   "/api/player/",
   "/api/profile/",

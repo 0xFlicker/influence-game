@@ -45,13 +45,13 @@ export function OnboardingSignupGate({
       <section
         aria-label="Create account to generate artwork"
         data-onboarding-signup-gate
-        className="mx-auto w-full max-w-[28.5rem] px-3 py-3 sm:px-5 sm:py-5"
+        className="mx-auto w-full max-w-[28.5rem] px-3 py-2 sm:px-5 sm:py-5"
       >
-      <div className="mb-3 space-y-1 text-center">
-        <p className="text-[11px] font-medium uppercase tracking-[0.16em] text-amber-200/80">
+      <div className="mb-2 space-y-0.5 text-center sm:mb-3 sm:space-y-1">
+        <p className="text-[10px] font-medium uppercase leading-3.5 tracking-[0.12em] text-amber-200/80 sm:text-[11px] sm:leading-4 sm:tracking-[0.16em]">
           {archetypeLabel ? `${archetypeLabel} · Ready for artwork` : "Ready for artwork"}
         </p>
-        <h2 className="text-xl font-semibold tracking-tight text-amber-50 sm:text-2xl">
+        <h2 className="text-lg font-semibold leading-6 tracking-tight text-amber-50 sm:text-2xl sm:leading-8">
           Bring {displayName} into The House
         </h2>
         <p className="text-xs leading-4 text-white/70 sm:text-sm sm:leading-5">
@@ -60,7 +60,7 @@ export function OnboardingSignupGate({
         <div
           role="status"
           aria-live="polite"
-          className="inline-flex items-center gap-2 rounded-full border border-amber-200/25 bg-black/35 px-3 py-1 text-[11px] text-amber-100/90 sm:text-xs"
+          className="inline-flex items-center gap-1.5 rounded-full border border-amber-200/25 bg-black/35 px-2.5 py-0.5 text-[10px] leading-3.5 text-amber-100/90 sm:gap-2 sm:px-3 sm:py-1 sm:text-xs sm:leading-4"
         >
           {visualPrepassStatus === "running" && (
             <>
