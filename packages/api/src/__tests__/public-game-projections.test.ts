@@ -48,6 +48,12 @@ import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
 import { warmCompletedGameProjections, warmIdlePublicNonCompletedGameProjections, warmTargetedCompletedGameViews } from "../services/completed-game-projection-warmer.js";
 import { readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
+import {
+  flushPendingCardPortraitWarms,
+  scheduleOpeningCastCardPortraitWarm,
+  warmOpeningCastCardPortraits,
+} from "../services/game-card-portraits.js";
+import { withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import {
@@ -148,7 +154,8 @@ beforeEach(async () => {
   setPublicProjectionStoreForTests(store);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await flushPendingCardPortraitWarms();
   setPublicProjectionStoreForTests(null);
 });
 
@@ -2025,6 +2032,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(positiveRes.status).toBe(200);
     expect(positiveRes.headers.get("Content-Type")).toBe("image/png");
+    await flushPendingCardPortraitWarms();
 
     const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
     const cachedPositive = await zeroEntryApp.request(
@@ -4471,13 +4479,15 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     };
     const entryApp = createGameEntryRoutes(db, wakeOpts);
 
-    // Single cold miss on player-1 cutout wakes DB once and warms all 8 opening-cast slots.
+    // Single cold miss on player-1 cutout wakes DB once, returns immediately, and
+    // warms all remaining opening-cast slots in a bounded background task.
     const first = await entryApp.request(
       "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
     );
     expect(first.status).toBe(404);
     expect(first.headers.get(PROJECTION_HEADER)).toBe("miss");
     expect(wakes).toBe(1);
+    await flushPendingCardPortraitWarms();
 
     // Every remaining player + kind hits S3 with 0 DB queries and 0 wakes.
     const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), wakeOpts);
@@ -4554,6 +4564,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(idleFirst.status).toBe(404);
     expect(wakes).toBe(2);
+    await flushPendingCardPortraitWarms();
 
     const idlePortraitHit = await zeroEntryApp.request(
       "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p1",
@@ -4567,6 +4578,129 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(idleSiblingHit.status).toBe(404);
     expect(idleSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(wakes).toBe(2);
+
+    // F-010: A stalled unused sibling remote avatar must NEVER delay returning an already-rendered
+    // requested portrait, abortable sibling warming aborts stalled fetches without pinning false
+    // 404s, and background warming respects the shared artwork admission capacity bound.
+    const prevLinodeEndpoint = process.env.LINODE_OBJ_ENDPOINT;
+    const prevLinodeBucket = process.env.LINODE_OBJ_BUCKET;
+    const prevFetch = globalThis.fetch;
+    process.env.LINODE_OBJ_ENDPOINT = "https://objects.thehouse.test";
+    process.env.LINODE_OBJ_BUCKET = "house-media";
+    const stalledAvatarUrl = "https://house-media.objects.thehouse.test/pfp/stalled-sibling-avatar.png";
+    let stalledFetchAborted = false;
+    const stalledFetchGate = { release: () => {} };
+    const stalledFetchStarted = new Promise<void>((resolveStarted) => {
+      globalThis.fetch = (async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === stalledAvatarUrl) {
+          resolveStarted();
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              stalledFetchAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            stalledFetchGate.release = () => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve(new Response(new Uint8Array(0), { status: 500 }));
+            };
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+    });
+    try {
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Stalled Sibling",
+            personality: "strategic",
+            personaKey: "strategic",
+            avatarUrl: stalledAvatarUrl,
+          }),
+        })
+        .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-2")));
+
+      // Request player-1 portrait while player-2's remote avatar fetch hangs indefinitely:
+      // the HTTP response must return immediately without waiting on player-2.
+      const startedAt = Date.now();
+      const fastPortraitRes = await entryApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1",
+      );
+      const elapsedMs = Date.now() - startedAt;
+      expect(fastPortraitRes.status).toBe(200);
+      expect(fastPortraitRes.headers.get("Content-Type")).toBe("image/png");
+      expect(elapsedMs).toBeLessThan(2_000);
+      // Release the background warm's stalled fetch so flush finishes fast in tests.
+      await stalledFetchStarted;
+      stalledFetchGate.release();
+      await flushPendingCardPortraitWarms();
+
+      // Verify warmOpeningCastCardPortraits aborts a stalled remote fetch via budgetMs/perSlotTimeoutMs
+      // and leaves the timed-out slot uncached (never pinning a false null).
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      stalledFetchAborted = false;
+      const [gildedRow] = await db.select().from(schema.games).where(eq(schema.games.id, GAME_UUID)).limit(1);
+      const budgetStart = Date.now();
+      await warmOpeningCastCardPortraits(
+        db,
+        gildedRow!,
+        [
+          { id: "player-1", name: "Mira Vance", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" },
+          { id: "player-2", name: "Stalled Sibling", avatarUrl: stalledAvatarUrl, personaKey: "strategic" },
+        ],
+        { store, budgetMs: 80, perSlotTimeoutMs: 40 },
+      );
+      expect(Date.now() - budgetStart).toBeLessThan(1_500);
+      expect(stalledFetchAborted).toBe(true);
+      const rawAfterBudget = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      expect(rawAfterBudget).not.toBeNull();
+      const mapAfterBudget = (JSON.parse(rawAfterBudget!.body) as { payload: Record<string, unknown> }).payload;
+      expect(Object.hasOwn(mapAfterBudget, "portrait:player-2")).toBe(false);
+
+      // Verify background warming skips cleanly when all 4 artwork permits are already held.
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      const releasePermits: Array<() => void> = [];
+      const permitHolders = Array.from({ length: 4 }, () =>
+        withPublicArtworkCapacity(
+          () =>
+            new Promise<void>((resolve) => {
+              releasePermits.push(resolve);
+            }),
+        ),
+      );
+      scheduleOpeningCastCardPortraitWarm(
+        db,
+        gildedRow!,
+        [{ id: "player-1", name: "Mira Vance", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" }],
+        { store },
+      );
+      await flushPendingCardPortraitWarms();
+      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"))).toBeNull();
+      for (const release of releasePermits) release();
+      await Promise.all(permitHolders);
+    } finally {
+      stalledFetchGate.release();
+      await flushPendingCardPortraitWarms();
+      globalThis.fetch = prevFetch;
+      if (prevLinodeEndpoint === undefined) {
+        delete process.env.LINODE_OBJ_ENDPOINT;
+      } else {
+        process.env.LINODE_OBJ_ENDPOINT = prevLinodeEndpoint;
+      }
+      if (prevLinodeBucket === undefined) {
+        delete process.env.LINODE_OBJ_BUCKET;
+      } else {
+        process.env.LINODE_OBJ_BUCKET = prevLinodeBucket;
+      }
+    }
   });
 
   test("serves completed /api/games/:id/presentation and /replay-watch-frames for afterSequence > 0 (+ compact=1 + limit) from S3 with exact Postgres parity and 0 DB queries", async () => {
@@ -4918,6 +5052,81 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(unlistedFramesRes.status).toBe(200);
     expect(unlistedFramesRes.headers.get("Cache-Control")).toBe("private, no-store");
     expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
+
+    // 8. F-012: Concurrent hide or public->unlisted mutation between initial route lookup
+    //    and projection lock acquisition must fail closed (404 private, no-store on hide;
+    //    200 private, no-store on unlisted) and never write public S3 views.
+    await db
+      .update(schema.games)
+      .set({ config: PUBLIC_CONFIG, hiddenAt: null })
+      .where(eq(schema.games.id, formatGameId));
+    await store.delete(presKey);
+    await store.delete(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"));
+
+    const unlistedLockGate = { enter: () => {}, release: () => {} };
+    const unlistedLockHeld = new Promise<void>((resolve) => {
+      unlistedLockGate.enter = resolve;
+    });
+    const unlistedLockPromise = withGameProjectionLock(db, formatGameId, async (tx) => {
+      unlistedLockGate.enter();
+      await new Promise<void>((resolve) => {
+        unlistedLockGate.release = resolve;
+      });
+      await tx
+        .update(schema.games)
+        .set({ config: UNLISTED_CONFIG })
+        .where(eq(schema.games.id, formatGameId));
+    });
+    await unlistedLockHeld;
+    const racingUnlistedFramesPromise = dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/replay-watch-frames?limit=1`,
+    );
+    // Allow outer lookup to pass before lock commits visibility downgrade.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    unlistedLockGate.release();
+    await unlistedLockPromise;
+    const racingUnlistedFrames = await racingUnlistedFramesPromise;
+    expect(racingUnlistedFrames.status).toBe(200);
+    expect(racingUnlistedFrames.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
+
+    // Now race an admin hide against both /replay-watch-frames?limit=1 and /presentation?afterSequence=...
+    await db
+      .update(schema.games)
+      .set({ config: PUBLIC_CONFIG, hiddenAt: null })
+      .where(eq(schema.games.id, formatGameId));
+    const hideLockGate = { enter: () => {}, release: () => {} };
+    const hideLockHeld = new Promise<void>((resolve) => {
+      hideLockGate.enter = resolve;
+    });
+    const hideLockPromise = withGameProjectionLock(db, formatGameId, async (tx) => {
+      hideLockGate.enter();
+      await new Promise<void>((resolve) => {
+        hideLockGate.release = resolve;
+      });
+      await tx
+        .update(schema.games)
+        .set({ hiddenAt: "2026-12-06T12:30:00.000Z" })
+        .where(eq(schema.games.id, formatGameId));
+    });
+    await hideLockHeld;
+    const racingHiddenFramesPromise = dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/replay-watch-frames?limit=1`,
+    );
+    const racingHiddenPresPromise = dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${mingleSeq}`,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    hideLockGate.release();
+    await hideLockPromise;
+    const racingHiddenFrames = await racingHiddenFramesPromise;
+    expect(racingHiddenFrames.status).toBe(404);
+    expect(racingHiddenFrames.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
+    const racingHiddenPres = await racingHiddenPresPromise;
+    expect(racingHiddenPres.status).toBe(404);
+    expect(racingHiddenPres.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(presKey)).toBeNull();
   });
 
   test("resolves season UUIDs and unknown bundle slugs from S3 seasons/index.json with 0 DB queries, with clean fallback on miss", async () => {
@@ -5024,7 +5233,69 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     });
     expect(wakes).toBe(3);
 
-    // 4. Nonexistent season UUID on /api/seasons/:idOrSlug falls back to DB cleanly and returns 404.
+    // 4. F-013: If receipt-totals DB query fails during a cold bundle build, NO storage PUTs
+    //    (seasons/index.json or seasons/by-slug/*) may have been started before the query settles.
+    store.clear();
+    const startedPuts: string[] = [];
+    let receiptTotalsQueryAttempted = false;
+    const spyingStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        startedPuts.push(key);
+        return store.put(key, body);
+      },
+    };
+    const failingReceiptsDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+            target.transaction(async (tx) => {
+              const txProxy = new Proxy(tx, {
+                get(txTarget, txProp, txReceiver) {
+                  if (txProp === "select") {
+                    return (...args: unknown[]) => {
+                      const fields = args[0] as Record<string, unknown> | undefined;
+                      const isReceiptTotalsSelect = Boolean(
+                        fields
+                        && "agentProfileId" in fields
+                        && "totalPoints" in fields
+                        && Object.keys(fields).length === 2,
+                      );
+                      const builder = (txTarget.select as (...a: unknown[]) => { from: (t: unknown) => unknown })(...args);
+                      return new Proxy(builder, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "from") {
+                            return (table: unknown) => {
+                              if (isReceiptTotalsSelect && table === schema.competitionReceipts) {
+                                receiptTotalsQueryAttempted = true;
+                                throw new Error("Simulated season receipts DB failure");
+                              }
+                              return bTarget.from(table);
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        },
+                      });
+                    };
+                  }
+                  return Reflect.get(txTarget, txProp, txReceiver);
+                },
+              });
+              return fn(txProxy);
+            }, config as Parameters<DrizzleDB["transaction"]>[1]);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const failingSeasonsApp = createSeasonRoutes(failingReceiptsDb, { store: spyingStore });
+    const failedBundleRes = await failingSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+    );
+    expect(failedBundleRes.status).toBe(500);
+    expect(receiptTotalsQueryAttempted).toBe(true);
+    expect(startedPuts).toEqual([]);
+
+    // 5. Nonexistent season UUID on /api/seasons/:idOrSlug falls back to DB cleanly and returns 404.
     const missingRes = await dbSeasonsApp.request(
       "http://localhost/api/seasons/99999999-9999-4999-8999-999999999999",
     );
@@ -5216,7 +5487,60 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       items: [{ catalogKey: "credit_pack_2000", name: "Reconciled Credit Pack V2", unitAmountCents: 2200 }],
     });
 
-    // 5. `all` transition (used by backfill-public-projections) warms both test & live catalog projections.
+    // 5. F-011: A transient failure in the post-commit response SELECT (listBillingCatalog)
+    //    must NEVER skip projection refresh/invalidation after the Stripe catalog transaction commits.
+    const postCommitSelectFailDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return () => {
+            throw new Error("Simulated transient post-commit response SELECT failure");
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const postCommitStripeClient = {
+      async listActiveProductsWithPrices() {
+        return [
+          {
+            id: "prod_updated_pack_v3",
+            object: "product",
+            active: true,
+            livemode: false,
+            name: "Post-Commit Safe Pack V3",
+            description: "Refreshed even when response SELECT fails",
+            metadata: {
+              app: "the-house",
+              catalog_key: "credit_pack_3000",
+              kind: "credit_pack",
+              credits: "3000",
+              sort_order: "3",
+            },
+            default_price: {
+              id: "price_updated_3000",
+              object: "price",
+              active: true,
+              currency: "usd",
+              unit_amount: 3300,
+              recurring: null,
+            },
+          },
+        ];
+      },
+    } as unknown as StripeBillingClient;
+    await expect(
+      syncBillingCatalogFromStripe(postCommitSelectFailDb, postCommitStripeClient, "test", {
+        projectionStore: store,
+      }),
+    ).rejects.toThrow("Simulated transient post-commit response SELECT failure");
+    const afterPostCommitFailRes = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(afterPostCommitFailRes.status).toBe(200);
+    expect(afterPostCommitFailRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect((await afterPostCommitFailRes.json()) as typeof firstBody).toMatchObject({
+      items: [{ catalogKey: "credit_pack_3000", name: "Post-Commit Safe Pack V3", unitAmountCents: 3300 }],
+    });
+
+    // 6. `all` transition (used by backfill-public-projections) warms both test & live catalog projections.
     store.clear();
     await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store });
     expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();

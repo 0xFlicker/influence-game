@@ -28,7 +28,11 @@ export class VisualRecoveryRequired extends Error {
 type VisualProfile = Pick<FrozenVisualProfile, "name" | "personaKey">;
 
 /** Only application-owned uploads or bundled persona art enter provider requests. */
-export async function readVisualProfileImage(url: string | null, profile: VisualProfile, access?: {db: Pick<DrizzleDB,"select">;userId?:string}): Promise<Buffer> {
+export async function readVisualProfileImage(
+  url: string | null,
+  profile: VisualProfile,
+  access?: { db?: Pick<DrizzleDB, "select">; userId?: string; signal?: AbortSignal },
+): Promise<Buffer> {
   const privateHash = draftImageHash(url);
   if (privateHash) return readAgentDraftImage(access?.db ?? createDB(), privateHash, access?.userId);
   const source = visualProfileImageSource(url, profile);
@@ -43,7 +47,9 @@ export async function readVisualProfileImage(url: string | null, profile: Visual
     return image.body;
   }
   const maxBytes = /^characters\/[a-f0-9]{64}\.png$/.test(source.key) ? 32 * 1024 * 1024 : 16_000_000;
-  const response = await fetch(source.url, { redirect: "error", signal: AbortSignal.timeout(30_000) });
+  const timeoutSignal = AbortSignal.timeout(30_000);
+  const signal = access?.signal ? AbortSignal.any([timeoutSignal, access.signal]) : timeoutSignal;
+  const response = await fetch(source.url, { redirect: "error", signal });
   if (!response.ok || Number(response.headers.get("content-length") ?? 0) > maxBytes) throw new Error("Visual reference download failed");
   const image = Buffer.from(await response.arrayBuffer());
   if (image.length > maxBytes) throw new Error("Visual reference exceeds the image upload limit");

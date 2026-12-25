@@ -15,8 +15,15 @@ import {
   type PublicProjectionStore,
 } from "./public-read-projections.js";
 import { storedGameVisibility } from "./game-visibility.js";
+import { withPublicArtworkCapacity } from "./public-artwork-admission.js";
 import { readVisualProfileImage } from "./visual-game-assets.js";
 import { readWerewolfCharacter } from "./werewolf-presentation.js";
+
+const DEFAULT_BACKGROUND_CARD_PORTRAIT_WARM_BUDGET_MS = 10_000;
+const DEFAULT_BACKGROUND_CARD_PORTRAIT_SLOT_TIMEOUT_MS = 4_000;
+
+const pendingCardPortraitWarms = new Set<Promise<void>>();
+const inflightCardPortraitWarmByGameId = new Map<string, Promise<void>>();
 
 export type CardPortraitGameIdentity = Pick<
   typeof schema.games.$inferSelect,
@@ -28,17 +35,22 @@ export async function renderGameCardPortraitPng(
   game: { id: string; gameKind: typeof schema.games.$inferSelect.gameKind; status: string },
   player: { id: string; name: string; avatarUrl: string | null; personaKey: string | null },
   kind: "portrait" | "cutout",
+  options?: { signal?: AbortSignal },
 ): Promise<Buffer | null> {
   if (!isOrdinaryGameKind(game.gameKind)) return null;
   if (kind === "portrait" && !player.avatarUrl && (game.gameKind !== "werewolf" || game.status === "waiting")) {
     return null;
   }
   if (kind === "cutout") {
-    return readGameCardCutout(db, { ...game, gameKind: game.gameKind }, player.id);
+    return readGameCardCutout(db, { ...game, gameKind: game.gameKind }, player.id, options);
   }
   const bytes = game.gameKind === "werewolf" && game.status !== "waiting"
     ? await readWerewolfCharacter(db, game.id, player.id)
-    : await readVisualProfileImage(player.avatarUrl, { name: player.name, personaKey: player.personaKey ?? "" });
+    : await readVisualProfileImage(
+        player.avatarUrl,
+        { name: player.name, personaKey: player.personaKey ?? "" },
+        { signal: options?.signal },
+      );
   if (!bytes) return null;
   return sharp(bytes, { limitInputPixels: 40_000_000 }).rotate().resize(360, 360, { fit: "cover" }).png().toBuffer();
 }
@@ -62,6 +74,8 @@ export async function warmOpeningCastCardPortraits(
   options: {
     store?: PublicProjectionStore;
     skipKeys?: ReadonlySet<string>;
+    budgetMs?: number;
+    perSlotTimeoutMs?: number;
   } = {},
 ): Promise<boolean> {
   const store = options.store ?? activePublicProjectionStore();
@@ -92,8 +106,9 @@ export async function warmOpeningCastCardPortraits(
   const existingPayload = existingEnvelope?.payload ?? {};
 
   const pendingSlots: Array<{ member: EpisodeCast; kind: "portrait" | "cutout"; portraitKey: string }> = [];
-  for (const member of boundedCast) {
-    for (const kind of ["portrait", "cutout"] as const) {
+  // Warm cutouts before fallback portraits so SSR card requests hit cutouts first.
+  for (const kind of ["cutout", "portrait"] as const) {
+    for (const member of boundedCast) {
       const portraitKey = `${kind}:${member.id}`;
       if (options.skipKeys?.has(portraitKey) || Object.hasOwn(existingPayload, portraitKey)) {
         continue;
@@ -126,15 +141,35 @@ export async function warmOpeningCastCardPortraits(
   const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
 
   const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
-  // Render sequentially inside the caller's already-held artwork permit so
-  // sibling warming never multiplies concurrent image decoding/resizing beyond
-  // the public artwork admission bound.
+  const deadlineMs =
+    options.budgetMs !== undefined ? Date.now() + Math.max(0, options.budgetMs) : null;
+  // Render sequentially inside a single artwork admission permit so sibling
+  // warming never multiplies concurrent image decoding/resizing beyond the
+  // configured artwork capacity bound.
   for (const { member, kind, portraitKey } of pendingSlots) {
+    let slotSignal: AbortSignal | undefined;
+    if (deadlineMs !== null) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) break;
+      const slotTimeoutMs =
+        options.perSlotTimeoutMs !== undefined
+          ? Math.min(options.perSlotTimeoutMs, remainingMs)
+          : remainingMs;
+      slotSignal = AbortSignal.timeout(Math.max(1, slotTimeoutMs));
+    } else if (options.perSlotTimeoutMs !== undefined) {
+      slotSignal = AbortSignal.timeout(Math.max(1, options.perSlotTimeoutMs));
+    }
     try {
-      const png = await renderGameCardPortraitPng(db, game, member, kind);
+      const png = await renderGameCardPortraitPng(
+        db,
+        game,
+        member,
+        kind,
+        slotSignal ? { signal: slotSignal } : undefined,
+      );
       nextEntries[portraitKey] = png ? await storeImage(png) : null;
     } catch {
-      // Transient asset read error: leave uncached instead of pinning a false 404.
+      // Transient asset read or budget timeout: leave uncached instead of pinning a false 404.
     }
   }
 
@@ -243,4 +278,60 @@ export async function warmOpeningCastCardPortraits(
     mergeUnderLock,
     storeOptions,
   );
+}
+
+/**
+ * Schedules a deduplicated, artwork-capacity-bounded, abort-budgeted background
+ * warm for sibling opening-cast portrait/cutout slots. Callers MUST invoke this
+ * outside `withPublicArtworkCapacity` (after releasing their own permit) so the
+ * requested portrait response never blocks on optional sibling renders and total
+ * active rendering work stays strictly within the shared artwork admission bound.
+ */
+export function scheduleOpeningCastCardPortraitWarm(
+  db: DrizzleDB,
+  game: CardPortraitGameIdentity,
+  openingCast: readonly EpisodeCast[],
+  options: {
+    store?: PublicProjectionStore;
+    skipKeys?: ReadonlySet<string>;
+    budgetMs?: number;
+    perSlotTimeoutMs?: number;
+  } = {},
+): void {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled") return;
+  if (inflightCardPortraitWarmByGameId.has(game.id)) return;
+
+  const task = (async () => {
+    try {
+      await withPublicArtworkCapacity(() =>
+        warmOpeningCastCardPortraits(db, game, openingCast, {
+          ...options,
+          budgetMs: options.budgetMs ?? DEFAULT_BACKGROUND_CARD_PORTRAIT_WARM_BUDGET_MS,
+          perSlotTimeoutMs:
+            options.perSlotTimeoutMs ?? DEFAULT_BACKGROUND_CARD_PORTRAIT_SLOT_TIMEOUT_MS,
+        }),
+      );
+    } catch {
+      // Best-effort background warm (including PublicArtworkOverloadedError).
+    }
+  })().finally(() => {
+    pendingCardPortraitWarms.delete(task);
+    if (inflightCardPortraitWarmByGameId.get(game.id) === task) {
+      inflightCardPortraitWarmByGameId.delete(game.id);
+    }
+  });
+
+  pendingCardPortraitWarms.add(task);
+  inflightCardPortraitWarmByGameId.set(game.id, task);
+}
+
+/**
+ * Awaits all tracked background card-portrait warming tasks (for deterministic
+ * test assertions and clean shutdown). Never awaited on HTTP request paths.
+ */
+export async function flushPendingCardPortraitWarms(): Promise<void> {
+  while (pendingCardPortraitWarms.size > 0) {
+    await Promise.allSettled([...pendingCardPortraitWarms]);
+  }
 }

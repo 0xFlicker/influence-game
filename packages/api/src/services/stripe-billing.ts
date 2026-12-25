@@ -956,12 +956,12 @@ export async function syncBillingCatalogFromStripe(
     return deactivated;
   });
 
-  const items = await listBillingCatalog(db, mode);
   await refreshPublicProjectionsBestEffort(
     db,
     { kind: "billing_catalog_changed", stripeMode: mode },
     options.projectionStore ? { store: options.projectionStore } : {},
   );
+  const items = await listBillingCatalog(db, mode);
   return {
     stripeMode: mode,
     syncedCount: parsedItems.length,

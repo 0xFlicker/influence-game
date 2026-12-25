@@ -17,12 +17,13 @@ import { readPayload, storeImage, type StoredPayload } from "../services/payload
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { canAccessPuzzler, hasPuzzlerAccess } from "../services/puzzler/access";
 import { isViewerGame } from "../services/game-visibility.js";
-import { readEpisodeCast } from "../services/episode-presentation.js";
+import { readEpisodeCast, type EpisodeCast } from "../services/episode-presentation.js";
 import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
 import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
 import {
   renderGameCardPortraitPng,
-  warmOpeningCastCardPortraits,
+  scheduleOpeningCastCardPortraitWarm,
+  type CardPortraitGameIdentity,
 } from "../services/game-card-portraits.js";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
@@ -159,7 +160,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         .from(schema.games).where(or(eq(schema.games.id,key), eq(schema.games.slug,key)));
       if (!game || !isViewerGame(game) || !isOrdinaryGameKind(game.gameKind)) return c.json({error:"Game not found"},404);
       const portraitGame = { ...game!, gameKind: game!.gameKind };
-      return await withPublicArtworkCapacity(async () => {
+      let siblingWarmTarget: { game: CardPortraitGameIdentity; cast: EpisodeCast[] } | null = null;
+      const response = await withPublicArtworkCapacity(async () => {
       const cast = ((await readEpisodeCast(db, [game!])).get(game!.id) ?? []).slice(0, 4);
       const player = cast.find(p => p.id === playerId);
       if (!player) return c.json({error:"Portrait not found"},404);
@@ -214,13 +216,10 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
                 storeOptions,
               );
           if (wrote) {
-            await warmOpeningCastCardPortraits(db, game!, cast, {
-              ...storeOptions,
-              skipKeys: new Set([portraitKey]),
-            });
+            siblingWarmTarget = { game: game!, cast };
           }
         } catch {
-          // Best-effort negative cache and sibling warm; never block returning 404.
+          // Best-effort negative cache; never block returning 404.
         }
       };
       if (kind === "portrait" && !player.avatarUrl && (game!.gameKind !== "werewolf" || game!.status === "waiting")) {
@@ -323,13 +322,10 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             storeOptions,
           );
           if (wrote) {
-            await warmOpeningCastCardPortraits(db, current!, cast, {
-              ...storeOptions,
-              skipKeys: new Set([portraitKey]),
-            });
+            siblingWarmTarget = { game: current!, cast };
           }
         } catch {
-          // Best-effort cache backfill and sibling warm; never block serving the portrait.
+          // Best-effort cache backfill; never block serving the portrait.
         }
       } else if (isCacheableIdlePublicNonCompletedGame(current!)) {
         try {
@@ -346,18 +342,23 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             storeOptions,
           );
           if (wrote) {
-            await warmOpeningCastCardPortraits(db, current!, cast, {
-              ...storeOptions,
-              skipKeys: new Set([portraitKey]),
-            });
+            siblingWarmTarget = { game: current!, cast };
           }
         } catch {
-          // Best-effort cache backfill and sibling warm; never block serving the portrait.
+          // Best-effort cache backfill; never block serving the portrait.
         }
       }
       c.header("Content-Type", "image/png");
       return c.body(new Uint8Array(png));
       });
+      if (siblingWarmTarget) {
+        const target: { game: CardPortraitGameIdentity; cast: EpisodeCast[] } = siblingWarmTarget;
+        scheduleOpeningCastCardPortraitWarm(db, target.game, target.cast, {
+          ...storeOptions,
+          skipKeys: new Set([portraitKey]),
+        });
+      }
+      return response;
     } catch (error) {
       if (error instanceof PublicArtworkOverloadedError) {
         c.header("Retry-After", "5");

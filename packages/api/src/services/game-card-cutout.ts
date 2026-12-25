@@ -176,7 +176,12 @@ export async function readGameCardCutoutSourceSignatures(
 }
 
 /** Only frozen opening artwork may be composed into a game preview. */
-export async function readGameCardCutout(db: DrizzleDB, game: { id: string; gameKind: "influence" | "werewolf"; status: string }, playerId: string): Promise<Buffer | null> {
+export async function readGameCardCutout(
+  db: DrizzleDB,
+  game: { id: string; gameKind: "influence" | "werewolf"; status: string },
+  playerId: string,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer | null> {
   if (game.gameKind === "influence") {
     const art = (await readCharacterArtwork(db, game.id)).find(item => item.id === playerId);
     if (!art || !validHeadRectangle(art.headRectangle)) return null;
@@ -189,7 +194,13 @@ export async function readGameCardCutout(db: DrizzleDB, game: { id: string; game
         .where(eq(schema.visualCharacterCutouts.sourceArtifactId, art.sourceArtifactId));
       bytes = await readVisualArtifact(db, game.id, cutout?.artifactId ?? art.sourceArtifactId);
     }
-    if (!bytes && art.fullBodyReferenceUrl) bytes = await readVisualProfileImage(art.fullBodyReferenceUrl, { name: "", personaKey: "" }, { db });
+    if (!bytes && art.fullBodyReferenceUrl) {
+      bytes = await readVisualProfileImage(
+        art.fullBodyReferenceUrl,
+        { name: "", personaKey: "" },
+        { db, signal: options?.signal },
+      );
+    }
     return bytes ? gameCardCutoutPng(bytes, art.headRectangle) : null;
   }
   // Waiting seats have no frozen opening snapshot; use their public portraits.

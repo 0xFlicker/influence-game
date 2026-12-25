@@ -1659,6 +1659,24 @@ export async function readPublicSeasonBundleSnapshot(
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const buildAndPersist = async (readDb: DrizzleDB) => {
     const built = await buildPublicSeasonBundleSnapshot(readDb, trimmedSlug, { now });
+    const selectedSlug = built.snapshot.selectedSlug;
+    const shouldWriteSelectedSlug = Boolean(
+      selectedSlug
+      && (built.matchedRequestedSlug || !trimmedSlug)
+      && isValidProjectionSlug(selectedSlug),
+    );
+    const receiptTotals =
+      shouldWriteSelectedSlug && built.snapshot.dashboard?.season.id && selectedSlug
+        ? await buildSeasonReceiptTotalsSnapshot(
+            readDb,
+            built.snapshot.dashboard.season.id,
+            selectedSlug,
+            now,
+          )
+        : null;
+
+    // Start storage writes only after all fallible database reads finish so no
+    // in-flight PUT can outlive the "season-bundle" advisory lock on query error.
     const writes: Array<Promise<unknown>> = [
       tryStorePutJson(store, PROJECTION_KEYS.seasonsIndex, {
         schemaVersion: 1,
@@ -1666,36 +1684,28 @@ export async function readPublicSeasonBundleSnapshot(
         seasons: built.snapshot.seasons,
       } satisfies PublicSeasonsIndexSnapshot),
     ];
-    if (built.snapshot.selectedSlug && (built.matchedRequestedSlug || !trimmedSlug)) {
-      if (isValidProjectionSlug(built.snapshot.selectedSlug)) {
+    if (shouldWriteSelectedSlug && selectedSlug) {
+      writes.push(
+        tryStorePutJson(
+          store,
+          PROJECTION_KEYS.seasonBundleBySlug(selectedSlug),
+          built.snapshot,
+        ),
+      );
+      if (receiptTotals) {
         writes.push(
           tryStorePutJson(
             store,
-            PROJECTION_KEYS.seasonBundleBySlug(built.snapshot.selectedSlug),
-            built.snapshot,
+            PROJECTION_KEYS.seasonReceiptTotalsBySlug(selectedSlug),
+            receiptTotals,
           ),
         );
-        if (built.snapshot.dashboard?.season.id) {
-          const totals = await buildSeasonReceiptTotalsSnapshot(
-            readDb,
-            built.snapshot.dashboard.season.id,
-            built.snapshot.selectedSlug,
-            now,
-          );
-          writes.push(
-            tryStorePutJson(
-              store,
-              PROJECTION_KEYS.seasonReceiptTotalsBySlug(built.snapshot.selectedSlug),
-              totals,
-            ),
-          );
-        }
       }
     }
     if (built.isDefaultSeason) {
       writes.push(tryStorePutJson(store, PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot));
     }
-    await Promise.all(writes);
+    await Promise.allSettled(writes);
     return built;
   };
   const built = store.backend !== "disabled"

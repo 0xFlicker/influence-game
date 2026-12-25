@@ -1796,10 +1796,34 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           game,
           "presentation",
           async (readDb) => {
+            const [freshGame] = await readDb
+              .select({
+                id: schema.games.id,
+                slug: schema.games.slug,
+                gameKind: schema.games.gameKind,
+                status: schema.games.status,
+                hiddenAt: schema.games.hiddenAt,
+                config: schema.games.config,
+              })
+              .from(schema.games)
+              .where(eq(schema.games.id, game.id))
+              .limit(1);
+            if (!freshGame || !isViewerGame(freshGame)) {
+              settledCacheable = false;
+              return { payload: null, shouldCache: false };
+            }
+            const freshIsPublicCompleted =
+              freshGame.status === "completed"
+              && !freshGame.hiddenAt
+              && storedGameVisibility(freshGame.config) === "public";
             const built = await readGamePresentation(readDb, idOrSlug, 0);
-            const audioSettled = await isCompletedGameAudioSettled(readDb, game);
-            const shouldCache = audioSettled && (built === null || built.finished);
-            settledCacheable = Boolean(built && built.finished) && audioSettled;
+            const audioSettled = freshIsPublicCompleted
+              ? await isCompletedGameAudioSettled(readDb, freshGame)
+              : false;
+            const shouldCache =
+              freshIsPublicCompleted && audioSettled && (built === null || built.finished);
+            settledCacheable =
+              freshIsPublicCompleted && Boolean(built && built.finished) && audioSettled;
             return { payload: built, shouldCache };
           },
           storeOptions,
@@ -1910,12 +1934,38 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           game,
           viewName,
           async (readDb) => {
+            const [freshGame] = await readDb
+              .select({
+                id: schema.games.id,
+                slug: schema.games.slug,
+                gameKind: schema.games.gameKind,
+                status: schema.games.status,
+                hiddenAt: schema.games.hiddenAt,
+                config: schema.games.config,
+              })
+              .from(schema.games)
+              .where(eq(schema.games.id, game.id))
+              .limit(1);
+            if (!freshGame || !isViewerGame(freshGame)) {
+              settledCacheable = false;
+              return { payload: null, shouldCache: false };
+            }
+            const freshIsPublicCompleted =
+              freshGame.status === "completed"
+              && !freshGame.hiddenAt
+              && storedGameVisibility(freshGame.config) === "public";
             const built = await getGameWatchReplayFrames(readDb, idOrSlug, {
               afterSequence: 0,
               presentationOnly,
             });
-            if (!built) return { payload: null, shouldCache: false };
-            const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+            if (!built) {
+              settledCacheable = false;
+              return { payload: null, shouldCache: false };
+            }
+            const audioSettled = freshIsPublicCompleted
+              ? await isCompletedGameAudioSettled(readDb, freshGame)
+              : false;
+            const shouldCache = freshIsPublicCompleted && audioSettled;
             settledCacheable = shouldCache;
             return { payload: built, shouldCache };
           },
