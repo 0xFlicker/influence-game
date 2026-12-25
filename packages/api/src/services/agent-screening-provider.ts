@@ -2,40 +2,17 @@ import { classifyProviderError } from "@influence/engine";
 import { fetchWithOpenAIAuth } from "@influence/engine/aws-oidc-auth";
 import { normalizeProviderSafetyId } from "@influence/engine/provider-safety-id";
 import { COLLUSION_SCREENING_INSTRUCTIONS, COLLUSION_SCREENING_SCHEMA, SCREENING_INSTRUCTIONS, SCREENING_LUNA_MODEL, SCREENING_MODERATION_MODEL, SCREENING_SCHEMA, screeningText, validateScreeningRecommendation, type PriorModeratorDecision } from "./agent-screening-policy.js";
-import { prepareOwnerLearningDurableValue } from "./owner-learning-failure-evidence.js";
 
-const MAX_SCREENING_ERROR_DETAIL_CHARS = 240;
-const FREE_TEXT_COOKIE_HEADER_RE = /\b(set-cookie|cookie)["']?\s*([=:])\s*(?:\[REDACTED\]|[^\r\n}]+)/gi;
-const FREE_TEXT_AUTH_HEADER_RE = /\b((?:proxy-)?authorization)["']?\s*([=:])\s*(?:(?:Bearer|Basic|Token|Digest|ApiKey|API-Key|Bot|OAuth|JWT|HMAC|AWS4-HMAC-SHA256|Negotiate|HOBA|Mutual|VAPID|DPoP)\s+(?:"[^"]*"|'[^']*'|\[REDACTED\]|[^\s,;}\]]+)|[A-Za-z][A-Za-z0-9._-]{0,23}\s+(?=[A-Za-z0-9._~+/=-]*(?:[0-9._+/=-]|[A-Za-z0-9]{10,}))(?:"[^"]*"|'[^']*'|\[REDACTED\]|[^\s,;}\]]+)|(?:"[^"]*"|'[^']*'|\[REDACTED\]|[^\s,;}\]]+))/gi;
-const FREE_TEXT_CREDENTIAL_PAIR_RE = /\b([A-Za-z0-9_-]*(?:x-api-key|x-auth-token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|subject[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|signing[_-]?key|webhook[_-]?secret|password|passwd|secret|token|signature|credential))["']?\s*([=:])\s*(?:(?:Bearer|Basic|Token)\s+)?("[^"]*"|'[^']*'|\[REDACTED\]|[^\s,;}\]]+)/gi;
-const FREE_TEXT_API_KEY_RE = /\b(?:sk|rk|pk|xai)-(?:proj-|ant-|svcacct-|admin-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g;
-const FREE_TEXT_AWS_KEY_ID_RE = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g;
-const FREE_TEXT_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
-const FREE_TEXT_EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
+const SAFE_PROVIDER_CODE_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
 
-function formatRedactedPair(key: string, sep: string): string {
-  return sep === ":" ? `${key}: [REDACTED]` : `${key}=[REDACTED]`;
+export function safeScreeningErrorCode(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return SAFE_PROVIDER_CODE_RE.test(trimmed) ? trimmed : null;
 }
 
-export function sanitizeScreeningErrorDetail(raw: unknown): string | null {
-  if (typeof raw !== "string") return null;
-  const parsed = JSON.parse(prepareOwnerLearningDurableValue({ detail: raw }).body) as {
-    evidence?: { detail?: unknown };
-  };
-  let redacted = typeof parsed.evidence?.detail === "string" ? parsed.evidence.detail : "";
-  redacted = redacted
-    .replace(FREE_TEXT_COOKIE_HEADER_RE, (_match, key: string, sep: string) => formatRedactedPair(key, sep))
-    .replace(FREE_TEXT_AUTH_HEADER_RE, (_match, key: string, sep: string) => formatRedactedPair(key, sep))
-    .replace(FREE_TEXT_JWT_RE, "[REDACTED]")
-    .replace(FREE_TEXT_API_KEY_RE, "[REDACTED]")
-    .replace(FREE_TEXT_AWS_KEY_ID_RE, "[REDACTED]")
-    .replace(FREE_TEXT_EMAIL_RE, "[REDACTED]")
-    .replace(FREE_TEXT_CREDENTIAL_PAIR_RE, (_match, key: string, sep: string) => formatRedactedPair(key, sep));
-  const collapsed = redacted.replace(/\s+/g, " ").trim();
-  if (!collapsed) return null;
-  return collapsed.length > MAX_SCREENING_ERROR_DETAIL_CHARS
-    ? `${collapsed.slice(0, MAX_SCREENING_ERROR_DETAIL_CHARS - 1)}…`
-    : collapsed;
+export function safeScreeningHttpStatus(raw: unknown): number | null {
+  return typeof raw === "number" && Number.isInteger(raw) && raw >= 100 && raw <= 599 ? raw : null;
 }
 
 export type ScreeningStage = "moderation" | "luna" | "luna_collusion";
@@ -62,7 +39,8 @@ export class ScreeningFailure extends Error {
   constructor(
     readonly code: string,
     readonly retryable = false,
-    readonly detail?: string,
+    readonly httpStatus?: number | null,
+    readonly providerCode?: string | null,
   ) {
     super(code);
   }
@@ -110,8 +88,8 @@ export function screeningResponseMetadata(response: ScreeningResponse) {
   let body: Record<string, unknown> = {};
   try { const value: unknown = JSON.parse(response.body); if (value && typeof value === "object" && !Array.isArray(value)) body = value as Record<string, unknown>; } catch { /* Non-JSON errors still retain their HTTP status. */ }
   const error = body.error && typeof body.error === "object" ? body.error as Record<string, unknown> : null;
-  const rawCode = typeof error?.code === "string" && error.code.trim() ? error.code.trim() : null;
-  const rawType = typeof error?.type === "string" && error.type.trim() ? error.type.trim() : null;
+  const rawCode = safeScreeningErrorCode(error?.code);
+  const rawType = safeScreeningErrorCode(error?.type);
   const providerCode = rawCode ?? rawType;
   let refusal: string | null = null;
   if ((response.status >= 400 && response.status < 500 || response.status >= 200 && response.status < 300)
@@ -122,17 +100,14 @@ export function screeningResponseMetadata(response: ScreeningResponse) {
     if (Array.isArray(body.output) && body.output.some(item => item?.type === "message" && Array.isArray(item.content)
       && item.content.some((part: { type?: unknown } | null) => part?.type === "refusal"))) refusal = "refusal";
   }
-  const errorDetail = response.status < 200 || response.status >= 300
-    ? sanitizeScreeningErrorDetail(error?.message)
-    : null;
-  return { httpStatus: response.status, providerCode, refusal, errorDetail };
+  return { httpStatus: response.status, providerCode, refusal };
 }
 export function decodeScreeningResponse(stage: ScreeningStage, response: ScreeningResponse, snapshot: Record<string, unknown>, hashes: string[]) {
   const metadata = screeningResponseMetadata(response);
-  if (metadata.refusal) throw new ScreeningFailure("refusal");
+  if (metadata.refusal) throw new ScreeningFailure("refusal", false, metadata.httpStatus, metadata.providerCode);
   if (response.status < 200 || response.status >= 300) {
     const outcome = classifyProviderError({ status: response.status, message: "Screening provider rejected request" });
-    throw new ScreeningFailure(outcome.kind, outcome.retryable, metadata.errorDetail ?? undefined);
+    throw new ScreeningFailure(outcome.kind, outcome.retryable, metadata.httpStatus, metadata.providerCode);
   }
   let value: Record<string, unknown>;
   try { value = record(JSON.parse(response.body)); }

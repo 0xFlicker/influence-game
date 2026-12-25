@@ -171,7 +171,7 @@ describe("moderation inbox image evidence previews", () => {
     expect(fetchCalls).toBe(0);
   });
 
-  test("renders screening failure summary, code, detail callout, and per-attempt error details in the operations table", () => {
+  test("renders screening failure summary, code, HTTP status, provider code, and operations table rows cleanly", () => {
     installDom();
     expect(screeningFailureSummary("provider_auth_failed")).toBe("Provider authentication failed");
     expect(screeningFailureSummary("publication_roster_conflict")).toBe("Screening finished, but a waiting-game roster conflict blocked automatic publication");
@@ -187,7 +187,8 @@ describe("moderation inbox image evidence previews", () => {
           policyVersion: "house-agent-enforced-v2",
           models: ["omni-moderation-latest"],
           failureCode: "provider_auth_failed",
-          failureDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
+          failureHttpStatus: 401,
+          failureProviderCode: "invalid_request_error",
           finishedAt: "2026-12-25T16:28:41.310Z",
           recommendation: null,
           assessmentScope: "full",
@@ -200,7 +201,6 @@ describe("moderation inbox image evidence previews", () => {
               httpStatus: 429,
               providerCode: "rate_limit_exceeded",
               refusal: null,
-              errorDetail: "Transient rate limit on first moderation attempt",
             },
             {
               stage: "moderation",
@@ -209,7 +209,6 @@ describe("moderation inbox image evidence previews", () => {
               httpStatus: 401,
               providerCode: "invalid_request_error",
               refusal: null,
-              errorDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
             },
           ],
           result: null,
@@ -221,8 +220,9 @@ describe("moderation inbox image evidence previews", () => {
     const alert = mounted.getByRole("alert");
     expect(alert.textContent).toContain("Provider authentication failed");
     expect(alert.textContent).toContain("provider_auth_failed");
-    expect(alert.textContent).toContain("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
-    expect(alert.textContent).not.toContain("Transient rate limit on first moderation attempt");
+    expect(alert.textContent).toContain("HTTP 401");
+    expect(alert.textContent).toContain("invalid_request_error");
+    expect(alert.textContent).not.toContain("rate_limit_exceeded");
 
     const summary = mounted.getByText("Screening operations (2)");
     const details = summary.closest("details") as HTMLDetailsElement | null;
@@ -232,10 +232,8 @@ describe("moderation inbox image evidence previews", () => {
     expect(rows).toHaveLength(2);
     expect(rows[0]!.textContent).toContain("429");
     expect(rows[0]!.textContent).toContain("rate_limit_exceeded");
-    expect(rows[0]!.textContent).toContain("Transient rate limit on first moderation attempt");
     expect(rows[1]!.textContent).toContain("401");
     expect(rows[1]!.textContent).toContain("invalid_request_error");
-    expect(rows[1]!.textContent).toContain("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
 
     cleanup();
     const historical = render(
@@ -248,7 +246,8 @@ describe("moderation inbox image evidence previews", () => {
           policyVersion: "house-agent-enforced-v2",
           models: ["omni-moderation-latest"],
           failureCode: "transport_uncertain",
-          failureDetail: "Socket closed before headers were received",
+          failureHttpStatus: null,
+          failureProviderCode: null,
           finishedAt: "2026-12-25T16:28:41.310Z",
           recommendation: null,
           assessmentScope: "full",
@@ -261,7 +260,6 @@ describe("moderation inbox image evidence previews", () => {
               httpStatus: null,
               providerCode: null,
               refusal: null,
-              errorDetail: "Socket closed before headers were received",
             },
           ],
           result: null,
@@ -270,11 +268,10 @@ describe("moderation inbox image evidence previews", () => {
       />,
     );
     expect(historical.getByRole("alert").textContent).toContain("transport_uncertain");
-    expect(historical.getByRole("alert").textContent).toContain("Socket closed before headers were received");
+    expect(historical.getByRole("alert").textContent).not.toContain("HTTP ");
     const legacyRow = historical.container.querySelector("details tbody tr");
     expect(legacyRow?.textContent).toContain("—");
     expect(legacyRow?.textContent).toContain("failed");
-    expect(legacyRow?.textContent).toContain("Socket closed before headers were received");
   });
 
   test("shows submitted artwork by default on text-only edits where artwork is unchanged", async () => {

@@ -616,7 +616,7 @@ describe("screening policy contracts", () => {
     expect(JSON.stringify(p.calls[1]!.request)).not.toContain("data:image/png");
     expect(JSON.stringify(p.calls[1]!.request.input)).not.toContain("priorModeratorDecisions");
   });
-  test("classifies pre-dispatch OpenAI OIDC auth failures as provider_auth_failed, preserves them on recovery, and surfaces safe details", async () => {
+  test("classifies pre-dispatch OpenAI OIDC auth failures as provider_auth_failed, preserves them on recovery, and surfaces status and provider code only", async () => {
     const created = await create("Play fairly.");
     const job = await run({
       async invoke() {
@@ -630,7 +630,8 @@ describe("screening policy contracts", () => {
     expect(job).toMatchObject({ status: "incomplete", failureCode: "provider_auth_failed", recommendation: null });
     const read = (await readAgentScreening(db, created.profile.latestContentRevisionId!))!;
     expect(read.failureCode).toBe("provider_auth_failed");
-    expect(read.failureDetail).toBe("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
+    expect(read.failureHttpStatus).toBe(401);
+    expect(read.failureProviderCode).toBe("invalid_request_error");
     expect(read.attempts).toEqual([
       {
         stage: "moderation",
@@ -639,7 +640,6 @@ describe("screening policy contracts", () => {
         httpStatus: 401,
         providerCode: "invalid_request_error",
         refusal: null,
-        errorDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
       },
     ]);
 
@@ -650,18 +650,27 @@ describe("screening policy contracts", () => {
     expect(recoveredProvider.calls).toHaveLength(0);
     expect(recovered).toMatchObject({ status: "incomplete", failureCode: "provider_auth_failed" });
   });
-  test("pre-dispatch aborted OIDC auth releases unused attempt and requeues cleanly; post-dispatch abort and lease loss preserve safety invariants", async () => {
+  test("pre-dispatch worker abort requeues cleanly; auth deadline terminates boundedly; lease loss and post-dispatch abort preserve invariants", async () => {
     await create("Play fairly.");
-    const abortJob = await run({
-      async invoke() {
-        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
-          beforeProviderDispatch: true,
-          aborted: true,
-        });
+    const workerAbort = new AbortController();
+    const claimedAbort = (await claimAgentScreening(db))!;
+    await executeAgentScreening(
+      db,
+      claimedAbort,
+      {
+        async invoke() {
+          workerAbort.abort();
+          throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+            beforeProviderDispatch: true,
+            aborted: true,
+          });
+        },
       },
-    });
+      workerAbort.signal,
+    );
+    const [abortJob] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.id, claimedAbort.id));
     expect(abortJob).toMatchObject({ status: "pending", failureCode: null, owner: null, leaseUntil: null });
-    expect(await db.select().from(schema.agentScreeningAttempts).where(eq(schema.agentScreeningAttempts.screeningId, abortJob.id))).toHaveLength(0);
+    expect(await db.select().from(schema.agentScreeningAttempts).where(eq(schema.agentScreeningAttempts.screeningId, claimedAbort.id))).toHaveLength(0);
 
     // Next claim completes normally from attempt ordinal 1 without hitting interrupted_dispatch
     const recoveredProvider = provider(JSON.stringify(clear));
@@ -669,20 +678,58 @@ describe("screening policy contracts", () => {
     expect(completed).toMatchObject({ status: "completed", failureCode: null, recommendation: "no_concern" });
     expect(recoveredProvider.calls.map(call => call.stage)).toEqual(["moderation", "luna"]);
 
-    // Lease loss during a pre-dispatch abort deletes the unused reservation without hijacking the replacement owner
+    // Pre-dispatch invocation deadline expiry terminates as provider_auth_failed (timeout) rather than requeuing infinitely
+    const deadlineTimedOut = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Auth Timeout Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    const deadlineClaim = (await claimAgentScreening(db))!;
+    expect(deadlineClaim.contentRevisionId).toBe(deadlineTimedOut.profile.latestContentRevisionId!);
+    await executeAgentScreening(
+      db,
+      deadlineClaim,
+      {
+        async invoke(_stage, _request, invokeSignal) {
+          await new Promise<void>((resolve) => {
+            if (invokeSignal.aborted) { resolve(); return; }
+            invokeSignal.addEventListener("abort", () => resolve(), { once: true });
+          });
+          throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+            beforeProviderDispatch: true,
+            aborted: true,
+          });
+        },
+      },
+      new AbortController().signal,
+      { attemptTimeoutMs: 25 },
+    );
+    const deadlineRead = (await readAgentScreening(db, deadlineTimedOut.profile.latestContentRevisionId!))!;
+    expect(deadlineRead.status).toBe("incomplete");
+    expect(deadlineRead.failureCode).toBe("provider_auth_failed");
+    expect(deadlineRead.failureHttpStatus).toBeNull();
+    expect(deadlineRead.failureProviderCode).toBe("timeout");
+    expect(deadlineRead.attempts).toEqual([
+      { stage: "moderation", ordinal: 1, outcome: "failed", httpStatus: null, providerCode: "timeout", refusal: null },
+    ]);
+
+    // Lease loss during a pre-dispatch worker abort deletes the unused reservation without hijacking the replacement owner
     const leased = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Lease Race Agent", personality: "Independent.", creationRequestId: randomUUID() });
     const [leasedJob] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, leased.profile.latestContentRevisionId!));
     const claimed = (await claimAgentScreening(db))!;
     expect(claimed.id).toBe(leasedJob!.id);
-    await executeAgentScreening(db, claimed, {
-      async invoke() {
-        await db.update(schema.agentScreenings).set({ owner: "replacement-owner" }).where(eq(schema.agentScreenings.id, claimed.id));
-        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
-          beforeProviderDispatch: true,
-          aborted: true,
-        });
+    const leaseAbort = new AbortController();
+    await executeAgentScreening(
+      db,
+      claimed,
+      {
+        async invoke() {
+          await db.update(schema.agentScreenings).set({ owner: "replacement-owner" }).where(eq(schema.agentScreenings.id, claimed.id));
+          leaseAbort.abort();
+          throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+            beforeProviderDispatch: true,
+            aborted: true,
+          });
+        },
       },
-    });
+      leaseAbort.signal,
+    );
     const [afterLeaseLoss] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.id, claimed.id));
     expect(afterLeaseLoss).toMatchObject({ status: "running", owner: "replacement-owner", failureCode: null });
     expect(await db.select().from(schema.agentScreeningAttempts).where(eq(schema.agentScreeningAttempts.screeningId, claimed.id))).toHaveLength(0);
@@ -700,11 +747,13 @@ describe("screening policy contracts", () => {
     });
     expect(postDispatchJob).toMatchObject({ status: "incomplete", failureCode: "transport_uncertain" });
     const postDispatchRead = (await readAgentScreening(db, postDispatch.profile.latestContentRevisionId!))!;
-    expect(postDispatchRead.failureDetail).toBe("Provider authentication aborted during 401 refresh");
-    expect(postDispatchRead.attempts).toHaveLength(1);
-    expect(postDispatchRead.attempts[0]).toMatchObject({ outcome: "failed", errorDetail: "Provider authentication aborted during 401 refresh" });
+    expect(postDispatchRead.failureHttpStatus).toBeNull();
+    expect(postDispatchRead.failureProviderCode).toBeNull();
+    expect(postDispatchRead.attempts).toEqual([
+      { stage: "moderation", ordinal: 1, outcome: "failed", httpStatus: null, providerCode: null, refusal: null },
+    ]);
   });
-  test("surfaces failure details retroactively for legacy transportError payloads, redacts free-text secrets, and never logs unexpected worker exception messages", async () => {
+  test("extracts status/code from legacy OIDC transportError payloads and never leaks raw provider messages or exception text", async () => {
     const legacy = await create("Historical transport error.");
     const [legacyJob] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, legacy.profile.latestContentRevisionId!));
     await db.insert(schema.agentScreeningAttempts).values({
@@ -716,7 +765,7 @@ describe("screening policy contracts", () => {
       response: await storeJson({
         schemaVersion: 1,
         evidence: {
-          transportError: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error); x-api-key: rotated-secret access_token=temporary-value",
+          transportError: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
         },
       }),
       outcome: "failed",
@@ -724,17 +773,18 @@ describe("screening policy contracts", () => {
     await db.update(schema.agentScreenings).set({ status: "incomplete", failureCode: "transport_uncertain" }).where(eq(schema.agentScreenings.id, legacyJob!.id));
     const legacyRead = (await readAgentScreening(db, legacy.profile.latestContentRevisionId!))!;
     expect(legacyRead.failureCode).toBe("transport_uncertain");
-    expect(legacyRead.failureDetail).toContain("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
-    expect(legacyRead.failureDetail).toContain("x-api-key: [REDACTED]");
-    expect(legacyRead.failureDetail).toContain("access_token=[REDACTED]");
-    expect(legacyRead.failureDetail).not.toContain("rotated-secret");
-    expect(legacyRead.failureDetail).not.toContain("temporary-value");
-    expect(legacyRead.attempts[0]).toMatchObject({
-      httpStatus: null,
-      providerCode: null,
-      errorDetail: legacyRead.failureDetail,
+    expect(legacyRead.failureHttpStatus).toBe(401);
+    expect(legacyRead.failureProviderCode).toBe("invalid_request_error");
+    expect(legacyRead.attempts[0]).toEqual({
+      stage: "moderation",
+      ordinal: 1,
+      outcome: "failed",
+      httpStatus: 401,
+      providerCode: "invalid_request_error",
+      refusal: null,
     });
 
+    // Provider error responses with sensitive message prose expose only HTTP status + structured error type/code
     const httpErr = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "HTTP Error Agent", personality: "Independent.", creationRequestId: randomUUID() });
     const httpWarnings: unknown[][] = [];
     const originalHttpWarn = console.warn;
@@ -749,7 +799,7 @@ describe("screening policy contracts", () => {
               error: {
                 type: "invalid_request_error",
                 code: null,
-                message: "Rejected Authorization: Token temporary-value\nCookie: theme=light; sid=temporary-value\nAWS_SECRET_ACCESS_KEY=temporary-value key sk-proj-1234567890abcdef123456 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890",
+                message: "Rejected Authorization: Digest username=\"demo\", nonce=\"secret-nonce\" Cookie: sid=secret-cookie AWS_SECRET_ACCESS_KEY=secret-key",
               },
             }),
           };
@@ -760,19 +810,17 @@ describe("screening policy contracts", () => {
     }
     expect(httpJob).toMatchObject({ status: "incomplete", failureCode: "request_error" });
     const httpRead = (await readAgentScreening(db, httpErr.profile.latestContentRevisionId!))!;
-    expect(httpRead.failureDetail).toBe("Rejected Authorization: [REDACTED] Cookie: [REDACTED] AWS_SECRET_ACCESS_KEY=[REDACTED] key [REDACTED] jwt [REDACTED]");
-    expect(httpRead.attempts[0]).toMatchObject({
-      httpStatus: 400,
-      providerCode: "invalid_request_error",
-      errorDetail: httpRead.failureDetail,
-    });
+    expect(httpRead.failureHttpStatus).toBe(400);
+    expect(httpRead.failureProviderCode).toBe("invalid_request_error");
+    expect(JSON.stringify(httpRead)).not.toContain("secret-nonce");
+    expect(JSON.stringify(httpRead)).not.toContain("secret-cookie");
+    expect(JSON.stringify(httpRead)).not.toContain("secret-key");
     const serializedHttpWarnings = JSON.stringify(httpWarnings);
-    expect(serializedHttpWarnings).toContain("Authorization: [REDACTED]");
-    expect(serializedHttpWarnings).toContain("Cookie: [REDACTED]");
-    expect(serializedHttpWarnings).toContain("AWS_SECRET_ACCESS_KEY=[REDACTED]");
-    expect(serializedHttpWarnings).not.toContain("temporary-value");
-    expect(serializedHttpWarnings).not.toContain("theme=light");
-    expect(serializedHttpWarnings).not.toContain("sk-proj-1234567890abcdef123456");
+    expect(serializedHttpWarnings).toContain("\"httpStatus\":400");
+    expect(serializedHttpWarnings).toContain("\"providerCode\":\"invalid_request_error\"");
+    expect(serializedHttpWarnings).not.toContain("secret-nonce");
+    expect(serializedHttpWarnings).not.toContain("secret-cookie");
+    expect(serializedHttpWarnings).not.toContain("secret-key");
 
     // Unexpected execution exceptions (e.g., DB/storage errors with sensitive parameters) never log raw exception messages
     const unexpected = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Unexpected Exception Agent", personality: "Independent.", creationRequestId: randomUUID() });
@@ -798,76 +846,101 @@ describe("screening policy contracts", () => {
     expect(serializedWarnings).not.toContain("secret-user-content");
     expect(serializedWarnings).not.toContain("db-param-42");
   });
-  test("attributes failureDetail only to the terminal attempt, never to superseded retries or post-completion publication failures", async () => {
-    // Mixed attempts: attempt 1 hits 429 rate limit, attempts 2 & 3 return HTTP 200 malformed JSON -> failureCode=malformed_output, failureDetail=null
+  test("attributes failure status/code only to the terminal attempt, never to superseded retries or post-completion publication failures", async () => {
+    // Mixed attempts: attempt 1 hits 429 rate limit, attempts 2 & 3 return HTTP 200 malformed JSON -> failureCode=malformed_output, failureHttpStatus/Code=null
     const mixed = await create("Mixed attempts character.");
+    const mixedClaim = (await claimAgentScreening(db))!;
     let modCalls = 0;
-    const mixedJob = await run({
-      async invoke(stage) {
-        if (stage === "moderation") {
-          modCalls += 1;
-          if (modCalls === 1) {
-            return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Rate limit hit on attempt 1" } }) };
+    await executeAgentScreening(
+      db,
+      mixedClaim,
+      {
+        async invoke(stage) {
+          if (stage === "moderation") {
+            modCalls += 1;
+            if (modCalls === 1) {
+              return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded" } }) };
+            }
+            return { status: 200, body: "{}" };
           }
-          return { status: 200, body: "{}" };
-        }
-        return luna(JSON.stringify(clear));
+          return luna(JSON.stringify(clear));
+        },
       },
-    });
-    expect(mixedJob).toMatchObject({ status: "incomplete", failureCode: "malformed_output" });
+      new AbortController().signal,
+      { sleep: async () => {} },
+    );
     const mixedRead = (await readAgentScreening(db, mixed.profile.latestContentRevisionId!))!;
-    expect(mixedRead.failureDetail).toBeNull();
+    expect(mixedRead.status).toBe("incomplete");
+    expect(mixedRead.failureCode).toBe("malformed_output");
+    expect(mixedRead.failureHttpStatus).toBeNull();
+    expect(mixedRead.failureProviderCode).toBeNull();
     expect(mixedRead.attempts).toHaveLength(3);
-    expect(mixedRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, outcome: "retryable", errorDetail: "Rate limit hit on attempt 1" });
-    expect(mixedRead.attempts[2]).toMatchObject({ ordinal: 3, httpStatus: 200, outcome: "retryable", errorDetail: null });
+    expect(mixedRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, providerCode: "rate_limit_exceeded", outcome: "retryable" });
+    expect(mixedRead.attempts[2]).toMatchObject({ ordinal: 3, httpStatus: 200, providerCode: null, outcome: "retryable" });
 
-    // Completed screening with a recovered retry followed by a publication failure leaves failureDetail null
+    // Completed screening with a recovered retry followed by a publication failure leaves failureHttpStatus/Code null
     const pubFail = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Publication Conflict Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    const pubClaim = (await claimAgentScreening(db))!;
     let retryCalls = 0;
-    const pubJob = await run({
-      async invoke(stage) {
-        if (stage === "moderation") {
-          retryCalls += 1;
-          if (retryCalls === 1) {
-            return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Transient rate limit before recovery" } }) };
+    await executeAgentScreening(
+      db,
+      pubClaim,
+      {
+        async invoke(stage) {
+          if (stage === "moderation") {
+            retryCalls += 1;
+            if (retryCalls === 1) {
+              return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded" } }) };
+            }
+            return response(safety);
           }
-          return response(safety);
-        }
-        return luna(JSON.stringify(clear));
+          return luna(JSON.stringify(clear));
+        },
       },
-    });
-    expect(pubJob.status).toBe("completed");
-    await db.update(schema.agentScreenings).set({ failureCode: "publication_roster_conflict" }).where(eq(schema.agentScreenings.id, pubJob.id));
+      new AbortController().signal,
+      { sleep: async () => {} },
+    );
+    await db.update(schema.agentScreenings).set({ failureCode: "publication_roster_conflict" }).where(eq(schema.agentScreenings.id, pubClaim.id));
     const pubRead = (await readAgentScreening(db, pubFail.profile.latestContentRevisionId!))!;
+    expect(pubRead.status).toBe("completed");
     expect(pubRead.failureCode).toBe("publication_roster_conflict");
-    expect(pubRead.failureDetail).toBeNull();
-    expect(pubRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, errorDetail: "Transient rate limit before recovery" });
+    expect(pubRead.failureHttpStatus).toBeNull();
+    expect(pubRead.failureProviderCode).toBeNull();
+    expect(pubRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, providerCode: "rate_limit_exceeded" });
   });
-  test("does not attach an earlier retryable provider error when backoff interruption or storage failure stops the job", async () => {
-    // Intervening backoff cancellation after a retryable 429 must NOT attach the 429 message to failureCode=interrupted
+  test("does not attach an earlier retryable provider status/code when backoff interruption or storage failure stops the job", async () => {
+    // Deterministic backoff cancellation after a retryable 429 must NOT attach the 429 status/code to failureCode=interrupted
     const interruptedAfterRetry = await create("Interrupted Backoff Agent.");
     const interruptedClaim = (await claimAgentScreening(db))!;
     expect(interruptedClaim.contentRevisionId).toBe(interruptedAfterRetry.profile.latestContentRevisionId!);
     const abortController = new AbortController();
+    let sleepEntered = false;
     await executeAgentScreening(
       db,
       interruptedClaim,
       {
         async invoke() {
-          setTimeout(() => abortController.abort(), 50);
-          return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Rate limit before backoff abort" } }) };
+          return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded" } }) };
         },
       },
       abortController.signal,
+      {
+        async sleep() {
+          sleepEntered = true;
+          abortController.abort();
+        },
+      },
     );
+    expect(sleepEntered).toBe(true);
     const interruptedRead = (await readAgentScreening(db, interruptedAfterRetry.profile.latestContentRevisionId!))!;
     expect(interruptedRead.status).toBe("incomplete");
     expect(interruptedRead.failureCode).toBe("interrupted");
-    expect(interruptedRead.failureDetail).toBeNull();
+    expect(interruptedRead.failureHttpStatus).toBeNull();
+    expect(interruptedRead.failureProviderCode).toBeNull();
     expect(interruptedRead.attempts).toHaveLength(1);
-    expect(interruptedRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, outcome: "retryable", errorDetail: "Rate limit before backoff abort" });
+    expect(interruptedRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, providerCode: "rate_limit_exceeded", outcome: "retryable" });
 
-    // Storage failure while preparing attempt 2 after a retryable 429 must NOT attach the 429 message to failureCode=evidence_or_execution_failed
+    // Storage failure while preparing attempt 2 after a retryable 429 must NOT attach the 429 status/code to failureCode=evidence_or_execution_failed
     const storageFailAfterRetry = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Storage Fail Retry Agent", personality: "Independent.", creationRequestId: randomUUID() });
     const storageClaim = (await claimAgentScreening(db))!;
     expect(storageClaim.contentRevisionId).toBe(storageFailAfterRetry.profile.latestContentRevisionId!);
@@ -882,20 +955,27 @@ describe("screening policy contracts", () => {
       },
     });
     try {
-      await executeAgentScreening(db, storageClaim, {
-        async invoke() {
-          return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Rate limit before storage failure" } }) };
+      await executeAgentScreening(
+        db,
+        storageClaim,
+        {
+          async invoke() {
+            return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded" } }) };
+          },
         },
-      });
+        new AbortController().signal,
+        { sleep: async () => {} },
+      );
     } finally {
       setPayloadObjectStoreForTests(testPayloadStore);
     }
     const storageFailRead = (await readAgentScreening(db, storageFailAfterRetry.profile.latestContentRevisionId!))!;
     expect(storageFailRead.status).toBe("incomplete");
     expect(storageFailRead.failureCode).toBe("evidence_or_execution_failed");
-    expect(storageFailRead.failureDetail).toBeNull();
+    expect(storageFailRead.failureHttpStatus).toBeNull();
+    expect(storageFailRead.failureProviderCode).toBeNull();
     expect(storageFailRead.attempts).toHaveLength(1);
-    expect(storageFailRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, outcome: "retryable", errorDetail: "Rate limit before storage failure" });
+    expect(storageFailRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, providerCode: "rate_limit_exceeded", outcome: "retryable" });
   });
   test("malformed moderation responses and provider failures are never clearance", () => {
     for (const value of [{}, { model: "omni", results: [] }, { model: "omni", results: [{ flagged: false, categories: {}, category_scores: {} }] }]) {

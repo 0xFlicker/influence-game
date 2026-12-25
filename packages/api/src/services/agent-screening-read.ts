@@ -6,7 +6,19 @@ import {
   SCREENING_MODERATION_MODEL,
   SCREENING_POLICY_VERSION,
 } from "./agent-screening-policy.js";
-import { sanitizeScreeningErrorDetail, screeningResponseMetadata } from "./agent-screening-provider.js";
+import { safeScreeningErrorCode, safeScreeningHttpStatus, screeningResponseMetadata } from "./agent-screening-provider.js";
+
+const LEGACY_OIDC_SUMMARY_RE = /^OpenAI OIDC token exchange failed \(HTTP (\d{3})(?:: ([A-Za-z0-9_.:-]{1,64}))?\)$/;
+
+function parseLegacyOidcSummary(raw: unknown): { httpStatus: number | null; providerCode: string | null } {
+  if (typeof raw !== "string") return { httpStatus: null, providerCode: null };
+  const match = LEGACY_OIDC_SUMMARY_RE.exec(raw.trim());
+  if (!match) return { httpStatus: null, providerCode: null };
+  return {
+    httpStatus: safeScreeningHttpStatus(Number(match[1])),
+    providerCode: safeScreeningErrorCode(match[2]),
+  };
+}
 
 const ATTEMPT_TERMINAL_FAILURE_CODES = new Set([
   "provider_auth_failed",
@@ -79,21 +91,14 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
               status: evidence.status,
               body: evidence.body,
             })
-          : {
-              httpStatus:
-                typeof evidence?.errorStatus === "number"
-                  ? evidence.errorStatus
-                  : null,
-              providerCode:
-                typeof evidence?.errorCode === "string" &&
-                evidence.errorCode.trim()
-                  ? evidence.errorCode.trim()
-                  : null,
-              refusal: null,
-              errorDetail: sanitizeScreeningErrorDetail(
-                evidence?.transportError,
-              ),
-            };
+          : (() => {
+              const parsedLegacy = parseLegacyOidcSummary(evidence?.transportError);
+              return {
+                httpStatus: safeScreeningHttpStatus(evidence?.errorStatus) ?? parsedLegacy.httpStatus,
+                providerCode: safeScreeningErrorCode(evidence?.errorCode) ?? parsedLegacy.providerCode,
+                refusal: null,
+              };
+            })();
       return {
         stage: attempt.stage,
         ordinal: attempt.ordinal,
@@ -154,7 +159,8 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
   const operationByAttemptId = new Map(
     attempts.map((attempt, index) => [attempt.id, operations[index]!]),
   );
-  let failureDetail: string | null = null;
+  let failureHttpStatus: number | null = null;
+  let failureProviderCode: string | null = null;
   if (
     job.status === "incomplete"
     && job.failureCode !== null
@@ -172,8 +178,9 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
         && terminalOperation.ordinal >= 3
       )
     );
-    if (terminalMatchesFailure && terminalOperation.errorDetail) {
-      failureDetail = terminalOperation.errorDetail;
+    if (terminalMatchesFailure) {
+      failureHttpStatus = terminalOperation.httpStatus;
+      failureProviderCode = terminalOperation.providerCode;
     }
   }
   return {
@@ -194,7 +201,8 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
     result: job.result,
     safetySignals,
     failureCode: job.failureCode,
-    failureDetail,
+    failureHttpStatus,
+    failureProviderCode,
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
     assessmentScope: operations.some(

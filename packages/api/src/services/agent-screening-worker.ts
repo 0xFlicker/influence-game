@@ -10,7 +10,7 @@ import { sha256StableJson } from "./stable-hash.js";
 import { SCREENING_POLICY_VERSION, validateScreeningRecommendation, type PriorModeratorDecision } from "./agent-screening-policy.js";
 import { publishScreenedAgent, reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
-import { buildScreeningRequest, decodeScreeningResponse, sanitizeScreeningErrorDetail, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
+import { buildScreeningRequest, decodeScreeningResponse, safeScreeningErrorCode, safeScreeningHttpStatus, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
 import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
 
 const jobs = schema.agentScreenings, attempts = schema.agentScreeningAttempts;
@@ -40,14 +40,16 @@ function sanitized(value: unknown) {
 function retainedResponse(envelope: Record<string, unknown>): ScreeningResponse {
   const evidence = envelope.evidence as (Partial<ScreeningResponse> & {
     errorKind?: unknown;
-    transportError?: unknown;
+    errorStatus?: unknown;
+    errorCode?: unknown;
   }) | undefined;
   if (!evidence || typeof evidence.status !== "number" || typeof evidence.body !== "string") {
-    const detail = sanitizeScreeningErrorDetail(evidence?.transportError) ?? undefined;
+    const httpStatus = safeScreeningHttpStatus(evidence?.errorStatus);
+    const providerCode = safeScreeningErrorCode(evidence?.errorCode);
     if (evidence?.errorKind === "provider_auth") {
-      throw new ScreeningFailure("provider_auth_failed", false, detail);
+      throw new ScreeningFailure("provider_auth_failed", false, httpStatus, providerCode);
     }
-    throw new ScreeningFailure("transport_uncertain", false, detail);
+    throw new ScreeningFailure("transport_uncertain", false, httpStatus, providerCode);
   }
   return { status: evidence.status, body: evidence.body };
 }
@@ -56,6 +58,20 @@ class PreDispatchScreeningRequeue extends Error {
   constructor() {
     super("pre_dispatch_requeued");
   }
+}
+
+type StageExecutionOptions = {
+  sleep?: (ms: number, signal: AbortSignal) => Promise<void>;
+  attemptTimeoutMs?: number;
+};
+
+function defaultBackoffSleep(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new ScreeningFailure("interrupted"));
+  return new Promise<void>((resolve, reject) => {
+    const abort = () => { clearTimeout(timer); reject(new ScreeningFailure("interrupted")); };
+    const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, ms);
+    signal.addEventListener("abort", abort, { once: true });
+  });
 }
 
 async function releaseUnusedAttempt(db: DrizzleDB, job: Job, attemptId: string, requeueJob: boolean): Promise<boolean> {
@@ -70,20 +86,21 @@ async function releaseUnusedAttempt(db: DrizzleDB, job: Job, attemptId: string, 
   });
 }
 
-async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request: Record<string, unknown>, snapshot: Record<string, unknown>, hashes: string[], provider: ScreeningProvider, signal: AbortSignal) {
+async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request: Record<string, unknown>, snapshot: Record<string, unknown>, hashes: string[], provider: ScreeningProvider, signal: AbortSignal, stageOptions: StageExecutionOptions = {}) {
   // Accepted stages are reused after restart. Unknown dispatches never spend again automatically.
   let [attempt] = await db.select().from(attempts).where(and(eq(attempts.screeningId, job.id), eq(attempts.stage, stage)))
     .orderBy(desc(attempts.ordinal)).limit(1);
+  const sleep = stageOptions.sleep ?? defaultBackoffSleep;
+  const attemptTimeoutMs = stageOptions.attemptTimeoutMs ?? 90_000;
   for (;;) {
     await assertLease(db, job, signal);
     if (!attempt || attempt.outcome === "retryable") {
       const ordinal = (attempt?.ordinal ?? 0) + 1;
       if (ordinal > 3) throw new ScreeningFailure("retries_exhausted");
-      if (ordinal > 1) await new Promise<void>((resolve, reject) => {
-        const abort = () => { clearTimeout(timer); reject(new ScreeningFailure("interrupted")); };
-        const timer = setTimeout(() => { signal.removeEventListener("abort", abort); resolve(); }, 1000 * 2 ** (ordinal - 2));
-        signal.addEventListener("abort", abort, { once: true });
-      });
+      if (ordinal > 1) {
+        await sleep(1000 * 2 ** (ordinal - 2), signal);
+        if (signal.aborted) throw new ScreeningFailure("interrupted");
+      }
       const requestObject = await storeJson(sanitized(request));
       await db.transaction(async tx => {
         const [owned] = await tx.select({ id: jobs.id }).from(jobs).where(liveLease(job)).for("update");
@@ -97,41 +114,47 @@ async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request:
         if (requeued) throw new PreDispatchScreeningRequeue();
         throw error;
       }
+      const deadlineSignal = AbortSignal.timeout(attemptTimeoutMs);
       let response: ScreeningResponse;
       try {
-        response = await provider.invoke(stage, request, AbortSignal.any([signal, AbortSignal.timeout(90_000)]));
+        response = await provider.invoke(stage, request, AbortSignal.any([signal, deadlineSignal]));
       } catch (error) {
         if (error instanceof AwsOidcAuthError) {
           if (error.aborted) {
-            if (error.beforeProviderDispatch === true) {
+            if (error.beforeProviderDispatch === true && signal.aborted && !deadlineSignal.aborted) {
               const requeued = await releaseUnusedAttempt(db, job, attempt!.id, true);
               if (requeued) throw new PreDispatchScreeningRequeue();
               throw new ScreeningFailure("lease_lost");
             }
-            const detail = sanitizeScreeningErrorDetail(error.message) ?? "Provider authentication aborted after dispatch";
-            const evidence = await storeJson(sanitized({ transportError: detail }));
+            if (error.beforeProviderDispatch === true && deadlineSignal.aborted) {
+              const evidence = await storeJson(sanitized({
+                transportError: "Provider authentication timed out",
+                errorKind: "provider_auth",
+                errorStatus: null,
+                errorCode: "timeout",
+              }));
+              await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
+              throw new ScreeningFailure("provider_auth_failed", false, null, "timeout");
+            }
+            const evidence = await storeJson(sanitized({ transportError: "Provider authentication aborted" }));
             await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
-            throw new ScreeningFailure("transport_uncertain", false, detail);
+            throw new ScreeningFailure("transport_uncertain");
           }
-          const detail = sanitizeScreeningErrorDetail(error.message) ?? "Provider authentication failed";
+          const errorStatus = safeScreeningHttpStatus(error.status);
+          const errorCode = safeScreeningErrorCode(error.code) ?? safeScreeningErrorCode(error.errorKind);
           const evidence = await storeJson(sanitized({
-            transportError: detail,
+            transportError: "Provider authentication failed",
             errorKind: "provider_auth",
-            errorStatus: typeof error.status === "number" ? error.status : null,
-            errorCode: typeof error.code === "string" && error.code.trim()
-              ? error.code.trim()
-              : typeof error.errorKind === "string" && error.errorKind.trim()
-                ? error.errorKind.trim()
-                : null,
+            errorStatus,
+            errorCode,
           }));
           await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
-          throw new ScreeningFailure("provider_auth_failed", false, detail);
+          throw new ScreeningFailure("provider_auth_failed", false, errorStatus, errorCode);
         }
         // Persist uncertainty before stopping; even a timeout may have incurred usage.
-        const detail = sanitizeScreeningErrorDetail(error instanceof Error ? error.message : null) ?? "Transport failed";
-        const evidence = await storeJson(sanitized({ transportError: detail }));
+        const evidence = await storeJson(sanitized({ transportError: "Transport failed" }));
         await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
-        throw new ScreeningFailure("transport_uncertain", false, detail);
+        throw new ScreeningFailure("transport_uncertain");
       }
       // A storage failure stops the entire job before another call. Late evidence may be
       // appended to this attempt, but only the current lease can publish the assessment.
@@ -349,7 +372,7 @@ export async function executeAgentScreening(
   job: Job,
   provider: ScreeningProvider,
   signal: AbortSignal = new AbortController().signal,
-  options: { publish?: typeof publishScreenedAgent } = {},
+  options: { publish?: typeof publishScreenedAgent; sleep?: StageExecutionOptions["sleep"]; attemptTimeoutMs?: number } = {},
 ) {
   let finished = false;
   try {
@@ -385,15 +408,19 @@ export async function executeAgentScreening(
     let safety: unknown = null;
     let assessed: ReturnType<typeof decodeScreeningResponse>;
     let refused = false;
+    const stageOptions: StageExecutionOptions = {
+      ...(options.sleep ? { sleep: options.sleep } : {}),
+      ...(options.attemptTimeoutMs !== undefined ? { attemptTimeoutMs: options.attemptTimeoutMs } : {}),
+    };
     try {
-      safety = await runStage(db, job, "moderation", buildScreeningRequest("moderation", revision.snapshot, image, undefined, ownerSafetyId), revision.snapshot, hashes, provider, signal);
-      assessed = await runStage(db, job, "luna", buildScreeningRequest("luna", revision.snapshot, image, safety, ownerSafetyId, history.priorModeratorDecisions), revision.snapshot, hashes, provider, signal);
+      safety = await runStage(db, job, "moderation", buildScreeningRequest("moderation", revision.snapshot, image, undefined, ownerSafetyId), revision.snapshot, hashes, provider, signal, stageOptions);
+      assessed = await runStage(db, job, "luna", buildScreeningRequest("luna", revision.snapshot, image, safety, ownerSafetyId, history.priorModeratorDecisions), revision.snapshot, hashes, provider, signal, stageOptions);
     } catch (error) {
       if (!(error instanceof ScreeningFailure) || error.code !== "refusal") throw error;
       refused = true;
       // A refusal requires human review even when the collusion-only assessment succeeds.
       await db.update(jobs).set({ recommendation: "review" }).where(liveLease(job));
-      assessed = await runStage(db, job, "luna_collusion", buildScreeningRequest("luna_collusion", revision.snapshot, null, safety, ownerSafetyId, history.priorModeratorDecisions), revision.snapshot, [], provider, signal);
+      assessed = await runStage(db, job, "luna_collusion", buildScreeningRequest("luna_collusion", revision.snapshot, null, safety, ownerSafetyId, history.priorModeratorDecisions), revision.snapshot, [], provider, signal, stageOptions);
     }
     const result = validateScreeningRecommendation(assessed, revision.snapshot, refused ? [] : hashes);
     const stored = await storeJson(result);
@@ -407,14 +434,14 @@ export async function executeAgentScreening(
       return;
     }
     const failureCode = error instanceof ScreeningFailure ? error.code : "evidence_or_execution_failed";
-    const failureDetail = error instanceof ScreeningFailure
-      ? sanitizeScreeningErrorDetail(error.detail)
-      : null;
+    const httpStatus = error instanceof ScreeningFailure ? safeScreeningHttpStatus(error.httpStatus) : null;
+    const providerCode = error instanceof ScreeningFailure ? safeScreeningErrorCode(error.providerCode) : null;
     await db.update(jobs).set({ status: "incomplete", failureCode, finishedAt: sql`now()`, owner: null, leaseUntil: null }).where(liveLease(job));
     console.warn("[agent-screening] Assessment incomplete", {
       screeningId: job.id,
       failureCode,
-      ...(failureDetail ? { failureDetail } : {}),
+      ...(httpStatus !== null ? { httpStatus } : {}),
+      ...(providerCode !== null ? { providerCode } : {}),
       ...(!(error instanceof ScreeningFailure)
         ? { errorName: error instanceof Error && error.name ? error.name : "UnknownError" }
         : {}),

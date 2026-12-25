@@ -38,7 +38,8 @@ type Screening = {
   policyVersion: string;
   models: string[];
   failureCode: string | null;
-  failureDetail?: string | null;
+  failureHttpStatus?: number | null;
+  failureProviderCode?: string | null;
   finishedAt: string | null;
   recommendation: "no_concern" | "review" | "inconclusive" | null;
   assessmentScope: "full" | "collusion_only";
@@ -50,7 +51,6 @@ type Screening = {
     httpStatus: number | null;
     providerCode: string | null;
     refusal: string | null;
-    errorDetail?: string | null;
   }[];
   result: { recommendation: "no_concern" | "review" | "inconclusive"; summary: string; findings: { category: string; source: "text" | "image"; field: string; quote: string; assetHash: string; explanation: string }[] } | null;
   safetySignals: { model: string; flagged: boolean; categories: Record<string, boolean>; scores: Record<string, number> } | null;
@@ -494,14 +494,16 @@ export function AgentScreening({ screening, latest, reviewId }: { screening: Scr
         {screening.safetyRefused && <p className="mt-2 text-sm text-amber-200">A provider refused the safety assessment. Human review is recommended; offensive content and the image have not been cleared. This submission remains held for moderation.</p>}
         {screening.failureCode && (
           <div role="alert" className="mt-2 rounded-lg border border-red-400/35 bg-red-950/25 p-3 text-sm text-red-100">
-            <p>
+            <p className="flex flex-wrap items-center gap-1.5">
               <span className="font-medium">{screeningFailureSummary(screening.failureCode) ?? "Screening could not finish"}</span>
-              {" "}
               <code className="rounded bg-black/30 px-1.5 py-0.5 text-xs text-red-200">{screening.failureCode}</code>
+              {screening.failureHttpStatus != null && (
+                <code className="rounded bg-black/30 px-1.5 py-0.5 text-xs text-red-200">HTTP {screening.failureHttpStatus}</code>
+              )}
+              {screening.failureProviderCode && (
+                <code className="rounded bg-black/30 px-1.5 py-0.5 text-xs text-red-200">{screening.failureProviderCode}</code>
+              )}
             </p>
-            {screening.failureDetail && (
-              <p className="mt-1.5 break-words font-mono text-xs text-red-200/90">{screening.failureDetail}</p>
-            )}
             <p className="mt-1 text-xs text-red-200/75">Review the submission manually.</p>
           </div>
         )}
@@ -557,16 +559,11 @@ export function AgentScreening({ screening, latest, reviewId }: { screening: Scr
                 <thead><tr><th>Operation</th><th>Attempt</th><th>HTTP</th><th>Outcome / code</th></tr></thead>
                 <tbody>
                   {screening.attempts.map(attempt => (
-                    <tr key={`${attempt.stage}:${attempt.ordinal}`} className="align-top">
+                    <tr key={`${attempt.stage}:${attempt.ordinal}`}>
                       <td>{attempt.stage}</td>
                       <td>{attempt.ordinal}</td>
                       <td>{attempt.httpStatus ?? "—"}</td>
-                      <td>
-                        <div>{attempt.outcome ?? "Pending"}{attempt.refusal ? ` · ${attempt.refusal}` : attempt.providerCode ? ` · ${attempt.providerCode}` : ""}</div>
-                        {attempt.errorDetail && (
-                          <p className="mt-0.5 break-words font-mono text-[11px] text-red-200/85">{attempt.errorDetail}</p>
-                        )}
-                      </td>
+                      <td>{attempt.outcome ?? "Pending"}{attempt.refusal ? ` · ${attempt.refusal}` : attempt.providerCode ? ` · ${attempt.providerCode}` : ""}</td>
                     </tr>
                   ))}
                 </tbody>
