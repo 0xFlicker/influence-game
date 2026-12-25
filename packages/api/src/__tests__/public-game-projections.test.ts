@@ -102,11 +102,13 @@ import {
   readPublicNonCompletedCardPortraitsProjection,
   readPublicRecentlyFinishedSnapshot,
   readPublicSeasonBundleSnapshot,
+  readPublicSeasonsIndexSnapshot,
   readPublicShareLinkProjection,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
   tryReadPublicSeasonBundleByIdOrSlugFromStore,
+  tryReadPublicSeasonBundleFromStore,
   writeCompletedGameViewProjection,
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
@@ -6688,6 +6690,237 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(postDeleteOwnerUuidText).not.toContain("Season Visible Owner");
     expect(postDeleteOwnerUuidText).not.toContain("seasonvisibleowner");
 
+    // 6e. F-025: Readers MUST validate seasons/index.json BEFORE fetching any by-slug or default
+    //     bundle so a concurrent index rebuild that purges a surviving stale bundle and publishes
+    //     a fresh index can never validate pre-purge stale bundle bytes.
+    const exerciseConcurrentIndexRebuildInterleaving = async (
+      label: string,
+      staleKey: string,
+      invokeReader: (interleavingStore: PublicProjectionStore) => Promise<string | null>,
+    ) => {
+      await store.put(staleKey, warmedOwnerBundleRaw!.body);
+      await store.delete(PROJECTION_KEYS.seasonsIndex);
+      const getOrder: string[] = [];
+      let indexGetDelayedOnce = false;
+      const indexGate = { entered: () => {}, release: () => {} };
+      const indexEntered = new Promise<void>((resolve) => {
+        indexGate.entered = resolve;
+      });
+      const indexReleased = new Promise<void>((resolve) => {
+        indexGate.release = resolve;
+      });
+      const interleavingStore: PublicProjectionStore = {
+        ...store,
+        async get(key: string) {
+          getOrder.push(key);
+          if (key === PROJECTION_KEYS.seasonsIndex && !indexGetDelayedOnce) {
+            indexGetDelayedOnce = true;
+            indexGate.entered();
+            await indexReleased;
+          }
+          return store.get(key);
+        },
+      };
+
+      const readerPromise = invokeReader(interleavingStore);
+      await indexEntered;
+      try {
+        // Before index GET returns, no bundle GET may have been issued yet!
+        expect(getOrder, `${label}: seasons/index.json must be read before bundle`).toEqual([
+          PROJECTION_KEYS.seasonsIndex,
+        ]);
+        // Concurrent independent index rebuild purges stale bundle and publishes fresh index.
+        await readPublicSeasonsIndexSnapshot(db, { store });
+        expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+        expect(await store.get(staleKey)).toBeNull();
+      } finally {
+        indexGate.release();
+      }
+      const readerResult = await readerPromise;
+      expect(readerResult ?? "", `${label}: must never return deleted owner`).not.toContain(
+        "Season Visible Owner",
+      );
+      expect(readerResult ?? "", `${label}: must never return deleted owner handle`).not.toContain(
+        "seasonvisibleowner",
+      );
+      expect(getOrder[0], `${label}: first store GET must be seasons/index.json`).toBe(
+        PROJECTION_KEYS.seasonsIndex,
+      );
+    };
+
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "tryReadPublicSeasonBundleFromStore(slug)",
+      s1BundleKey,
+      async (s) => {
+        const res = await tryReadPublicSeasonBundleFromStore("season-1-3588af22", { store: s });
+        return res ? JSON.stringify(res) : null;
+      },
+    );
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "tryReadPublicSeasonBundleByIdOrSlugFromStore(slug)",
+      s1BundleKey,
+      async (s) => {
+        const res = await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", {
+          store: s,
+        });
+        return res ? JSON.stringify(res) : null;
+      },
+    );
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "readPublicSeasonBundleSnapshot(slug)",
+      s1BundleKey,
+      async (s) => {
+        const res = await readPublicSeasonBundleSnapshot(db, "season-1-3588af22", { store: s });
+        expect(res.source).toBe("miss");
+        return res.body;
+      },
+    );
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "readPublicSeasonBundleSnapshot(default)",
+      PROJECTION_KEYS.seasonsDefaultBundle,
+      async (s) => {
+        const res = await readPublicSeasonBundleSnapshot(db, null, { store: s });
+        expect(res.source).toBe("miss");
+        return res.body;
+      },
+    );
+
+    // 6f. F-027: A queued independent index miss waiting behind a blocked canonical repair
+    //     rechecks seasons/index.json under the "season-bundle" lock and reuses the fresh index
+    //     without evicting the newly rebuilt canonical bundle.
+    await store.delete(s1BundleKey);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const queuedRepairGate = { entered: () => {}, release: () => {} };
+    const queuedRepairEntered = new Promise<void>((resolve) => {
+      queuedRepairGate.entered = resolve;
+    });
+    const queuedRepairReleased = new Promise<void>((resolve) => {
+      queuedRepairGate.release = resolve;
+    });
+    let queuedRepairBlockedOnce = false;
+    const queuedRepairStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !queuedRepairBlockedOnce) {
+          queuedRepairBlockedOnce = true;
+          queuedRepairGate.entered();
+          await queuedRepairReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const queuedRepairApp = createSeasonRoutes(db, { store: queuedRepairStore });
+    const queuedRepairPromise = Promise.resolve(
+      queuedRepairApp.request(`http://localhost/api/seasons/${s1Uuid}`),
+    );
+    await queuedRepairEntered;
+    let queuedIndexEnteredLock = false;
+    const lockObservingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (...args: Parameters<DrizzleDB["transaction"]>) => {
+            queuedIndexEnteredLock = true;
+            return target.transaction(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const queuedIndexPromise = readPublicSeasonsIndexSnapshot(lockObservingDb, { store });
+    try {
+      const waitDeadline = Date.now() + 3_000;
+      while (!queuedIndexEnteredLock && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(queuedIndexEnteredLock).toBe(true);
+    } finally {
+      queuedRepairGate.release();
+    }
+    const [queuedRepairRes, queuedIndexRes] = await Promise.all([
+      queuedRepairPromise,
+      queuedIndexPromise,
+    ]);
+    expect(queuedRepairRes.status).toBe(200);
+    expect(queuedIndexRes.data.seasons.some((s) => s.id === s1Uuid)).toBe(true);
+    // The newly rebuilt canonical slug bundle MUST still be present so the next dashboard read is an S3 hit.
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    const afterQueuedIndexHit = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`);
+    expect(afterQueuedIndexHit.status).toBe(200);
+    expect(afterQueuedIndexHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(afterQueuedIndexHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 6g. F-026: Failed game_hidden invalidation with persistent schema.seasons lookup failures
+    //     must invalidate seasons/index.json and cached season bundles under lock so hidden season
+    //     games cannot remain visible via slug, UUID, first-page games, or bundle endpoints before retry.
+    const hiddenSeasonGameId = "55555555-5555-4555-8555-555555555551";
+    const hiddenSeasonGameSlug = "secret-season-game-hide";
+    await db.insert(schema.games).values({
+      id: hiddenSeasonGameId,
+      slug: hiddenSeasonGameSlug,
+      seasonId: s1Uuid,
+      gameKind: "influence",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-03T18:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    const warmedHiddenGamesHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}/games`,
+    );
+    expect(warmedHiddenGamesHit.status).toBe(200);
+    expect(warmedHiddenGamesHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmedHiddenGamesHit.text()).toContain(hiddenSeasonGameSlug);
+
+    // Commit hiddenAt and run game_hidden with persistent schema.seasons query failures.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T00:00:00.000Z" })
+      .where(eq(schema.games.id, hiddenSeasonGameId));
+    const failuresBeforeHide = persistentSeasonQueryFailures;
+    await refreshPublicProjectionsBestEffort(
+      alwaysFailSeasonsQueryDb,
+      {
+        kind: "game_hidden",
+        gameId: hiddenSeasonGameId,
+        gameSlug: hiddenSeasonGameSlug,
+        seasonId: s1Uuid,
+      },
+      { store },
+    );
+    expect(persistentSeasonQueryFailures).toBeGreaterThanOrEqual(failuresBeforeHide + 2);
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+
+    const postHideUuidGamesRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}/games`,
+    );
+    expect(postHideUuidGamesRes.status).toBe(200);
+    expect(postHideUuidGamesRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await postHideUuidGamesRes.text()).not.toContain(hiddenSeasonGameSlug);
+
+    for (const url of [
+      "http://localhost/api/seasons/season-1-3588af22/games",
+      `http://localhost/api/seasons/${s1Uuid}`,
+      "http://localhost/api/seasons/season-1-3588af22",
+      `http://localhost/api/seasons/bundle?season=${s1Uuid}`,
+    ]) {
+      const res = await zeroSeasonsApp.request(url);
+      expect(res.status, `post-hide ${url}`).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER), `post-hide ${url}`).toBe("hit");
+      const text = await res.text();
+      expect(text, `post-hide ${url} must exclude hidden game slug`).not.toContain(
+        hiddenSeasonGameSlug,
+      );
+      expect(text, `post-hide ${url} must exclude hidden game id`).not.toContain(
+        hiddenSeasonGameId,
+      );
+    }
+
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
     //    and resurrect an unpublished championship in public storage.
@@ -6792,7 +7025,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(19);
+    expect(wakes).toBe(20);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {
