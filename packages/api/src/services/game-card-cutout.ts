@@ -214,6 +214,8 @@ export async function readGameCardCutout(
   if (!ref) return null;
   const head = ref.profile.headPosition?.rect;
   if (!validHeadRectangle(head)) return null;
-  const bytes = (ref.bodyHash ? await readyPublicCutout(db, ref.bodyHash) : null) ?? await readWerewolfCharacter(db, game.id, playerId, "body");
+  const bytes =
+    (ref.bodyHash ? await readyPublicCutout(db, ref.bodyHash) : null)
+    ?? await readWerewolfCharacter(db, game.id, playerId, "body", undefined, options);
   return bytes ? gameCardCutoutPng(bytes, head) : null;
 }

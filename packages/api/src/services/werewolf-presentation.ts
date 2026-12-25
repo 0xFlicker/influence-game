@@ -142,14 +142,23 @@ export async function resolvePublicWerewolfCharacter(db: Pick<DrizzleDB, "select
   return draft ? readAgentDraftImageReference(db, draft) : visualProfileImageSource(asset.url, asset.profile);
 }
 
-export async function readWerewolfCharacter(db: Pick<DrizzleDB, "select">, gameId: string, playerId: string, image: "portrait" | "body" = "portrait", availableHashes?: readonly string[]) {
+export async function readWerewolfCharacter(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  playerId: string,
+  image: "portrait" | "body" = "portrait",
+  availableHashes?: readonly string[],
+  options?: { signal?: AbortSignal },
+) {
   const players = await readWerewolfOpeningPlayers(db, gameId);
   const player = players.find(player => player.id === playerId);
   if (!player) return null;
   // Studio's frozen allowlist covers the entire cast and must be validated as a set.
   const asset = await resolveFrozenWerewolfCharacter(db, gameId, availableHashes ? players : [player], playerId, image, availableHashes);
   if (!asset) return null;
-  return "key" in asset ? readPayload(asset) : readVisualProfileImage(asset.url, asset.profile);
+  return "key" in asset
+    ? readPayload(asset)
+    : readVisualProfileImage(asset.url, asset.profile, { signal: options?.signal });
 }
 
 type CharacterSource = { url: string | null; profile: Parameters<typeof readVisualProfileImage>[1] };

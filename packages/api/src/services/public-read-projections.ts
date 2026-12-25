@@ -3465,30 +3465,55 @@ async function invalidateStaleKeysAfterFailure(
     } catch {
       // Best-effort lookup; still delete all statically known keys below.
     }
-  } else if (transition.kind === "championship_changed" && transition.eventId) {
+  } else if (transition.kind === "season_changed") {
+    keys.add(PROJECTION_KEYS.seasonsIndex);
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
-    try {
-      const [event] = await db
-        .select({ slug: schema.championshipEvents.slug })
-        .from(schema.championshipEvents)
-        .where(eq(schema.championshipEvents.id, transition.eventId))
-        .limit(1);
-      if (event?.slug && isValidProjectionSlug(event.slug)) {
-        keys.add(PROJECTION_KEYS.championshipBySlug(event.slug));
+    if (transition.seasonSlug && isValidProjectionSlug(transition.seasonSlug)) {
+      keys.add(PROJECTION_KEYS.seasonBundleBySlug(transition.seasonSlug));
+      keys.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(transition.seasonSlug));
+    }
+    if (transition.seasonId) {
+      try {
+        const [season] = await db
+          .select({ slug: schema.seasons.slug })
+          .from(schema.seasons)
+          .where(eq(schema.seasons.id, transition.seasonId))
+          .limit(1);
+        if (season?.slug && isValidProjectionSlug(season.slug)) {
+          keys.add(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+          keys.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug));
+        }
+      } catch {
+        // Best-effort lookup; still delete seasonsIndex & seasonsDefaultBundle below.
       }
-      const participants = await resolveChampionshipAwardProfileParticipants(db, transition.eventId);
-      for (const agentId of participants.agentIds) {
-        keys.add(PROJECTION_KEYS.agentProfileById(agentId));
+    }
+  } else if (transition.kind === "championship_changed") {
+    keys.add(PROJECTION_KEYS.seasonsIndex);
+    keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+    if (transition.eventId) {
+      try {
+        const [event] = await db
+          .select({ slug: schema.championshipEvents.slug })
+          .from(schema.championshipEvents)
+          .where(eq(schema.championshipEvents.id, transition.eventId))
+          .limit(1);
+        if (event?.slug && isValidProjectionSlug(event.slug)) {
+          keys.add(PROJECTION_KEYS.championshipBySlug(event.slug));
+        }
+        const participants = await resolveChampionshipAwardProfileParticipants(db, transition.eventId);
+        for (const agentId of participants.agentIds) {
+          keys.add(PROJECTION_KEYS.agentProfileById(agentId));
+        }
+        if (participants.userIds.length > 0) {
+          const users = await db
+            .select({ publicId: schema.users.publicId })
+            .from(schema.users)
+            .where(inArray(schema.users.id, participants.userIds));
+          for (const user of users) addPlayerPublicId(user.publicId);
+        }
+      } catch {
+        // Best-effort lookup; still delete all statically known keys below.
       }
-      if (participants.userIds.length > 0) {
-        const users = await db
-          .select({ publicId: schema.users.publicId })
-          .from(schema.users)
-          .where(inArray(schema.users.id, participants.userIds));
-        for (const user of users) addPlayerPublicId(user.publicId);
-      }
-    } catch {
-      // Best-effort lookup; still delete all statically known keys below.
     }
   } else if (
     transition.kind === "agent_profile_updated"

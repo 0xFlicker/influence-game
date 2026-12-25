@@ -45,7 +45,7 @@ export async function renderGameCardPortraitPng(
     return readGameCardCutout(db, { ...game, gameKind: game.gameKind }, player.id, options);
   }
   const bytes = game.gameKind === "werewolf" && game.status !== "waiting"
-    ? await readWerewolfCharacter(db, game.id, player.id)
+    ? await readWerewolfCharacter(db, game.id, player.id, "portrait", undefined, options)
     : await readVisualProfileImage(
         player.avatarUrl,
         { name: player.name, personaKey: player.personaKey ?? "" },
@@ -143,29 +143,34 @@ export async function warmOpeningCastCardPortraits(
   const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
   const deadlineMs =
     options.budgetMs !== undefined ? Date.now() + Math.max(0, options.budgetMs) : null;
-  // Render sequentially inside a single artwork admission permit so sibling
-  // warming never multiplies concurrent image decoding/resizing beyond the
-  // configured artwork capacity bound.
-  for (const { member, kind, portraitKey } of pendingSlots) {
-    let slotSignal: AbortSignal | undefined;
+  const createSlotSignal = (): { expired: boolean; signal?: AbortSignal } => {
     if (deadlineMs !== null) {
       const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) break;
+      if (remainingMs <= 0) return { expired: true };
       const slotTimeoutMs =
         options.perSlotTimeoutMs !== undefined
           ? Math.min(options.perSlotTimeoutMs, remainingMs)
           : remainingMs;
-      slotSignal = AbortSignal.timeout(Math.max(1, slotTimeoutMs));
-    } else if (options.perSlotTimeoutMs !== undefined) {
-      slotSignal = AbortSignal.timeout(Math.max(1, options.perSlotTimeoutMs));
+      return { expired: false, signal: AbortSignal.timeout(Math.max(1, slotTimeoutMs)) };
     }
+    if (options.perSlotTimeoutMs !== undefined) {
+      return { expired: false, signal: AbortSignal.timeout(Math.max(1, options.perSlotTimeoutMs)) };
+    }
+    return { expired: false };
+  };
+  // Render sequentially inside a single artwork admission permit so sibling
+  // warming never multiplies concurrent image decoding/resizing beyond the
+  // configured artwork capacity bound.
+  for (const { member, kind, portraitKey } of pendingSlots) {
+    const slotBudget = createSlotSignal();
+    if (slotBudget.expired) break;
     try {
       const png = await renderGameCardPortraitPng(
         db,
         game,
         member,
         kind,
-        slotSignal ? { signal: slotSignal } : undefined,
+        slotBudget.signal ? { signal: slotBudget.signal } : undefined,
       );
       nextEntries[portraitKey] = png ? await storeImage(png) : null;
     } catch {
@@ -250,8 +255,20 @@ export async function warmOpeningCastCardPortraits(
         }
       }
       if (value === null) {
+        const recheckBudget = createSlotSignal();
+        if (recheckBudget.expired) continue;
         try {
-          if (await renderGameCardPortraitPng(tx, freshGame, freshMember, kind)) continue;
+          if (
+            await renderGameCardPortraitPng(
+              tx,
+              freshGame,
+              freshMember,
+              kind,
+              recheckBudget.signal ? { signal: recheckBudget.signal } : undefined,
+            )
+          ) {
+            continue;
+          }
         } catch {
           continue;
         }
