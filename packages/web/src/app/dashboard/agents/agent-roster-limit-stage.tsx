@@ -15,6 +15,7 @@ import styles from "./agent-roster-limit-stage.module.css";
 
 const SWIPE_THRESHOLD_PX = 44;
 const SWIPE_HORIZONTAL_RATIO = 1.2;
+const GAME_MASTER_ROSTER_LIMIT = 10;
 const EMPTY_AGENTS: SavedAgent[] = [];
 
 export function resolveRosterStagePageSize(viewportWidth: number): number {
@@ -66,9 +67,11 @@ function resolveAgentCaptionMeta(agent: SavedAgent): string {
 export function AgentRosterLimitStage({
   quota,
   accountId,
+  onRefreshQuota,
 }: {
   quota: AgentRosterQuota;
   accountId?: string | null;
+  onRefreshQuota?: () => Promise<void>;
 }) {
   const queryClient = useQueryClient();
   const pageSize = useResponsivePageSize();
@@ -77,6 +80,8 @@ export function AgentRosterLimitStage({
   const [archiving, setArchiving] = useState(false);
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [quotaRefreshError, setQuotaRefreshError] = useState<string | null>(null);
+  const [retryingQuotaRefresh, setRetryingQuotaRefresh] = useState(false);
 
   const touchOrigin = useRef<{ x: number; y: number } | null>(null);
 
@@ -98,8 +103,12 @@ export function AgentRosterLimitStage({
   const isFree = quota.planId === "free";
   const limit = quota.limit ?? 2;
   const activeCount = quota.activeCount;
+  const archivesNeededToCreate = Math.max(1, activeCount - limit + 1);
+  const upgradeUnlocksSlot = isFree && activeCount < GAME_MASTER_ROSTER_LIMIT;
   const remainingAfterOneArchive = Math.max(0, activeCount - 1);
   const moreNeededAfterOneArchive = Math.max(0, remainingAfterOneArchive - limit + 1);
+  const upgradeUnlocksAfterArchive =
+    isFree && remainingAfterOneArchive < GAME_MASTER_ROSTER_LIMIT;
   const eyebrowText = isFree
     ? `Agent Roster · ${activeCount} of ${limit} free slots`
     : `Agent Roster · ${activeCount} of ${limit} slots`;
@@ -138,6 +147,7 @@ export function AgentRosterLimitStage({
 
   const handleStageKeyDown = (event: KeyboardEvent<HTMLDivElement>) => {
     if (totalPages <= 1 || archiveTarget) return;
+    if (event.target !== event.currentTarget) return;
     if (event.key === "ArrowRight") {
       event.preventDefault();
       goToPage(pageIndex + 1);
@@ -147,35 +157,82 @@ export function AgentRosterLimitStage({
     }
   };
 
+  async function refreshAuthoritativeQuota() {
+    if (onRefreshQuota) {
+      await onRefreshQuota();
+      return;
+    }
+    await queryClient.refetchQueries(
+      { queryKey: ["agent-roster-quota", accountId], exact: true },
+      { throwOnError: true },
+    );
+  }
+
+  async function handleRetryQuotaRefresh() {
+    if (retryingQuotaRefresh) return;
+    setRetryingQuotaRefresh(true);
+    try {
+      await refreshAuthoritativeQuota();
+      setQuotaRefreshError(null);
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ["agent-roster-limit-cast", accountId] }),
+        queryClient.invalidateQueries({ queryKey: ["agent-collection", accountId] }),
+      ]);
+    } catch (error) {
+      setQuotaRefreshError(
+        error instanceof Error
+          ? error.message
+          : "Could not refresh your roster quota. Retry before archiving another agent.",
+      );
+    } finally {
+      setRetryingQuotaRefresh(false);
+    }
+  }
+
   async function handleConfirmArchive() {
-    if (!archiveTarget || archiving) return;
+    if (!archiveTarget || archiving || quotaRefreshError) return;
     const target = archiveTarget;
     setArchiving(true);
     setArchiveError(null);
     try {
       await deleteAgent(target.id);
-      setArchiveTarget(null);
-      const remainingAfterArchive = Math.max(0, activeCount - 1);
-      if (remainingAfterArchive >= limit) {
-        const moreNeeded = remainingAfterArchive - limit + 1;
-        setStatusNotice(
-          `Archived ${target.name}. Archive ${moreNeeded} more ${
-            moreNeeded === 1 ? "agent" : "agents"
-          }${isFree ? " or upgrade to Game Master Pass" : ""} to open a slot.`,
-        );
-      } else {
-        setStatusNotice(`Archived ${target.name}. Opening a slot…`);
-      }
-      await Promise.all([
-        queryClient.invalidateQueries({ queryKey: ["agent-roster-quota", accountId] }),
-        queryClient.invalidateQueries({ queryKey: ["agent-roster-limit-cast", accountId] }),
-        queryClient.invalidateQueries({ queryKey: ["agent-collection", accountId] }),
-      ]);
     } catch (error) {
       setArchiveError(
         error instanceof Error ? error.message : "Could not archive this agent.",
       );
+      setArchiving(false);
+      return;
+    }
+
+    // Archive succeeded on the server: remove from local cast cache immediately and close confirmation.
+    setArchiveTarget(null);
+    queryClient.setQueryData<SavedAgent[]>(
+      ["agent-roster-limit-cast", accountId],
+      (prev) => (prev ? prev.filter((agent) => agent.id !== target.id) : prev),
+    );
+    if (moreNeededAfterOneArchive > 0) {
+      setStatusNotice(
+        `Archived ${target.name}. Archive ${moreNeededAfterOneArchive} more ${
+          moreNeededAfterOneArchive === 1 ? "agent" : "agents"
+        }${upgradeUnlocksAfterArchive ? " or upgrade to Game Master Pass" : ""} to open a slot.`,
+      );
+    } else {
+      setStatusNotice(`Archived ${target.name}. Opening a slot…`);
+    }
+
+    try {
+      await refreshAuthoritativeQuota();
+      setQuotaRefreshError(null);
+    } catch {
+      setStatusNotice(null);
+      setQuotaRefreshError(
+        `Archived ${target.name}, but we couldn’t refresh your roster quota. Retry the quota check before archiving another agent.`,
+      );
     } finally {
+      await Promise.allSettled([
+        queryClient.invalidateQueries({ queryKey: ["agent-roster-limit-cast", accountId] }),
+        queryClient.invalidateQueries({ queryKey: ["agent-collection", accountId] }),
+      ]);
       setArchiving(false);
     }
   }
@@ -197,7 +254,7 @@ export function AgentRosterLimitStage({
           <span aria-hidden="true">←</span>
         </button>
 
-        {totalPages <= 6 ? (
+        {totalPages <= 4 ? (
           <div className={styles.pageDots}>
             {Array.from({ length: totalPages }, (_, index) => (
               <button
@@ -243,17 +300,35 @@ export function AgentRosterLimitStage({
             </h1>
             <p className={styles.lead}>
               {isFree ? (
-                <>
-                  Your <strong>{activeCount}</strong> existing{" "}
-                  {activeCount === 1 ? "agent stays" : "agents stay"} playable
-                  and editable. Upgrade to <strong>Game Master Pass</strong> for
-                  up to 10 active agents, or archive one below to open a slot.
-                </>
+                upgradeUnlocksSlot ? (
+                  <>
+                    Your <strong>{activeCount}</strong> existing{" "}
+                    {activeCount === 1 ? "agent stays" : "agents stay"} playable
+                    and editable. Upgrade to <strong>Game Master Pass</strong>{" "}
+                    for up to {GAME_MASTER_ROSTER_LIMIT} active agents, or
+                    archive{" "}
+                    {archivesNeededToCreate === 1
+                      ? "one"
+                      : `${archivesNeededToCreate} agents`}{" "}
+                    below to open a slot.
+                  </>
+                ) : (
+                  <>
+                    Your <strong>{activeCount}</strong> existing agents stay
+                    playable and editable. Archive{" "}
+                    <strong>{archivesNeededToCreate}</strong> below to open a
+                    free slot, or upgrade to <strong>Game Master Pass</strong>{" "}
+                    for a {GAME_MASTER_ROSTER_LIMIT}-agent roster limit.
+                  </>
+                )
               ) : (
                 <>
                   Game Master Pass supports up to <strong>{limit}</strong>{" "}
-                  active agents. Archive an existing agent below to open a slot
-                  for a new competitor.
+                  active agents. Archive{" "}
+                  {archivesNeededToCreate === 1
+                    ? "an existing agent"
+                    : `${archivesNeededToCreate} existing agents`}{" "}
+                  below to open a slot for a new competitor.
                 </>
               )}
             </p>
@@ -293,7 +368,21 @@ export function AgentRosterLimitStage({
             {renderPaginationControls("Cast pagination", styles.desktopPagination)}
           </div>
 
-          {statusNotice && (
+          {quotaRefreshError && (
+            <div role="alert" className={styles.quotaRefreshNotice}>
+              <p>{quotaRefreshError}</p>
+              <button
+                type="button"
+                className={styles.retryButton}
+                disabled={retryingQuotaRefresh}
+                onClick={() => void handleRetryQuotaRefresh()}
+              >
+                {retryingQuotaRefresh ? "Checking quota…" : "Retry quota check"}
+              </button>
+            </div>
+          )}
+
+          {statusNotice && !quotaRefreshError && (
             <p role="status" className={styles.statusNotice}>
               {statusNotice}
             </p>
@@ -340,6 +429,7 @@ export function AgentRosterLimitStage({
               <div
                 className={styles.castViewport}
                 data-testid="roster-limit-cast-viewport"
+                role="region"
                 tabIndex={totalPages > 1 ? 0 : undefined}
                 aria-roledescription={totalPages > 1 ? "carousel" : undefined}
                 aria-label="Active agents on your roster"
@@ -369,9 +459,13 @@ export function AgentRosterLimitStage({
                           <button
                             type="button"
                             className={styles.archiveButton}
-                            disabled={archiving}
+                            disabled={archiving || Boolean(quotaRefreshError)}
                             aria-label={`Archive ${agent.name}`}
-                            title={`Archive ${agent.name} to free a slot`}
+                            title={
+                              quotaRefreshError
+                                ? "Refresh roster quota before archiving another agent"
+                                : `Archive ${agent.name} to free a slot`
+                            }
                             onClick={() => {
                               setArchiveError(null);
                               setArchiveTarget(agent);
@@ -447,6 +541,7 @@ export function AgentRosterLimitStage({
       <AgentWorkspacePanel
         open={Boolean(archiveTarget)}
         title={archiveTarget ? `Archive ${archiveTarget.name}?` : "Archive agent"}
+        className={styles.confirmDialog}
         onClose={() => {
           if (!archiving) setArchiveTarget(null);
         }}
@@ -454,9 +549,9 @@ export function AgentRosterLimitStage({
       >
         <p className={styles.confirmBody}>
           {moreNeededAfterOneArchive > 0
-            ? `Game history is retained. Because you have ${activeCount} active agents on a ${limit}-slot plan, you’ll need to archive ${moreNeededAfterOneArchive} more ${
+            ? `Game history is retained. Because you have ${activeCount} active agents on a ${limit}-slot plan, you’ll still need to archive ${moreNeededAfterOneArchive} more ${
                 moreNeededAfterOneArchive === 1 ? "agent" : "agents"
-              }${isFree ? " (or upgrade)" : ""} before creating a new one.`
+              }${upgradeUnlocksAfterArchive ? " (or upgrade)" : ""} before creating a new one.`
             : "Game history is retained. Archiving frees a roster slot immediately."}
         </p>
         {archiveError && (

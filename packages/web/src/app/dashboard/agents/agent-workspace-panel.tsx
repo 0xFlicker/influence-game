@@ -79,7 +79,10 @@ export function AgentWorkspacePanel({
       data-workspace-panel
       aria-label={title}
       onCancel={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) {
+          event.preventDefault();
+          onClose();
+        }
       }}
       onClose={(event) => {
         if (event.target === event.currentTarget) onClose();

@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { fileURLToPath } from "node:url";
 import type { SavedAgent } from "@/lib/api";
 import type { AgentRosterQuota } from "@/lib/billing-api";
+import type { InfluenceAuthState } from "@/hooks/use-auth";
 
 function makeAgent(index: number, overrides: Partial<SavedAgent> = {}): SavedAgent {
   return {
@@ -24,7 +25,7 @@ function makeAgent(index: number, overrides: Partial<SavedAgent> = {}): SavedAge
   } as SavedAgent;
 }
 
-test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagination, touch swipe, and (x) archive confirmation", async () => {
+test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escape-safe archive, quota recovery, and creation handoff", async () => {
   if (process.env.AGENT_ROSTER_LIMIT_STAGE_TEST !== "1") {
     const child = Bun.spawn(
       [process.execPath, "test", fileURLToPath(import.meta.url)],
@@ -107,7 +108,22 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
 
   let agentsFixture: SavedAgent[] = [];
   let shouldFailList = false;
+  let shouldFailQuota = false;
+  let quotaPlan: "free" | "game_master" = "free";
+  let quotaLimit = 2;
+  let deleteHandler: ((id: string) => Promise<{ ok: boolean }>) | null = null;
   const deletedIds: string[] = [];
+
+  mock.module("next/navigation", () => ({
+    useRouter: () => ({
+      push: () => {},
+      replace: () => {},
+      back: () => {},
+      prefetch: () => {},
+    }),
+    usePathname: () => "/agents/create",
+    useSearchParams: () => new URLSearchParams(),
+  }));
 
   const actualApi = await import("@/lib/api");
   mock.module("@/lib/api", () => ({
@@ -119,15 +135,54 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
       return agentsFixture;
     },
     deleteAgent: async (id: string) => {
+      if (deleteHandler) {
+        return deleteHandler(id);
+      }
       deletedIds.push(id);
       agentsFixture = agentsFixture.filter((agent) => agent.id !== id);
       return { ok: true };
     },
   }));
 
+  const actualBillingApi = await import("@/lib/billing-api");
+  mock.module("@/lib/billing-api", () => ({
+    ...actualBillingApi,
+    getAgentRosterQuota: async (): Promise<AgentRosterQuota> => {
+      if (shouldFailQuota) {
+        throw new Error("Quota service temporarily unavailable");
+      }
+      const activeCount = agentsFixture.length;
+      return {
+        activeCount,
+        limit: quotaLimit,
+        remaining: Math.max(0, quotaLimit - activeCount),
+        canCreate: activeCount < quotaLimit,
+        unlimited: false,
+        planId: quotaPlan,
+        grandfatheredOverLimit: activeCount > quotaLimit,
+      };
+    },
+  }));
+
+  mock.module("@/app/dashboard/agents/agent-form", () => ({
+    AgentForm: ({ title }: { title: string }) => (
+      <div data-testid="mock-agent-form">{title}</div>
+    ),
+  }));
+
+  const { InfluenceAuthContext } = await import("@/hooks/use-auth");
   const { AgentRosterLimitStage, resolveRosterStagePageSize } = await import(
     "@/app/dashboard/agents/agent-roster-limit-stage"
   );
+  const { AgentCreateContent } = await import(
+    "@/app/dashboard/agents/agent-create-content"
+  );
+
+  const authState = {
+    authenticated: true,
+    ready: true,
+    account: { id: "user-1", publicId: "pub-1", roles: ["user"] },
+  } as unknown as InfluenceAuthState;
 
   try {
     // 1. Responsive page-size helper
@@ -138,15 +193,22 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
     expect(resolveRosterStagePageSize(960)).toBe(3);
     expect(resolveRosterStagePageSize(1440)).toBe(3);
 
-    // 2. Desktop (1280px) with 5 agents & grandfathered free quota (5 of 2 free slots)
+    // 2. Desktop (1280px) with 5 agents: pagination, keyboard isolation (F-003), long unbroken name (F-004), grandfathered copy (F-006)
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
       writable: true,
       value: 1280,
     });
-    agentsFixture = [1, 2, 3, 4, 5].map((n) => makeAgent(n));
+    const longUnbrokenName = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 32 chars max
+    agentsFixture = [
+      makeAgent(1),
+      makeAgent(2),
+      makeAgent(3),
+      makeAgent(4, { name: longUnbrokenName }),
+      makeAgent(5),
+    ];
 
-    const freeQuota: AgentRosterQuota = {
+    const freeQuota5: AgentRosterQuota = {
       activeCount: 5,
       limit: 2,
       remaining: 0,
@@ -156,21 +218,21 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
       grandfatheredOverLimit: true,
     };
 
-    const queryClient = new QueryClient({
+    const unitClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
-    const invalidatedKeys: string[] = [];
-    const origInvalidate = queryClient.invalidateQueries.bind(queryClient);
-    queryClient.invalidateQueries = ((filters?: { queryKey?: readonly unknown[] }) => {
+    const invalidatedTuples: unknown[][] = [];
+    const origInvalidate = unitClient.invalidateQueries.bind(unitClient);
+    unitClient.invalidateQueries = ((filters?: { queryKey?: readonly unknown[] }) => {
       if (filters?.queryKey) {
-        invalidatedKeys.push(String(filters.queryKey[0]));
+        invalidatedTuples.push([...filters.queryKey]);
       }
       return origInvalidate(filters);
-    }) as typeof queryClient.invalidateQueries;
+    }) as typeof unitClient.invalidateQueries;
 
     const desktopView = render(
-      <QueryClientProvider client={queryClient}>
-        <AgentRosterLimitStage quota={freeQuota} accountId="user-1" />
+      <QueryClientProvider client={unitClient}>
+        <AgentRosterLimitStage quota={freeQuota5} accountId="user-1" />
       </QueryClientProvider>,
     );
 
@@ -178,33 +240,64 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
       expect(desktopView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
     });
     expect(desktopView.getByText(/Agent Roster · 5 of 2 free slots/i)).toBeTruthy();
-    expect(desktopView.getByText("Your roster is full")).toBeTruthy();
-    expect(desktopView.getByText("Upgrade to Game Master Pass")).toBeTruthy();
+    // F-006: accurate grandfathered intro count (needs 4 archives from 5 on 2-slot plan)
+    expect(desktopView.getByText(/or archive 4 agents below to open a slot/i)).toBeTruthy();
     expect(desktopView.getByText("Showing 1–3 of 5")).toBeTruthy();
+
+    // F-003: viewport has explicit region role, and ArrowRight on nested archive button does NOT steal focus / turn page
+    const viewport = desktopView.getByTestId("roster-limit-cast-viewport");
+    expect(viewport.getAttribute("role")).toBe("region");
+    const nestedArchiveBtn = desktopView.getByLabelText("Archive Competitor 1");
+    fireEvent.keyDown(nestedArchiveBtn, { key: "ArrowRight" });
+    expect(desktopView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
     expect(desktopView.queryByTestId("roster-limit-agent-agent-4")).toBeNull();
 
-    // Next page via desktop pagination button
-    const nextButtons = desktopView.getAllByLabelText("Next cast page");
-    fireEvent.click(nextButtons[0]!);
-    expect(desktopView.getByTestId("roster-limit-agent-agent-4")).toBeTruthy();
-    expect(desktopView.getByTestId("roster-limit-agent-agent-5")).toBeTruthy();
-    expect(desktopView.queryByTestId("roster-limit-agent-agent-1")).toBeNull();
-
-    // Keyboard ArrowLeft navigates back to page 1
-    const viewport = desktopView.getByTestId("roster-limit-cast-viewport");
-    fireEvent.keyDown(viewport, { key: "ArrowLeft" });
-    expect(desktopView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
-
-    // Keyboard ArrowRight navigates to page 2
+    // ArrowRight directly on the viewport container navigates to page 2
     fireEvent.keyDown(viewport, { key: "ArrowRight" });
     expect(desktopView.getByTestId("roster-limit-agent-agent-4")).toBeTruthy();
+    expect(desktopView.getByTestId("roster-limit-agent-agent-5")).toBeTruthy();
 
-    // Click top-right (×) Archive button on Competitor 4 -> opens honest grandfathered confirmation
-    fireEvent.click(desktopView.getByLabelText("Archive Competitor 4"));
-    expect(desktopView.getByText("Archive Competitor 4?")).toBeTruthy();
-    expect(desktopView.getByText(/need to archive 3 more agents/i)).toBeTruthy();
+    // ArrowLeft directly on viewport returns to page 1, then Next button returns to page 2
+    fireEvent.keyDown(viewport, { key: "ArrowLeft" });
+    expect(desktopView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
+    fireEvent.click(desktopView.getAllByLabelText("Next cast page")[0]!);
+    expect(desktopView.getByTestId("roster-limit-agent-agent-4")).toBeTruthy();
 
-    // Confirm archive -> deletes agent, shows notice, invalidates quota & cast queries
+    // F-001 & F-004 & F-005: Delayed 409 DELETE + Escape pressed mid-flight MUST keep dialog open & show error
+    let rejectDelete!: (err: Error) => void;
+    deleteHandler = () =>
+      new Promise((_, reject) => {
+        rejectDelete = reject;
+      });
+    fireEvent.click(desktopView.getByLabelText(`Archive ${longUnbrokenName}`));
+    const dialog = desktopView.getByRole("dialog", { hidden: true });
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(desktopView.getByText(`Archive ${longUnbrokenName}?`)).toBeTruthy();
+
+    fireEvent.click(desktopView.getByText("Archive agent"));
+    await waitFor(() => {
+      expect(desktopView.getByText("Archiving…")).toBeTruthy();
+    });
+
+    // Simulate browser Escape key (`cancel` event) while archive request is pending
+    const cancelEvent = new Event("cancel", { cancelable: true });
+    dialog.dispatchEvent(cancelEvent);
+    expect(cancelEvent.defaultPrevented).toBe(true);
+    expect(dialog.hasAttribute("open")).toBe(true);
+
+    // Server returns 409 conflict -> dialog remains open with error visible and allows retry
+    await act(async () => {
+      rejectDelete(new actualApi.ApiError(409, "Agent is currently in an active game."));
+    });
+    await waitFor(() => {
+      expect(
+        desktopView.getByText("Agent is currently in an active game."),
+      ).toBeTruthy();
+    });
+    expect(dialog.hasAttribute("open")).toBe(true);
+
+    // Retry DELETE and succeed -> exact account-scoped query keys invalidated
+    deleteHandler = null;
     fireEvent.click(desktopView.getByText("Archive agent"));
     await waitFor(() => {
       expect(deletedIds).toEqual(["agent-4"]);
@@ -212,17 +305,47 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
     await waitFor(() => {
       expect(
         desktopView.getByText(
-          /Archived Competitor 4\. Archive 3 more agents or upgrade to Game Master Pass/i,
+          new RegExp(`Archived ${longUnbrokenName}\\. Archive 3 more agents or upgrade`, "i"),
         ),
       ).toBeTruthy();
     });
-    expect(invalidatedKeys).toContain("agent-roster-quota");
-    expect(invalidatedKeys).toContain("agent-roster-limit-cast");
-    expect(invalidatedKeys).toContain("agent-collection");
+    expect(invalidatedTuples).toContainEqual(["agent-roster-limit-cast", "user-1"]);
+    expect(invalidatedTuples).toContainEqual(["agent-collection", "user-1"]);
 
-    cleanup();
+    await act(async () => {
+      cleanup();
+    });
 
-    // 3. Mobile (390px) with 4 agents -> 1 per page + horizontal touch swipe (ignores vertical scroll)
+    // 3. F-006: Free account grandfathered at 10 active agents does NOT promise upgrade alone opens a slot
+    const freeQuota10: AgentRosterQuota = {
+      activeCount: 10,
+      limit: 2,
+      remaining: 0,
+      canCreate: false,
+      unlimited: false,
+      planId: "free",
+      grandfatheredOverLimit: true,
+    };
+    agentsFixture = Array.from({ length: 10 }, (_, idx) => makeAgent(idx + 1));
+    const overTenClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const overTenView = render(
+      <QueryClientProvider client={overTenClient}>
+        <AgentRosterLimitStage quota={freeQuota10} accountId="user-1" />
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(overTenView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
+    });
+    expect(overTenView.container.textContent).toMatch(
+      /Archive 9 below to open a free slot, or upgrade to Game Master Pass for a 10-agent roster limit/i,
+    );
+    await act(async () => {
+      cleanup();
+    });
+
+    // 4. Mobile (390px) with 4 agents -> 1 per page + horizontal touch swipe (ignores vertical scroll)
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
       writable: true,
@@ -235,7 +358,7 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
     });
     const mobileView = render(
       <QueryClientProvider client={mobileClient}>
-        <AgentRosterLimitStage quota={freeQuota} accountId="user-2" />
+        <AgentRosterLimitStage quota={freeQuota5} accountId="user-2" />
       </QueryClientProvider>,
     );
 
@@ -275,30 +398,93 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
     });
     expect(mobileView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
 
-    cleanup();
+    await act(async () => {
+      cleanup();
+    });
 
-    // 4. Paid Game Master Pass (10 of 10 slots) hides Upgrade CTA & clamps page when last page empties
+    // 5. F-002 & F-005 Integration: AgentCreateContent end-to-end quota-gated creation transition & failed quota refresh recovery
     Object.defineProperty(window, "innerWidth", {
       configurable: true,
       writable: true,
       value: 1280,
     });
+    quotaPlan = "free";
+    quotaLimit = 2;
+    agentsFixture = [makeAgent(1), makeAgent(2), makeAgent(3)]; // Grandfathered 3 of 2
+    shouldFailQuota = false;
+    deletedIds.length = 0;
+
+    const integrationClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const parentView = render(
+      <QueryClientProvider client={integrationClient}>
+        <InfluenceAuthContext.Provider value={authState}>
+          <AgentCreateContent />
+        </InfluenceAuthContext.Provider>
+      </QueryClientProvider>,
+    );
+
+    // Initially blocked at 3 of 2 -> renders Option A stage, not AgentForm
+    await waitFor(() => {
+      expect(parentView.getByText(/Agent Roster · 3 of 2 free slots/i)).toBeTruthy();
+      expect(parentView.getByLabelText("Archive Competitor 3")).toBeTruthy();
+    });
+    expect(parentView.queryByTestId("mock-agent-form")).toBeNull();
+
+    // Archive 1st agent (3 -> 2): stays blocked on stage at 2 of 2!
+    fireEvent.click(parentView.getByLabelText("Archive Competitor 3"));
+    expect(parentView.getByText(/still need to archive 1 more agent/i)).toBeTruthy();
+    fireEvent.click(parentView.getByText("Archive agent"));
+    await waitFor(() => {
+      expect(parentView.getByText(/Agent Roster · 2 of 2 free slots/i)).toBeTruthy();
+    });
+    expect(parentView.queryByTestId("mock-agent-form")).toBeNull();
+
+    // Archive 2nd agent (2 -> 1), but simulate quota refresh failure (F-002)!
+    shouldFailQuota = true;
+    fireEvent.click(parentView.getByLabelText("Archive Competitor 2"));
+    expect(
+      parentView.getByText("Game history is retained. Archiving frees a roster slot immediately."),
+    ).toBeTruthy();
+    fireEvent.click(parentView.getByText("Archive agent"));
+    await waitFor(() => {
+      expect(
+        parentView.getByText(
+          /Archived Competitor 2, but we couldn’t refresh your roster quota/i,
+        ),
+      ).toBeTruthy();
+    });
+    // Remaining archive buttons MUST be disabled while quota refresh is stale
+    expect(
+      (parentView.getByLabelText("Archive Competitor 1") as HTMLButtonElement).disabled,
+    ).toBe(true);
+    expect(parentView.queryByTestId("mock-agent-form")).toBeNull();
+
+    // Recover quota refresh -> AgentCreateContent immediately transitions into AgentForm!
+    shouldFailQuota = false;
+    fireEvent.click(parentView.getByText("Retry quota check"));
+    await waitFor(() => {
+      expect(parentView.getByTestId("mock-agent-form")).toBeTruthy();
+    });
+    expect(parentView.queryByText("Your roster is full")).toBeNull();
+
+    await act(async () => {
+      cleanup();
+    });
+
+    // 6. Paid Game Master Pass (10 of 10) -> hides Upgrade CTA, archives 10th agent on page 4 -> unlocks AgentForm!
+    quotaPlan = "game_master";
+    quotaLimit = 10;
     agentsFixture = Array.from({ length: 10 }, (_, idx) => makeAgent(idx + 1));
-    const gmQuota: AgentRosterQuota = {
-      activeCount: 10,
-      limit: 10,
-      remaining: 0,
-      canCreate: false,
-      unlimited: false,
-      planId: "game_master",
-      grandfatheredOverLimit: false,
-    };
     const gmClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     const gmView = render(
       <QueryClientProvider client={gmClient}>
-        <AgentRosterLimitStage quota={gmQuota} accountId="user-3" />
+        <InfluenceAuthContext.Provider value={authState}>
+          <AgentCreateContent />
+        </InfluenceAuthContext.Provider>
       </QueryClientProvider>,
     );
 
@@ -309,30 +495,28 @@ test("AgentRosterLimitStage renders unboxed Option A stage with responsive pagin
     expect(gmView.queryByText("Upgrade to Game Master Pass")).toBeNull();
 
     // Jump to page 4 (only Competitor 10)
-    const page4Dot = gmView.getAllByLabelText("Go to page 4 of 4")[0]!;
-    fireEvent.click(page4Dot);
+    fireEvent.click(gmView.getAllByLabelText("Go to page 4 of 4")[0]!);
     expect(gmView.getByTestId("roster-limit-agent-agent-10")).toBeTruthy();
 
-    // Archive Competitor 10 -> clamps cleanly back to page 3 (Competitors 7, 8, 9)
+    // Archive Competitor 10 -> transitions directly to AgentForm (9 of 10)!
     fireEvent.click(gmView.getByLabelText("Archive Competitor 10"));
-    expect(
-      gmView.getByText("Game history is retained. Archiving frees a roster slot immediately."),
-    ).toBeTruthy();
     fireEvent.click(gmView.getByText("Archive agent"));
     await waitFor(() => {
-      expect(gmView.getByTestId("roster-limit-agent-agent-9")).toBeTruthy();
+      expect(gmView.getByTestId("mock-agent-form")).toBeTruthy();
     });
 
-    cleanup();
+    await act(async () => {
+      cleanup();
+    });
 
-    // 5. Error & retry state
+    // 7. Cast load error & retry state
     shouldFailList = true;
     const errorClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
     const errorView = render(
       <QueryClientProvider client={errorClient}>
-        <AgentRosterLimitStage quota={freeQuota} accountId="user-4" />
+        <AgentRosterLimitStage quota={freeQuota5} accountId="user-4" />
       </QueryClientProvider>,
     );
     await waitFor(() => {

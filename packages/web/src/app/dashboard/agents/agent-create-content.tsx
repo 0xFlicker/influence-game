@@ -310,6 +310,12 @@ export function AgentCreateContent({
       <AgentRosterLimitStage
         quota={rosterQuota.data}
         accountId={account?.id}
+        onRefreshQuota={async () => {
+          const result = await rosterQuota.refetch();
+          if (result.isError) {
+            throw result.error;
+          }
+        }}
       />
     );
   }
