@@ -127,6 +127,7 @@ const dangerRemoveButton = "min-h-11 rounded-lg border border-red-400/45 bg-red-
 
 const SCREENING_FAILURE_SUMMARIES: Record<string, string> = {
   provider_auth_failed: "Provider authentication failed",
+  authentication: "Provider rejected credentials",
   transport_uncertain: "Provider request failed before a response was confirmed",
   rate_limit: "Provider rate limit reached",
   provider_timeout: "Provider request timed out",

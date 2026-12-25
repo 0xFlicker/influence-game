@@ -736,28 +736,43 @@ describe("screening policy contracts", () => {
     });
 
     const httpErr = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "HTTP Error Agent", personality: "Independent.", creationRequestId: randomUUID() });
-    const httpJob = await run({
-      async invoke() {
-        return {
-          status: 400,
-          body: JSON.stringify({
-            error: {
-              type: "invalid_request_error",
-              code: null,
-              message: "Rejected Authorization: Bearer super-secret-token-xyz key sk-proj-1234567890abcdef123456 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890",
-            },
-          }),
-        };
-      },
-    });
+    const httpWarnings: unknown[][] = [];
+    const originalHttpWarn = console.warn;
+    console.warn = (...args: unknown[]) => { httpWarnings.push(args); };
+    let httpJob: typeof schema.agentScreenings.$inferSelect;
+    try {
+      httpJob = await run({
+        async invoke() {
+          return {
+            status: 400,
+            body: JSON.stringify({
+              error: {
+                type: "invalid_request_error",
+                code: null,
+                message: "Rejected Authorization: Token temporary-value\nCookie: theme=light; sid=temporary-value\nAWS_SECRET_ACCESS_KEY=temporary-value key sk-proj-1234567890abcdef123456 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890",
+              },
+            }),
+          };
+        },
+      });
+    } finally {
+      console.warn = originalHttpWarn;
+    }
     expect(httpJob).toMatchObject({ status: "incomplete", failureCode: "request_error" });
     const httpRead = (await readAgentScreening(db, httpErr.profile.latestContentRevisionId!))!;
-    expect(httpRead.failureDetail).toBe("Rejected Authorization: [REDACTED] key [REDACTED] jwt [REDACTED]");
+    expect(httpRead.failureDetail).toBe("Rejected Authorization: [REDACTED] Cookie: [REDACTED] AWS_SECRET_ACCESS_KEY=[REDACTED] key [REDACTED] jwt [REDACTED]");
     expect(httpRead.attempts[0]).toMatchObject({
       httpStatus: 400,
       providerCode: "invalid_request_error",
       errorDetail: httpRead.failureDetail,
     });
+    const serializedHttpWarnings = JSON.stringify(httpWarnings);
+    expect(serializedHttpWarnings).toContain("Authorization: [REDACTED]");
+    expect(serializedHttpWarnings).toContain("Cookie: [REDACTED]");
+    expect(serializedHttpWarnings).toContain("AWS_SECRET_ACCESS_KEY=[REDACTED]");
+    expect(serializedHttpWarnings).not.toContain("temporary-value");
+    expect(serializedHttpWarnings).not.toContain("theme=light");
+    expect(serializedHttpWarnings).not.toContain("sk-proj-1234567890abcdef123456");
 
     // Unexpected execution exceptions (e.g., DB/storage errors with sensitive parameters) never log raw exception messages
     const unexpected = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Unexpected Exception Agent", personality: "Independent.", creationRequestId: randomUUID() });
@@ -827,6 +842,60 @@ describe("screening policy contracts", () => {
     expect(pubRead.failureCode).toBe("publication_roster_conflict");
     expect(pubRead.failureDetail).toBeNull();
     expect(pubRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, errorDetail: "Transient rate limit before recovery" });
+  });
+  test("does not attach an earlier retryable provider error when backoff interruption or storage failure stops the job", async () => {
+    // Intervening backoff cancellation after a retryable 429 must NOT attach the 429 message to failureCode=interrupted
+    const interruptedAfterRetry = await create("Interrupted Backoff Agent.");
+    const interruptedClaim = (await claimAgentScreening(db))!;
+    expect(interruptedClaim.contentRevisionId).toBe(interruptedAfterRetry.profile.latestContentRevisionId!);
+    const abortController = new AbortController();
+    await executeAgentScreening(
+      db,
+      interruptedClaim,
+      {
+        async invoke() {
+          setTimeout(() => abortController.abort(), 50);
+          return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Rate limit before backoff abort" } }) };
+        },
+      },
+      abortController.signal,
+    );
+    const interruptedRead = (await readAgentScreening(db, interruptedAfterRetry.profile.latestContentRevisionId!))!;
+    expect(interruptedRead.status).toBe("incomplete");
+    expect(interruptedRead.failureCode).toBe("interrupted");
+    expect(interruptedRead.failureDetail).toBeNull();
+    expect(interruptedRead.attempts).toHaveLength(1);
+    expect(interruptedRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, outcome: "retryable", errorDetail: "Rate limit before backoff abort" });
+
+    // Storage failure while preparing attempt 2 after a retryable 429 must NOT attach the 429 message to failureCode=evidence_or_execution_failed
+    const storageFailAfterRetry = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Storage Fail Retry Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    const storageClaim = (await claimAgentScreening(db))!;
+    expect(storageClaim.contentRevisionId).toBe(storageFailAfterRetry.profile.latestContentRevisionId!);
+    let putCount = 0;
+    setPayloadObjectStoreForTests({
+      get: key => testPayloadStore.get(key),
+      async putIfAbsent(key, bytes, contentType) {
+        putCount += 1;
+        // Put 1 = attempt 1 request, Put 2 = attempt 1 response, Put 3 = attempt 2 request -> fail here
+        if (putCount === 3) throw new Error("Simulated S3 write failure");
+        return testPayloadStore.putIfAbsent(key, bytes, contentType);
+      },
+    });
+    try {
+      await executeAgentScreening(db, storageClaim, {
+        async invoke() {
+          return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Rate limit before storage failure" } }) };
+        },
+      });
+    } finally {
+      setPayloadObjectStoreForTests(testPayloadStore);
+    }
+    const storageFailRead = (await readAgentScreening(db, storageFailAfterRetry.profile.latestContentRevisionId!))!;
+    expect(storageFailRead.status).toBe("incomplete");
+    expect(storageFailRead.failureCode).toBe("evidence_or_execution_failed");
+    expect(storageFailRead.failureDetail).toBeNull();
+    expect(storageFailRead.attempts).toHaveLength(1);
+    expect(storageFailRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, outcome: "retryable", errorDetail: "Rate limit before storage failure" });
   });
   test("malformed moderation responses and provider failures are never clearance", () => {
     for (const value of [{}, { model: "omni", results: [] }, { model: "omni", results: [{ flagged: false, categories: {}, category_scores: {} }] }]) {

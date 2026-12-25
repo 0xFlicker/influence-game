@@ -8,6 +8,28 @@ import {
 } from "./agent-screening-policy.js";
 import { sanitizeScreeningErrorDetail, screeningResponseMetadata } from "./agent-screening-provider.js";
 
+const ATTEMPT_TERMINAL_FAILURE_CODES = new Set([
+  "provider_auth_failed",
+  "transport_uncertain",
+  "authentication",
+  "configuration",
+  "context_overflow",
+  "request_error",
+  "refusal",
+  "rate_limit",
+  "provider_timeout",
+  "transport_timeout",
+  "service_error",
+  "retries_exhausted",
+]);
+const RETRYABLE_ATTEMPT_FAILURE_CODES = new Set([
+  "rate_limit",
+  "provider_timeout",
+  "transport_timeout",
+  "service_error",
+  "retries_exhausted",
+]);
+
 /** Caller must authorize the exact review/route before reading its assessment. */
 export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
   const rows = await loadPayloads(
@@ -136,17 +158,21 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
   if (
     job.status === "incomplete"
     && job.failureCode !== null
-    && !job.failureCode.startsWith("publication_")
+    && ATTEMPT_TERMINAL_FAILURE_CODES.has(job.failureCode)
     && orderedAttempts.length > 0
   ) {
     const terminalOperation = operationByAttemptId.get(
       orderedAttempts[orderedAttempts.length - 1]!.id,
     );
-    if (
-      terminalOperation
-      && (terminalOperation.outcome === "failed" || terminalOperation.outcome === "retryable")
-      && terminalOperation.errorDetail
-    ) {
+    const terminalMatchesFailure = terminalOperation !== undefined && (
+      terminalOperation.outcome === "failed"
+      || (
+        terminalOperation.outcome === "retryable"
+        && RETRYABLE_ATTEMPT_FAILURE_CODES.has(job.failureCode)
+        && terminalOperation.ordinal >= 3
+      )
+    );
+    if (terminalMatchesFailure && terminalOperation.errorDetail) {
       failureDetail = terminalOperation.errorDetail;
     }
   }
