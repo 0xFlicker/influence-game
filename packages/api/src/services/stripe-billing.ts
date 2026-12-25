@@ -2619,6 +2619,7 @@ export async function handleStripeWebhook(
       break;
     }
     case "refund.updated":
+    case "refund.failed":
     case "charge.refund.updated": {
       const eventRefund = event.data.object;
       objectId = stripeIdOf(eventRefund.charge) ?? eventRefund.id;
@@ -2737,6 +2738,7 @@ export async function handleStripeWebhook(
         break;
       }
       case "refund.updated":
+      case "refund.failed":
       case "charge.refund.updated": {
         const eventRefund = event.data.object;
         const chargeId = stripeIdOf(eventRefund.charge);

@@ -11,6 +11,7 @@ import {
 import { stripSeatModelOverrideFromConfig } from "./game-model-routing.js";
 import {
   expireMonthlyAllowanceOnCancellation,
+  readAccountRefundShortfallStateInTransaction,
   refundHouseCredits,
 } from "./house-credits.js";
 import { ownerLearningReviewReservationId } from "./owner-learning-models.js";
@@ -679,12 +680,36 @@ export async function teardownAccountBillingInTransaction(
 
 /**
  * Unpauses the user's House Credits wallet on admin unban, restoring access to
- * any non-expiring purchased credits. Never auto-restarts canceled Stripe subscriptions.
+ * any non-expiring purchased credits. Preserves the wallet pause whenever an
+ * outstanding credit-pack refund shortfall remains unpaid (F-004). Never
+ * auto-restarts canceled Stripe subscriptions.
  */
 export async function restoreAccountBillingOnUnbanInTransaction(
   tx: Tx,
   userId: string,
 ): Promise<boolean> {
+  const [account] = await tx
+    .select({
+      userId: schema.creditAccounts.userId,
+      paused: schema.creditAccounts.paused,
+    })
+    .from(schema.creditAccounts)
+    .where(eq(schema.creditAccounts.userId, userId))
+    .for("update")
+    .limit(1);
+
+  if (!account || !account.paused) {
+    return false;
+  }
+
+  const { totalNetShortfallMc } = await readAccountRefundShortfallStateInTransaction(
+    tx,
+    userId,
+  );
+  if (totalNetShortfallMc > 0) {
+    return false;
+  }
+
   const updated = await tx
     .update(schema.creditAccounts)
     .set({

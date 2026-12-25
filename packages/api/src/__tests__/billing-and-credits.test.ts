@@ -7473,5 +7473,195 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       ).toBe(200);
       expect((await readHouseCreditWallet(db, staleBuyer.id)).purchasedGrant).toBe(0);
     }
+
+    // 10. F-003 (standalone `refund.failed`) & F-004 (ban/unban MUST preserve refund-shortfall wallet pause,
+    //     both when shortfall occurred before ban and during ban, and `refund.failed` unpauses once shortfall clears!)
+    await seedRBAC(db);
+    const banAdmin = await seedUser("pr609-ban-admin");
+    const [banAdminRole] = await db
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await db.insert(schema.userRoles).values({
+      userId: banAdmin.id,
+      roleId: banAdminRole!.id,
+      grantedBy: banAdmin.id,
+    });
+
+    // 10a. Shortfall BEFORE ban -> ban -> unban MUST keep wallet paused; standalone `refund.failed` restores & unpauses!
+    const preBanUser = await seedUser("pr609-shortfall-preban");
+    const preBanToken = await createSessionToken(preBanUser.id);
+    const preBanCo = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${preBanToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "credit_pack_500", idempotencyKey: "pr609-preban-1" }),
+    });
+    const { sessionId: preBanSid } = (await preBanCo.json()) as { sessionId: string };
+    const preBanPi = "pi_pr609_preban";
+    const preBanCh = "ch_pr609_preban";
+    const preBanSess = mock.sessionsById.get(preBanSid)!;
+    mock.sessionsById.set(preBanSid, {
+      ...preBanSess,
+      status: "complete",
+      payment_status: "paid",
+      amount_subtotal: 500,
+      currency: "usd",
+      payment_intent: preBanPi,
+    } as Stripe.Checkout.Session);
+    const preBanComp = await mock.signWebhook({
+      id: "evt_pr609_preban_comp",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { id: preBanSid } },
+    });
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": preBanComp.signature }, body: preBanComp.payload })).status,
+    ).toBe(200);
+    // Spend 200 cr so full refund leaves a 200 cr shortfall and pauses wallet
+    await db.transaction(async (tx) => {
+      await reserveHouseCredits(tx, { reservationId: "pr609-preban-spend", userId: preBanUser.id, amount: 200, reason: "custom_game_host", description: "Spend" });
+      await settleHouseCredits(tx, { reservationId: "pr609-preban-spend", userId: preBanUser.id });
+    });
+    mock.chargesById.set(preBanCh, {
+      id: preBanCh,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 500,
+      refunded: true,
+      payment_intent: preBanPi,
+      customer: preBanSess.customer,
+    } as Stripe.Charge);
+    const preBanRef = await mock.signWebhook({
+      id: "evt_pr609_preban_ref",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: preBanCh, payment_intent: preBanPi } },
+    });
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": preBanRef.signature }, body: preBanRef.payload })).status,
+    ).toBe(200);
+    expect((await readHouseCreditWallet(db, preBanUser.id)).paused).toBe(true);
+
+    // Ban then unban -> wallet MUST stay paused while 200 cr shortfall remains!
+    await db.transaction((tx) =>
+      banAccountInTransaction(tx, { actorId: banAdmin.id, userId: preBanUser.id, reason: "Temp ban" }),
+    );
+    await db.transaction((tx) =>
+      unbanAccountInTransaction(tx, { actorId: banAdmin.id, userId: preBanUser.id }),
+    );
+    expect((await readHouseCreditWallet(db, preBanUser.id)).paused).toBe(true);
+
+    // Standalone `refund.failed` (with amount_refunded back to 0) restores 300 deducted cr AND unpauses wallet!
+    mock.chargesById.set(preBanCh, {
+      id: preBanCh,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 0,
+      refunded: false,
+      payment_intent: preBanPi,
+      customer: preBanSess.customer,
+    } as Stripe.Charge);
+    const standaloneRefundFailed = await mock.signWebhook({
+      id: "evt_pr609_preban_ref_failed",
+      object: "event",
+      type: "refund.failed",
+      livemode: false,
+      data: { object: { id: "re_pr609_preban", charge: preBanCh, payment_intent: preBanPi, status: "failed" } },
+    });
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": standaloneRefundFailed.signature }, body: standaloneRefundFailed.payload })).status,
+    ).toBe(200);
+    const preBanAfterFailed = await readHouseCreditWallet(db, preBanUser.id);
+    expect(preBanAfterFailed.purchasedGrant).toBe(300);
+    expect(preBanAfterFailed.paused).toBe(false);
+
+    // 10b. Shortfall incurred DURING ban -> unban MUST keep wallet paused, and later `refund.failed` unpauses cleanly!
+    const midBanUser = await seedUser("pr609-shortfall-midban");
+    const midBanToken = await createSessionToken(midBanUser.id);
+    const midBanCo = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${midBanToken}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ catalogKey: "credit_pack_500", idempotencyKey: "pr609-midban-1" }),
+    });
+    const { sessionId: midBanSid } = (await midBanCo.json()) as { sessionId: string };
+    const midBanPi = "pi_pr609_midban";
+    const midBanCh = "ch_pr609_midban";
+    const midBanSess = mock.sessionsById.get(midBanSid)!;
+    mock.sessionsById.set(midBanSid, {
+      ...midBanSess,
+      status: "complete",
+      payment_status: "paid",
+      amount_subtotal: 500,
+      currency: "usd",
+      payment_intent: midBanPi,
+    } as Stripe.Checkout.Session);
+    const midBanComp = await mock.signWebhook({
+      id: "evt_pr609_midban_comp",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { id: midBanSid } },
+    });
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": midBanComp.signature }, body: midBanComp.payload })).status,
+    ).toBe(200);
+    await db.transaction(async (tx) => {
+      await reserveHouseCredits(tx, { reservationId: "pr609-midban-spend", userId: midBanUser.id, amount: 250, reason: "custom_game_host", description: "Spend" });
+      await settleHouseCredits(tx, { reservationId: "pr609-midban-spend", userId: midBanUser.id });
+    });
+    // Ban BEFORE the refund arrives
+    await db.transaction((tx) =>
+      banAccountInTransaction(tx, { actorId: banAdmin.id, userId: midBanUser.id, reason: "Mid ban" }),
+    );
+    mock.chargesById.set(midBanCh, {
+      id: midBanCh,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 500,
+      refunded: true,
+      payment_intent: midBanPi,
+      customer: midBanSess.customer,
+    } as Stripe.Charge);
+    const midBanRef = await mock.signWebhook({
+      id: "evt_pr609_midban_ref",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: midBanCh, payment_intent: midBanPi } },
+    });
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": midBanRef.signature }, body: midBanRef.payload })).status,
+    ).toBe(200);
+    // Unban while 250 cr shortfall is still unpaid -> wallet MUST remain paused!
+    await db.transaction((tx) =>
+      unbanAccountInTransaction(tx, { actorId: banAdmin.id, userId: midBanUser.id }),
+    );
+    expect((await readHouseCreditWallet(db, midBanUser.id)).paused).toBe(true);
+
+    // Refund then fails -> restores 250 deducted cr AND unpauses cleanly!
+    mock.chargesById.set(midBanCh, {
+      id: midBanCh,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 0,
+      refunded: false,
+      payment_intent: midBanPi,
+      customer: midBanSess.customer,
+    } as Stripe.Charge);
+    const midBanRefFailed = await mock.signWebhook({
+      id: "evt_pr609_midban_ref_failed",
+      object: "event",
+      type: "refund.failed",
+      livemode: false,
+      data: { object: { id: "re_pr609_midban", charge: midBanCh, payment_intent: midBanPi, status: "failed" } },
+    });
+    expect(
+      (await app.request("/api/webhooks/stripe", { method: "POST", headers: { "stripe-signature": midBanRefFailed.signature }, body: midBanRefFailed.payload })).status,
+    ).toBe(200);
+    const midBanAfterFailed = await readHouseCreditWallet(db, midBanUser.id);
+    expect(midBanAfterFailed.purchasedGrant).toBe(250);
+    expect(midBanAfterFailed.paused).toBe(false);
   });
 });

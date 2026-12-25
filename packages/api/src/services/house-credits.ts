@@ -844,6 +844,30 @@ export async function grantPurchasedCredits(
   };
 }
 
+export async function readAccountRefundShortfallStateInTransaction(
+  tx: CreditTx,
+  userId: string,
+): Promise<{ totalNetShortfallMc: number; hadRefundPause: boolean }> {
+  const [totals] = await tx
+    .select({
+      totalNetShortfallMc: sql<number>`coalesce(sum(coalesce((${schema.creditLedgerEntries.metadata}->>'shortfallMillicredits')::bigint, 0)), 0)::bigint`,
+      hadRefundPause: sql<boolean>`coalesce(bool_or((${schema.creditLedgerEntries.metadata}->>'pausedWalletByRefund') = 'true'), false)`,
+    })
+    .from(schema.creditLedgerEntries)
+    .where(
+      and(
+        eq(schema.creditLedgerEntries.userId, userId),
+        eq(schema.creditLedgerEntries.operationKind, "credit_pack"),
+        eq(schema.creditLedgerEntries.entryType, "adjustment"),
+        eq(schema.creditLedgerEntries.pricingSource, "stripe_charge_refund"),
+      ),
+    );
+  return {
+    totalNetShortfallMc: Math.max(0, Number(totals?.totalNetShortfallMc ?? 0)),
+    hadRefundPause: Boolean(totals?.hadRefundPause),
+  };
+}
+
 export interface ReconcileRefundedPackCreditsInput {
   ledgerId: string;
   userId: string;
@@ -947,7 +971,23 @@ export async function reconcileRefundedPackCredits(
     const deductedMc = Math.min(freePurchasedMc, requestedDeltaMc);
     const shortfallMc = requestedDeltaMc - deductedMc;
     const nextPurchasedMc = wallet.purchasedMillicredits - deductedMc;
-    const pausedWalletByRefund = !wallet.paused && shortfallMc > 0;
+    let pausedWalletByRefund = !wallet.paused && shortfallMc > 0;
+    if (!pausedWalletByRefund && shortfallMc > 0 && wallet.paused) {
+      // If the wallet is currently paused only because the user is banned, mark
+      // `pausedWalletByRefund = true` so that if they are later unbanned (remaining
+      // paused due to shortfall) and the refund subsequently fails, reversal unpauses cleanly.
+      const [userRow] = await tx
+        .select({
+          bannedAt: schema.users.bannedAt,
+          deletedAt: schema.users.deletedAt,
+        })
+        .from(schema.users)
+        .where(eq(schema.users.id, input.userId))
+        .limit(1);
+      if (userRow?.bannedAt && !userRow.deletedAt) {
+        pausedWalletByRefund = true;
+      }
+    }
     const nextPaused = wallet.paused || shortfallMc > 0;
 
     const [updated] = await tx
@@ -1024,27 +1064,17 @@ export async function reconcileRefundedPackCredits(
       .from(schema.users)
       .where(eq(schema.users.id, input.userId))
       .limit(1);
-    const [accountRefundTotals] = await tx
-      .select({
-        totalNetShortfallMc: sql<number>`coalesce(sum(coalesce((${schema.creditLedgerEntries.metadata}->>'shortfallMillicredits')::bigint, 0)), 0)::bigint`,
-        hadRefundPause: sql<boolean>`coalesce(bool_or((${schema.creditLedgerEntries.metadata}->>'pausedWalletByRefund') = 'true'), false)`,
-      })
-      .from(schema.creditLedgerEntries)
-      .where(
-        and(
-          eq(schema.creditLedgerEntries.userId, input.userId),
-          eq(schema.creditLedgerEntries.operationKind, "credit_pack"),
-          eq(schema.creditLedgerEntries.entryType, "adjustment"),
-          eq(schema.creditLedgerEntries.pricingSource, "stripe_charge_refund"),
-        ),
-      );
+    const accountRefundTotals = await readAccountRefundShortfallStateInTransaction(
+      tx,
+      input.userId,
+    );
     const remainingAccountShortfallMc =
-      Number(accountRefundTotals?.totalNetShortfallMc ?? 0) - shortfallForgivenMc;
+      accountRefundTotals.totalNetShortfallMc - shortfallForgivenMc;
     if (
       userRow &&
       !userRow.bannedAt &&
       !userRow.deletedAt &&
-      Boolean(accountRefundTotals?.hadRefundPause) &&
+      accountRefundTotals.hadRefundPause &&
       remainingAccountShortfallMc <= 0
     ) {
       nextPaused = false;
