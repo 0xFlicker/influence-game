@@ -3102,7 +3102,11 @@ export async function refreshPublicProjectionsForTransition(
 
       const seasonSlugs = new Set<string>();
       for (const season of seasons) {
-        if (season.status === "active" || (gameCtx.seasonId && season.id === gameCtx.seasonId)) {
+        if (
+          transition.kind === "game_hidden"
+          || season.status === "active"
+          || (gameCtx.seasonId && season.id === gameCtx.seasonId)
+        ) {
           seasonSlugs.add(season.slug);
         }
       }
@@ -3550,6 +3554,12 @@ async function invalidateStaleKeysAfterFailure(
     keys.add(PROJECTION_KEYS.gamesRecentlyFinished);
     keys.add(PROJECTION_KEYS.homepageScenes);
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+    if (transition.kind === "game_hidden") {
+      // Every season bundle embeds the global publicQueue.todayGame, so hiding
+      // any game invalidates seasons/index.json (expanding all cached season
+      // bundles under the "season-bundle" lock) even when the owning season resolves.
+      keys.add(PROJECTION_KEYS.seasonsIndex);
+    }
     keys.add(PROJECTION_KEYS.leaderboardGlobal);
     for (const spec of defaultCanonicalCollectionSpecs([])) {
       keys.add(PROJECTION_KEYS.gamesCollection(spec.key));

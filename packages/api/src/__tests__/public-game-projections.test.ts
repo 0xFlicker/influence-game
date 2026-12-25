@@ -7358,6 +7358,103 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
     ).toBeNull();
 
+    // 6k. F-035: Every season bundle embeds publicQueue.todayGame, so hiding a free game MUST
+    //     refresh unrelated finalized season bundles (happy path) AND purge them on failure so
+    //     neither UUID nor slug /api/seasons/bundle lookups can serve the hidden game.
+    const hiddenFreeTodayGameId = "88888888-8888-4888-8888-888888888861";
+    const hiddenFreeTodayGameSlug = "secret-free-today-queue-game";
+    const s0BundleKey = PROJECTION_KEYS.seasonBundleBySlug("season-0-543d919f");
+    await db.insert(schema.games).values({
+      id: hiddenFreeTodayGameId,
+      slug: hiddenFreeTodayGameSlug,
+      seasonId: s2Uuid,
+      trackType: "free",
+      gameKind: "influence",
+      status: "waiting",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-09T12:00:00.000Z",
+    });
+    const warmedFinalizedBundleRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+    );
+    expect(warmedFinalizedBundleRes.status).toBe(200);
+    expect(await warmedFinalizedBundleRes.text()).toContain(hiddenFreeTodayGameSlug);
+    const warmedFinalizedSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=season-0-543d919f",
+    );
+    expect(warmedFinalizedSlugHit.status).toBe(200);
+    expect(warmedFinalizedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmedFinalizedSlugHit.text()).toContain(hiddenFreeTodayGameSlug);
+
+    // Happy-path game_hidden refreshes unrelated finalized season bundle too.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T13:00:00.000Z" })
+      .where(eq(schema.games.id, hiddenFreeTodayGameId));
+    await refreshPublicProjectionsForTransition(
+      db,
+      {
+        kind: "game_hidden",
+        gameId: hiddenFreeTodayGameId,
+        gameSlug: hiddenFreeTodayGameSlug,
+        seasonId: s2Uuid,
+      },
+      { store },
+    );
+    for (const bundleUrl of [
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+      "http://localhost/api/seasons/bundle?season=season-0-543d919f",
+    ]) {
+      const res = await zeroSeasonsApp.request(bundleUrl);
+      expect(res.status, `post-hide happy-path ${bundleUrl}`).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER), `post-hide happy-path ${bundleUrl}`).toBe("hit");
+      const text = await res.text();
+      expect(text, `post-hide happy-path ${bundleUrl}`).not.toContain(hiddenFreeTodayGameSlug);
+      expect(text, `post-hide happy-path ${bundleUrl}`).not.toContain(hiddenFreeTodayGameId);
+    }
+
+    // Failed game_hidden invalidates unrelated finalized season bundle too (even when owning season resolves).
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: null })
+      .where(eq(schema.games.id, hiddenFreeTodayGameId));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s0Uuid, seasonSlug: "season-0-543d919f" },
+      { store },
+    );
+    expect((await store.get(s0BundleKey))!.body).toContain(hiddenFreeTodayGameSlug);
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T14:00:00.000Z" })
+      .where(eq(schema.games.id, hiddenFreeTodayGameId));
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "game_hidden",
+        gameId: hiddenFreeTodayGameId,
+        gameSlug: hiddenFreeTodayGameSlug,
+        seasonId: s2Uuid,
+      },
+      { store: failingPutForFallbackStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(s0BundleKey)).toBeNull();
+    const postFailedHideFinalizedUuid = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+    );
+    expect(postFailedHideFinalizedUuid.status).toBe(200);
+    expect(postFailedHideFinalizedUuid.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const postFailedHideFinalizedUuidText = await postFailedHideFinalizedUuid.text();
+    expect(postFailedHideFinalizedUuidText).not.toContain(hiddenFreeTodayGameSlug);
+    expect(postFailedHideFinalizedUuidText).not.toContain(hiddenFreeTodayGameId);
+    const postFailedHideFinalizedSlug = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=season-0-543d919f",
+    );
+    expect(postFailedHideFinalizedSlug.status).toBe(200);
+    expect(postFailedHideFinalizedSlug.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await postFailedHideFinalizedSlug.text()).not.toContain(hiddenFreeTodayGameSlug);
+
     // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
     //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
     //    and resurrect an unpublished championship in public storage.
@@ -7462,7 +7559,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(24);
+    expect(wakes).toBe(26);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {

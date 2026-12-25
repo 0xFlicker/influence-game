@@ -258,13 +258,17 @@ export function createAdminRoutes(
   });
 
   // All admin routes require authentication. Permissions are applied per-route.
-  app.use(
-    "/api/admin/*",
-    requireAuth(db, {
-      ...(dependencies.ensureDatabaseReady
-        ? { ensureDatabaseReady: dependencies.ensureDatabaseReady }
-        : {}),
-    }),
+  // Only GET /api/admin/puzzler/access is deferred by database-wake middleware;
+  // scope ensureDatabaseReady to that route so non-deferred admin routes do not
+  // double-record readiness telemetry on auth snapshot misses.
+  const adminAuth = requireAuth(db);
+  const deferredAdminAuth = dependencies.ensureDatabaseReady
+    ? requireAuth(db, { ensureDatabaseReady: dependencies.ensureDatabaseReady })
+    : adminAuth;
+  app.use("/api/admin/*", (c, next) =>
+    c.req.method === "GET" && c.req.path === "/api/admin/puzzler/access"
+      ? deferredAdminAuth(c, next)
+      : adminAuth(c, next),
   );
   app.route("/", createAdminAccountRoutes(db));
 
