@@ -96,6 +96,7 @@ function createMockStripeClient() {
   const sessionsById = new Map<string, Stripe.Checkout.Session>();
   const subscriptionsById = new Map<string, Stripe.Subscription>();
   const invoicesById = new Map<string, Stripe.Invoice>();
+  const chargesById = new Map<string, Stripe.Charge>();
   let activeProducts: Stripe.Product[] = [];
 
   const client: StripeBillingClient = {
@@ -210,6 +211,22 @@ function createMockStripeClient() {
       return inv;
     },
 
+    async retrieveCharge(chargeId) {
+      const ch = chargesById.get(chargeId);
+      if (!ch) throw new Error(`Mock Charge ${chargeId} not found`);
+      return ch;
+    },
+
+    async listCheckoutSessionsByPaymentIntent(paymentIntentId) {
+      return [...sessionsById.values()].filter((s) => {
+        const pi =
+          typeof s.payment_intent === "string"
+            ? s.payment_intent
+            : s.payment_intent?.id ?? null;
+        return pi === paymentIntentId;
+      });
+    },
+
     async listActiveProductsWithPrices() {
       return activeProducts;
     },
@@ -239,6 +256,7 @@ function createMockStripeClient() {
     sessionsById,
     subscriptionsById,
     invoicesById,
+    chargesById,
     setActiveProducts(products: Stripe.Product[]) {
       activeProducts = products;
     },
@@ -7063,5 +7081,213 @@ describe("Unified House Credits ledger & Stripe Managed Payments billing", () =>
       reason: "Expired promo",
     });
     expect(await hasActiveGameMasterSubscription(db, expiredUser.id, "test")).toBe(false);
+  });
+
+  test("PR #609 Codex regressions: credit-pack idempotent replay across distinct webhook events and charge.refunded reconciliation (partial, full, spent-balance pause, and out-of-order 503)", async () => {
+    const buyer = await seedUser("refund-pack-buyer");
+    const buyerToken = await createSessionToken(buyer.id);
+
+    // 1. Start a 500 cr credit-pack checkout
+    const checkoutRes = await app.request("/api/billing/checkout/credit-pack", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${buyerToken}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        catalogKey: "credit_pack_500",
+        idempotencyKey: "pr609-pack-checkout-1",
+      }),
+    });
+    expect(checkoutRes.status).toBe(200);
+    const { sessionId } = (await checkoutRes.json()) as { sessionId: string };
+    const paymentIntentId = "pi_pr609_pack_1";
+    const chargeId = "ch_pr609_pack_1";
+
+    // Update mock session to link payment_intent (still unpaid/open first to test out-of-order 503)
+    const openSession = mock.sessionsById.get(sessionId)!;
+    mock.sessionsById.set(sessionId, {
+      ...openSession,
+      payment_intent: paymentIntentId,
+    } as Stripe.Checkout.Session);
+
+    // 2. Out-of-order `charge.refunded` BEFORE `checkout.session.completed` fulfills MUST return 503 (never swallow)
+    mock.chargesById.set(chargeId, {
+      id: chargeId,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 250,
+      refunded: false,
+      payment_intent: paymentIntentId,
+    } as Stripe.Charge);
+    const earlyRefundSigned = await mock.signWebhook({
+      id: "evt_pr609_early_refund",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: chargeId, payment_intent: paymentIntentId } },
+    });
+    const earlyRefundRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": earlyRefundSigned.signature },
+      body: earlyRefundSigned.payload,
+    });
+    expect(earlyRefundRes.status).toBe(503);
+
+    // 3. Fulfill via `checkout.session.completed`, then deliver a SECOND distinct event
+    //    `checkout.session.async_payment_succeeded` for the same paid session (P2 regression:
+    //    `grantPurchasedCredits` must check `operationKind === "credit_pack"`, not `"pack_purchase"`!)
+    mock.sessionsById.set(sessionId, {
+      ...openSession,
+      status: "complete",
+      payment_status: "paid",
+      amount_subtotal: 500,
+      currency: "usd",
+      payment_intent: paymentIntentId,
+    } as Stripe.Checkout.Session);
+
+    const completedSigned = await mock.signWebhook({
+      id: "evt_pr609_pack_completed",
+      object: "event",
+      type: "checkout.session.completed",
+      livemode: false,
+      data: { object: { id: sessionId } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": completedSigned.signature },
+          body: completedSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await readHouseCreditWallet(db, buyer.id)).purchasedGrant).toBe(500);
+
+    const asyncPaidSigned = await mock.signWebhook({
+      id: "evt_pr609_pack_async_succeeded",
+      object: "event",
+      type: "checkout.session.async_payment_succeeded",
+      livemode: false,
+      data: { object: { id: sessionId } },
+    });
+    const asyncPaidRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": asyncPaidSigned.signature },
+      body: asyncPaidSigned.payload,
+    });
+    expect(asyncPaidRes.status).toBe(200);
+    expect((await readHouseCreditWallet(db, buyer.id)).purchasedGrant).toBe(500);
+
+    // Direct `grantPurchasedCredits` idempotent replay also returns applied=false (never 409)
+    const directReplay = await db.transaction((tx) =>
+      grantPurchasedCredits(tx, {
+        ledgerId: `checkout-pack:${sessionId}`,
+        userId: buyer.id,
+        credits: 500,
+        entryType: "pack_purchase",
+        description: "Duplicate pack grant replay",
+      }),
+    );
+    expect(directReplay.applied).toBe(false);
+
+    // 4. Retry the 50% partial refund (`amount_refunded = 250 / 500`) -> deducts 250 cr, wallet stays unpaused
+    const partialRefundRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": earlyRefundSigned.signature },
+      body: earlyRefundSigned.payload,
+    });
+    expect(partialRefundRes.status).toBe(200);
+    const walletAfterPartial = await readHouseCreditWallet(db, buyer.id);
+    expect(walletAfterPartial.purchasedGrant).toBe(250);
+    expect(walletAfterPartial.paused).toBe(false);
+
+    // Duplicate distinct event at the same cumulative refund amount is an idempotent no-op
+    const dupPartialSigned = await mock.signWebhook({
+      id: "evt_pr609_partial_refund_dup",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: chargeId, payment_intent: paymentIntentId } },
+    });
+    expect(
+      (
+        await app.request("/api/webhooks/stripe", {
+          method: "POST",
+          headers: { "stripe-signature": dupPartialSigned.signature },
+          body: dupPartialSigned.payload,
+        })
+      ).status,
+    ).toBe(200);
+    expect((await readHouseCreditWallet(db, buyer.id)).purchasedGrant).toBe(250);
+
+    // 5. Buyer spends 150 cr (leaving 100 cr), then Stripe refunds the remaining 50% (250 cr more -> total 500 cr):
+    //    MUST deduct remaining 100 cr to 0 AND pause wallet due to the 150 cr shortfall!
+    await db.transaction(async (tx) => {
+      await reserveHouseCredits(tx, {
+        reservationId: "pr609-spend-before-full-refund",
+        userId: buyer.id,
+        amount: 150,
+        reason: "custom_game_host",
+        description: "Spend before refund",
+      });
+      await settleHouseCredits(tx, {
+        reservationId: "pr609-spend-before-full-refund",
+        userId: buyer.id,
+      });
+    });
+    expect((await readHouseCreditWallet(db, buyer.id)).purchasedGrant).toBe(100);
+
+    mock.chargesById.set(chargeId, {
+      id: chargeId,
+      object: "charge",
+      amount: 500,
+      amount_refunded: 500,
+      refunded: true,
+      payment_intent: paymentIntentId,
+    } as Stripe.Charge);
+    const fullRefundSigned = await mock.signWebhook({
+      id: "evt_pr609_full_refund",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: chargeId, payment_intent: paymentIntentId } },
+    });
+    const fullRefundRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": fullRefundSigned.signature },
+      body: fullRefundSigned.payload,
+    });
+    expect(fullRefundRes.status).toBe(200);
+
+    const walletAfterFull = await readHouseCreditWallet(db, buyer.id);
+    expect(walletAfterFull.purchasedGrant).toBe(0);
+    expect(walletAfterFull.paused).toBe(true);
+    expect(walletAfterFull.recentEntries[0]?.entryType).toBe("admin_adjustment");
+    expect(walletAfterFull.recentEntries[0]?.description).toContain("wallet paused");
+
+    // 6. Unrelated non-credit-pack charge refund (e.g. subscription invoice charge) is acknowledged cleanly
+    const unrelatedChargeId = "ch_pr609_unrelated";
+    mock.chargesById.set(unrelatedChargeId, {
+      id: unrelatedChargeId,
+      object: "charge",
+      amount: 1900,
+      amount_refunded: 1900,
+      refunded: true,
+      payment_intent: "pi_pr609_unrelated_sub",
+    } as Stripe.Charge);
+    const unrelatedSigned = await mock.signWebhook({
+      id: "evt_pr609_unrelated_refund",
+      object: "event",
+      type: "charge.refunded",
+      livemode: false,
+      data: { object: { id: unrelatedChargeId, payment_intent: "pi_pr609_unrelated_sub" } },
+    });
+    const unrelatedRes = await app.request("/api/webhooks/stripe", {
+      method: "POST",
+      headers: { "stripe-signature": unrelatedSigned.signature },
+      body: unrelatedSigned.payload,
+    });
+    expect(unrelatedRes.status).toBe(200);
   });
 });

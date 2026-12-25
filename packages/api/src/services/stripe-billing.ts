@@ -10,6 +10,7 @@ import type {
   StripeMode,
 } from "../db/billing-schema.js";
 import {
+  clawbackRefundedPackCredits,
   expireMonthlyAllowanceOnCancellation,
   grantPurchasedCredits,
   grantSubscriptionMonthlyCredits,
@@ -80,6 +81,10 @@ export interface StripeBillingClient {
   retrieveSubscription(subscriptionId: string): Promise<Stripe.Subscription>;
   cancelSubscription(subscriptionId: string): Promise<Stripe.Subscription>;
   retrieveInvoice(invoiceId: string): Promise<Stripe.Invoice>;
+  retrieveCharge(chargeId: string): Promise<Stripe.Charge>;
+  listCheckoutSessionsByPaymentIntent(
+    paymentIntentId: string,
+  ): Promise<Stripe.Checkout.Session[]>;
   listActiveProductsWithPrices(): Promise<Stripe.Product[]>;
   constructWebhookEvent(
     rawBody: string,
@@ -107,6 +112,14 @@ export function createStripeBillingClient(secretKey: string): StripeBillingClien
     cancelSubscription: (subscriptionId) =>
       stripe.subscriptions.cancel(subscriptionId),
     retrieveInvoice: (invoiceId) => stripe.invoices.retrieve(invoiceId),
+    retrieveCharge: (chargeId) => stripe.charges.retrieve(chargeId),
+    listCheckoutSessionsByPaymentIntent: async (paymentIntentId) => {
+      const page = await stripe.checkout.sessions.list({
+        payment_intent: paymentIntentId,
+        limit: 5,
+      });
+      return page.data;
+    },
     listActiveProductsWithPrices: async () => {
       const products: Stripe.Product[] = [];
       let startingAfter: string | undefined;
@@ -2571,6 +2584,7 @@ export async function handleStripeWebhook(
   // Determine the reconciliation lock key from the webhook event so concurrent handlers
   // for the same subscription serialize BEFORE fresh Stripe retrieval and DB writes.
   let subscriptionLockId: string | null = null;
+  let chargeRefundLockId: string | null = null;
   let objectId: string | null = null;
   switch (event.type) {
     case "checkout.session.completed":
@@ -2596,6 +2610,12 @@ export async function handleStripeWebhook(
       const eventSub = event.data.object;
       objectId = eventSub.id;
       subscriptionLockId = eventSub.id;
+      break;
+    }
+    case "charge.refunded": {
+      const eventCharge = event.data.object;
+      objectId = eventCharge.id;
+      chargeRefundLockId = stripeIdOf(eventCharge.payment_intent) ?? eventCharge.id;
       break;
     }
     default: {
@@ -2626,6 +2646,11 @@ export async function handleStripeWebhook(
         sql`SELECT pg_advisory_xact_lock(hashtext('stripe_sub_sync:' || ${input.mode} || ':' || ${subscriptionLockId}))`,
       );
     }
+    if (chargeRefundLockId) {
+      await tx.execute(
+        sql`SELECT pg_advisory_xact_lock(hashtext('stripe_charge_refund:' || ${input.mode} || ':' || ${chargeRefundLockId}))`,
+      );
+    }
 
     const [insertedEvent] = await tx
       .insert(schema.billingWebhookEvents)
@@ -2651,6 +2676,7 @@ export async function handleStripeWebhook(
     let freshSession: Stripe.Checkout.Session | null = null;
     let freshSubscription: Stripe.Subscription | null = null;
     let freshInvoice: Stripe.Invoice | null = null;
+    let freshCharge: Stripe.Charge | null = null;
 
     switch (event.type) {
       case "checkout.session.completed":
@@ -2695,6 +2721,11 @@ export async function handleStripeWebhook(
         freshSubscription = await client.retrieveSubscription(eventSub.id);
         break;
       }
+      case "charge.refunded": {
+        const eventCharge = event.data.object;
+        freshCharge = await client.retrieveCharge(eventCharge.id);
+        break;
+      }
     }
 
     if (freshSession) {
@@ -2714,6 +2745,14 @@ export async function handleStripeWebhook(
       );
     } else if (freshSubscription) {
       await syncFreshSubscriptionInTx(tx, input.mode, freshSubscription);
+    } else if (freshCharge) {
+      await applyFreshChargeRefundInTx(
+        tx,
+        client,
+        input.mode,
+        event.id,
+        freshCharge,
+      );
     }
 
     return {
@@ -2722,6 +2761,116 @@ export async function handleStripeWebhook(
       processed: true,
       duplicate: false,
     };
+  });
+}
+
+async function applyFreshChargeRefundInTx(
+  tx: Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0],
+  client: StripeBillingClient,
+  mode: StripeMode,
+  eventId: string,
+  charge: Stripe.Charge,
+) {
+  const paymentIntentId = stripeIdOf(charge.payment_intent);
+  if (!paymentIntentId) {
+    return;
+  }
+  if (
+    typeof charge.amount !== "number" ||
+    charge.amount <= 0 ||
+    typeof charge.amount_refunded !== "number" ||
+    charge.amount_refunded <= 0
+  ) {
+    return;
+  }
+
+  let [operation] = await tx
+    .select()
+    .from(schema.billingCheckoutOperations)
+    .where(
+      and(
+        eq(schema.billingCheckoutOperations.stripeMode, mode),
+        eq(schema.billingCheckoutOperations.kind, "credit_pack"),
+        eq(schema.billingCheckoutOperations.stripePaymentIntentId, paymentIntentId),
+      ),
+    )
+    .for("update")
+    .limit(1);
+
+  if (!operation) {
+    // Fallback for out-of-order delivery where `charge.refunded` arrives before
+    // `checkout.session.completed` has persisted `stripe_payment_intent_id`.
+    const sessions = await client.listCheckoutSessionsByPaymentIntent(paymentIntentId);
+    const matchingSession = sessions.find((s) => s.mode === "payment") ?? sessions[0];
+    if (matchingSession) {
+      const candidateOpId =
+        matchingSession.metadata?.operationId ?? matchingSession.client_reference_id ?? null;
+      const lookupConditions = [
+        eq(schema.billingCheckoutOperations.stripeSessionId, matchingSession.id),
+      ];
+      if (candidateOpId) {
+        lookupConditions.push(eq(schema.billingCheckoutOperations.id, candidateOpId));
+      }
+      const [fallbackOp] = await tx
+        .select()
+        .from(schema.billingCheckoutOperations)
+        .where(
+          and(
+            eq(schema.billingCheckoutOperations.stripeMode, mode),
+            eq(schema.billingCheckoutOperations.kind, "credit_pack"),
+            or(...lookupConditions),
+          ),
+        )
+        .for("update")
+        .limit(1);
+      operation = fallbackOp;
+    }
+  }
+
+  if (!operation) {
+    // Not a House credit-pack checkout payment (e.g. subscription invoice charge).
+    return;
+  }
+
+  if (
+    operation.status === "pending" ||
+    operation.status === "open" ||
+    operation.status === "processing"
+  ) {
+    // Fail transiently so `billing_webhook_events` rolls back and Stripe retries once
+    // checkout fulfillment finishes writing the pack grant and payment_intent_id.
+    throw new BillingError(
+      "credit_pack_not_fulfilled_yet",
+      "Credit pack checkout has not finished fulfilling yet; retry refund reconciliation.",
+      503,
+    );
+  }
+
+  if (operation.status !== "completed" || operation.creditsGranted <= 0) {
+    return;
+  }
+
+  const targetClawbackCredits =
+    charge.refunded || charge.amount_refunded >= charge.amount
+      ? operation.creditsGranted
+      : Math.min(
+          operation.creditsGranted,
+          Math.ceil((operation.creditsGranted * charge.amount_refunded) / charge.amount),
+        );
+
+  if (targetClawbackCredits <= 0) {
+    return;
+  }
+
+  await clawbackRefundedPackCredits(tx, {
+    ledgerId: `pack-refund:${eventId}`,
+    userId: operation.userId,
+    operationId: operation.id,
+    targetClawbackCredits,
+    chargeId: charge.id,
+    paymentIntentId,
+    amountRefundedCents: charge.amount_refunded,
+    chargeAmountCents: charge.amount,
   });
 }
 
