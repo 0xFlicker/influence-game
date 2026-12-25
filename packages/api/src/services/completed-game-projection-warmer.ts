@@ -301,7 +301,8 @@ export async function warmCompletedGameProjections(
         "presentation",
         async (readDb) => {
           const built = await readGamePresentation(readDb, game.id, 0);
-          const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+          const audioSettled = await isCompletedGameAudioSettled(readDb, game);
+          const shouldCache = audioSettled && (built === null || built.finished);
           if (shouldCache) counts.presentationsWritten += 1;
           return { payload: built, shouldCache };
         },

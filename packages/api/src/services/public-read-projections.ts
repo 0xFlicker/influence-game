@@ -1403,8 +1403,17 @@ export async function readPublicSeasonsIndexSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const snapshot = await buildPublicSeasonsIndexSnapshot(db, options.now?.() ?? new Date());
-  const { body, etag } = await tryStorePutJson(store, PROJECTION_KEYS.seasonsIndex, snapshot);
+  const now = options.now?.() ?? new Date();
+  const buildAndPersist = async (readDb: DrizzleDB) => {
+    const snapshot = await buildPublicSeasonsIndexSnapshot(readDb, now);
+    const { body, etag } = await tryStorePutJson(store, PROJECTION_KEYS.seasonsIndex, snapshot);
+    return { snapshot, body, etag };
+  };
+  const { snapshot, body, etag } = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, "season-bundle", (tx) =>
+        buildAndPersist(tx as unknown as DrizzleDB),
+      )
+    : await buildAndPersist(db);
   return {
     data: snapshot,
     body,
@@ -1650,7 +1659,13 @@ export async function readPublicSeasonBundleSnapshot(
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const buildAndPersist = async (readDb: DrizzleDB) => {
     const built = await buildPublicSeasonBundleSnapshot(readDb, trimmedSlug, { now });
-    const writes: Array<Promise<unknown>> = [];
+    const writes: Array<Promise<unknown>> = [
+      tryStorePutJson(store, PROJECTION_KEYS.seasonsIndex, {
+        schemaVersion: 1,
+        generatedAt: now.toISOString(),
+        seasons: built.snapshot.seasons,
+      } satisfies PublicSeasonsIndexSnapshot),
+    ];
     if (built.snapshot.selectedSlug && (built.matchedRequestedSlug || !trimmedSlug)) {
       if (isValidProjectionSlug(built.snapshot.selectedSlug)) {
         writes.push(
@@ -2521,6 +2536,11 @@ export async function refreshPublicProjectionsForTransition(
       const freshQueue = await buildPublicQueueSnapshot(txDb, now);
       const effectiveSeasons = freshSeasons.length > 0 ? freshSeasons : seasons;
       const effectiveQueue = freshQueue ?? publicQueue;
+      await put(PROJECTION_KEYS.seasonsIndex, {
+        schemaVersion: 1,
+        generatedAt: now.toISOString(),
+        seasons: effectiveSeasons,
+      } satisfies PublicSeasonsIndexSnapshot);
       const defaultTarget = pickDefaultSeason(effectiveSeasons, null);
       if (defaultTarget) {
         slugsToRebuild.add(defaultTarget.slug);
@@ -2610,11 +2630,6 @@ export async function refreshPublicProjectionsForTransition(
         listPublicSeasons(db),
         buildPublicQueueSnapshot(db, now),
       ]);
-      await put(PROJECTION_KEYS.seasonsIndex, {
-        schemaVersion: 1,
-        generatedAt: now.toISOString(),
-        seasons,
-      } satisfies PublicSeasonsIndexSnapshot);
       const slugs = new Set(seasons.map((season) => season.slug));
       await refreshSeasonsBundleSlugs(seasons, publicQueue, slugs);
       recordCounts(

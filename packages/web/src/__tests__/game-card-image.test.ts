@@ -134,3 +134,40 @@ test("a changed episode title invalidates a rendered card", async () => {
  expect(response.status).toBe(503);
  expect(response.headers.get("retry-after")).toBe("5");
 });
+
+test("stops issuing fallback portrait requests once the shared SSR deadline is exhausted", async () => {
+ const realNow = Date.now;
+ let fakeNow = 1_700_000_000_000;
+ Date.now = () => fakeNow;
+ const calls: string[] = [];
+ globalThis.fetch = (async (input: Parameters<typeof fetch>[0]) => {
+   const url = String(input);
+   calls.push(url);
+   if (url.endsWith("/card")) {
+     return Response.json({
+       id: "game",
+       slug: "quiet-jade-moon",
+       gameKind: "influence",
+       status: "completed",
+       visibility: "public",
+       title: "Slow Cold Wake",
+       description: "",
+       coverUrl: null,
+       cast: [{ id: "one", name: "Iris" }, { id: "two", name: "Nova" }],
+     });
+   }
+   // Simulate the first cutout fetch consuming the full 22s shared budget.
+   fakeNow += 25_000;
+   return new Response(null, { status: 404 });
+ }) as typeof fetch;
+ try {
+   const response = await request();
+   expect(response.status).toBe(503);
+   // Must NOT start the fallback headshot or second player's cutout after deadline expiry.
+   expect(calls.filter((url) => url.includes("/card/portrait/"))).toEqual([
+     "http://127.0.0.1:3000/api/game-entries/quiet-jade-moon/card/portrait/one?kind=cutout",
+   ]);
+ } finally {
+   Date.now = realNow;
+ }
+});

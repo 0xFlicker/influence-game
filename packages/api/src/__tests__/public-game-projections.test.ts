@@ -4728,14 +4728,6 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       },
     };
     const dbGamesApp = createGameRoutes(db, wakeOpts);
-    const dbOnlyApp = createGameRoutes(db, {
-      store: {
-        backend: "disabled",
-        async get() { return null; },
-        async put(_k, body) { return { etag: `"${body.length}"` }; },
-        async delete() {},
-      },
-    });
     const zeroGamesApp = createGameRoutes(throwingDbProxy(), wakeOpts);
 
     // 1. Even a first cold miss with afterSequence > 0 populates the full presentation snapshot in S3.
@@ -4751,20 +4743,37 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(fullExpected).not.toBeNull();
     const endSeq = fullExpected!.throughSequence;
 
-    // 2. Verify exact JSON parity on S3 hits with 0 DB queries across afterSequence=0, mid, end, and compact=0|1.
+    // 2. Verify exact JSON parity on S3 hits against direct Postgres readGamePresentation (not the route slicer)
+    //    across afterSequence=0, mid, end, and independent compact=1 assertions with 0 DB queries.
     for (const cursor of [0, mingleSeq, resolveBoundarySeq, endSeq]) {
-      for (const compact of [false, true]) {
-        const qs = `afterSequence=${cursor}${compact ? "&compact=1" : ""}`;
-        const [s3Res, pgRes] = await Promise.all([
-          zeroGamesApp.request(`http://localhost/api/games/${formatSlug}/presentation?${qs}`),
-          dbOnlyApp.request(`http://localhost/api/games/${formatSlug}/presentation?${qs}`),
-        ]);
-        expect(s3Res.status).toBe(200);
-        expect(pgRes.status).toBe(200);
-        expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
-        expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-        expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
-        expect(await s3Res.json()).toEqual(await pgRes.json());
+      const directPg = await readGamePresentation(db, formatSlug, cursor);
+      expect(directPg).not.toBeNull();
+      const s3Res = await zeroGamesApp.request(
+        `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${cursor}`,
+      );
+      expect(s3Res.status).toBe(200);
+      expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+      expect(await s3Res.json()).toEqual(directPg);
+
+      const s3CompactRes = await zeroGamesApp.request(
+        `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${cursor}&compact=1`,
+      );
+      expect(s3CompactRes.status).toBe(200);
+      expect(s3CompactRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(s3CompactRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(s3CompactRes.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+      const compactBody = (await s3CompactRes.json()) as NonNullable<typeof directPg>;
+      expect(compactBody.watchState).toEqual(directPg!.watchState);
+      expect(compactBody.messages).toEqual(directPg!.messages);
+      expect(compactBody.frames.length).toBe(directPg!.frames.length);
+      for (let i = 0; i < compactBody.frames.length; i += 1) {
+        expect(compactBody.frames[i]!.sequence).toBe(directPg!.frames[i]!.sequence);
+        for (const player of compactBody.frames[i]!.players) {
+          expect(player.persona).toBeUndefined();
+          expect(player.currentAgent).toBeUndefined();
+        }
       }
     }
     expect(wakes).toBe(1);
@@ -4776,7 +4785,24 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(aheadRes.status).toBe(500);
     expect(wakes).toBe(1);
 
-    // 4. replay-watch-frames: first miss with afterSequence > 0 + limit populates S3, and all slices match Postgres byte-for-byte with 0 DB queries.
+    // 4. Legacy snapshot missing explicit firstDurableEventSequence anchors falls back to PostgreSQL cleanly.
+    const presKey = PROJECTION_KEYS.completedGameView(formatSlug, "presentation");
+    const savedPresRaw = (await store.get(presKey))!.body;
+    const legacyPresDoc = JSON.parse(savedPresRaw) as {
+      payload: { messages: Array<{ id: string; entry: Record<string, unknown> }> };
+    };
+    delete legacyPresDoc.payload.messages[0]!.entry.firstDurableEventSequence;
+    await store.put(presKey, JSON.stringify(legacyPresDoc));
+    const legacyFallbackRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${mingleSeq}`,
+    );
+    expect(legacyFallbackRes.status).toBe(200);
+    expect(legacyFallbackRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await legacyFallbackRes.json()).toEqual(await readGamePresentation(db, formatSlug, mingleSeq));
+    expect(wakes).toBe(2);
+
+    // 5. replay-watch-frames: first miss with afterSequence > 0 + limit populates S3, and all slices match
+    //    direct Postgres getGameWatchReplayFrames with 0 DB queries + independent compact=1 assertions.
     for (const presentationOnly of [false, true]) {
       const presParam = presentationOnly ? "&presentationOnly=true" : "";
       const missRes = await dbGamesApp.request(
@@ -4788,26 +4814,110 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
 
       for (const cursor of [0, mingleSeq, resolveBoundarySeq, endSeq]) {
         for (const limit of [undefined, 1, 2]) {
-          for (const compact of [false, true]) {
-            const params = new URLSearchParams({ afterSequence: String(cursor) });
-            if (presentationOnly) params.set("presentationOnly", "true");
-            if (limit !== undefined) params.set("limit", String(limit));
-            if (compact) params.set("compact", "1");
-            const [s3Res, pgRes] = await Promise.all([
-              zeroGamesApp.request(`http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`),
-              dbOnlyApp.request(`http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`),
-            ]);
-            expect(s3Res.status).toBe(200);
-            expect(pgRes.status).toBe(200);
-            expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
-            expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-            expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
-            expect(await s3Res.json()).toEqual(await pgRes.json());
+          const directPgFrames = await getGameWatchReplayFrames(db, formatSlug, {
+            afterSequence: cursor,
+            presentationOnly,
+            limit,
+          });
+          const params = new URLSearchParams({ afterSequence: String(cursor) });
+          if (presentationOnly) params.set("presentationOnly", "true");
+          if (limit !== undefined) params.set("limit", String(limit));
+          const s3Res = await zeroGamesApp.request(
+            `http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`,
+          );
+          expect(s3Res.status).toBe(200);
+          expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+          expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+          expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+          expect(await s3Res.json()).toEqual(directPgFrames);
+
+          params.set("compact", "1");
+          const s3CompactRes = await zeroGamesApp.request(
+            `http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`,
+          );
+          expect(s3CompactRes.status).toBe(200);
+          expect(s3CompactRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+          const compactFrames = (await s3CompactRes.json()) as NonNullable<typeof directPgFrames>;
+          expect(compactFrames.length).toBe(directPgFrames!.length);
+          if (compactFrames.length > 0) {
+            expect(compactFrames[0]).toEqual(directPgFrames![0]);
+            for (const frame of compactFrames.slice(1)) {
+              for (const player of frame.players) {
+                expect(player.persona).toBeUndefined();
+                expect(player.currentAgent).toBeUndefined();
+              }
+            }
           }
         }
       }
     }
-    expect(wakes).toBe(3); // 1 presentation + 2 replay-frames views total, 0 wakes on any S3 hit!
+    expect(wakes).toBe(4); // 1 initial pres + 1 legacy fallback + 2 replay-frames views, 0 wakes on any S3 hit!
+
+    // 6. Unfinished completed-game presentation (delayed future publication) is NEVER cached in S3 or marked
+    //    publicly cacheable, bypasses any pre-existing finished=false snapshot, and advances once due (F-001).
+    await store.delete(presKey);
+    await db
+      .update(schema.gamePublications)
+      .set({ availableAt: "2099-01-01T00:00:00Z" })
+      .where(and(
+        eq(schema.gamePublications.gameId, formatGameId),
+        eq(schema.gamePublications.publicationSequence, pubSeq),
+      ));
+    const delayedRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=0`,
+    );
+    expect(delayedRes.status).toBe(200);
+    expect(delayedRes.headers.get("Cache-Control")).toBe("private, no-store");
+    const delayedBody = (await delayedRes.json()) as NonNullable<typeof fullExpected>;
+    expect(delayedBody.finished).toBe(false);
+    expect(await store.get(presKey)).toBeNull();
+
+    // Even if a pre-fix finished=false snapshot exists in S3, polling bypasses it once the publication becomes due.
+    await writeCompletedGameViewProjection(db, {
+      id: formatGameId,
+      slug: formatSlug,
+      gameKind: "influence",
+      status: "completed",
+      hiddenAt: null,
+      config: PUBLIC_CONFIG,
+    }, "presentation", delayedBody, { store });
+    await db
+      .update(schema.gamePublications)
+      .set({ availableAt: "2026-01-01T00:00:00Z" })
+      .where(and(
+        eq(schema.gamePublications.gameId, formatGameId),
+        eq(schema.gamePublications.publicationSequence, pubSeq),
+      ));
+    const resumedAfterDue = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${delayedBody.throughSequence}`,
+    );
+    expect(resumedAfterDue.status).toBe(200);
+    expect(resumedAfterDue.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(resumedAfterDue.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+    const resumedBody = (await resumedAfterDue.json()) as NonNullable<typeof fullExpected>;
+    expect(resumedBody.finished).toBe(true);
+    expect(resumedBody.throughSequence).toBe(endSeq);
+
+    // 7. Unlisted completed games keep private, no-store and never write public S3 projections (F-008).
+    await store.delete(presKey);
+    await store.delete(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"));
+    await db
+      .update(schema.games)
+      .set({ config: UNLISTED_CONFIG })
+      .where(eq(schema.games.id, formatGameId));
+    const unlistedPresRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${mingleSeq}`,
+    );
+    expect(unlistedPresRes.status).toBe(200);
+    expect(unlistedPresRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(presKey)).toBeNull();
+
+    const unlistedFramesRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/replay-watch-frames?limit=2`,
+    );
+    expect(unlistedFramesRes.status).toBe(200);
+    expect(unlistedFramesRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
   });
 
   test("resolves season UUIDs and unknown bundle slugs from S3 seasons/index.json with 0 DB queries, with clean fallback on miss", async () => {
@@ -4875,29 +4985,44 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(warmUuidGamesRes.status).toBe(200);
     expect(warmUuidGamesRes.headers.get(PROJECTION_HEADER)).toBe("hit");
     expect(await warmUuidGamesRes.json()).toMatchObject({ seasonId: s0Uuid, games: [], nextCursor: null });
+    expect(wakes).toBe(1);
 
-    // 3. Warm all seasons; verify /api/seasons/bundle?season=<UUID> and ?season=<unknown> hit S3 with 0 DB queries!
-    await refreshPublicProjectionsForTransition(db, { kind: "season_changed" }, { store });
-    const wakesAfterWarm = wakes;
+    // 3. Cold bundle?season=<UUID> and bundle?season=<unknown> on a completely empty store populate
+    //    seasons/index.json so the immediate second request hits S3 with 0 DB queries (F-004).
+    store.clear();
+    const coldBundleByUuid = await dbSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s0Uuid}`);
+    expect(coldBundleByUuid.status).toBe(200);
+    expect(coldBundleByUuid.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(2);
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
 
-    const bundleByUuid = await zeroSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s0Uuid}`);
-    expect(bundleByUuid.status).toBe(200);
-    expect(bundleByUuid.headers.get(PROJECTION_HEADER)).toBe("hit");
-    expect(bundleByUuid.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    expect((await bundleByUuid.json()) as { selectedSlug: string }).toMatchObject({
+    const hitBundleByUuid = await zeroSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s0Uuid}`);
+    expect(hitBundleByUuid.status).toBe(200);
+    expect(hitBundleByUuid.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitBundleByUuid.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await hitBundleByUuid.json()) as { selectedSlug: string }).toMatchObject({
       selectedSlug: "season-0-543d919f",
     });
+    expect(wakes).toBe(2);
 
-    const bundleByUnknown = await zeroSeasonsApp.request(
+    store.clear();
+    const coldBundleByUnknown = await dbSeasonsApp.request(
       "http://localhost/api/seasons/bundle?season=legacy-unknown-slug",
     );
-    expect(bundleByUnknown.status).toBe(200);
-    expect(bundleByUnknown.headers.get(PROJECTION_HEADER)).toBe("hit");
-    expect(bundleByUnknown.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    expect((await bundleByUnknown.json()) as { selectedSlug: string }).toMatchObject({
+    expect(coldBundleByUnknown.status).toBe(200);
+    expect(coldBundleByUnknown.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(3);
+
+    const hitBundleByUnknown = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=legacy-unknown-slug",
+    );
+    expect(hitBundleByUnknown.status).toBe(200);
+    expect(hitBundleByUnknown.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitBundleByUnknown.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await hitBundleByUnknown.json()) as { selectedSlug: string }).toMatchObject({
       selectedSlug: "season-1-3588af22",
     });
-    expect(wakes).toBe(wakesAfterWarm);
+    expect(wakes).toBe(3);
 
     // 4. Nonexistent season UUID on /api/seasons/:idOrSlug falls back to DB cleanly and returns 404.
     const missingRes = await dbSeasonsApp.request(
@@ -4905,7 +5030,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(missingRes.status).toBe(404);
     expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
-    expect(wakes).toBe(wakesAfterWarm + 1);
+    expect(wakes).toBe(4);
   });
 
   test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {
@@ -5012,7 +5137,86 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     });
     expect(wakes).toBe(1);
 
-    // 4. `all` transition (used by backfill-public-projections) warms both test & live catalog projections.
+    // 4. Failed S3 overwrite during syncBillingCatalogFromStripe purges stale catalog key and
+    //    schedules a durable billing_catalog_changed SQS retry that reconciles cleanly (F-002).
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    const sentBodies: string[] = [];
+    setCloudJobTransportForTests({
+      async send(message) {
+        sentBodies.push(message.body);
+        return { messageId: `msg-${sentBodies.length}` };
+      },
+    });
+    const failingPutStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("Simulated S3 billing catalog write failure");
+      },
+    };
+    const nextStripeClient = {
+      async listActiveProductsWithPrices() {
+        return [
+          {
+            id: "prod_updated_pack_v2",
+            object: "product",
+            active: true,
+            livemode: false,
+            name: "Reconciled Credit Pack V2",
+            description: "Post-outage price",
+            metadata: {
+              app: "the-house",
+              catalog_key: "credit_pack_2000",
+              kind: "credit_pack",
+              credits: "2000",
+              sort_order: "5",
+            },
+            default_price: {
+              id: "price_updated_2000",
+              object: "price",
+              active: true,
+              currency: "usd",
+              unit_amount: 2200,
+              recurring: null,
+            },
+          },
+        ];
+      },
+    } as unknown as StripeBillingClient;
+    try {
+      await syncBillingCatalogFromStripe(db, nextStripeClient, "test", {
+        projectionStore: failingPutStore,
+      });
+      await flushPendingCloudDispatches();
+    } finally {
+      if (prevQueueUrl === undefined) {
+        delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      } else {
+        process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+      }
+      setCloudJobTransportForTests(null);
+    }
+    // Stale catalog projection was purged on write failure (never serving obsolete prices indefinitely).
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).toBeNull();
+    const billingRetryEnvelope = sentBodies
+      .map((body) => parseAsyncJobEnvelope(body))
+      .find((env) => env?.kind === "public_projection_refresh");
+    expect(billingRetryEnvelope?.payload).toMatchObject({
+      transitionKind: "billing_catalog_changed",
+      stripeMode: "test",
+    });
+    // Replaying the durable SQS job reconciles the updated catalog into S3.
+    const retryOutcome = await executeAsyncJob(db, billingRetryEnvelope!);
+    expect(retryOutcome.kind).toBe("public_projection_refresh");
+    const reconciledRes = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(reconciledRes.status).toBe(200);
+    expect(reconciledRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect((await reconciledRes.json()) as typeof firstBody).toMatchObject({
+      items: [{ catalogKey: "credit_pack_2000", name: "Reconciled Credit Pack V2", unitAmountCents: 2200 }],
+    });
+
+    // 5. `all` transition (used by backfill-public-projections) warms both test & live catalog projections.
     store.clear();
     await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store });
     expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();

@@ -100,7 +100,11 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
       phaseStartSequence = phase.startSequence;
     }
     if (afterSequence > throughSequence) throw new Error("Presentation cursor is ahead of the released history");
-    const finished = game.status === "completed" && throughSequence === events.at(-1)?.sequence;
+    const allPublicationsDue =
+      publications.length === 0 || dueHead === publications.at(-1)!.publicationSequence;
+    const finished =
+      game.status === "completed"
+      && (events.length === 0 ? allPublicationsDue : throughSequence === events.at(-1)!.sequence);
     const formalSpeech = indexFormalSpeech(events);
     const playerNameById = new Map(players.map(player => [player.id, player.name]));
     const effectiveTranscript = diaryPublication
@@ -137,20 +141,17 @@ export type GamePresentationSnapshot = NonNullable<Awaited<ReturnType<typeof rea
  * `readGamePresentation(db, idOrSlug, afterSequence)`.
  *
  * Returns `null` when the snapshot cannot be sliced safely without hitting
- * PostgreSQL (for example, a non-finished snapshot whose `throughSequence` is
- * behind `afterSequence`, or a snapshot missing explicit
- * `firstDurableEventSequence` anchors).
+ * PostgreSQL (for example, an unfinished snapshot whose publications are still
+ * pending, or a snapshot missing explicit `firstDurableEventSequence` anchors).
  */
 export function sliceCompletedGamePresentation(
   payload: GamePresentationSnapshot,
   afterSequence: number,
 ): GamePresentationSnapshot | null {
+  if (!payload.finished) return null;
   if (afterSequence === 0) return payload;
   if (afterSequence > payload.throughSequence) {
-    if (payload.finished) {
-      throw new Error("Presentation cursor is ahead of the released history");
-    }
-    return null;
+    throw new Error("Presentation cursor is ahead of the released history");
   }
   const hasExplicitMessageSequences = payload.messages.every(
     (row) =>

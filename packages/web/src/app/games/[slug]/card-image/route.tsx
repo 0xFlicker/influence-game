@@ -27,8 +27,11 @@ const PORTRAIT_FETCH_BUDGET_MS = 22_000;
 
 /** Only our own bounded portrait endpoint is contacted; never fetch a stored URL. */
 async function portrait(slug: string, id: string, cutout: boolean, deadlineMs: number): Promise<string | null> {
+  const remainingMs = deadlineMs - Date.now();
+  if (remainingMs <= 0) {
+    throw new PortraitUnavailableError("Portrait fetch budget exhausted");
+  }
   const path = `/api/game-entries/${encodeURIComponent(slug)}/card/portrait/${encodeURIComponent(id)}${cutout ? "?kind=cutout" : ""}`;
-  const remainingMs = Math.max(1_000, deadlineMs - Date.now());
   let response: Response;
   try {
     response = await fetch(resolveServerApiUrl(path), {
@@ -78,17 +81,17 @@ function titleSize(title: string): number {
 }
 
 export async function GET(request: Request, {params}: {params: Promise<{slug: string}>}) {
+  const renderDeadlineMs = Date.now() + PORTRAIT_FETCH_BUDGET_MS;
   const {slug} = await params;
   const height = new URL(request.url).searchParams.get("format") === "farcaster" ? 800 : 630;
   try {
     const rendered = await queue.run(`${slug}\0${height}`, async () => {
       const game = await getPlayerCardGame(slug);
       const cast: Array<{id: string; image: string; cutout: boolean}> = [];
-      const portraitDeadlineMs = Date.now() + PORTRAIT_FETCH_BUDGET_MS;
       // Keep one generated card from consuming the whole shared artwork budget.
       for (const player of game.cast.slice(0, 4)) {
-        const cutout = await portrait(game.slug, player.id, true, portraitDeadlineMs);
-        const image = cutout ?? await portrait(game.slug, player.id, false, portraitDeadlineMs);
+        const cutout = await portrait(game.slug, player.id, true, renderDeadlineMs);
+        const image = cutout ?? await portrait(game.slug, player.id, false, renderDeadlineMs);
         if (image) cast.push({id: player.id, image, cutout: !!cutout});
       }
       // The large, foreground figures occupy the outer edge; draw them last.

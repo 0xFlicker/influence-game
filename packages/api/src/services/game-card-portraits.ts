@@ -126,16 +126,17 @@ export async function warmOpeningCastCardPortraits(
   const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
 
   const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
-  await Promise.all(
-    pendingSlots.map(async ({ member, kind, portraitKey }) => {
-      try {
-        const png = await renderGameCardPortraitPng(db, game, member, kind);
-        nextEntries[portraitKey] = png ? await storeImage(png) : null;
-      } catch {
-        // Transient asset read error: leave uncached instead of pinning a false 404.
-      }
-    }),
-  );
+  // Render sequentially inside the caller's already-held artwork permit so
+  // sibling warming never multiplies concurrent image decoding/resizing beyond
+  // the public artwork admission bound.
+  for (const { member, kind, portraitKey } of pendingSlots) {
+    try {
+      const png = await renderGameCardPortraitPng(db, game, member, kind);
+      nextEntries[portraitKey] = png ? await storeImage(png) : null;
+    } catch {
+      // Transient asset read error: leave uncached instead of pinning a false 404.
+    }
+  }
 
   if (Object.keys(nextEntries).length === 0) return false;
 

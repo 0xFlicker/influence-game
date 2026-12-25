@@ -3359,7 +3359,7 @@ export async function refreshPublicBillingCatalogSnapshot(
       mode,
       now,
     );
-    await storePutJson(store, key, snapshot);
+    await store.put(key, JSON.stringify(snapshot));
   });
   return [key];
 }

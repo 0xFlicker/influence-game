@@ -168,7 +168,7 @@ import {
 import type { Personality } from "@influence/engine";
 
 import { parseGameVisibility } from "@influence/engine/game-visibility";
-import { isViewerGame } from "../services/game-visibility.js";
+import { isViewerGame, storedGameVisibility } from "../services/game-visibility.js";
 
 // ---------------------------------------------------------------------------
 // Factory — creates a Hono sub-app with injected DB
@@ -1785,16 +1785,21 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
       let settledCacheable = false;
+      const isPublicCompletedGame =
+        game.status === "completed"
+        && !game.hiddenAt
+        && storedGameVisibility(game.config) === "public";
       let result: Awaited<ReturnType<typeof readGamePresentation>>;
-      if (game.status === "completed") {
+      if (isPublicCompletedGame) {
         const fullPresentation = await buildAndWriteCompletedGameViewProjection(
           db,
           game,
           "presentation",
           async (readDb) => {
             const built = await readGamePresentation(readDb, idOrSlug, 0);
-            const shouldCache = await isCompletedGameAudioSettled(readDb, game);
-            settledCacheable = Boolean(built) && shouldCache;
+            const audioSettled = await isCompletedGameAudioSettled(readDb, game);
+            const shouldCache = audioSettled && (built === null || built.finished);
+            settledCacheable = Boolean(built && built.finished) && audioSettled;
             return { payload: built, shouldCache };
           },
           storeOptions,
@@ -1803,7 +1808,7 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
           result = null;
         } else {
           const sliced = sliceCompletedGamePresentation(fullPresentation, afterSequence);
-          result = sliced ?? (await readGamePresentation(db, idOrSlug, afterSequence));
+          result = sliced ?? (afterSequence === 0 ? fullPresentation : await readGamePresentation(db, idOrSlug, afterSequence));
         }
       } else {
         result = await readGamePresentation(db, idOrSlug, afterSequence);
@@ -1894,8 +1899,12 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
       let settledCacheable = false;
+      const isPublicCompletedGame =
+        game.status === "completed"
+        && !game.hiddenAt
+        && storedGameVisibility(game.config) === "public";
       let frames: Awaited<ReturnType<typeof getGameWatchReplayFrames>>;
-      if (game.status === "completed") {
+      if (isPublicCompletedGame) {
         const fullFrames = await buildAndWriteCompletedGameViewProjection(
           db,
           game,
