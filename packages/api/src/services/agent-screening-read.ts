@@ -6,7 +6,7 @@ import {
   SCREENING_MODERATION_MODEL,
   SCREENING_POLICY_VERSION,
 } from "./agent-screening-policy.js";
-import { screeningResponseMetadata } from "./agent-screening-provider.js";
+import { sanitizeScreeningErrorDetail, screeningResponseMetadata } from "./agent-screening-provider.js";
 
 /** Caller must authorize the exact review/route before reading its assessment. */
 export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
@@ -42,7 +42,13 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
         ? await readJson(attempt.response)
         : null;
       const evidence = envelope?.evidence as
-        | { status?: unknown; body?: unknown }
+        | {
+            status?: unknown;
+            body?: unknown;
+            transportError?: unknown;
+            errorStatus?: unknown;
+            errorCode?: unknown;
+          }
         | undefined;
       const metadata =
         typeof evidence?.status === "number" &&
@@ -51,7 +57,21 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
               status: evidence.status,
               body: evidence.body,
             })
-          : { httpStatus: null, providerCode: null, refusal: null };
+          : {
+              httpStatus:
+                typeof evidence?.errorStatus === "number"
+                  ? evidence.errorStatus
+                  : null,
+              providerCode:
+                typeof evidence?.errorCode === "string" &&
+                evidence.errorCode.trim()
+                  ? evidence.errorCode.trim()
+                  : null,
+              refusal: null,
+              errorDetail: sanitizeScreeningErrorDetail(
+                evidence?.transportError,
+              ),
+            };
       return {
         stage: attempt.stage,
         ordinal: attempt.ordinal,
@@ -109,6 +129,19 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
       recordedModels.filter((model): model is string => model !== null),
     ),
   ];
+  const operationByAttemptId = new Map(
+    attempts.map((attempt, index) => [attempt.id, operations[index]!]),
+  );
+  let failureDetail: string | null = null;
+  if (job.failureCode !== null) {
+    for (let index = orderedAttempts.length - 1; index >= 0; index -= 1) {
+      const operation = operationByAttemptId.get(orderedAttempts[index]!.id);
+      if (operation && operation.outcome !== "accepted" && operation.errorDetail) {
+        failureDetail = operation.errorDetail;
+        break;
+      }
+    }
+  }
   return {
     id: job.id,
     mode:
@@ -127,6 +160,7 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
     result: job.result,
     safetySignals,
     failureCode: job.failureCode,
+    failureDetail,
     createdAt: job.createdAt,
     finishedAt: job.finishedAt,
     assessmentScope: operations.some(

@@ -38,11 +38,20 @@ type Screening = {
   policyVersion: string;
   models: string[];
   failureCode: string | null;
+  failureDetail?: string | null;
   finishedAt: string | null;
   recommendation: "no_concern" | "review" | "inconclusive" | null;
   assessmentScope: "full" | "collusion_only";
   safetyRefused: boolean;
-  attempts: { stage: string; ordinal: number; outcome: string | null; httpStatus: number | null; providerCode: string | null; refusal: string | null }[];
+  attempts: {
+    stage: string;
+    ordinal: number;
+    outcome: string | null;
+    httpStatus: number | null;
+    providerCode: string | null;
+    refusal: string | null;
+    errorDetail?: string | null;
+  }[];
   result: { recommendation: "no_concern" | "review" | "inconclusive"; summary: string; findings: { category: string; source: "text" | "image"; field: string; quote: string; assetHash: string; explanation: string }[] } | null;
   safetySignals: { model: string; flagged: boolean; categories: Record<string, boolean>; scores: Record<string, number> } | null;
 };
@@ -115,6 +124,36 @@ const REASON_PRESETS = [
 const button = "influence-button-secondary min-h-10 rounded-lg px-3.5 py-2 text-sm disabled:opacity-40";
 const primaryApproveButton = "min-h-11 rounded-lg border border-emerald-400/40 bg-emerald-600/25 px-4 py-2 text-sm font-medium text-emerald-100 hover:bg-emerald-600/35 disabled:opacity-40";
 const dangerRemoveButton = "min-h-11 rounded-lg border border-red-400/45 bg-red-600/25 px-4 py-2 text-sm font-medium text-red-100 hover:bg-red-600/35 disabled:opacity-40";
+
+const SCREENING_FAILURE_SUMMARIES: Record<string, string> = {
+  provider_auth_failed: "Provider authentication failed",
+  transport_uncertain: "Provider request failed before a response was confirmed",
+  rate_limit: "Provider rate limit reached",
+  provider_timeout: "Provider request timed out",
+  transport_timeout: "Provider request timed out",
+  service_error: "Provider service error",
+  request_error: "Provider rejected the screening request",
+  malformed_output: "Provider returned an unusable assessment",
+  incomplete_output: "Provider returned an incomplete assessment",
+  retries_exhausted: "Provider retries exhausted",
+  refusal: "Provider refused the screening assessment",
+  interrupted: "Screening worker was interrupted",
+  interrupted_dispatch: "Screening worker stopped before receiving a provider response",
+  lease_lost: "Screening worker lease expired",
+  image_integrity: "Submitted image failed integrity verification",
+  invalid_assets: "Submitted asset references were invalid",
+  snapshot_integrity: "Submission snapshot failed integrity verification",
+  evidence_unavailable: "Submission evidence could not be loaded",
+  evidence_or_execution_failed: "Screening failed unexpectedly",
+  publication_failed: "Screening finished, but automatic publication failed",
+  publication_roster_conflict: "Screening finished, but roster limit blocked automatic publication",
+  publication_ancestor_review: "Screening finished, but an earlier revision still requires review",
+  publication_reserved_name: "Screening finished, but a reserved name blocked automatic publication",
+};
+
+export function screeningFailureSummary(failureCode: string): string | null {
+  return SCREENING_FAILURE_SUMMARIES[failureCode] ?? null;
+}
 
 function formatShortDate(value?: string) {
   if (!value) return "";
@@ -412,7 +451,15 @@ function ScreeningOverview({ data }: { data: ScreeningOverviewData }) {
           <p className="mt-1 text-xs text-white/60">No screening failures recorded.</p>
         ) : (
           <ul className="mt-1 space-y-1 text-xs">
-            {data.failures.map(failure => <li key={failure.code} className="break-words"><code>{failure.code}</code>: {failure.count}</li>)}
+            {data.failures.map(failure => {
+              const summary = screeningFailureSummary(failure.code);
+              return (
+                <li key={failure.code} className="break-words">
+                  <code>{failure.code}</code>: {failure.count}
+                  {summary ? <span className="text-white/60"> · {summary}</span> : null}
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
@@ -444,7 +491,19 @@ export function AgentScreening({ screening, latest, reviewId }: { screening: Scr
       {!latest && <p className="mt-2 text-sm text-amber-200">This is an older submission. Findings apply only to the revision shown.</p>}
       {!screening ? <p className="mt-2 text-sm text-white/65">Not yet queued for screening (pre-AI submission).</p> : <>
         {screening.safetyRefused && <p className="mt-2 text-sm text-amber-200">A provider refused the safety assessment. Human review is recommended; offensive content and the image have not been cleared. This submission remains held for moderation.</p>}
-        {screening.failureCode && <p className="mt-1 text-sm text-red-200">Screening could not finish ({screening.failureCode}). Review the submission manually.</p>}
+        {screening.failureCode && (
+          <div role="alert" className="mt-2 rounded-lg border border-red-400/35 bg-red-950/25 p-3 text-sm text-red-100">
+            <p>
+              <span className="font-medium">{screeningFailureSummary(screening.failureCode) ?? "Screening could not finish"}</span>
+              {" "}
+              <code className="rounded bg-black/30 px-1.5 py-0.5 text-xs text-red-200">{screening.failureCode}</code>
+            </p>
+            {screening.failureDetail && (
+              <p className="mt-1.5 break-words font-mono text-xs text-red-200/90">{screening.failureDetail}</p>
+            )}
+            <p className="mt-1 text-xs text-red-200/75">Review the submission manually.</p>
+          </div>
+        )}
         {screening.result && <>
           {screening.assessmentScope === "collusion_only" && <p className="mt-2 text-sm font-medium">Text-only collusion result: {labels[screening.result.recommendation]}</p>}
           <p className="mt-2 whitespace-pre-wrap break-words text-sm">{screening.result.summary}</p>
@@ -497,11 +556,16 @@ export function AgentScreening({ screening, latest, reviewId }: { screening: Scr
                 <thead><tr><th>Operation</th><th>Attempt</th><th>HTTP</th><th>Outcome / code</th></tr></thead>
                 <tbody>
                   {screening.attempts.map(attempt => (
-                    <tr key={`${attempt.stage}:${attempt.ordinal}`}>
+                    <tr key={`${attempt.stage}:${attempt.ordinal}`} className="align-top">
                       <td>{attempt.stage}</td>
                       <td>{attempt.ordinal}</td>
                       <td>{attempt.httpStatus ?? "—"}</td>
-                      <td>{attempt.outcome ?? "Pending"}{attempt.refusal ? ` · ${attempt.refusal}` : attempt.providerCode ? ` · ${attempt.providerCode}` : ""}</td>
+                      <td>
+                        <div>{attempt.outcome ?? "Pending"}{attempt.refusal ? ` · ${attempt.refusal}` : attempt.providerCode ? ` · ${attempt.providerCode}` : ""}</div>
+                        {attempt.errorDetail && (
+                          <p className="mt-0.5 break-words font-mono text-[11px] text-red-200/85">{attempt.errorDetail}</p>
+                        )}
+                      </td>
                     </tr>
                   ))}
                 </tbody>

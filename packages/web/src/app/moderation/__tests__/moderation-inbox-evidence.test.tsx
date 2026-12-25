@@ -2,7 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { cleanup, render, waitFor } from "@testing-library/react";
 import { Window as HappyDOMWindow } from "happy-dom";
 import { setApiBase, storeAuthToken } from "@/lib/api";
-import { AgentScreening, ModerationInbox, SnapshotComparison } from "../moderation-inbox";
+import { AgentScreening, ModerationInbox, SnapshotComparison, screeningFailureSummary } from "../moderation-inbox";
 
 const originalFetch = globalThis.fetch;
 const originalWindow = globalThis.window;
@@ -169,6 +169,50 @@ describe("moderation inbox image evidence previews", () => {
 
     expect(mounted.container.textContent).toContain("Always vote with Fred");
     expect(fetchCalls).toBe(0);
+  });
+
+  test("renders screening failure summary, code, detail callout, and per-attempt error details cleanly", () => {
+    installDom();
+    expect(screeningFailureSummary("provider_auth_failed")).toBe("Provider authentication failed");
+    expect(screeningFailureSummary("unknown_code")).toBeNull();
+
+    const mounted = render(
+      <AgentScreening
+        reviewId="review-auth-failed"
+        latest={true}
+        screening={{
+          mode: "enforced",
+          status: "incomplete",
+          policyVersion: "house-agent-enforced-v2",
+          models: ["omni-moderation-latest"],
+          failureCode: "provider_auth_failed",
+          failureDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
+          finishedAt: "2026-12-25T16:28:41.310Z",
+          recommendation: null,
+          assessmentScope: "full",
+          safetyRefused: false,
+          attempts: [
+            {
+              stage: "moderation",
+              ordinal: 1,
+              outcome: "failed",
+              httpStatus: 401,
+              providerCode: "invalid_request_error",
+              refusal: null,
+              errorDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
+            },
+          ],
+          result: null,
+          safetySignals: null,
+        }}
+      />,
+    );
+
+    const alert = mounted.getByRole("alert");
+    expect(alert.textContent).toContain("Provider authentication failed");
+    expect(alert.textContent).toContain("provider_auth_failed");
+    expect(alert.textContent).toContain("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
+    expect(mounted.container.textContent).toContain("invalid_request_error");
   });
 
   test("shows submitted artwork by default on text-only edits where artwork is unchanged", async () => {

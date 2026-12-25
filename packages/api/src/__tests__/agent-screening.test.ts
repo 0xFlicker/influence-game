@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import sharp from "sharp";
+import { AwsOidcAuthError } from "@influence/engine/aws-oidc-auth";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { testPayloadStore } from "./payload-test-store.js";
@@ -614,6 +615,99 @@ describe("screening policy contracts", () => {
     expect(JSON.stringify(p.calls[0]!.request)).not.toContain("data:image/png");
     expect(JSON.stringify(p.calls[1]!.request)).not.toContain("data:image/png");
     expect(JSON.stringify(p.calls[1]!.request.input)).not.toContain("priorModeratorDecisions");
+  });
+  test("classifies pre-dispatch OpenAI OIDC auth failures as provider_auth_failed, preserves them on recovery, and surfaces safe details", async () => {
+    const created = await create("Play fairly.");
+    const job = await run({
+      async invoke() {
+        throw new AwsOidcAuthError("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)", {
+          status: 401,
+          code: "invalid_request_error",
+          beforeProviderDispatch: true,
+        });
+      },
+    });
+    expect(job).toMatchObject({ status: "incomplete", failureCode: "provider_auth_failed", recommendation: null });
+    const read = (await readAgentScreening(db, created.profile.latestContentRevisionId!))!;
+    expect(read.failureCode).toBe("provider_auth_failed");
+    expect(read.failureDetail).toBe("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
+    expect(read.attempts).toEqual([
+      {
+        stage: "moderation",
+        ordinal: 1,
+        outcome: "failed",
+        httpStatus: 401,
+        providerCode: "invalid_request_error",
+        refusal: null,
+        errorDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
+      },
+    ]);
+
+    // Simulate crash recovery after the auth failure attempt was persisted before job finalization
+    await db.update(schema.agentScreenings).set({ status: "pending", failureCode: null, finishedAt: null, owner: null, leaseUntil: null }).where(eq(schema.agentScreenings.id, job.id));
+    const recoveredProvider = provider(JSON.stringify(clear));
+    const recovered = await run(recoveredProvider.impl);
+    expect(recoveredProvider.calls).toHaveLength(0);
+    expect(recovered).toMatchObject({ status: "incomplete", failureCode: "provider_auth_failed" });
+  });
+  test("treats pre-dispatch aborted OIDC auth errors as interrupted rather than provider_auth_failed", async () => {
+    await create("Play fairly.");
+    const job = await run({
+      async invoke() {
+        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+          beforeProviderDispatch: true,
+          aborted: true,
+        });
+      },
+    });
+    expect(job).toMatchObject({ status: "incomplete", failureCode: "interrupted" });
+  });
+  test("surfaces failure details retroactively for legacy transportError payloads and redacts credentials from provider error messages", async () => {
+    const legacy = await create("Historical transport error.");
+    const [legacyJob] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, legacy.profile.latestContentRevisionId!));
+    await db.insert(schema.agentScreeningAttempts).values({
+      id: randomUUID(),
+      screeningId: legacyJob!.id,
+      stage: "moderation",
+      ordinal: 1,
+      request: await storeJson({ schemaVersion: 1, evidence: { model: "omni-moderation-latest" } }),
+      response: await storeJson({ schemaVersion: 1, evidence: { transportError: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)" } }),
+      outcome: "failed",
+    });
+    await db.update(schema.agentScreenings).set({ status: "incomplete", failureCode: "transport_uncertain" }).where(eq(schema.agentScreenings.id, legacyJob!.id));
+    const legacyRead = (await readAgentScreening(db, legacy.profile.latestContentRevisionId!))!;
+    expect(legacyRead.failureCode).toBe("transport_uncertain");
+    expect(legacyRead.failureDetail).toBe("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
+    expect(legacyRead.attempts[0]).toMatchObject({
+      httpStatus: null,
+      providerCode: null,
+      errorDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
+    });
+
+    const httpErr = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "HTTP Error Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    const httpJob = await run({
+      async invoke() {
+        return {
+          status: 400,
+          body: JSON.stringify({
+            error: {
+              type: "invalid_request_error",
+              code: null,
+              message: "Rejected header Authorization: Bearer super-secret-token-xyz on image input",
+            },
+          }),
+        };
+      },
+    });
+    expect(httpJob).toMatchObject({ status: "incomplete", failureCode: "request_error" });
+    const httpRead = (await readAgentScreening(db, httpErr.profile.latestContentRevisionId!))!;
+    expect(httpRead.failureDetail).toContain("Bearer [REDACTED]");
+    expect(httpRead.failureDetail).not.toContain("super-secret-token-xyz");
+    expect(httpRead.attempts[0]).toMatchObject({
+      httpStatus: 400,
+      providerCode: "invalid_request_error",
+      errorDetail: httpRead.failureDetail,
+    });
   });
   test("malformed moderation responses and provider failures are never clearance", () => {
     for (const value of [{}, { model: "omni", results: [] }, { model: "omni", results: [{ flagged: false, categories: {}, category_scores: {} }] }]) {

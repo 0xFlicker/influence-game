@@ -1,4 +1,5 @@
 import { operationalError } from "@influence/engine/operational-errors";
+import { AwsOidcAuthError } from "@influence/engine/aws-oidc-auth";
 import { randomUUID } from "node:crypto";
 import { and, asc, desc, eq, inArray, isNull, ne, or, sql } from "drizzle-orm";
 import sharp from "sharp";
@@ -9,7 +10,7 @@ import { sha256StableJson } from "./stable-hash.js";
 import { SCREENING_POLICY_VERSION, validateScreeningRecommendation, type PriorModeratorDecision } from "./agent-screening-policy.js";
 import { publishScreenedAgent, reconcileScreenedAgents } from "./agent-screening-publication.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
-import { buildScreeningRequest, decodeScreeningResponse, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
+import { buildScreeningRequest, decodeScreeningResponse, sanitizeScreeningErrorDetail, ScreeningFailure, type ScreeningImage, type ScreeningProvider, type ScreeningResponse, type ScreeningStage } from "./agent-screening-provider.js";
 import { resolveUserProviderSafetyId } from "./provider-safety-id.js";
 
 const jobs = schema.agentScreenings, attempts = schema.agentScreeningAttempts;
@@ -37,8 +38,17 @@ function sanitized(value: unknown) {
   return JSON.parse(prepareOwnerLearningDurableValue(value).body) as Record<string, unknown>;
 }
 function retainedResponse(envelope: Record<string, unknown>): ScreeningResponse {
-  const evidence = envelope.evidence as Partial<ScreeningResponse> | undefined;
-  if (!evidence || typeof evidence.status !== "number" || typeof evidence.body !== "string") throw new ScreeningFailure("transport_uncertain");
+  const evidence = envelope.evidence as (Partial<ScreeningResponse> & {
+    errorKind?: unknown;
+    transportError?: unknown;
+  }) | undefined;
+  if (!evidence || typeof evidence.status !== "number" || typeof evidence.body !== "string") {
+    const detail = sanitizeScreeningErrorDetail(evidence?.transportError) ?? undefined;
+    if (evidence?.errorKind === "provider_auth") {
+      throw new ScreeningFailure("provider_auth_failed", false, detail);
+    }
+    throw new ScreeningFailure("transport_uncertain", false, detail);
+  }
   return { status: evidence.status, body: evidence.body };
 }
 
@@ -62,15 +72,34 @@ async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request:
         if (!owned || signal.aborted) throw new ScreeningFailure("lease_lost");
         [attempt] = await tx.insert(attempts).values({ id: randomUUID(), screeningId: job.id, stage, ordinal, request: requestObject }).returning();
       });
+      await assertLease(db, job, signal);
       let response: ScreeningResponse;
       try {
-        await assertLease(db, job, signal);
         response = await provider.invoke(stage, request, AbortSignal.any([signal, AbortSignal.timeout(90_000)]));
       } catch (error) {
+        if (error instanceof AwsOidcAuthError) {
+          if (error.aborted) {
+            throw new ScreeningFailure("interrupted");
+          }
+          const detail = sanitizeScreeningErrorDetail(error.message) ?? "Provider authentication failed";
+          const evidence = await storeJson(sanitized({
+            transportError: detail,
+            errorKind: "provider_auth",
+            errorStatus: typeof error.status === "number" ? error.status : null,
+            errorCode: typeof error.code === "string" && error.code.trim()
+              ? error.code.trim()
+              : typeof error.errorKind === "string" && error.errorKind.trim()
+                ? error.errorKind.trim()
+                : null,
+          }));
+          await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
+          throw new ScreeningFailure("provider_auth_failed", false, detail);
+        }
         // Persist uncertainty before stopping; even a timeout may have incurred usage.
-        const evidence = await storeJson(sanitized({ transportError: error instanceof Error ? error.message : "Transport failed" }));
+        const detail = sanitizeScreeningErrorDetail(error instanceof Error ? error.message : null) ?? "Transport failed";
+        const evidence = await storeJson(sanitized({ transportError: detail }));
         await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
-        throw new ScreeningFailure("transport_uncertain");
+        throw new ScreeningFailure("transport_uncertain", false, detail);
       }
       // A storage failure stops the entire job before another call. Late evidence may be
       // appended to this attempt, but only the current lease can publish the assessment.
@@ -342,8 +371,15 @@ export async function executeAgentScreening(
     finished = completedRows.length > 0;
   } catch (error) {
     const failureCode = error instanceof ScreeningFailure ? error.code : "evidence_or_execution_failed";
+    const failureDetail = error instanceof ScreeningFailure
+      ? sanitizeScreeningErrorDetail(error.detail)
+      : sanitizeScreeningErrorDetail(error instanceof Error ? error.message : null);
     await db.update(jobs).set({ status: "incomplete", failureCode, finishedAt: sql`now()`, owner: null, leaseUntil: null }).where(liveLease(job));
-    console.warn("[agent-screening] Assessment incomplete", { screeningId: job.id, failureCode });
+    console.warn("[agent-screening] Assessment incomplete", {
+      screeningId: job.id,
+      failureCode,
+      ...(failureDetail ? { failureDetail } : {}),
+    });
     return;
   }
 
