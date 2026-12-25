@@ -221,6 +221,22 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     const unitClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    let user1StandaloneQuotaFetches = 0;
+    let otherUserStandaloneQuotaFetches = 0;
+    await unitClient.fetchQuery({
+      queryKey: ["agent-roster-quota", "user-1"],
+      queryFn: async () => {
+        user1StandaloneQuotaFetches += 1;
+        return freeQuota5;
+      },
+    });
+    await unitClient.fetchQuery({
+      queryKey: ["agent-roster-quota", "other-user"],
+      queryFn: async () => {
+        otherUserStandaloneQuotaFetches += 1;
+        return freeQuota5;
+      },
+    });
     const invalidatedTuples: unknown[][] = [];
     const origInvalidate = unitClient.invalidateQueries.bind(unitClient);
     unitClient.invalidateQueries = ((filters?: { queryKey?: readonly unknown[] }) => {
@@ -248,6 +264,8 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     const viewport = desktopView.getByTestId("roster-limit-cast-viewport");
     expect(viewport.getAttribute("role")).toBe("region");
     const nestedArchiveBtn = desktopView.getByLabelText("Archive Competitor 1");
+    // F-006: grandfathered multi-archive tooltip does not promise an immediate free slot
+    expect(nestedArchiveBtn.getAttribute("title")).toBe("Archive Competitor 1");
     fireEvent.keyDown(nestedArchiveBtn, { key: "ArrowRight" });
     expect(desktopView.getByTestId("roster-limit-agent-agent-1")).toBeTruthy();
     expect(desktopView.queryByTestId("roster-limit-agent-agent-4")).toBeNull();
@@ -279,10 +297,18 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       expect(desktopView.getByText("Archiving…")).toBeTruthy();
     });
 
-    // Simulate browser Escape key (`cancel` event) while archive request is pending
+    // Simulate browser Escape key (cancelable + Chromium 3rd-Escape noncancelable cancel + forced close) while pending
     const cancelEvent = new Event("cancel", { cancelable: true });
     dialog.dispatchEvent(cancelEvent);
     expect(cancelEvent.defaultPrevented).toBe(true);
+    expect(dialog.hasAttribute("open")).toBe(true);
+    expect(dialog.getAttribute("closedby")).toBe("none");
+
+    const nonCancelableEscape = new Event("cancel", { cancelable: false });
+    dialog.dispatchEvent(nonCancelableEscape);
+    dialog.removeAttribute("open");
+    dialog.dispatchEvent(new Event("close"));
+    // Non-dismissible dialog must immediately re-open rather than staying stranded closed
     expect(dialog.hasAttribute("open")).toBe(true);
 
     // Server returns 409 conflict -> dialog remains open with error visible and allows retry
@@ -296,7 +322,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     });
     expect(dialog.hasAttribute("open")).toBe(true);
 
-    // Retry DELETE and succeed -> exact account-scoped query keys invalidated
+    // Retry DELETE and succeed -> exact account-scoped quota refetch + cast/collection invalidation (other-user untouched)
     deleteHandler = null;
     fireEvent.click(desktopView.getByText("Archive agent"));
     await waitFor(() => {
@@ -309,6 +335,8 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
         ),
       ).toBeTruthy();
     });
+    expect(user1StandaloneQuotaFetches).toBe(2);
+    expect(otherUserStandaloneQuotaFetches).toBe(1);
     expect(invalidatedTuples).toContainEqual(["agent-roster-limit-cast", "user-1"]);
     expect(invalidatedTuples).toContainEqual(["agent-collection", "user-1"]);
 
@@ -417,6 +445,19 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     const integrationClient = new QueryClient({
       defaultOptions: { queries: { retry: false } },
     });
+    const otherAccountQuota: AgentRosterQuota = {
+      activeCount: 9,
+      limit: 10,
+      remaining: 1,
+      canCreate: true,
+      unlimited: false,
+      planId: "game_master",
+      grandfatheredOverLimit: false,
+    };
+    integrationClient.setQueryData(
+      ["agent-roster-quota", "other-user"],
+      otherAccountQuota,
+    );
     const parentView = render(
       <QueryClientProvider client={integrationClient}>
         <InfluenceAuthContext.Provider value={authState}>
@@ -431,8 +472,12 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       expect(parentView.getByLabelText("Archive Competitor 3")).toBeTruthy();
     });
     expect(parentView.queryByTestId("mock-agent-form")).toBeNull();
+    expect(
+      integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "user-1"])
+        ?.activeCount,
+    ).toBe(3);
 
-    // Archive 1st agent (3 -> 2): stays blocked on stage at 2 of 2!
+    // Archive 1st agent (3 -> 2): stays blocked on stage at 2 of 2, and other-user quota cache stays isolated!
     fireEvent.click(parentView.getByLabelText("Archive Competitor 3"));
     expect(parentView.getByText(/still need to archive 1 more agent/i)).toBeTruthy();
     fireEvent.click(parentView.getByText("Archive agent"));
@@ -440,6 +485,17 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       expect(parentView.getByText(/Agent Roster · 2 of 2 free slots/i)).toBeTruthy();
     });
     expect(parentView.queryByTestId("mock-agent-form")).toBeNull();
+    expect(
+      integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "user-1"])
+        ?.activeCount,
+    ).toBe(2);
+    expect(
+      integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "other-user"]),
+    ).toEqual(otherAccountQuota);
+    // At exact 2/2 limit, tooltip accurately promises freeing a slot
+    expect(
+      parentView.getByLabelText("Archive Competitor 2").getAttribute("title"),
+    ).toBe("Archive Competitor 2 to free a slot");
 
     // Archive 2nd agent (2 -> 1), but simulate quota refresh failure (F-002)!
     shouldFailQuota = true;
@@ -461,13 +517,40 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     ).toBe(true);
     expect(parentView.queryByTestId("mock-agent-form")).toBeNull();
 
-    // Recover quota refresh -> AgentCreateContent immediately transitions into AgentForm!
-    shouldFailQuota = false;
-    fireEvent.click(parentView.getByText("Retry quota check"));
-    await waitFor(() => {
-      expect(parentView.getByTestId("mock-agent-form")).toBeTruthy();
+    // F-002 remount check: navigate away & return while quota query is still failing -> recovery protection MUST persist!
+    await act(async () => {
+      parentView.unmount();
     });
-    expect(parentView.queryByText("Your roster is full")).toBeNull();
+    const remountedView = render(
+      <QueryClientProvider client={integrationClient}>
+        <InfluenceAuthContext.Provider value={authState}>
+          <AgentCreateContent />
+        </InfluenceAuthContext.Provider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(
+        remountedView.getByText(/couldn’t refresh your latest roster quota/i),
+      ).toBeTruthy();
+      expect(
+        (remountedView.getByLabelText("Archive Competitor 1") as HTMLButtonElement).disabled,
+      ).toBe(true);
+    });
+
+    // Recover quota refresh after remount -> AgentCreateContent immediately transitions into AgentForm!
+    shouldFailQuota = false;
+    fireEvent.click(remountedView.getByText("Retry quota check"));
+    await waitFor(() => {
+      expect(remountedView.getByTestId("mock-agent-form")).toBeTruthy();
+    });
+    expect(remountedView.queryByText("Your roster is full")).toBeNull();
+    expect(
+      integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "user-1"])
+        ?.canCreate,
+    ).toBe(true);
+    expect(
+      integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "other-user"]),
+    ).toEqual(otherAccountQuota);
 
     await act(async () => {
       cleanup();
