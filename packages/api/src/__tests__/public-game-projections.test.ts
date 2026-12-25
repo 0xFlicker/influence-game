@@ -8177,13 +8177,17 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       //     (both for best-effort in-process warming and retryable durable worker warming).
       let stallControlledFetch = true;
       let controlledFetchAttempts = 0;
+      let controlledFetchAborts = 0;
       globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
         const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
         if (url === controlledAvatarUrl) {
           controlledFetchAttempts += 1;
           if (stallControlledFetch) {
             return new Promise<Response>((_resolve, reject) => {
-              const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+              const onAbort = () => {
+                controlledFetchAborts += 1;
+                reject(new DOMException("Aborted", "AbortError"));
+              };
               if (init?.signal?.aborted) {
                 onAbort();
                 return;
@@ -8208,59 +8212,99 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       const bestEffortMerged = await warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
         store,
         skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
-        budgetMs: 400,
-        perSlotTimeoutMs: 400,
+        budgetMs: 600,
+        perSlotTimeoutMs: 600,
       });
       expect(bestEffortMerged).toBe(true);
       expect(controlledFetchAttempts).toBe(1);
+      expect(controlledFetchAborts).toBe(1);
       const bestEffortRaw = await store.get(
         PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
       );
-      expect(
-        Object.keys(
-          (JSON.parse(bestEffortRaw!.body) as { payload: Record<string, unknown> }).payload,
-        ),
-      ).toEqual(["portrait:player-1"]);
+      const bestEffortPayload = (
+        JSON.parse(bestEffortRaw!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(bestEffortPayload)).toEqual(["portrait:player-1"]);
+      expect(bestEffortPayload["portrait:player-1"]).toMatchObject({
+        storage: "private-payload-v1",
+        codec: "binary",
+      });
 
       // Durable worker warm (`throwOnIncomplete: true`): merges slot 1 AND throws for SQS retry;
-      // subsequent retry skips already-cached slot 1 and fills slot 2 once healthy.
+      // subsequent retry skips already-cached slot 1 (only 1 image upload) and fills slot 2 once healthy.
       await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
       await expect(
         warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
           store,
           skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
-          budgetMs: 400,
-          perSlotTimeoutMs: 400,
+          budgetMs: 600,
+          perSlotTimeoutMs: 600,
           throwOnIncomplete: true,
         }),
       ).rejects.toThrow(/Card portrait warm incomplete for gilded-alibi/);
+      expect(controlledFetchAttempts).toBe(2);
+      expect(controlledFetchAborts).toBe(2);
       const durablePartialRaw = await store.get(
         PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
       );
-      expect(
-        Object.keys(
-          (JSON.parse(durablePartialRaw!.body) as { payload: Record<string, unknown> }).payload,
-        ),
-      ).toEqual(["portrait:player-1"]);
+      const durablePartialPayload = (
+        JSON.parse(durablePartialRaw!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(durablePartialPayload)).toEqual(["portrait:player-1"]);
+      const preservedPlayer1Ref = durablePartialPayload["portrait:player-1"];
+      expect(preservedPlayer1Ref).toMatchObject({
+        storage: "private-payload-v1",
+        codec: "binary",
+      });
 
       stallControlledFetch = false;
-      const durableRetryMerged = await warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
-        store,
-        skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
-        budgetMs: 2_000,
-        perSlotTimeoutMs: 1_000,
-        throwOnIncomplete: true,
+      let retryImagePutCalls = 0;
+      setPayloadObjectStoreForTests({
+        async putIfAbsent(key, bytes, contentType) {
+          retryImagePutCalls += 1;
+          return testPayloadStore.putIfAbsent(key, bytes, contentType);
+        },
+        get: (key) => testPayloadStore.get(key),
       });
-      expect(durableRetryMerged).toBe(true);
+      try {
+        const durableRetryMerged = await warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
+          store,
+          skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
+          budgetMs: 2_000,
+          perSlotTimeoutMs: 1_000,
+          throwOnIncomplete: true,
+        });
+        expect(durableRetryMerged).toBe(true);
+      } finally {
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+      expect(retryImagePutCalls).toBe(1);
+      expect(controlledFetchAttempts).toBe(3);
+      expect(controlledFetchAborts).toBe(2);
       const durableFullRaw = await store.get(
         PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
       );
-      expect(
-        Object.keys(
-          (JSON.parse(durableFullRaw!.body) as { payload: Record<string, unknown> }).payload,
-        ).sort(),
-      ).toEqual(["portrait:player-1", "portrait:player-2"]);
+      const durableFullPayload = (
+        JSON.parse(durableFullRaw!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(durableFullPayload).sort()).toEqual([
+        "portrait:player-1",
+        "portrait:player-2",
+      ]);
+      expect(durableFullPayload["portrait:player-1"]).toEqual(preservedPlayer1Ref);
+      expect(durableFullPayload["portrait:player-2"]).toMatchObject({
+        storage: "private-payload-v1",
+        codec: "binary",
+      });
       globalThis.fetch = prevFetch;
+      for (const playerId of ["player-1", "player-2"] as const) {
+        const reservedHit = await zeroDbEntriesApp.request(
+          `http://localhost/api/game-entries/gilded-alibi/card/portrait/${playerId}?kind=portrait`,
+        );
+        expect(reservedHit.status).toBe(200);
+        expect(reservedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(reservedHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      }
 
       // Restore SQS queue URL for worker transition checks below.
       process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
