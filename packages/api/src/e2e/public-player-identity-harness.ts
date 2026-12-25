@@ -35,6 +35,8 @@ interface IdentityFixture {
   publicId: string;
   walletAddress: string;
   completeJwt: string;
+  gamerNoPermsJwt: string;
+  gamerManagementJwt: string;
   requiredJwt: string;
   noQueueJwt: string;
   deferrableJwt: string;
@@ -236,6 +238,14 @@ async function seedIdentityFixture(db: DrizzleDB): Promise<IdentityFixture> {
     publicId: completePublicId,
     walletAddress: complete.wallet.address,
     completeJwt: complete.jwt,
+    gamerNoPermsJwt: await createSessionToken(complete.userId, {
+      roles: ["gamer"],
+      permissions: [],
+    }),
+    gamerManagementJwt: await createSessionToken(complete.userId, {
+      roles: ["gamer"],
+      permissions: ["start_game", "fill_game", "stop_game", "hide_game"],
+    }),
     requiredJwt: await createSessionToken(required.userId, { legalAcceptance: null }),
     noQueueJwt: await createSessionToken(noQueue.userId, { legalAcceptance: null }),
     deferrableJwt: deferrable.jwt,

@@ -469,10 +469,10 @@ export function AuthenticationWrapper({
   if (presentation === "inline") {
     const inlineClassName = surface === "embedded"
       ? "house-auth-embedded ph-no-capture"
-      : "house-auth-panel ph-no-capture rounded-2xl p-4 shadow-2xl sm:p-5";
+      : "house-auth-panel ph-no-capture rounded-2xl p-3.5 shadow-2xl sm:p-5";
     return (
       <section aria-label="Authentication" className={inlineClassName}>
-        {primaryTabs && <div className="mb-4">{primaryTabs}</div>}
+        {primaryTabs && <div className="mb-3 sm:mb-4">{primaryTabs}</div>}
         <div className={surface === "embedded" ? "min-h-[16rem]" : "min-h-[20rem]"}>{panelBody}</div>
       </section>
     );

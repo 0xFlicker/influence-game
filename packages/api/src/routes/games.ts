@@ -24,6 +24,7 @@ import {
   FrontierSeatBillingError,
   isValidAuthorizedFrontierCredits,
   MAX_AUTHORIZED_FRONTIER_CREDITS,
+  parseCustomHostBilling,
   refundFrontierSeatOnLeaveInTransaction,
   refundFrontierSeatsOnGameCancelled,
 } from "../services/frontier-seat-billing.js";
@@ -253,6 +254,15 @@ export async function buildInfluenceGameDetailProjection(
     empowerRevoteVersion: resolveEmpowerRevoteVersion(config.empowerRevoteVersion),
     gameSchemaVersion: config.gameSchemaVersion ?? 1,
     seasonId: game.seasonId ?? undefined,
+    trackType: game.trackType,
+    hasCustomHost:
+      game.trackType === "custom" &&
+      Boolean(
+        config &&
+          typeof config === "object" &&
+          !Array.isArray(config) &&
+          parseCustomHostBilling(config as Record<string, unknown>),
+      ),
     season: competition
       ? {
           id: competition.season.id,

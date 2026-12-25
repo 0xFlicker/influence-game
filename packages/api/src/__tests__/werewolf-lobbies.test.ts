@@ -46,7 +46,7 @@ test("a saved lobby has durable public seats but no roles, game events, or worke
   const first = await joinWerewolfLobby(db, game.slug, "owner", "agent");
   expect(await joinWerewolfLobby(db, game.id, "owner", "agent")).toEqual(first);
   const lobby = await readWerewolfLobby(db, game.slug);
-  expect(lobby).toMatchObject({ status: "waiting", started: false, playerCount: 6, players: [{ id: first.playerId, name: "agent" }] });
+  expect(lobby).toMatchObject({ status: "waiting", started: false, playerCount: 6, trackType: "custom", hasCustomHost: false, players: [{ id: first.playerId, name: "agent" }] });
   expect(lobby.episode.cast).toEqual([{ id: first.playerId, name: "agent", avatarUrl: null, personaKey: "observer" }]);
   const listed = await (await createWerewolfRoutes(db).request("/api/werewolf")).json();
   expect(listed).toMatchObject([{ joinedPlayers: 1, episode: { cast: lobby.episode.cast } }]);

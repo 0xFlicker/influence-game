@@ -742,6 +742,32 @@ describe("serverless Aurora database wake middleware", () => {
     expect(isDeferredDatabaseWakePath("/api/billing/summary", null, "GET")).toBe(false);
   });
 
+  test("does not proactively wake Aurora on unauthenticated /api/account/next-actions probes", async () => {
+    let probes = 0;
+    const wake = createDatabaseWakeController(
+      {
+        async execute() {
+          probes += 1;
+          return [{ "?column?": 1 }];
+        },
+      } as unknown as Parameters<typeof createDatabaseWakeController>[0],
+      { enabled: true, initialDelayMs: 1, maxDelayMs: 2, sleep: async () => undefined },
+    );
+    const app = new Hono();
+    app.use("*", wake.middleware);
+    app.get("/api/account/next-actions", (c) => c.json({ error: "Unauthorized" }, 401));
+
+    const unauth = await app.request("http://localhost/api/account/next-actions");
+    expect(unauth.status).toBe(401);
+    expect(probes).toBe(0);
+
+    const authed = await app.request("http://localhost/api/account/next-actions", {
+      headers: { Authorization: "Bearer token" },
+    });
+    expect(authed.status).toBe(401);
+    expect(probes).toBe(1);
+  });
+
   test("configures Bun.serve idleTimeout for 60s Aurora cold wakes in api entrypoint", () => {
     const entry = readFileSync(path.resolve(import.meta.dir, "../index.ts"), "utf8");
     expect(entry).toContain("idleTimeout: 60");

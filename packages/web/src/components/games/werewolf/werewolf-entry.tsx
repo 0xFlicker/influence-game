@@ -293,6 +293,10 @@ export function WerewolfWaitingGame({ game, refresh, refreshError }: { game: Wer
       <CustomGameHostControls
         gameId={game.id}
         slug={game.slug}
+        enabled={
+          game.hasCustomHost ??
+          (game.trackType === undefined || game.trackType === "custom")
+        }
         onUpdated={refresh}
       />
       {error && <p role="alert" className="pre-show-notice">{error}</p>}
