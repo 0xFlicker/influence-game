@@ -12,7 +12,7 @@ import { isOrdinaryGameKind } from "@influence/engine/game-availability";
 import type { ProductionAudience } from "@influence/engine/production-moments";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { isCompletedGameAudioSettled } from "./audio-frontier.js";
-import { readGameCardCutoutSourceSignatures } from "./game-card-cutout.js";
+import { warmOpeningCastCardPortraits } from "./game-card-portraits.js";
 import {
   readEpisodeCast,
   readEpisodePresentations,
@@ -53,7 +53,6 @@ import {
 } from "../routes/games.js";
 import { buildCompletedSeasonReceiptsProjection } from "../routes/seasons.js";
 import { buildCompletedGameAssetsProjection } from "../routes/game-assets.js";
-import { renderGameCardPortraitPng } from "../routes/game-entries.js";
 import {
   buildCompletedInfluenceVisualProjection,
   collectInfluenceVisualArtifactIds,
@@ -63,7 +62,6 @@ import {
   buildPublicGameEntryMetadata,
   mergeCompletedGameViewMapProjection,
   PROJECTION_KEYS,
-  readCompletedGameViewProjection,
   writeCompletedGameViewProjection,
   type CompletedGameViewName,
   type PublicProjectionStore,
@@ -74,14 +72,12 @@ import {
   isCacheableCompletedGameResults,
   isCacheableCompletedPostgameMediaStatus,
   isCacheableIdlePublicNonCompletedGame,
-  mergePublicNonCompletedCardPortraitsToStore,
   purgePublicNonCompletedGameProjections,
-  readPublicNonCompletedCardPortraitsFromStore,
   withGameProjectionLock,
   writeCompletedGameIdIndexToStore,
   writePublicNonCompletedGameEntryToStore,
 } from "./public-game-projections.js";
-import { storeImage, type StoredPayload } from "./payload-storage.js";
+import type { StoredPayload } from "./payload-storage.js";
 
 export type WarmableGameRow = typeof schema.games.$inferSelect;
 export type PreloadedEpisodeCast = Awaited<ReturnType<typeof readEpisodeCast>> extends Map<string, infer T>
@@ -305,7 +301,8 @@ export async function warmCompletedGameProjections(
         "presentation",
         async (readDb) => {
           const built = await readGamePresentation(readDb, game.id, 0);
-          const shouldCache = await isCompletedGameAudioSettled(readDb, game);
+          const audioSettled = await isCompletedGameAudioSettled(readDb, game);
+          const shouldCache = audioSettled && (built === null || built.finished);
           if (shouldCache) counts.presentationsWritten += 1;
           return { payload: built, shouldCache };
         },
@@ -678,120 +675,8 @@ export async function warmCompletedGameProjections(
   const openingCast = gameCast.slice(0, 4);
   if (openingCast.length > 0) {
     await runStep("card-portraits", async () => {
-      const openingCastById = new Map(openingCast.map((member) => [member.id, member]));
-      const openingIds = openingCast.map((member) => member.id);
-      const [originalSeatRows, originalCutoutSigById] = await Promise.all([
-        game.gameKind === "influence"
-          ? db
-              .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-              .from(schema.gamePlayers)
-              .where(
-                and(
-                  eq(schema.gamePlayers.gameId, game.id),
-                  inArray(schema.gamePlayers.id, openingIds),
-                ),
-              )
-          : Promise.resolve([]),
-        readGameCardCutoutSourceSignatures(db, game, openingIds),
-      ]);
-      const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
-
-      const existingCardPortraits = await readCompletedGameViewProjection<Record<string, StoredPayload<Buffer> | null>>(
-        game.slug,
-        "card-portraits",
-        storeOptions,
-      );
-      const existingPayload = existingCardPortraits?.payload ?? {};
-      const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
-      for (const member of openingCast) {
-        for (const kind of ["portrait", "cutout"] as const) {
-          const portraitKey = `${kind}:${member.id}`;
-          if (Object.hasOwn(existingPayload, portraitKey)) continue;
-          try {
-            const png = await renderGameCardPortraitPng(db, game, member, kind);
-            nextEntries[portraitKey] = png ? await storeImage(png) : null;
-          } catch {
-            // Transient asset read error: leave uncached instead of pinning a false 404.
-          }
-        }
-      }
-      if (Object.keys(nextEntries).length > 0) {
-        const written = await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
-          db,
-          game,
-          "card-portraits",
-          async (existing, tx) => {
-            let changed = false;
-            const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
-            const freshCast = ((await readEpisodeCast(tx, [game])).get(game.id) ?? []).slice(0, 4);
-            const freshCastById = new Map(freshCast.map((m) => [m.id, m]));
-            const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
-            const [freshSeatRows, freshCutoutSigById] = hasCutoutEntry
-              ? await Promise.all([
-                  game.gameKind === "influence"
-                    ? tx
-                        .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-                        .from(schema.gamePlayers)
-                        .where(
-                          and(
-                            eq(schema.gamePlayers.gameId, game.id),
-                            inArray(schema.gamePlayers.id, openingIds),
-                          ),
-                        )
-                    : Promise.resolve([]),
-                  readGameCardCutoutSourceSignatures(tx, game, openingIds),
-                ])
-              : [[], new Map<string, string>()];
-            const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
-
-            for (const [key, value] of Object.entries(nextEntries)) {
-              if (Object.hasOwn(merged, key)) {
-                if (merged[key] !== null || value === null) continue;
-              }
-              const sep = key.indexOf(":");
-              const kind = key.slice(0, sep) as "portrait" | "cutout";
-              const memberId = key.slice(sep + 1);
-              const originalMember = openingCastById.get(memberId);
-              const freshMember = freshCastById.get(memberId);
-              if (
-                !originalMember
-                || !freshMember
-                || freshMember.name !== originalMember.name
-                || freshMember.avatarUrl !== originalMember.avatarUrl
-                || freshMember.personaKey !== originalMember.personaKey
-              ) {
-                continue;
-              }
-              if (kind === "cutout") {
-                const originalSig = originalCutoutSigById.get(memberId);
-                const freshSig = freshCutoutSigById.get(memberId);
-                if (originalSig === undefined || freshSig !== originalSig) {
-                  continue;
-                }
-                if (game.gameKind === "influence") {
-                  const originalPersona = originalSeatPersonaById.get(memberId);
-                  const freshPersona = freshSeatPersonaById.get(memberId);
-                  if (originalPersona === undefined || freshPersona !== originalPersona) {
-                    continue;
-                  }
-                }
-              }
-              if (value === null) {
-                try {
-                  if (await renderGameCardPortraitPng(tx, game, freshMember, kind)) continue;
-                } catch {
-                  continue;
-                }
-              }
-              merged[key] = value;
-              changed = true;
-            }
-            return changed ? merged : null;
-          },
-          storeOptions,
-        );
-        if (written) counts.cardPortraitMaps += 1;
-      }
+      const written = await warmOpeningCastCardPortraits(db, game, openingCast, storeOptions);
+      if (written) counts.cardPortraitMaps += 1;
     });
   }
 
@@ -1236,132 +1121,7 @@ export async function warmIdlePublicNonCompletedGameProjections(
   if (!options.skipCardPortraits) {
     await runStep("card-portraits", async () => {
       const gameCast = options.preloadedCast ?? ((await readEpisodeCast(db, [game])).get(game.id) ?? []);
-      const openingCast = gameCast.slice(0, 4);
-      if (openingCast.length === 0) return;
-      const openingCastById = new Map(openingCast.map((member) => [member.id, member]));
-      const openingIds = openingCast.map((member) => member.id);
-      const [originalSeatRows, originalArtSigById] = await Promise.all([
-        game.gameKind === "influence"
-          ? db
-              .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-              .from(schema.gamePlayers)
-              .where(
-                and(
-                  eq(schema.gamePlayers.gameId, game.id),
-                  inArray(schema.gamePlayers.id, openingIds),
-                ),
-              )
-          : Promise.resolve([]),
-        readGameCardCutoutSourceSignatures(db, game, openingIds),
-      ]);
-      const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
-
-      const existingEnvelope = await readPublicNonCompletedCardPortraitsFromStore<
-        Record<string, StoredPayload<Buffer> | null>
-      >(store, game.slug);
-      const existingPayload = existingEnvelope?.payload ?? {};
-      const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
-      for (const member of openingCast) {
-        for (const kind of ["portrait", "cutout"] as const) {
-          const portraitKey = `${kind}:${member.id}`;
-          if (Object.hasOwn(existingPayload, portraitKey)) continue;
-          try {
-            const png = await renderGameCardPortraitPng(db, game, member, kind);
-            nextEntries[portraitKey] = png ? await storeImage(png) : null;
-          } catch {
-            // Transient asset read error: leave uncached instead of pinning a false 404.
-          }
-        }
-      }
-      if (Object.keys(nextEntries).length > 0) {
-        cardPortraitMapWritten = await mergePublicNonCompletedCardPortraitsToStore<StoredPayload<Buffer> | null>(
-          db,
-          store,
-          game,
-          async (existing, tx) => {
-            const [freshGame] = await tx
-              .select({
-                id: schema.games.id,
-                slug: schema.games.slug,
-                seasonId: schema.games.seasonId,
-                gameKind: schema.games.gameKind,
-                status: schema.games.status,
-              })
-              .from(schema.games)
-              .where(eq(schema.games.id, game.id))
-              .limit(1);
-            if (!freshGame || freshGame.status !== game.status) {
-              return null;
-            }
-            let changed = false;
-            const merged: Record<string, StoredPayload<Buffer> | null> = { ...existing };
-            const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(game.id) ?? []).slice(0, 4);
-            const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
-            const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
-            const [freshSeatRows, freshArtSigById] = hasCutoutEntry
-              ? await Promise.all([
-                  game.gameKind === "influence"
-                    ? tx
-                        .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-                        .from(schema.gamePlayers)
-                        .where(
-                          and(
-                            eq(schema.gamePlayers.gameId, game.id),
-                            inArray(schema.gamePlayers.id, openingIds),
-                          ),
-                        )
-                    : Promise.resolve([]),
-                  readGameCardCutoutSourceSignatures(tx, freshGame, openingIds),
-                ])
-              : [[], new Map<string, string>()];
-            const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
-
-            for (const [key, value] of Object.entries(nextEntries)) {
-              if (Object.hasOwn(merged, key)) {
-                if (merged[key] !== null || value === null) continue;
-              }
-              const sep = key.indexOf(":");
-              const kind = key.slice(0, sep) as "portrait" | "cutout";
-              const memberId = key.slice(sep + 1);
-              const originalMember = openingCastById.get(memberId);
-              const freshMember = freshCastById.get(memberId);
-              if (
-                !originalMember
-                || !freshMember
-                || freshMember.name !== originalMember.name
-                || freshMember.avatarUrl !== originalMember.avatarUrl
-                || freshMember.personaKey !== originalMember.personaKey
-              ) {
-                continue;
-              }
-              if (kind === "cutout") {
-                const originalSig = originalArtSigById.get(memberId);
-                const freshSig = freshArtSigById.get(memberId);
-                if (originalSig === undefined || freshSig !== originalSig) {
-                  continue;
-                }
-                if (game.gameKind === "influence") {
-                  const originalPersona = originalSeatPersonaById.get(memberId);
-                  const freshPersona = freshSeatPersonaById.get(memberId);
-                  if (originalPersona === undefined || freshPersona !== originalPersona) {
-                    continue;
-                  }
-                }
-              }
-              if (value === null) {
-                try {
-                  if (await renderGameCardPortraitPng(tx, game, freshMember, kind)) continue;
-                } catch {
-                  continue;
-                }
-              }
-              merged[key] = value;
-              changed = true;
-            }
-            return changed ? merged : null;
-          },
-        );
-      }
+      cardPortraitMapWritten = await warmOpeningCastCardPortraits(db, game, gameCast, { store });
     });
   }
 

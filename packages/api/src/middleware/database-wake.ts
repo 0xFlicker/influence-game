@@ -84,6 +84,7 @@ export function isDeferredDatabaseWakePath(
     if (
       (method === "GET" && (
         path === "/api/auth/me"
+        || path === "/api/admin/puzzler/access"
         || path === "/api/moderation/pending-count"
         || path === "/api/billing/production-tasks"
         || path === "/api/account/next-actions"
@@ -190,6 +191,7 @@ export function isDeferredDatabaseWakePath(
     || path === "/api/leaderboard"
     || path === "/api/free-queue/leaderboard"
     || path === "/api/award-definitions"
+    || path === "/api/billing/catalog"
     || /^\/api\/awards\/(?:agents|accounts)\/[^/]+$/.test(path)
     || (path === "/api/free-queue" && !hasAuth)
     || /^\/api\/share-links\/[^/]+$/.test(path)
@@ -311,7 +313,7 @@ function hasMatchedConcreteRoute(c: Context): boolean {
 function resolveTelemetryRoute(c: Context): string {
   const matched = c.req.matchedRoutes;
   if (Array.isArray(matched)) {
-    for (let i = matched.length - 1; i >= 0; i -= 1) {
+    for (let i = 0; i < matched.length; i += 1) {
       const entry = matched[i];
       if (entry && entry.method !== "ALL" && entry.path) {
         return entry.path;

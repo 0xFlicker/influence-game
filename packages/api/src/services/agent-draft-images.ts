@@ -82,8 +82,9 @@ export async function readAgentDraftImage(
   db: Reader,
   hash: string,
   userId?: string,
+  options?: { signal?: AbortSignal },
 ) {
-  return readPayload(await readAgentDraftImageReference(db, hash, userId));
+  return readPayload(await readAgentDraftImageReference(db, hash, userId), options);
 }
 export async function readAgentDraftImageReference(
   db: Reader,

@@ -30,6 +30,7 @@ import {
   isDeferredDatabaseWakePath,
 } from "../middleware/database-wake.js";
 import { createAuthRoutes } from "../routes/auth.js";
+import { createAdminRoutes } from "../routes/admin.js";
 import { createMcpOAuthRoutes } from "../routes/mcp-oauth.js";
 import { createMcpRoutes } from "../routes/mcp.js";
 import { createProfileRoutes } from "../routes/profile.js";
@@ -138,6 +139,69 @@ function makeSnapshot(
   };
 }
 
+function buildZeroDbApp(options: {
+  nowMs?: () => number;
+  onEnsureReady?: () => Promise<"warm" | "woken">;
+  db?: DrizzleDB;
+} = {}) {
+  const db = options.db ?? makeUnreachableDb();
+  let ensureReadyCalls = 0;
+  const wakeController = createDatabaseWakeController(
+    {
+      async execute() {
+        ensureReadyCalls += 1;
+        if (options.onEnsureReady) {
+          await options.onEnsureReady();
+        }
+        return [{ "?column?": 1 }];
+      },
+    } as unknown as Pick<DrizzleDB, "execute">,
+    {
+      enabled: true,
+      now: options.nowMs,
+      initialDelayMs: 1,
+      maxDelayMs: 2,
+      maxWaitMs: 5,
+      sleep: async () => undefined,
+    },
+  );
+
+  const ensureReady = () => wakeController.ensureReady();
+
+  const app = new Hono();
+  app.onError((error, c) => {
+    if (isTransientDatabaseWakeError(error)) {
+      wakeController.invalidate();
+      return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
+    }
+    throw error;
+  });
+  app.use("*", wakeController.middleware);
+  app.route("/", createAuthRoutes(db, {
+    ensureDatabaseReady: ensureReady,
+    now: options.nowMs,
+  }));
+  app.route("/", createMcpOAuthRoutes(db, () => undefined, {
+    ensureDatabaseReady: ensureReady,
+  }));
+  app.route("/", createMcpRoutes(db, {
+    auditLogger: () => undefined,
+    ensureDatabaseReady: ensureReady,
+  }));
+  app.route("/", createAdminRoutes(db, {
+    ensureDatabaseReady: ensureReady,
+  }));
+
+  return {
+    app,
+    wakeController,
+    getEnsureReadyCalls: () => ensureReadyCalls,
+  };
+}
+
 describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
   const savedEnv: Record<string, string | undefined> = {};
 
@@ -175,71 +239,14 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     }
   });
 
-  function buildZeroDbApp(options: {
-    nowMs?: () => number;
-    onEnsureReady?: () => Promise<"warm" | "woken">;
-    db?: DrizzleDB;
-  } = {}) {
-    const db = options.db ?? makeUnreachableDb();
-    let ensureReadyCalls = 0;
-    const wakeController = createDatabaseWakeController(
-      {
-        async execute() {
-          ensureReadyCalls += 1;
-          if (options.onEnsureReady) {
-            await options.onEnsureReady();
-          }
-          return [{ "?column?": 1 }];
-        },
-      } as unknown as Pick<DrizzleDB, "execute">,
-      {
-        enabled: true,
-        now: options.nowMs,
-        initialDelayMs: 1,
-        maxDelayMs: 2,
-        maxWaitMs: 5,
-        sleep: async () => undefined,
-      },
-    );
-
-    const ensureReady = () => wakeController.ensureReady();
-
-    const app = new Hono();
-    app.onError((error, c) => {
-      if (isTransientDatabaseWakeError(error)) {
-        wakeController.invalidate();
-        return databaseWakingResponse(c, error);
-      }
-      if (isDynamoAuthUnavailableError(error)) {
-        return authStateUnavailableResponse(c, error);
-      }
-      throw error;
-    });
-    app.use("*", wakeController.middleware);
-    app.route("/", createAuthRoutes(db, {
-      ensureDatabaseReady: ensureReady,
-      now: options.nowMs,
-    }));
-    app.route("/", createMcpOAuthRoutes(db, () => undefined, {
-      ensureDatabaseReady: ensureReady,
-    }));
-    app.route("/", createMcpRoutes(db, {
-      auditLogger: () => undefined,
-      ensureDatabaseReady: ensureReady,
-    }));
-
-    return {
-      app,
-      wakeController,
-      getEnsureReadyCalls: () => ensureReadyCalls,
-    };
-  }
-
   test("defers auth and MCP routes in database-wake middleware when cloud auth state is active", () => {
     const transport = createInMemoryCloudAuthStateTransport();
     setCloudAuthStateTransportForTests(transport);
 
     expect(isDeferredDatabaseWakePath("/api/auth/me", null, "GET", true)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/admin/puzzler/access", null, "GET", true)).toBe(true);
+    expect(isDeferredDatabaseWakePath("/api/admin/puzzler/access", null, "POST", true)).toBe(false);
+    expect(isDeferredDatabaseWakePath("/api/admin/users", null, "GET", true)).toBe(false);
     expect(isDeferredDatabaseWakePath("/api/auth/refresh", null, "POST", false)).toBe(true);
     expect(isDeferredDatabaseWakePath("/api/auth/logout", null, "POST", false)).toBe(true);
     expect(isDeferredDatabaseWakePath("/api/oauth/mcp/register", null, "POST", false)).toBe(true);
@@ -3435,6 +3442,110 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     const finalMarker = await base.getOwnerLearningActiveMcp(userId);
     expect(Object.keys(finalMarker?.grants ?? {}).length).toBe(1);
     expect(Object.values(finalMarker?.grants ?? {})[0]?.createdAtMs).toBeGreaterThanOrEqual(tBan3Ms);
+  });
+
+  test("serves GET /api/admin/puzzler/access at 0 ACU from DynamoDB auth state for allowed, denied, unauthenticated, and revoked-role callers, with safe DB fallback on cold miss", async () => {
+    const transport = createInMemoryCloudAuthStateTransport();
+    setCloudAuthStateTransportForTests(transport);
+    const nowMs = Date.now();
+    const allowedUserId = randomUUID();
+    const deniedUserId = randomUUID();
+
+    await transport.putUserSnapshot(
+      makeSnapshot(allowedUserId, nowMs, {
+        roles: ["admin"],
+        permissions: ["manage_competitions", "view_admin"],
+        revision: 1,
+      }),
+    );
+    await transport.putUserSnapshot(
+      makeSnapshot(deniedUserId, nowMs, {
+        roles: ["producer"],
+        permissions: ["manage_game_assets"],
+        revision: 1,
+      }),
+    );
+
+    const allowedToken = await createSessionToken(allowedUserId);
+    const deniedToken = await createSessionToken(deniedUserId);
+
+    const { app, getEnsureReadyCalls } = buildZeroDbApp({ nowMs: () => nowMs });
+
+    // 1. Unauthenticated caller -> 401 with 0 DB wakes.
+    const unauthed = await app.request("http://localhost/api/admin/puzzler/access");
+    expect(unauthed.status).toBe(401);
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 2. Allowed caller -> 200 { allowed: true }, X-House-Db-State: bypassed, Cache-Control: private, no-store, 0 DB wakes.
+    const allowedRes = await app.request("http://localhost/api/admin/puzzler/access", {
+      headers: { Authorization: `Bearer ${allowedToken}` },
+    });
+    expect(allowedRes.status).toBe(200);
+    expect(allowedRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(allowedRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await allowedRes.json()).toEqual({ allowed: true });
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 3. Denied caller (lacks manage_competitions) -> 403, X-House-Db-State: bypassed, 0 DB wakes.
+    const deniedRes = await app.request("http://localhost/api/admin/puzzler/access", {
+      headers: { Authorization: `Bearer ${deniedToken}` },
+    });
+    expect(deniedRes.status).toBe(403);
+    expect(deniedRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 4. Live revocation of manage_competitions immediately returns 403 with 0 DB wakes.
+    await transport.putUserSnapshot(
+      makeSnapshot(allowedUserId, nowMs + 1000, {
+        roles: ["viewer"],
+        permissions: [],
+        revision: 2,
+      }),
+    );
+    const revokedRes = await app.request("http://localhost/api/admin/puzzler/access", {
+      headers: { Authorization: `Bearer ${allowedToken}` },
+    });
+    expect(revokedRes.status).toBe(403);
+    expect(revokedRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(getEnsureReadyCalls()).toBe(0);
+
+    // 5. Cold pre-seed DynamoDB miss wakes DB lazily via ensureReady, seeds snapshot, and subsequent call is 0-DB!
+    const pgDb = await setupTestDB();
+    await seedRBAC(pgDb);
+    const coldUserId = randomUUID();
+    await pgDb.insert(schema.users).values({
+      id: coldUserId,
+      publicId: randomUUID(),
+      displayName: "Cold Operator",
+      createdAt: new Date(nowMs).toISOString(),
+    });
+    await recordCurrentLegalAcceptance(pgDb, coldUserId, "account_creation", TEST_DEPLOY_SHA);
+    const [adminRole] = await pgDb
+      .select({ id: schema.roles.id })
+      .from(schema.roles)
+      .where(eq(schema.roles.name, "admin"));
+    await pgDb.insert(schema.userRoles).values({
+      userId: coldUserId,
+      roleId: adminRole!.id,
+    });
+    const coldToken = await createSessionToken(coldUserId);
+    const pgApp = buildZeroDbApp({ db: pgDb, nowMs: () => nowMs });
+
+    const coldMissRes = await pgApp.app.request("http://localhost/api/admin/puzzler/access", {
+      headers: { Authorization: `Bearer ${coldToken}` },
+    });
+    expect(coldMissRes.status).toBe(200);
+    expect(coldMissRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(await coldMissRes.json()).toEqual({ allowed: true });
+    expect(pgApp.getEnsureReadyCalls()).toBe(1);
+
+    // Snapshot is now seeded in DynamoDB -> zero-DB app serves 200 with 0 DB queries!
+    const afterSeedRes = await app.request("http://localhost/api/admin/puzzler/access", {
+      headers: { Authorization: `Bearer ${coldToken}` },
+    });
+    expect(afterSeedRes.status).toBe(200);
+    expect(afterSeedRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(getEnsureReadyCalls()).toBe(0);
   });
 
   test("preserves MCP_OAUTH_AUDIENCE and MCP_OAUTH_PURPOSE constants", () => {

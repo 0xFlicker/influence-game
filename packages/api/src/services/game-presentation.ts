@@ -100,7 +100,11 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
       phaseStartSequence = phase.startSequence;
     }
     if (afterSequence > throughSequence) throw new Error("Presentation cursor is ahead of the released history");
-    const finished = game.status === "completed" && throughSequence === events.at(-1)?.sequence;
+    const allPublicationsDue =
+      publications.length === 0 || dueHead === publications.at(-1)!.publicationSequence;
+    const finished =
+      game.status === "completed"
+      && (events.length === 0 ? allPublicationsDue : throughSequence === events.at(-1)!.sequence);
     const formalSpeech = indexFormalSpeech(events);
     const playerNameById = new Map(players.map(player => [player.id, player.name]));
     const effectiveTranscript = diaryPublication
@@ -127,4 +131,42 @@ export async function readGamePresentation(db: DrizzleDB, idOrSlug: string, afte
     ]);
     return { gameId: game.id, throughSequence, phaseStartSequence, status: game.status, finished, watchState, frames: frames ?? [], messages };
   }, { isolationLevel: "repeatable read", accessMode: "read only" });
+}
+
+export type GamePresentationSnapshot = NonNullable<Awaited<ReturnType<typeof readGamePresentation>>>;
+
+/**
+ * Slices a completed-game `afterSequence = 0` presentation snapshot to any
+ * `afterSequence >= 0` with exact field and ordering parity to
+ * `readGamePresentation(db, idOrSlug, afterSequence)`.
+ *
+ * Returns `null` when the snapshot cannot be sliced safely without hitting
+ * PostgreSQL (for example, an unfinished snapshot whose publications are still
+ * pending, or a snapshot missing explicit `firstDurableEventSequence` anchors).
+ */
+export function sliceCompletedGamePresentation(
+  payload: GamePresentationSnapshot,
+  afterSequence: number,
+): GamePresentationSnapshot | null {
+  if (!payload.finished) return null;
+  if (afterSequence === 0) return payload;
+  if (afterSequence > payload.throughSequence) {
+    throw new Error("Presentation cursor is ahead of the released history");
+  }
+  const hasExplicitMessageSequences = payload.messages.every(
+    (row) =>
+      row.entry.firstDurableEventSequence === null
+      || (typeof row.entry.firstDurableEventSequence === "number"
+        && Number.isSafeInteger(row.entry.firstDurableEventSequence)),
+  );
+  if (!hasExplicitMessageSequences) return null;
+  return {
+    ...payload,
+    frames: payload.frames.filter((frame) => frame.sequence > afterSequence),
+    messages: payload.messages.filter(
+      (row) =>
+        typeof row.entry.firstDurableEventSequence === "number"
+        && row.entry.firstDurableEventSequence > afterSequence,
+    ),
+  };
 }

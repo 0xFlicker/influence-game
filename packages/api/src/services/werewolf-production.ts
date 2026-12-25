@@ -22,12 +22,24 @@ export const WEREWOLF_AUTO_PUBLISHER = "house:werewolf:auto";
 export class WerewolfReferenceError extends Error {}
 
 /** Frozen cast metadata only: viewer polls never load image bytes or mutable profiles. */
-export async function werewolfReferenceMetadata(db: Pick<DrizzleDB, "select">, gameId: string, players?: readonly WerewolfPlayer[], options: { availableHashes?: readonly string[] } = {}) {
+export async function werewolfReferenceMetadata(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  players?: readonly WerewolfPlayer[],
+  options: { availableHashes?: readonly string[]; signal?: AbortSignal } = {},
+) {
   const cast = players ?? (await readWerewolfEvents(db, gameId)).find(event => event.type === "werewolf.started")?.payload.players ?? [];
-  const competition = await championshipCharacterArt(db, gameId, cast);
+  const competition = await championshipCharacterArt(db, gameId, cast, { signal: options.signal });
   const revisionIds = competition ? [] : cast.flatMap(player => player.contentRevisionId ? [player.contentRevisionId] : []);
-  const revisions = revisionIds.length ? await loadPayloads(db.select().from(schema.agentContentRevisions)
-    .where(inArray(schema.agentContentRevisions.id, revisionIds))) : [];
+  const revisions = revisionIds.length
+    ? await loadPayloads(
+        db
+          .select()
+          .from(schema.agentContentRevisions)
+          .where(inArray(schema.agentContentRevisions.id, revisionIds)),
+        { signal: options.signal },
+      )
+    : [];
   const members = cast.map(player => {
     const prepared = competition?.find(item => item.playerId === player.id);
     const snapshot = prepared ? { ...prepared.character, assets: {} } : revisions.find(revision => revision.id === player.contentRevisionId && revision.agentProfileId === player.agentProfileId)?.snapshot;

@@ -10,7 +10,7 @@
  */
 
 import { createHash } from "node:crypto";
-import { and, desc, eq, inArray, or, sql } from "drizzle-orm";
+import { and, asc, desc, eq, inArray, or, sql } from "drizzle-orm";
 import { isLaunchFormatId, type LaunchFormatId } from "@influence/engine";
 import { enabledGameKinds, isOrdinaryGameKind, type HouseGameKind } from "@influence/engine/game-availability";
 import {
@@ -18,6 +18,7 @@ import {
   SHARE_CODE_PATTERN,
 } from "@influence/engine/house-share-target";
 import { schema, type DrizzleDB } from "../db/index.js";
+import type { StripeMode } from "../db/billing-schema.js";
 import type { GameStatus, TrackType } from "../db/schema.js";
 import { isInviteRequired } from "../lib/invite-codes.js";
 import { isUuidShapedPublicIdentity } from "../lib/public-player-identity.js";
@@ -192,6 +193,7 @@ export const GAME_PROJECTION_KEYS = {
   championshipBySlug: (slug: string) => `championships/by-slug/${slug}.json`,
   leaderboardGlobal: "leaderboard/global.json",
   awardDefinitions: "awards/definitions.json",
+  billingCatalog: (mode: StripeMode) => `billing/catalog-${mode}.json`,
   authSignupBucket: "auth/signup-bucket.json",
   authInviteRequired: "auth/invite-required.json",
   occupiedAgentNames: "agents/occupied-names.json",
@@ -229,6 +231,22 @@ async function storeGetJson<T>(
       backend: store.backend,
       error: error instanceof Error ? error.message : String(error),
     });
+    return null;
+  }
+}
+
+async function storeGetJsonStrict<T>(
+  store: PublicProjectionStore,
+  key: string,
+  validate: (parsed: unknown) => parsed is T,
+): Promise<T | null> {
+  if (store.backend === "disabled") return null;
+  const entry = await store.get(key);
+  if (!entry) return null;
+  try {
+    const parsed: unknown = JSON.parse(entry.body);
+    return validate(parsed) ? parsed : null;
+  } catch {
     return null;
   }
 }
@@ -1879,6 +1897,7 @@ export async function mergeCompletedGameViewMapToStore<V>(
     tx: DrizzleDB,
   ) => Record<string, V> | null | Promise<Record<string, V> | null>,
   now = new Date(),
+  options: { strictWrite?: boolean } = {},
 ): Promise<boolean> {
   if (store.backend === "disabled") return false;
   if (
@@ -1915,7 +1934,9 @@ export async function mergeCompletedGameViewMapToStore<V>(
       return false;
     }
     const viewKey = GAME_PROJECTION_KEYS.completedGameView(fresh.slug, view);
-    const current = await storeGetJson(store, viewKey, isCompletedGameViewEnvelope);
+    const current = options.strictWrite
+      ? await storeGetJsonStrict(store, viewKey, isCompletedGameViewEnvelope)
+      : await storeGetJson(store, viewKey, isCompletedGameViewEnvelope);
     const existing: Record<string, V> =
       current
       && current.gameId === fresh.id
@@ -1938,10 +1959,15 @@ export async function mergeCompletedGameViewMapToStore<V>(
       visibility: "public",
       payload: merged,
     };
-    await Promise.all([
-      storePutJson(store, viewKey, envelope),
-      writeCompletedGameIdIndexToStore(store, fresh),
-    ]);
+    if (options.strictWrite) {
+      await store.put(viewKey, JSON.stringify(envelope));
+      await writeCompletedGameIdIndexToStore(store, fresh);
+    } else {
+      await Promise.all([
+        storePutJson(store, viewKey, envelope),
+        writeCompletedGameIdIndexToStore(store, fresh),
+      ]);
+    }
     return true;
   });
 }
@@ -2379,6 +2405,7 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
     tx: DrizzleDB,
   ) => Record<string, V> | null | Promise<Record<string, V> | null>,
   now = new Date(),
+  options: { strictWrite?: boolean } = {},
 ): Promise<boolean> {
   if (
     store.backend === "disabled"
@@ -2411,11 +2438,9 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
       return false;
     }
     const portraitsKey = GAME_PROJECTION_KEYS.publicNonCompletedGameCardPortraits(fresh.slug);
-    const current = await storeGetJson(
-      store,
-      portraitsKey,
-      isPublicNonCompletedCardPortraitsEnvelope,
-    );
+    const current = options.strictWrite
+      ? await storeGetJsonStrict(store, portraitsKey, isPublicNonCompletedCardPortraitsEnvelope)
+      : await storeGetJson(store, portraitsKey, isPublicNonCompletedCardPortraitsEnvelope);
     const existing: Record<string, V> =
       current
       && current.gameId === fresh.id
@@ -2445,12 +2470,19 @@ export async function mergePublicNonCompletedCardPortraitsToStore<V>(
       gameKind: fresh.gameKind,
       status: fresh.status,
     };
-    await Promise.all([
-      storePutJson(store, portraitsKey, envelope),
-      isUuidShapedPublicIdentity(fresh.id)
-        ? storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer)
-        : Promise.resolve(),
-    ]);
+    if (options.strictWrite) {
+      await store.put(portraitsKey, JSON.stringify(envelope));
+      if (isUuidShapedPublicIdentity(fresh.id)) {
+        await storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer);
+      }
+    } else {
+      await Promise.all([
+        storePutJson(store, portraitsKey, envelope),
+        isUuidShapedPublicIdentity(fresh.id)
+          ? storePutJson(store, GAME_PROJECTION_KEYS.publicNonCompletedGameIdIndex(fresh.id), pointer)
+          : Promise.resolve(),
+      ]);
+    }
     return true;
   });
 }
@@ -2537,7 +2569,7 @@ export async function purgeCompletedGameIdentityViewsForAgents(
   db: DrizzleDB,
   store: PublicProjectionStore,
   agentIds: readonly string[],
-  options: { bestEffort?: boolean } = {},
+  options: { bestEffort?: boolean; excludeCardPortraits?: boolean } = {},
 ): Promise<string[]> {
   if (store.backend === "disabled") return [];
   const uniqueAgentIds = [...new Set(agentIds.filter(Boolean))];
@@ -2575,15 +2607,21 @@ export async function purgeCompletedGameIdentityViewsForAgents(
   const sortedGames = [...byGameId.entries()].sort(([a], [b]) => a.localeCompare(b));
   const deleted: string[] = [];
 
+  const completedIdentityViews = options.excludeCardPortraits
+    ? IDENTITY_BEARING_COMPLETED_GAME_VIEWS.filter((view) => view !== "card-portraits")
+    : IDENTITY_BEARING_COMPLETED_GAME_VIEWS;
+
   for (const [gameId, { slug, status }] of sortedGames) {
     const keys =
       status === "completed"
-        ? IDENTITY_BEARING_COMPLETED_GAME_VIEWS.map((view) =>
+        ? completedIdentityViews.map((view) =>
             GAME_PROJECTION_KEYS.completedGameView(slug, view),
           )
         : [
             GAME_PROJECTION_KEYS.publicNonCompletedGameEntry(slug),
-            GAME_PROJECTION_KEYS.publicNonCompletedGameCardPortraits(slug),
+            ...(options.excludeCardPortraits
+              ? []
+              : [GAME_PROJECTION_KEYS.publicNonCompletedGameCardPortraits(slug)]),
             ...PUBLIC_NON_COMPLETED_GAME_VIEW_NAMES.map((view) =>
               GAME_PROJECTION_KEYS.publicNonCompletedGameView(slug, view),
             ),
@@ -3255,5 +3293,149 @@ export async function readPublicInviteRequiredSnapshot(
     source: "miss",
     dbState,
     cacheablePublic: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 8. Public Billing Catalog Projection (`billing/catalog-<mode>.json`)
+// ---------------------------------------------------------------------------
+
+export type PublicBillingCatalogItem = typeof schema.billingCatalogItems.$inferSelect;
+
+export interface PublicBillingCatalogSnapshot {
+  schemaVersion: 1;
+  generatedAt: string;
+  stripeMode: StripeMode;
+  items: PublicBillingCatalogItem[];
+}
+
+function isPublicBillingCatalogItem(
+  value: unknown,
+  expectedMode: StripeMode,
+): value is PublicBillingCatalogItem {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const r = value as Record<string, unknown>;
+  return (
+    typeof r.id === "string"
+    && typeof r.catalogKey === "string"
+    && r.stripeMode === expectedMode
+    && (r.kind === "subscription" || r.kind === "credit_pack")
+    && (r.planId === null || typeof r.planId === "string")
+    && typeof r.name === "string"
+    && typeof r.description === "string"
+    && typeof r.stripeProductId === "string"
+    && typeof r.stripePriceId === "string"
+    && typeof r.unitAmountCents === "number"
+    && Number.isFinite(r.unitAmountCents)
+    && typeof r.currency === "string"
+    && typeof r.creditsGranted === "number"
+    && Number.isFinite(r.creditsGranted)
+    && typeof r.rolloverCapMultiplier === "number"
+    && Number.isFinite(r.rolloverCapMultiplier)
+    && r.activeForCheckout === true
+    && typeof r.sortOrder === "number"
+    && Number.isFinite(r.sortOrder)
+  );
+}
+
+function isPublicBillingCatalogSnapshot(expectedMode: StripeMode) {
+  return (value: unknown): value is PublicBillingCatalogSnapshot => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+    const r = value as Record<string, unknown>;
+    return (
+      r.schemaVersion === 1
+      && typeof r.generatedAt === "string"
+      && r.stripeMode === expectedMode
+      && Array.isArray(r.items)
+      && r.items.every((item) => isPublicBillingCatalogItem(item, expectedMode))
+    );
+  };
+}
+
+export async function buildPublicBillingCatalogSnapshot(
+  db: Pick<DrizzleDB, "select">,
+  mode: StripeMode,
+  now = new Date(),
+): Promise<PublicBillingCatalogSnapshot> {
+  const items = await db
+    .select()
+    .from(schema.billingCatalogItems)
+    .where(
+      and(
+        eq(schema.billingCatalogItems.stripeMode, mode),
+        eq(schema.billingCatalogItems.activeForCheckout, true),
+      ),
+    )
+    .orderBy(asc(schema.billingCatalogItems.sortOrder));
+  return {
+    schemaVersion: 1,
+    generatedAt: now.toISOString(),
+    stripeMode: mode,
+    items,
+  };
+}
+
+export async function refreshPublicBillingCatalogSnapshot(
+  db: DrizzleDB,
+  store: PublicProjectionStore,
+  mode: StripeMode,
+  now = new Date(),
+): Promise<string[]> {
+  if (store.backend === "disabled") return [];
+  const key = GAME_PROJECTION_KEYS.billingCatalog(mode);
+  await withSnapshotProjectionLock(db, `billing-catalog:${mode}`, async (tx) => {
+    const snapshot = await buildPublicBillingCatalogSnapshot(
+      tx as unknown as Pick<DrizzleDB, "select">,
+      mode,
+      now,
+    );
+    await store.put(key, JSON.stringify(snapshot));
+  });
+  return [key];
+}
+
+export async function readPublicBillingCatalogSnapshot(
+  db: DrizzleDB,
+  mode: StripeMode,
+  options: GameProjectionReadOptions,
+): Promise<ProjectionReadResult<PublicBillingCatalogItem[]>> {
+  const { store } = options;
+  const key = GAME_PROJECTION_KEYS.billingCatalog(mode);
+  if (store.backend !== "disabled") {
+    const cached = await storeGetJson(store, key, isPublicBillingCatalogSnapshot(mode));
+    if (cached) {
+      const body = JSON.stringify(cached.items);
+      return {
+        data: cached.items,
+        body,
+        etag: computeEtag(body),
+        source: "hit",
+        dbState: "bypassed",
+        cacheablePublic: true,
+      };
+    }
+  }
+
+  const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const now = options.now?.() ?? new Date();
+  const snapshot = store.backend !== "disabled"
+    ? await withSnapshotProjectionLock(db, `billing-catalog:${mode}`, async (tx) => {
+        const built = await buildPublicBillingCatalogSnapshot(
+          tx as unknown as Pick<DrizzleDB, "select">,
+          mode,
+          now,
+        );
+        await storePutJson(store, key, built);
+        return built;
+      })
+    : await buildPublicBillingCatalogSnapshot(db, mode, now);
+  const body = JSON.stringify(snapshot.items);
+  return {
+    data: snapshot.items,
+    body,
+    etag: computeEtag(body),
+    source: "miss",
+    dbState,
+    cacheablePublic: store.backend !== "disabled",
   };
 }

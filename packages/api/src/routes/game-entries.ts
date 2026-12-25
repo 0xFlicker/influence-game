@@ -17,33 +17,19 @@ import { readPayload, storeImage, type StoredPayload } from "../services/payload
 import { PROJECTION_HEADER } from "../lib/public-projection-http.js";
 import { canAccessPuzzler, hasPuzzlerAccess } from "../services/puzzler/access";
 import { isViewerGame } from "../services/game-visibility.js";
-import { readEpisodeCast } from "../services/episode-presentation.js";
-import { readVisualProfileImage } from "../services/visual-game-assets.js";
+import { readEpisodeCast, type EpisodeCast } from "../services/episode-presentation.js";
 import { readWerewolfCharacter } from "../services/werewolf-presentation.js";
 import { readGameCardCutout, readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
-import sharp from "sharp";
+import {
+  hasMissingOpeningCastCardPortraitSlot,
+  renderGameCardPortraitPng,
+  scheduleOpeningCastCardPortraitWarm,
+  type CardPortraitGameIdentity,
+} from "../services/game-card-portraits.js";
 import { PublicArtworkOverloadedError, withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { registerWatchableGameBestEffort } from "../services/watch-tracking.js";
 
-export async function renderGameCardPortraitPng(
-  db: DrizzleDB,
-  game: { id: string; gameKind: typeof schema.games.$inferSelect.gameKind; status: string },
-  player: { id: string; name: string; avatarUrl: string | null; personaKey: string | null },
-  kind: "portrait" | "cutout",
-): Promise<Buffer | null> {
-  if (!isOrdinaryGameKind(game.gameKind)) return null;
-  if (kind === "portrait" && !player.avatarUrl && (game.gameKind !== "werewolf" || game.status === "waiting")) {
-    return null;
-  }
-  if (kind === "cutout") {
-    return readGameCardCutout(db, { ...game, gameKind: game.gameKind }, player.id);
-  }
-  const bytes = game.gameKind === "werewolf" && game.status !== "waiting"
-    ? await readWerewolfCharacter(db, game.id, player.id)
-    : await readVisualProfileImage(player.avatarUrl, { name: player.name, personaKey: player.personaKey ?? "" });
-  if (!bytes) return null;
-  return sharp(bytes, { limitInputPixels: 40_000_000 }).rotate().resize(360, 360, { fit: "cover" }).png().toBuffer();
-}
+export { renderGameCardPortraitPng };
 
 export interface GameEntryRoutesOptions {
   ensureDatabaseReady?: () => Promise<"warm" | "woken">;
@@ -175,7 +161,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         .from(schema.games).where(or(eq(schema.games.id,key), eq(schema.games.slug,key)));
       if (!game || !isViewerGame(game) || !isOrdinaryGameKind(game.gameKind)) return c.json({error:"Game not found"},404);
       const portraitGame = { ...game!, gameKind: game!.gameKind };
-      return await withPublicArtworkCapacity(async () => {
+      let siblingWarmTarget: { game: CardPortraitGameIdentity; cast: EpisodeCast[] } | null = null;
+      const response = await withPublicArtworkCapacity(async () => {
       const cast = ((await readEpisodeCast(db, [game!])).get(game!.id) ?? []).slice(0, 4);
       const player = cast.find(p => p.id === playerId);
       if (!player) return c.json({error:"Portrait not found"},404);
@@ -183,6 +170,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
         const isCompleted = game!.status === "completed";
         const isIdlePublic = isCacheableIdlePublicNonCompletedGame(game!);
         if (!isCompleted && !isIdlePublic) return;
+        let lockedSiblingWarmCast: EpisodeCast[] | null = null;
         const mergeMissing = async (
           existing: Record<string, StoredPayload<Buffer> | null>,
           tx: DrizzleDB,
@@ -195,9 +183,8 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           // Revalidate artwork absence under the per-game projection lock so an
           // in-flight miss cannot persist a stale 404 after saveReadyCharacterArt
           // or a cast update commits and purges the view.
-          const freshPlayer = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? [])
-            .slice(0, 4)
-            .find((p) => p.id === playerId);
+          const freshCast = ((await readEpisodeCast(tx, [game!])).get(game!.id) ?? []).slice(0, 4);
+          const freshPlayer = freshCast.find((p) => p.id === playerId);
           if (!freshPlayer) {
             return null;
           }
@@ -212,24 +199,28 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           } else if (await readGameCardCutout(tx, portraitGame, freshPlayer.id)) {
             return null;
           }
+          lockedSiblingWarmCast = hasMissingOpeningCastCardPortraitSlot(existing, freshCast, portraitKey)
+            ? freshCast
+            : null;
           return { ...existing, [portraitKey]: null };
         };
         try {
-          if (isCompleted) {
-            await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
-              db,
-              game!,
-              "card-portraits",
-              mergeMissing,
-              storeOptions,
-            );
-          } else {
-            await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
-              db,
-              game!,
-              mergeMissing,
-              storeOptions,
-            );
+          const wrote = isCompleted
+            ? await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+                db,
+                game!,
+                "card-portraits",
+                mergeMissing,
+                storeOptions,
+              )
+            : await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+                db,
+                game!,
+                mergeMissing,
+                storeOptions,
+              );
+          if (wrote && lockedSiblingWarmCast) {
+            siblingWarmTarget = { game: game!, cast: lockedSiblingWarmCast };
           }
         } catch {
           // Best-effort negative cache; never block returning 404.
@@ -272,7 +263,7 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       }
       const revalidatePositivePortraitUnderLock = async (
         tx: DrizzleDB,
-      ): Promise<boolean> => {
+      ): Promise<EpisodeCast[] | null> => {
         const [freshGame] = await tx
           .select({
             id: schema.games.id,
@@ -285,18 +276,17 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
           .where(eq(schema.games.id, current!.id))
           .limit(1);
         if (!freshGame || freshGame.status !== current!.status) {
-          return false;
+          return null;
         }
-        const freshPlayer = ((await readEpisodeCast(tx, [freshGame])).get(current!.id) ?? [])
-          .slice(0, 4)
-          .find((p) => p.id === player.id);
+        const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(current!.id) ?? []).slice(0, 4);
+        const freshPlayer = freshCast.find((p) => p.id === player.id);
         if (
           !freshPlayer
           || freshPlayer.name !== player.name
           || freshPlayer.avatarUrl !== player.avatarUrl
           || freshPlayer.personaKey !== player.personaKey
         ) {
-          return false;
+          return null;
         }
         if (kind === "cutout") {
           const [[freshSeat], freshCutoutSig] = await Promise.all([
@@ -314,43 +304,59 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
             || (current!.gameKind === "influence"
               && (!originalSeat || !freshSeat || originalSeat.persona !== freshSeat.persona))
           ) {
-            return false;
+            return null;
           }
         }
-        return true;
+        return freshCast;
       };
       if (current!.status === "completed") {
         try {
           const stored = await storeImage(png);
-          await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
+          let lockedSiblingWarmCast: EpisodeCast[] | null = null;
+          const wrote = await mergeCompletedGameViewMapProjection<StoredPayload<Buffer> | null>(
             db,
             current!,
             "card-portraits",
             async (existing, tx) => {
-              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+              const freshCast = await revalidatePositivePortraitUnderLock(tx);
+              if (!freshCast) {
                 return null;
               }
+              lockedSiblingWarmCast = hasMissingOpeningCastCardPortraitSlot(existing, freshCast, portraitKey)
+                ? freshCast
+                : null;
               return { ...existing, [portraitKey]: stored };
             },
             storeOptions,
           );
+          if (wrote && lockedSiblingWarmCast) {
+            siblingWarmTarget = { game: current!, cast: lockedSiblingWarmCast };
+          }
         } catch {
           // Best-effort cache backfill; never block serving the portrait.
         }
       } else if (isCacheableIdlePublicNonCompletedGame(current!)) {
         try {
           const stored = await storeImage(png);
-          await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+          let lockedSiblingWarmCast: EpisodeCast[] | null = null;
+          const wrote = await mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
             db,
             current!,
             async (existing, tx) => {
-              if (!(await revalidatePositivePortraitUnderLock(tx))) {
+              const freshCast = await revalidatePositivePortraitUnderLock(tx);
+              if (!freshCast) {
                 return null;
               }
+              lockedSiblingWarmCast = hasMissingOpeningCastCardPortraitSlot(existing, freshCast, portraitKey)
+                ? freshCast
+                : null;
               return { ...existing, [portraitKey]: stored };
             },
             storeOptions,
           );
+          if (wrote && lockedSiblingWarmCast) {
+            siblingWarmTarget = { game: current!, cast: lockedSiblingWarmCast };
+          }
         } catch {
           // Best-effort cache backfill; never block serving the portrait.
         }
@@ -358,6 +364,14 @@ export function createGameEntryRoutes(db: DrizzleDB, options: GameEntryRoutesOpt
       c.header("Content-Type", "image/png");
       return c.body(new Uint8Array(png));
       });
+      if (siblingWarmTarget) {
+        const target: { game: CardPortraitGameIdentity; cast: EpisodeCast[] } = siblingWarmTarget;
+        scheduleOpeningCastCardPortraitWarm(db, target.game, target.cast, {
+          ...storeOptions,
+          skipKeys: new Set([portraitKey]),
+        });
+      }
+      return response;
     } catch (error) {
       if (error instanceof PublicArtworkOverloadedError) {
         c.header("Retry-After", "5");

@@ -1,5 +1,7 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { Hono } from "hono";
-import { afterEach, beforeEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { and, eq, inArray, sql, TransactionRollbackError } from "drizzle-orm";
 import OpenAI from "openai";
 import sharp from "sharp";
@@ -20,9 +22,11 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
 import { createSessionToken } from "../middleware/auth.js";
 import { DATABASE_STATE_HEADER } from "../middleware/database-wake.js";
+import { createPendingWorkFlushMiddleware } from "../middleware/pending-work-flush.js";
 import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
 import { createAudioRoutes } from "../routes/audio.js";
 import { createAuthRoutes } from "../routes/auth.js";
+import { createBillingRoutes } from "../routes/billing.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
 import { createEpisodeRoutes } from "../routes/episodes.js";
 import { createFreeQueueRoutes } from "../routes/free-queue.js";
@@ -37,6 +41,7 @@ import { createPublicPlayerRoutes } from "../routes/public-players.js";
 import {
   MUTABLE_PUBLIC_CACHE_CONTROL,
   PROJECTION_HEADER,
+  REPLAY_PUBLIC_CACHE_CONTROL,
 } from "../lib/public-projection-http.js";
 import { createSeasonRoutes } from "../routes/seasons.js";
 import { createVisualRoutes } from "../routes/visual.js";
@@ -46,6 +51,13 @@ import { createWerewolfRoutes } from "../routes/werewolf.js";
 import { runBackfillPublicProjections } from "../scripts/backfill-public-projections.js";
 import { warmCompletedGameProjections, warmIdlePublicNonCompletedGameProjections, warmTargetedCompletedGameViews } from "../services/completed-game-projection-warmer.js";
 import { readGameCardCutoutSourceSignatures } from "../services/game-card-cutout.js";
+import {
+  flushPendingCardPortraitWarms,
+  resetCardPortraitWarmDispatchCooldownForTests,
+  scheduleOpeningCastCardPortraitWarm,
+  warmOpeningCastCardPortraits,
+} from "../services/game-card-portraits.js";
+import { withPublicArtworkCapacity } from "../services/public-artwork-admission.js";
 import { executeAsyncJob, parseAsyncJobEnvelope } from "../services/async-job-runner.js";
 import { isCompletedGameAudioSettled } from "../services/audio-frontier.js";
 import {
@@ -58,7 +70,15 @@ import {
   type NormalizedGameImage,
 } from "../services/game-asset-storage.js";
 import { CURRENT_PRIVACY_VERSION, CURRENT_TERMS_VERSION } from "../services/legal-acceptance.js";
-import { storeFields, storeImage, storeJson } from "../services/payload-storage.js";
+import {
+  setPayloadObjectStoreForTests,
+  storeFields,
+  storeImage,
+  storeJson,
+  type PayloadObjectStore,
+  type StoredPayload,
+} from "../services/payload-storage.js";
+import { testPayloadStore } from "./payload-test-store.js";
 import { requestPostgameMedia } from "../services/postgame-media-coordinator.js";
 import { hashPostgameMediaToken } from "../services/postgame-media-worker-auth.js";
 import { failPostgameMediaAttempt } from "../services/postgame-media-worker.js";
@@ -75,6 +95,7 @@ import {
   createMemoryPublicProjectionStore,
   EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
   mergeCompletedGameViewMapProjection,
+  mergePublicNonCompletedCardPortraitsProjection,
   PROJECTION_KEYS,
   readCompletedGameEntryMetadataProjection,
   readCompletedGameViewProjection,
@@ -82,19 +103,31 @@ import {
   readPublicGamesCatalogProjection,
   readPublicGamesOverviewSnapshot,
   readPublicGamesPageProjection,
+  readPublicNonCompletedCardPortraitsProjection,
   readPublicRecentlyFinishedSnapshot,
+  readPublicSeasonBundleSnapshot,
+  readPublicSeasonsIndexSnapshot,
   readPublicShareLinkProjection,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
+  refreshPublicSeasonBundleSnapshot,
   setPublicProjectionStoreForTests,
+  tryReadPublicSeasonBundleByIdOrSlugFromStore,
+  tryReadPublicSeasonBundleFromStore,
+  tryReadSeasonReceiptTotalsFromStore,
   writeCompletedGameViewProjection,
   type MemoryPublicProjectionStore,
   type PublicProjectionStore,
 } from "../services/public-read-projections.js";
+import { tryZeroWakeReadSeasonGameReceipts } from "../game-mcp/zero-wake-reads.js";
 import { CognitiveArtifactReadModel } from "../services/cognitive-artifact-read-model.js";
 import { getGameCostDetail } from "../services/provider-cost-accounting";
+import { readGamePresentation } from "../services/game-presentation.js";
 import { retryFailedGame } from "../services/game-retry.js";
 import { getGameWatchReplayFrames } from "../services/game-watch-state.js";
+import { syncBillingCatalogFromStripe, type StripeBillingClient } from "../services/stripe-billing.js";
+import { appendGameEvents } from "../services/game-events.js";
+import { GameState, Phase, projectViewerDecisionEvent } from "@influence/engine";
 import { GAME_WATCH_STATE_SUMMARY_SCHEMA_VERSION, refreshGameWatchStateSummary } from "../services/game-watch-state-summary.js";
 import { listHouseGames } from "../services/house-game-access.js";
 import { controlVisualMedia } from "../services/visual-media-repair.js";
@@ -117,6 +150,7 @@ import {
 } from "../services/werewolf-presentation.js";
 import { readWerewolfThinking } from "../services/werewolf-thinking.js";
 import { setupTestDB } from "./test-utils.js";
+import { insertOwner } from "./durable-run-test-utils.js";
 
 const GAME_UUID = "11111111-1111-4111-8111-111111111111";
 const WAITING_UUID = "22222222-2222-4222-8222-222222222222";
@@ -134,15 +168,29 @@ const UNLISTED_CONFIG = JSON.stringify({
 
 let db: DrizzleDB;
 let store: MemoryPublicProjectionStore;
+const savedInheritedAsyncJobsQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
 
 beforeEach(async () => {
+  delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  setCloudJobTransportForTests(null);
   db = await setupTestDB();
   store = createMemoryPublicProjectionStore();
   setPublicProjectionStoreForTests(store);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  await flushPendingCardPortraitWarms();
+  resetCardPortraitWarmDispatchCooldownForTests();
+  setCloudJobTransportForTests(null);
   setPublicProjectionStoreForTests(null);
+});
+
+afterAll(() => {
+  if (savedInheritedAsyncJobsQueueUrl === undefined) {
+    delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+  } else {
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = savedInheritedAsyncJobsQueueUrl;
+  }
 });
 
 function throwingDbProxy(): DrizzleDB {
@@ -2018,6 +2066,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     );
     expect(positiveRes.status).toBe(200);
     expect(positiveRes.headers.get("Content-Type")).toBe("image/png");
+    await flushPendingCardPortraitWarms();
 
     const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), { store });
     const cachedPositive = await zeroEntryApp.request(
@@ -4400,5 +4449,4165 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(retryOutcome.kind).toBe("public_projection_refresh");
     expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "detail"))).not.toBeNull();
     expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "episode"))).not.toBeNull();
+  });
+
+  test("warms the full opening-cast card-portraits map on first miss so all 4 players (cutout + portrait) hit S3 with 0 DB queries, and preserves card-portraits on player_profile_updated", async () => {
+    await seedPublicHouseData();
+    const agentId = "aaaa1111-1111-4111-8111-111111111111";
+    await db.insert(schema.agentProfiles).values({
+      id: agentId,
+      userId: "admin-1",
+      name: "Mira Vance",
+      personality: "strategic",
+      personaKey: "strategic",
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-01T00:00:00.000Z",
+    });
+    await db
+      .update(schema.gamePlayers)
+      .set({
+        agentProfileId: agentId,
+        userId: "admin-1",
+        persona: JSON.stringify({
+          name: "Mira Vance",
+          avatarUrl: "/avatars/personas/observer.png",
+          personaKey: "observer",
+        }),
+      })
+      .where(eq(schema.gamePlayers.id, "player-1"));
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "player-2",
+        gameId: GAME_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Dorian Slate",
+          avatarUrl: "/avatars/personas/observer.png",
+          personaKey: "observer",
+        }),
+        joinedAt: "2026-12-01T00:01:00.000Z",
+      },
+      {
+        id: "player-3",
+        gameId: GAME_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Sable Reed", personaKey: "strategic" }),
+        joinedAt: "2026-12-01T00:02:00.000Z",
+      },
+      {
+        id: "player-4",
+        gameId: GAME_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Kestrel Vale", personaKey: "loyalist" }),
+        joinedAt: "2026-12-01T00:03:00.000Z",
+      },
+    ]);
+
+    let wakes = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakes += 1;
+        return "woken" as const;
+      },
+    };
+    const entryApp = createGameEntryRoutes(db, wakeOpts);
+
+    // Single cold miss on player-1 cutout wakes DB once, returns immediately, and
+    // warms all remaining opening-cast slots in a bounded background task.
+    const first = await entryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+    );
+    expect(first.status).toBe(404);
+    expect(first.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(1);
+    await flushPendingCardPortraitWarms();
+
+    // Every remaining player + kind hits S3 with 0 DB queries and 0 wakes.
+    const zeroEntryApp = createGameEntryRoutes(throwingDbProxy(), wakeOpts);
+    for (const [playerId, kind, expectedStatus] of [
+      ["player-1", "cutout", 404],
+      ["player-1", "portrait", 200],
+      ["player-2", "cutout", 404],
+      ["player-2", "portrait", 200],
+      ["player-3", "cutout", 404],
+      ["player-3", "portrait", 404],
+      ["player-4", "cutout", 404],
+      ["player-4", "portrait", 404],
+    ] as const) {
+      const url = `http://localhost/api/game-entries/gilded-alibi/card/portrait/${playerId}${kind === "cutout" ? "?kind=cutout" : ""}`;
+      const res = await zeroEntryApp.request(url);
+      expect(res.status).toBe(expectedStatus);
+      expect(res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      if (expectedStatus === 200) {
+        expect(res.headers.get("Content-Type")).toBe("image/png");
+        expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(100);
+      }
+    }
+    expect(wakes).toBe(1);
+
+    // Owner display-name edit (player_profile_updated) must NOT purge card-portraits.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "player_profile_updated", userId: "admin-1" },
+      { store },
+    );
+    expect(
+      await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
+    ).not.toBeNull();
+    const afterOwnerRename = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1",
+    );
+    expect(afterOwnerRename.status).toBe(200);
+    expect(afterOwnerRename.headers.get(PROJECTION_HEADER)).toBe("hit");
+
+    // Agent profile edit (agent_profile_updated) still purges card-portraits.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "agent_profile_updated", agentId },
+      { store },
+    );
+    expect(
+      await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
+    ).toBeNull();
+
+    // Idle public waiting lobby also warms all opening-cast slots on first miss.
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "wait-p1",
+        gameId: WAITING_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Wait One",
+          avatarUrl: "/avatars/personas/observer.png",
+          personaKey: "observer",
+        }),
+        joinedAt: "2026-12-02T00:00:00.000Z",
+      },
+      {
+        id: "wait-p2",
+        gameId: WAITING_UUID,
+        agentConfig: "{}",
+        persona: JSON.stringify({ name: "Wait Two", personaKey: "strategic" }),
+        joinedAt: "2026-12-02T00:01:00.000Z",
+      },
+    ]);
+    const idleFirst = await entryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p1?kind=cutout",
+    );
+    expect(idleFirst.status).toBe(404);
+    expect(wakes).toBe(2);
+    await flushPendingCardPortraitWarms();
+
+    const idlePortraitHit = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p1",
+    );
+    expect(idlePortraitHit.status).toBe(200);
+    expect(idlePortraitHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(idlePortraitHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const idleSiblingHit = await zeroEntryApp.request(
+      "http://localhost/api/game-entries/open-parlor/card/portrait/wait-p2?kind=cutout",
+    );
+    expect(idleSiblingHit.status).toBe(404);
+    expect(idleSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(wakes).toBe(2);
+
+    // F-010: A stalled unused sibling remote avatar must NEVER delay returning an already-rendered
+    // requested portrait, abortable sibling warming aborts stalled fetches without pinning false
+    // 404s, and background warming respects the shared artwork admission capacity bound.
+    const prevLinodeEndpoint = process.env.LINODE_OBJ_ENDPOINT;
+    const prevLinodeBucket = process.env.LINODE_OBJ_BUCKET;
+    const prevFetch = globalThis.fetch;
+    process.env.LINODE_OBJ_ENDPOINT = "https://objects.thehouse.test";
+    process.env.LINODE_OBJ_BUCKET = "house-media";
+    const stalledAvatarUrl = "https://house-media.objects.thehouse.test/pfp/stalled-sibling-avatar.png";
+    let stalledFetchAborted = false;
+    const stalledFetchGate = { release: () => {} };
+    const stalledFetchStarted = new Promise<void>((resolveStarted) => {
+      globalThis.fetch = (async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === stalledAvatarUrl) {
+          resolveStarted();
+          return new Promise<Response>((resolve, reject) => {
+            const onAbort = () => {
+              stalledFetchAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+            stalledFetchGate.release = () => {
+              init?.signal?.removeEventListener("abort", onAbort);
+              resolve(new Response(new Uint8Array(0), { status: 500 }));
+            };
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+    });
+    try {
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Stalled Sibling",
+            personality: "strategic",
+            personaKey: "strategic",
+            avatarUrl: stalledAvatarUrl,
+          }),
+        })
+        .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-2")));
+
+      // Request player-1 portrait while player-2's remote avatar fetch hangs indefinitely:
+      // the HTTP response must return immediately without waiting on player-2.
+      const startedAt = Date.now();
+      const fastPortraitRes = await entryApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1",
+      );
+      const elapsedMs = Date.now() - startedAt;
+      expect(fastPortraitRes.status).toBe(200);
+      expect(fastPortraitRes.headers.get("Content-Type")).toBe("image/png");
+      expect(elapsedMs).toBeLessThan(2_000);
+      // Release the background warm's stalled fetch so flush finishes fast in tests.
+      await stalledFetchStarted;
+      stalledFetchGate.release();
+      await flushPendingCardPortraitWarms();
+
+      // Verify warmOpeningCastCardPortraits aborts a stalled remote fetch via budgetMs/perSlotTimeoutMs
+      // and leaves the timed-out slot uncached (never pinning a false null).
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      stalledFetchAborted = false;
+      const [gildedRow] = await db.select().from(schema.games).where(eq(schema.games.id, GAME_UUID)).limit(1);
+      const budgetStart = Date.now();
+      await warmOpeningCastCardPortraits(
+        db,
+        gildedRow!,
+        [
+          { id: "player-1", name: "Mira Vance", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" },
+          { id: "player-2", name: "Stalled Sibling", avatarUrl: stalledAvatarUrl, personaKey: "strategic" },
+        ],
+        { store, budgetMs: 400, perSlotTimeoutMs: 50 },
+      );
+      expect(Date.now() - budgetStart).toBeLessThan(1_500);
+      expect(stalledFetchAborted).toBe(true);
+      const rawAfterBudget = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      expect(rawAfterBudget).not.toBeNull();
+      const mapAfterBudget = (JSON.parse(rawAfterBudget!.body) as { payload: Record<string, unknown> }).payload;
+      expect(Object.hasOwn(mapAfterBudget, "portrait:player-2")).toBe(false);
+
+      // F-014 (a): An opaque remote full-body image returning null on the first render followed
+      // by a stalled remote fetch during the under-lock negative recheck must abort promptly
+      // within the warming budget and never pin an unverifiable negative entry.
+      const opaquePng = await sharp({
+        create: { width: 16, height: 16, channels: 3, background: { r: 100, g: 120, b: 140 } },
+      }).png().toBuffer();
+      const opaqueBodyHash = "b".repeat(64);
+      const opaqueThenStallUrl = `https://house-media.objects.thehouse.test/characters/${opaqueBodyHash}.png`;
+      const stalledWolfUrl = "https://house-media.objects.thehouse.test/pfp/stalled-werewolf-portrait.png";
+      let opaqueFetchCount = 0;
+      let recheckAborted = false;
+      let wolfFetchAborted = false;
+      globalThis.fetch = (async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === opaqueThenStallUrl) {
+          opaqueFetchCount += 1;
+          if (opaqueFetchCount === 1) {
+            return new Response(new Uint8Array(opaquePng), {
+              status: 200,
+              headers: { "Content-Type": "image/png" },
+            });
+          }
+          return new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => {
+              recheckAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        if (url === stalledWolfUrl) {
+          return new Promise<Response>((_resolve, reject) => {
+            const onAbort = () => {
+              wolfFetchAborted = true;
+              reject(new DOMException("Aborted", "AbortError"));
+            };
+            if (init?.signal?.aborted) {
+              onAbort();
+              return;
+            }
+            init?.signal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Opaque Recheck",
+            personality: "strategic",
+            personaKey: "strategic",
+            fullBodyReferenceUrl: opaqueThenStallUrl,
+            headPosition: {
+              sourceUrl: opaqueThenStallUrl,
+              sourceHash: opaqueBodyHash,
+              rect: { x: 0.3, y: 0.1, width: 0.3, height: 0.25 },
+              confirmation: { source: "manual", at: "2026-12-01T00:00:00.000Z" },
+            },
+          }),
+        })
+        .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-2")));
+      const recheckStart = Date.now();
+      await warmOpeningCastCardPortraits(
+        db,
+        gildedRow!,
+        [
+          { id: "player-2", name: "Opaque Recheck", avatarUrl: null, personaKey: "strategic" },
+        ],
+        { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 800, perSlotTimeoutMs: 120 },
+      );
+      expect(Date.now() - recheckStart).toBeLessThan(1_500);
+      expect(opaqueFetchCount).toBe(2);
+      expect(recheckAborted).toBe(true);
+      const rawAfterRecheck = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      const mapAfterRecheck = rawAfterRecheck
+        ? (JSON.parse(rawAfterRecheck.body) as { payload: Record<string, unknown> }).payload
+        : {};
+      expect(Object.hasOwn(mapAfterRecheck, "cutout:player-2")).toBe(false);
+
+      // F-014 (b): Werewolf derivative portrait reads propagate the warming abort signal to readVisualProfileImage.
+      const wolfGame = await createCompletedPublicWerewolfGame();
+      const [wolfStartRow] = await db
+        .select()
+        .from(schema.werewolfEvents)
+        .where(and(eq(schema.werewolfEvents.gameId, wolfGame.id), eq(schema.werewolfEvents.sequence, 1)));
+      const wolfStartEvent = wolfStartRow!.event;
+      if (wolfStartEvent.type !== "werewolf.started") throw new Error("Expected werewolf.started");
+      const wolfTargetPlayer = wolfStartEvent.payload.players[0]!;
+      const wolfPortraitStored = await storeImage(opaquePng);
+      const wolfAvatarSourceUrl = `https://house-media.objects.thehouse.test/pfp/${wolfPortraitStored.sha256}.png`;
+      const wolfRevisionId = "bbbb2222-2222-4222-8222-222222222222";
+      await db.insert(schema.agentContentAssets).values({
+        hash: wolfPortraitStored.sha256,
+        bytes: wolfPortraitStored,
+        transparentUrl: stalledWolfUrl,
+        isPublic: true,
+      });
+      await db.insert(schema.agentContentRevisions).values({
+        id: wolfRevisionId,
+        agentProfileId: agentId,
+        userId: "admin-1",
+        fingerprint: "c".repeat(64),
+        snapshot: await storeJson({
+          avatarUrl: wolfAvatarSourceUrl,
+          assets: { [wolfAvatarSourceUrl]: wolfPortraitStored.sha256 },
+        }),
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db
+        .update(schema.werewolfEvents)
+        .set({
+          event: {
+            ...wolfStartEvent,
+            payload: {
+              ...wolfStartEvent.payload,
+              players: wolfStartEvent.payload.players.map((p, idx) =>
+                idx === 0
+                  ? {
+                      ...p,
+                      agentProfileId: agentId,
+                      contentRevisionId: wolfRevisionId,
+                      personaKey: undefined,
+                      avatarUrl: wolfAvatarSourceUrl,
+                      fullBodyReferenceUrl: undefined,
+                    }
+                  : p,
+              ),
+            },
+          },
+        })
+        .where(and(eq(schema.werewolfEvents.gameId, wolfGame.id), eq(schema.werewolfEvents.sequence, 1)));
+      const [wolfRow] = await db.select().from(schema.games).where(eq(schema.games.id, wolfGame.id)).limit(1);
+      await store.delete(PROJECTION_KEYS.completedGameView(wolfRow!.slug, "card-portraits"));
+      const wolfWarmStart = Date.now();
+      await warmOpeningCastCardPortraits(
+        db,
+        wolfRow!,
+        [{ id: wolfTargetPlayer.id, name: wolfTargetPlayer.name, avatarUrl: wolfAvatarSourceUrl, personaKey: null }],
+        { store, skipKeys: new Set([`cutout:${wolfTargetPlayer.id}`]), budgetMs: 400, perSlotTimeoutMs: 50 },
+      );
+      expect(Date.now() - wolfWarmStart).toBeLessThan(1_500);
+      expect(wolfFetchAborted).toBe(true);
+      const rawAfterWolf = await store.get(PROJECTION_KEYS.completedGameView(wolfRow!.slug, "card-portraits"));
+      const mapAfterWolf = rawAfterWolf
+        ? (JSON.parse(rawAfterWolf.body) as { payload: Record<string, unknown> }).payload
+        : {};
+      expect(Object.hasOwn(mapAfterWolf, `portrait:${wolfTargetPlayer.id}`)).toBe(false);
+
+      // F-014 (c): Stored-payload reads (frozen Werewolf agentContentAssets bytes AND under-lock
+      // readyPublicCutout rechecks) propagate the warming abort signal into PayloadObjectStore.get
+      // and release locks/permits promptly without pinning false negatives.
+      await db
+        .update(schema.agentContentAssets)
+        .set({ transparentUrl: null })
+        .where(eq(schema.agentContentAssets.hash, wolfPortraitStored.sha256));
+      await store.delete(PROJECTION_KEYS.completedGameView(wolfRow!.slug, "card-portraits"));
+
+      const storedCutoutSource = await storeImage(
+        await sharp({
+          create: { width: 20, height: 20, channels: 3, background: { r: 80, g: 90, b: 100 } },
+        }).png().toBuffer(),
+      );
+      const storedOpaqueCutoutImg = await storeImage(
+        await sharp({
+          create: { width: 20, height: 20, channels: 3, background: { r: 10, g: 20, b: 30 } },
+        }).png().toBuffer(),
+      );
+      const storedCutoutUrl = `https://house-media.objects.thehouse.test/characters/${storedCutoutSource.sha256}.png`;
+      await db.insert(schema.characterCutouts).values({
+        id: "cutout-stored-recheck-1",
+        privateSource: false,
+        sourceHash: storedCutoutSource.sha256,
+        recipe: "v1",
+        source: storedCutoutSource,
+        image: storedOpaqueCutoutImg,
+        width: 20,
+        height: 20,
+        status: "ready",
+      });
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Stored Cutout Recheck",
+            personality: "strategic",
+            personaKey: "strategic",
+            fullBodyReferenceUrl: storedCutoutUrl,
+            headPosition: {
+              sourceUrl: storedCutoutUrl,
+              sourceHash: storedCutoutSource.sha256,
+              rect: { x: 0.3, y: 0.1, width: 0.3, height: 0.25 },
+              confirmation: { source: "manual", at: "2026-12-01T00:00:00.000Z" },
+            },
+          }),
+        })
+        .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-2")));
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+
+      let wolfPayloadAborted = false;
+      let cutoutPayloadReads = 0;
+      let cutoutRecheckPayloadAborted = false;
+      const stallingPayloadStore: PayloadObjectStore = {
+        putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+        async get(key, signal) {
+          if (key === wolfPortraitStored.key) {
+            return new Promise<Uint8Array>((_resolve, reject) => {
+              const onAbort = () => {
+                wolfPayloadAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          if (key === storedOpaqueCutoutImg.key) {
+            cutoutPayloadReads += 1;
+            if (cutoutPayloadReads === 1) {
+              return testPayloadStore.get(key);
+            }
+            return new Promise<Uint8Array>((_resolve, reject) => {
+              const onAbort = () => {
+                cutoutRecheckPayloadAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          return testPayloadStore.get(key);
+        },
+      };
+      setPayloadObjectStoreForTests(stallingPayloadStore);
+      try {
+        const wolfPayloadStart = Date.now();
+        await warmOpeningCastCardPortraits(
+          db,
+          wolfRow!,
+          [{ id: wolfTargetPlayer.id, name: wolfTargetPlayer.name, avatarUrl: wolfAvatarSourceUrl, personaKey: null }],
+          { store, skipKeys: new Set([`cutout:${wolfTargetPlayer.id}`]), budgetMs: 600, perSlotTimeoutMs: 80 },
+        );
+        expect(Date.now() - wolfPayloadStart).toBeLessThan(1_500);
+        expect(wolfPayloadAborted).toBe(true);
+        const rawWolfPayload = await store.get(PROJECTION_KEYS.completedGameView(wolfRow!.slug, "card-portraits"));
+        const mapWolfPayload = rawWolfPayload
+          ? (JSON.parse(rawWolfPayload.body) as { payload: Record<string, unknown> }).payload
+          : {};
+        expect(Object.hasOwn(mapWolfPayload, `portrait:${wolfTargetPlayer.id}`)).toBe(false);
+
+        const cutoutPayloadStart = Date.now();
+        await warmOpeningCastCardPortraits(
+          db,
+          gildedRow!,
+          [{ id: "player-2", name: "Stored Cutout Recheck", avatarUrl: null, personaKey: "strategic" }],
+          { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 800, perSlotTimeoutMs: 120 },
+        );
+        expect(Date.now() - cutoutPayloadStart).toBeLessThan(1_500);
+        expect(cutoutPayloadReads).toBe(2);
+        expect(cutoutRecheckPayloadAborted).toBe(true);
+        const rawCutoutPayload = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+        const mapCutoutPayload = rawCutoutPayload
+          ? (JSON.parse(rawCutoutPayload.body) as { payload: Record<string, unknown> }).payload
+          : {};
+        expect(Object.hasOwn(mapCutoutPayload, "cutout:player-2")).toBe(false);
+
+        // F-014 (d): Stalled frozen metadata reads (agentContentRevisions.snapshot during
+        // under-lock signature recheck AND championshipEntries.build during Werewolf warming)
+        // honor the warming deadline and release locks/permits without pinning false negatives.
+        const revSnapshotStored = await storeJson({
+          avatarUrl: wolfAvatarSourceUrl,
+          assets: { [wolfAvatarSourceUrl]: wolfPortraitStored.sha256 },
+        });
+        const lockRecheckRevId = "cccc3333-3333-4333-8333-333333333333";
+        await db.insert(schema.agentContentRevisions).values({
+          id: lockRecheckRevId,
+          agentProfileId: agentId,
+          userId: "admin-1",
+          fingerprint: "d".repeat(64),
+          snapshot: revSnapshotStored,
+          createdAt: "2026-12-01T00:00:00.000Z",
+        });
+        await db
+          .update(schema.gamePlayers)
+          .set({
+            agentProfileId: agentId,
+            persona: JSON.stringify({
+              name: "Revision Lock Recheck",
+              personality: "strategic",
+              personaKey: "strategic",
+              contentRevisionId: lockRecheckRevId,
+              fullBodyReferenceUrl: storedCutoutUrl,
+              headPosition: {
+                sourceUrl: storedCutoutUrl,
+                sourceHash: storedCutoutSource.sha256,
+                rect: { x: 0.3, y: 0.1, width: 0.3, height: 0.25 },
+                confirmation: { source: "manual", at: "2026-12-01T00:00:00.000Z" },
+              },
+            }),
+          })
+          .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-2")));
+        await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+
+        let revSnapshotReads = 0;
+        let revSnapshotLockRecheckAborted = false;
+        const champBuildPayload = await storeJson({
+          version: 1,
+          competitionRevisionId: "entry-stall-1",
+          agentId,
+          ownerId: "admin-1",
+          character: { name: "Champ Wolf", avatarUrl: null, fullBodyReferenceUrl: null, personaKey: "" },
+        });
+        let champBuildAborted = false;
+        const stalledMetadataStore: PayloadObjectStore = {
+          putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+          async get(key, signal) {
+            if (key === revSnapshotStored.key) {
+              revSnapshotReads += 1;
+              // Reads 1 (pre-render signature) and 2 (render) succeed; read 3 (under-lock signature recheck) stalls.
+              if (revSnapshotReads <= 2) {
+                return testPayloadStore.get(key);
+              }
+              return new Promise<Uint8Array>((_resolve, reject) => {
+                const onAbort = () => {
+                  revSnapshotLockRecheckAborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                };
+                if (signal?.aborted) {
+                  onAbort();
+                  return;
+                }
+                signal?.addEventListener("abort", onAbort, { once: true });
+              });
+            }
+            if (key === champBuildPayload.key) {
+              return new Promise<Uint8Array>((_resolve, reject) => {
+                const onAbort = () => {
+                  champBuildAborted = true;
+                  reject(new DOMException("Aborted", "AbortError"));
+                };
+                if (signal?.aborted) {
+                  onAbort();
+                  return;
+                }
+                signal?.addEventListener("abort", onAbort, { once: true });
+              });
+            }
+            return testPayloadStore.get(key);
+          },
+        };
+        setPayloadObjectStoreForTests(stalledMetadataStore);
+
+        const revLockStart = Date.now();
+        await warmOpeningCastCardPortraits(
+          db,
+          gildedRow!,
+          [{ id: "player-2", name: "Revision Lock Recheck", avatarUrl: null, personaKey: "strategic" }],
+          { store, skipKeys: new Set(["portrait:player-2"]), budgetMs: 800, perSlotTimeoutMs: 120 },
+        );
+        expect(Date.now() - revLockStart).toBeLessThan(1_500);
+        expect(revSnapshotReads).toBe(3);
+        expect(revSnapshotLockRecheckAborted).toBe(true);
+        const rawRevLock = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+        const mapRevLock = rawRevLock
+          ? (JSON.parse(rawRevLock.body) as { payload: Record<string, unknown> }).payload
+          : {};
+        expect(Object.hasOwn(mapRevLock, "cutout:player-2")).toBe(false);
+
+        // Now attach a championship match + entry to wolfGame and verify stalled championshipEntries.build
+        // aborts within budget via championshipCharacterArt -> readJson(entry.build, { signal }).
+        const champEntryId = "entry-stall-1";
+        const champMatchId = "match-stall-1";
+        await db.insert(schema.championshipEntries).values({
+          id: champEntryId,
+          eventId: "champ-1",
+          agentId,
+          ownerId: "admin-1",
+          name: "Champ Wolf",
+          qualificationRank: 1,
+          seasonPoints: 10,
+          build: champBuildPayload as never,
+        });
+        await db.insert(schema.championshipMatches).values({
+          id: champMatchId,
+          eventId: "champ-1",
+          ordinal: 1,
+          gameKind: "werewolf",
+          scheduledAt: "2026-12-06T12:00:00.000Z",
+          gameId: wolfGame.id,
+          status: "completed",
+        });
+        const champSeatId = `${champMatchId}:${champEntryId}`;
+        await db
+          .update(schema.werewolfEvents)
+          .set({
+            event: {
+              ...wolfStartEvent,
+              payload: {
+                ...wolfStartEvent.payload,
+                players: wolfStartEvent.payload.players.map((p, idx) =>
+                  idx === 0
+                    ? {
+                        ...p,
+                        id: champSeatId,
+                        agentProfileId: agentId,
+                      }
+                    : p,
+                ),
+              },
+            },
+          })
+          .where(and(eq(schema.werewolfEvents.gameId, wolfGame.id), eq(schema.werewolfEvents.sequence, 1)));
+        await store.delete(PROJECTION_KEYS.completedGameView(wolfRow!.slug, "card-portraits"));
+        const champWarmStart = Date.now();
+        await warmOpeningCastCardPortraits(
+          db,
+          wolfRow!,
+          [{ id: champSeatId, name: "Champ Wolf", avatarUrl: null, personaKey: null }],
+          { store, skipKeys: new Set([`cutout:${champSeatId}`]), budgetMs: 800, perSlotTimeoutMs: 120 },
+        );
+        expect(Date.now() - champWarmStart).toBeLessThan(1_500);
+        expect(champBuildAborted).toBe(true);
+        const rawChampWarm = await store.get(PROJECTION_KEYS.completedGameView(wolfRow!.slug, "card-portraits"));
+        const mapChampWarm = rawChampWarm
+          ? (JSON.parse(rawChampWarm.body) as { payload: Record<string, unknown> }).payload
+          : {};
+        expect(Object.hasOwn(mapChampWarm, `portrait:${champSeatId}`)).toBe(false);
+      } finally {
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+
+      // Verify background warming skips cleanly when all 4 artwork permits are already held.
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      const releasePermits: Array<() => void> = [];
+      const permitHolders = Array.from({ length: 4 }, () =>
+        withPublicArtworkCapacity(
+          () =>
+            new Promise<void>((resolve) => {
+              releasePermits.push(resolve);
+            }),
+        ),
+      );
+      scheduleOpeningCastCardPortraitWarm(
+        db,
+        gildedRow!,
+        [{ id: "player-1", name: "Mira Vance", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" }],
+        { store },
+      );
+      await flushPendingCardPortraitWarms();
+      expect(await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"))).toBeNull();
+      for (const release of releasePermits) release();
+      await Promise.all(permitHolders);
+    } finally {
+      stalledFetchGate.release();
+      await flushPendingCardPortraitWarms();
+      globalThis.fetch = prevFetch;
+      if (prevLinodeEndpoint === undefined) {
+        delete process.env.LINODE_OBJ_ENDPOINT;
+      } else {
+        process.env.LINODE_OBJ_ENDPOINT = prevLinodeEndpoint;
+      }
+      if (prevLinodeBucket === undefined) {
+        delete process.env.LINODE_OBJ_BUCKET;
+      } else {
+        process.env.LINODE_OBJ_BUCKET = prevLinodeBucket;
+      }
+    }
+  }, 20_000);
+
+  test("honors warming deadlines for waiting-game under-lock cast revalidation and late null negative rechecks (F-014)", async () => {
+    await seedPublicHouseData();
+    const prevFetch = globalThis.fetch;
+    try {
+      const waitingInfRevId = "dddd4444-4444-4444-8444-444444444441";
+      const waitingInfAgentId = "dddd4444-4444-4444-8444-444444444442";
+      const waitingInfGameId = "dddd4444-4444-4444-8444-444444444443";
+      const waitingInfSlug = "waiting-influence-stall-budget";
+      const waitingInfSnapshot = await storeJson({
+        name: "Waiting Influence Agent",
+        avatarUrl: "/avatars/personas/honest.png",
+        assets: {},
+      });
+      await db.insert(schema.agentProfiles).values({
+        id: waitingInfAgentId,
+        userId: "admin-1",
+        name: "Waiting Influence Agent",
+        personality: "Steady",
+        personaKey: "honest",
+        avatarUrl: "/avatars/personas/honest.png",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db.insert(schema.agentContentRevisions).values({
+        id: waitingInfRevId,
+        agentProfileId: waitingInfAgentId,
+        userId: "admin-1",
+        fingerprint: "e".repeat(64),
+        snapshot: waitingInfSnapshot,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db
+        .update(schema.agentProfiles)
+        .set({ contentRevisionId: waitingInfRevId })
+        .where(eq(schema.agentProfiles.id, waitingInfAgentId));
+      await db.insert(schema.games).values({
+        id: waitingInfGameId,
+        slug: waitingInfSlug,
+        gameKind: "influence",
+        status: "waiting",
+        config: JSON.stringify({ visibility: "public" }),
+        createdAt: "2026-12-07T00:00:00.000Z",
+      });
+      await db.insert(schema.gamePlayers).values({
+        id: "waiting-inf-seat-1",
+        gameId: waitingInfGameId,
+        agentProfileId: waitingInfAgentId,
+        persona: JSON.stringify({
+          name: "Waiting Influence Agent",
+          personality: "Steady",
+          personaKey: "honest",
+          avatarUrl: "/avatars/personas/honest.png",
+        }),
+        agentConfig: JSON.stringify({}),
+        joinedAt: "2026-12-07T00:00:01.000Z",
+      });
+      const [waitingInfRow] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.id, waitingInfGameId));
+
+      const waitingWolfRevId = "eeee5555-5555-4555-8555-555555555551";
+      const waitingWolfAgentId = "eeee5555-5555-4555-8555-555555555552";
+      const waitingWolfGameId = "eeee5555-5555-4555-8555-555555555553";
+      const waitingWolfSlug = "waiting-werewolf-stall-budget";
+      const waitingWolfSnapshot = await storeJson({
+        name: "Waiting Wolf Agent",
+        personality: "Alert",
+        personaKey: "strategic",
+        avatarUrl: "/avatars/personas/honest.png",
+        assets: {},
+      });
+      await db.insert(schema.agentProfiles).values({
+        id: waitingWolfAgentId,
+        userId: "admin-1",
+        name: "Waiting Wolf Agent",
+        personality: "Alert",
+        personaKey: "strategic",
+        avatarUrl: "/avatars/personas/honest.png",
+        createdAt: "2026-12-01T00:00:00.000Z",
+        updatedAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db.insert(schema.agentContentRevisions).values({
+        id: waitingWolfRevId,
+        agentProfileId: waitingWolfAgentId,
+        userId: "admin-1",
+        fingerprint: "f".repeat(64),
+        snapshot: waitingWolfSnapshot,
+        createdAt: "2026-12-01T00:00:00.000Z",
+      });
+      await db
+        .update(schema.agentProfiles)
+        .set({ contentRevisionId: waitingWolfRevId })
+        .where(eq(schema.agentProfiles.id, waitingWolfAgentId));
+      await db.insert(schema.games).values({
+        id: waitingWolfGameId,
+        slug: waitingWolfSlug,
+        gameKind: "werewolf",
+        status: "waiting",
+        config: JSON.stringify({ visibility: "public" }),
+        createdAt: "2026-12-07T00:05:00.000Z",
+      });
+      await db.insert(schema.werewolfLobbySeats).values({
+        id: "waiting-wolf-seat-1",
+        gameId: waitingWolfGameId,
+        agentProfileId: waitingWolfAgentId,
+        joinedAt: "2026-12-07T00:05:01.000Z",
+      });
+      const [waitingWolfRow] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.id, waitingWolfGameId));
+
+      let waitingInfAborted = false;
+      let waitingWolfAborted = false;
+      const stalledWaitingRevStore: PayloadObjectStore = {
+        putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+        async get(key, signal) {
+          if (key === waitingInfSnapshot.key || key === waitingWolfSnapshot.key) {
+            return new Promise<Uint8Array>((_resolve, reject) => {
+              const onAbort = () => {
+                if (key === waitingInfSnapshot.key) waitingInfAborted = true;
+                if (key === waitingWolfSnapshot.key) waitingWolfAborted = true;
+                reject(new DOMException("Aborted", "AbortError"));
+              };
+              if (signal?.aborted) {
+                onAbort();
+                return;
+              }
+              signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          return testPayloadStore.get(key);
+        },
+      };
+
+      setPayloadObjectStoreForTests(stalledWaitingRevStore);
+      const releaseHeldPermits: Array<() => void> = [];
+      const heldPermits = Array.from({ length: 3 }, () =>
+        withPublicArtworkCapacity(
+          () =>
+            new Promise<void>((resolve) => {
+              releaseHeldPermits.push(resolve);
+            }),
+        ),
+      );
+      try {
+        // Hold 3 of 4 artwork permits so the stalled warm consumes the 4th (final) permit;
+        // a follow-up acquisition can succeed ONLY if the stalled warm truly released its permit (F-024).
+        // 1. Waiting Influence: under-lock readEpisodeCast -> readAgentTransparentArtwork -> readJson(snapshot)
+        //    must honor the warming deadline and release both the 4th artwork permit and projection lock.
+        const infStart = Date.now();
+        const infPersisted = await withPublicArtworkCapacity(() =>
+          warmOpeningCastCardPortraits(
+            db,
+            waitingInfRow!,
+            [{ id: "waiting-inf-seat-1", name: "Waiting Influence Agent", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" }],
+            { store, skipKeys: new Set(["cutout:waiting-inf-seat-1"]), budgetMs: 300, perSlotTimeoutMs: 50 },
+          ),
+        );
+        expect(infPersisted).toBe(false);
+        expect(Date.now() - infStart).toBeLessThan(1_500);
+        expect(waitingInfAborted).toBe(true);
+        expect(await readPublicNonCompletedCardPortraitsProjection(waitingInfSlug, { store })).toBeNull();
+        // Verify the 4th artwork permit is immediately available and the projection merge callback runs.
+        const infFollowUpStart = Date.now();
+        let infMergeCallbackRan = false;
+        await withPublicArtworkCapacity(() =>
+          mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+            db,
+            waitingInfRow!,
+            async () => {
+              infMergeCallbackRan = true;
+              return null;
+            },
+            { store },
+          ),
+        );
+        expect(infMergeCallbackRan).toBe(true);
+        expect(Date.now() - infFollowUpStart).toBeLessThan(1_500);
+
+        // 2. Waiting Werewolf: under-lock readEpisodeCast -> readWerewolfCastingPlayers ->
+        //    readPublishedWerewolfCharacters / readAgentTransparentArtwork must honor the deadline.
+        const wolfStart = Date.now();
+        const wolfPersisted = await withPublicArtworkCapacity(() =>
+          warmOpeningCastCardPortraits(
+            db,
+            waitingWolfRow!,
+            [{ id: "waiting-wolf-seat-1", name: "Waiting Wolf Agent", avatarUrl: "/avatars/personas/honest.png", personaKey: "strategic" }],
+            { store, skipKeys: new Set(["cutout:waiting-wolf-seat-1"]), budgetMs: 300, perSlotTimeoutMs: 50 },
+          ),
+        );
+        expect(wolfPersisted).toBe(false);
+        expect(Date.now() - wolfStart).toBeLessThan(1_500);
+        expect(waitingWolfAborted).toBe(true);
+        expect(await readPublicNonCompletedCardPortraitsProjection(waitingWolfSlug, { store })).toBeNull();
+        const wolfFollowUpStart = Date.now();
+        let wolfMergeCallbackRan = false;
+        await withPublicArtworkCapacity(() =>
+          mergePublicNonCompletedCardPortraitsProjection<StoredPayload<Buffer> | null>(
+            db,
+            waitingWolfRow!,
+            async () => {
+              wolfMergeCallbackRan = true;
+              return null;
+            },
+            { store },
+          ),
+        );
+        expect(wolfMergeCallbackRan).toBe(true);
+        expect(Date.now() - wolfFollowUpStart).toBeLessThan(1_500);
+      } finally {
+        for (const release of releaseHeldPermits) release();
+        await Promise.all(heldPermits);
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+
+      // 2b. F-023: Unexpected under-lock revision storage failure during strict (unbudgeted)
+      //     idle-game backfill must propagate to the caller instead of silently returning false.
+      let strictUnderLockRevReads = 0;
+      const failUnderLockRevStore: PayloadObjectStore = {
+        putIfAbsent: (key, bytes, contentType) => testPayloadStore.putIfAbsent(key, bytes, contentType),
+        async get(key) {
+          if (key === waitingInfSnapshot.key) {
+            strictUnderLockRevReads += 1;
+            if (strictUnderLockRevReads >= 2) {
+              throw new Error("Simulated strict backfill under-lock revision read failure");
+            }
+          }
+          return testPayloadStore.get(key);
+        },
+      };
+      setPayloadObjectStoreForTests(failUnderLockRevStore);
+      try {
+        await expect(
+          warmIdlePublicNonCompletedGameProjections(db, waitingInfRow!, {
+            store,
+            skipEntryWrite: true,
+            bestEffort: false,
+          }),
+        ).rejects.toThrow("Simulated strict backfill under-lock revision read failure");
+        expect(strictUnderLockRevReads).toBe(2);
+      } finally {
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+
+      // 3. Under-lock null negative recheck completing after warming deadline expiration
+      //    must NEVER accept and cache a negative (null) entry even when renderGameCardPortraitPng
+      //    resolves cleanly to null (opaque cutout) without throwing.
+      const prevLinodeEndpoint = process.env.LINODE_OBJ_ENDPOINT;
+      const prevLinodeBucket = process.env.LINODE_OBJ_BUCKET;
+      process.env.LINODE_OBJ_ENDPOINT = "https://objects.thehouse.test";
+      process.env.LINODE_OBJ_BUCKET = "house-media";
+      try {
+        const opaquePng = await sharp({
+          create: { width: 16, height: 16, channels: 3, background: { r: 80, g: 100, b: 120 } },
+        }).png().toBuffer();
+        const lateNullBodyHash = "a".repeat(64);
+        const lateNullBodyUrl = `https://house-media.objects.thehouse.test/characters/${lateNullBodyHash}.png`;
+        await db
+          .update(schema.gamePlayers)
+          .set({
+            agentProfileId: null,
+            persona: JSON.stringify({
+              name: "Late Null Recheck",
+              personality: "Calm",
+              personaKey: "honest",
+              fullBodyReferenceUrl: lateNullBodyUrl,
+              headPosition: {
+                sourceUrl: lateNullBodyUrl,
+                sourceHash: lateNullBodyHash,
+                rect: { x: 0.3, y: 0.1, width: 0.3, height: 0.25 },
+                confirmation: { source: "manual", at: "2026-12-01T00:00:00.000Z" },
+              },
+            }),
+          })
+          .where(and(eq(schema.gamePlayers.gameId, GAME_UUID), eq(schema.gamePlayers.id, "player-1")));
+        await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+        const [gildedForNullCheck] = await db
+          .select()
+          .from(schema.games)
+          .where(eq(schema.games.id, GAME_UUID));
+
+        let lateNullFetchCount = 0;
+        let lateNullRecheckObservedAbort = false;
+        globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+          const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+          if (url === lateNullBodyUrl) {
+            lateNullFetchCount += 1;
+            if (lateNullFetchCount === 1) {
+              return new Response(new Uint8Array(opaquePng), {
+                status: 200,
+                headers: { "Content-Type": "image/png" },
+              });
+            }
+            // Second fetch (under-lock negative recheck): resolve 200 opaque PNG ONLY after the
+            // slot/budget abort signal fires so renderGameCardPortraitPng resolves to null post-expiration.
+            await new Promise<void>((resolve) => {
+              if (init?.signal?.aborted) {
+                lateNullRecheckObservedAbort = true;
+                resolve();
+                return;
+              }
+              const timer = setTimeout(resolve, 400);
+              init?.signal?.addEventListener(
+                "abort",
+                () => {
+                  lateNullRecheckObservedAbort = true;
+                  clearTimeout(timer);
+                  resolve();
+                },
+                { once: true },
+              );
+            });
+            return new Response(new Uint8Array(opaquePng), {
+              status: 200,
+              headers: { "Content-Type": "image/png" },
+            });
+          }
+          return prevFetch(input, init);
+        }) as typeof fetch;
+
+        const lateNullPersisted = await warmOpeningCastCardPortraits(
+          db,
+          gildedForNullCheck!,
+          [{ id: "player-1", name: "Late Null Recheck", avatarUrl: null, personaKey: "honest" }],
+          { store, skipKeys: new Set(["portrait:player-1"]), budgetMs: 800, perSlotTimeoutMs: 120 },
+        );
+        expect(lateNullFetchCount).toBe(2);
+        expect(lateNullRecheckObservedAbort).toBe(true);
+        expect(lateNullPersisted).toBe(false);
+        const rawLateNull = await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+        const mapLateNull = rawLateNull
+          ? (JSON.parse(rawLateNull.body) as { payload: Record<string, unknown> }).payload
+          : {};
+        expect(Object.hasOwn(mapLateNull, "cutout:player-1")).toBe(false);
+      } finally {
+        if (prevLinodeEndpoint === undefined) {
+          delete process.env.LINODE_OBJ_ENDPOINT;
+        } else {
+          process.env.LINODE_OBJ_ENDPOINT = prevLinodeEndpoint;
+        }
+        if (prevLinodeBucket === undefined) {
+          delete process.env.LINODE_OBJ_BUCKET;
+        } else {
+          process.env.LINODE_OBJ_BUCKET = prevLinodeBucket;
+        }
+      }
+    } finally {
+      globalThis.fetch = prevFetch;
+    }
+  }, 20_000);
+
+  test("serves completed /api/games/:id/presentation and /replay-watch-frames for afterSequence > 0 (+ compact=1 + limit) from S3 with exact Postgres parity and 0 DB queries", async () => {
+    await seedPublicHouseData();
+    const formatGameId = "77777777-7777-4777-8777-777777777771";
+    const formatSlug = "silver-velvet-crown";
+    await db.insert(schema.games).values({
+      id: formatGameId,
+      slug: formatSlug,
+      gameKind: "influence",
+      gameKernel: "format",
+      status: "completed",
+      trackType: "custom",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-05T10:00:00.000Z",
+      endedAt: "2026-12-05T11:00:00.000Z",
+    });
+    await db.insert(schema.gamePlayers).values([
+      {
+        id: "fp-a",
+        gameId: formatGameId,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Aurelia",
+          personality: "Calculated strategist",
+          personaKey: "strategic",
+        }),
+        joinedAt: "2026-12-05T10:00:01.000Z",
+      },
+      {
+        id: "fp-b",
+        gameId: formatGameId,
+        agentConfig: "{}",
+        persona: JSON.stringify({
+          name: "Bastian",
+          personality: "Charming diplomat",
+          personaKey: "diplomatic",
+        }),
+        joinedAt: "2026-12-05T10:00:02.000Z",
+      },
+    ]);
+    const ownerEpoch = await insertOwner(db, formatGameId);
+    const turnId = "77777777-7777-4777-8777-777777777772";
+    const hash = `sha256:${"2".repeat(64)}`;
+    const emptyObj = JSON.stringify(await storeJson({}));
+    await db.execute(sql`INSERT INTO game_turns (id,game_id,turn_sequence,status,planned_owner_epoch,committed_owner_epoch,base_event_sequence,base_dialogue_sequence,base_publication_sequence,intent_object,intent_hash,effect_hash,commit_result_object,committed_at)
+      VALUES (${turnId},${formatGameId},1,'committed',${ownerEpoch},${ownerEpoch},0,0,0,${emptyObj}::jsonb,${hash},${hash},${emptyObj}::jsonb,now()::text)`);
+
+    const state = new GameState(
+      [{ id: "fp-a", name: "Aurelia" }, { id: "fp-b", name: "Bastian" }],
+      { gameId: formatGameId },
+    );
+    state.startRound();
+    state.recordFormatMenu("fp-a", ["save_or_eliminate", "vote_bomb"]);
+    state.recordFormatSelected("fp-a", "save_or_eliminate");
+    state.recordPhaseEntered(Phase.FORMAT_MINGLE);
+    const mingleSeq = state.getCanonicalEvents().at(-1)!.sequence;
+    state.recordPhaseEntered(Phase.FORMAT_RESOLVE);
+    const resolveBoundarySeq = state.getCanonicalEvents().at(-1)!.sequence;
+    state.recordFormatBallot({ formatId: "save_or_eliminate", voterId: "fp-a", targetId: "fp-b", polarity: "save" });
+    state.recordFormatBallot({ formatId: "save_or_eliminate", voterId: "fp-b", targetId: "fp-a", polarity: "save" });
+    state.recordFormatResolution({
+      formatId: "save_or_eliminate",
+      empoweredId: "fp-a",
+      eliminatedId: "fp-b",
+      resolutionKind: "clear",
+      tiedPlayerIds: ["fp-a", "fp-b"],
+      tiebreakerId: "fp-a",
+      aggregate: { capability: "sealed_polarity", nets: { "fp-a": 1, "fp-b": 1 }, savesReceived: { "fp-a": 1, "fp-b": 1 }, eliminateReceived: { "fp-a": 0, "fp-b": 0 } },
+    });
+    const resolveSeq = state.getCanonicalEvents().at(-1)!.sequence;
+    state.recordPhaseEntered(Phase.LOBBY);
+    const allEvents = [...state.getCanonicalEvents()];
+    await appendGameEvents(db, { gameId: formatGameId, ownerEpoch, events: allEvents });
+
+    let pubSeq = 0;
+    for (const event of allEvents) {
+      if (!projectViewerDecisionEvent(event)) continue;
+      pubSeq += 1;
+      await db.insert(schema.gamePublications).values({
+        gameId: formatGameId,
+        turnId,
+        turnSequence: 1,
+        turnPublicationOrdinal: pubSeq,
+        publicationSequence: pubSeq,
+        kind: "canonical_event",
+        payload: { version: 1, kind: "canonical_event", eventSequence: event.sequence },
+        availableAt: "2026-01-01T00:00:00Z",
+      });
+    }
+    await db.insert(schema.transcripts).values([
+      {
+        gameId: formatGameId,
+        round: 0,
+        phase: Phase.INTRODUCTION,
+        fromPlayerId: "fp-a",
+        scope: "public",
+        text: "Legacy unanchored intro",
+        timestamp: 1000,
+        captureVersion: null,
+      },
+      {
+        gameId: formatGameId,
+        round: 1,
+        phase: Phase.FORMAT_MINGLE,
+        fromPlayerId: "fp-a",
+        speakerPlayerId: "fp-a",
+        scope: "mingle",
+        text: "Opening mingle speech",
+        timestamp: 2000,
+        entrySequence: 1,
+        firstDurableEventSequence: mingleSeq,
+        audiencePlayerIds: ["fp-a", "fp-b"],
+        captureVersion: 1,
+        dialogueKind: "mingle_speech",
+        safeContext: { version: 1 },
+        gameTurnId: turnId,
+        gameTurnTranscriptOrdinal: 1,
+      },
+      {
+        gameId: formatGameId,
+        round: 1,
+        phase: Phase.FORMAT_RESOLVE,
+        fromPlayerId: "fp-a",
+        speakerPlayerId: "fp-a",
+        scope: "public",
+        text: "Tiebreak speech",
+        timestamp: 3000,
+        entrySequence: 2,
+        firstDurableEventSequence: resolveSeq,
+        audiencePlayerIds: ["fp-a", "fp-b"],
+        captureVersion: 1,
+        dialogueKind: "public_speech",
+        safeContext: { version: 1, decisionSpeech: { actorId: "fp-a", action: "format-tiebreak" } },
+        gameTurnId: turnId,
+        gameTurnTranscriptOrdinal: 2,
+      },
+    ]);
+    for (const ordinal of [1, 2]) {
+      pubSeq += 1;
+      await db.insert(schema.gamePublications).values({
+        gameId: formatGameId,
+        turnId,
+        turnSequence: 1,
+        turnPublicationOrdinal: pubSeq,
+        publicationSequence: pubSeq,
+        kind: "transcript_entry",
+        payload: { version: 1, kind: "transcript_entry", turnId, transcriptOrdinal: ordinal },
+        availableAt: "2026-01-01T00:00:00Z",
+      });
+    }
+
+    let wakes = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakes += 1;
+        return "woken" as const;
+      },
+    };
+    const dbGamesApp = createGameRoutes(db, wakeOpts);
+    const zeroGamesApp = createGameRoutes(throwingDbProxy(), wakeOpts);
+
+    // 1. Even a first cold miss with afterSequence > 0 populates the full presentation snapshot in S3.
+    const firstPresMiss = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${resolveBoundarySeq}&compact=1`,
+    );
+    expect(firstPresMiss.status).toBe(200);
+    expect(firstPresMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(firstPresMiss.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+    expect(wakes).toBe(1);
+
+    const fullExpected = await readGamePresentation(db, formatSlug, 0);
+    expect(fullExpected).not.toBeNull();
+    const endSeq = fullExpected!.throughSequence;
+
+    // 2. Verify exact JSON parity on S3 hits against direct Postgres readGamePresentation (not the route slicer)
+    //    across afterSequence=0, mid, end, and independent compact=1 assertions with 0 DB queries.
+    for (const cursor of [0, mingleSeq, resolveBoundarySeq, endSeq]) {
+      const directPg = await readGamePresentation(db, formatSlug, cursor);
+      expect(directPg).not.toBeNull();
+      const s3Res = await zeroGamesApp.request(
+        `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${cursor}`,
+      );
+      expect(s3Res.status).toBe(200);
+      expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+      expect(await s3Res.json()).toEqual(directPg);
+
+      const s3CompactRes = await zeroGamesApp.request(
+        `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${cursor}&compact=1`,
+      );
+      expect(s3CompactRes.status).toBe(200);
+      expect(s3CompactRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(s3CompactRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      expect(s3CompactRes.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+      const compactBody: unknown = await s3CompactRes.json();
+      const staticPresentationIds = new Set(directPg!.watchState.players.map((player) => player.id));
+      const expectedCompactPresentation = {
+        ...directPg!,
+        frames: directPg!.frames.map((frame) => ({
+          ...frame,
+          players: frame.players.map((player) => {
+            if (!staticPresentationIds.has(player.id)) return player;
+            return {
+              id: player.id,
+              name: player.name,
+              status: player.status,
+              shielded: player.shielded,
+              ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+              ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+            };
+          }),
+        })),
+      };
+      expect(compactBody).toEqual(expectedCompactPresentation);
+    }
+    expect(wakes).toBe(1);
+
+    // 3. Cursor ahead of finished game's throughSequence fails cleanly without waking DB.
+    const aheadRes = await zeroGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${endSeq + 100}`,
+    );
+    expect(aheadRes.status).toBe(500);
+    expect(wakes).toBe(1);
+
+    // 4. Legacy snapshot missing explicit firstDurableEventSequence anchors falls back to PostgreSQL cleanly.
+    const presKey = PROJECTION_KEYS.completedGameView(formatSlug, "presentation");
+    const savedPresRaw = (await store.get(presKey))!.body;
+    const legacyPresDoc = JSON.parse(savedPresRaw) as {
+      payload: { messages: Array<{ id: string; entry: Record<string, unknown> }> };
+    };
+    delete legacyPresDoc.payload.messages[0]!.entry.firstDurableEventSequence;
+    await store.put(presKey, JSON.stringify(legacyPresDoc));
+    const legacyFallbackRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${mingleSeq}`,
+    );
+    expect(legacyFallbackRes.status).toBe(200);
+    expect(legacyFallbackRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await legacyFallbackRes.json()).toEqual(await readGamePresentation(db, formatSlug, mingleSeq));
+    expect(wakes).toBe(2);
+
+    // 5. replay-watch-frames: first miss with afterSequence > 0 + limit populates S3, and all slices match
+    //    direct Postgres getGameWatchReplayFrames with 0 DB queries + independent compact=1 assertions.
+    for (const presentationOnly of [false, true]) {
+      const presParam = presentationOnly ? "&presentationOnly=true" : "";
+      const missRes = await dbGamesApp.request(
+        `http://localhost/api/games/${formatSlug}/replay-watch-frames?afterSequence=${mingleSeq}&limit=2${presParam}`,
+      );
+      expect(missRes.status).toBe(200);
+      expect(missRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+      expect(missRes.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+
+      for (const cursor of [0, mingleSeq, resolveBoundarySeq, endSeq]) {
+        for (const limit of [undefined, 1, 2]) {
+          const directPgFrames = await getGameWatchReplayFrames(db, formatSlug, {
+            afterSequence: cursor,
+            presentationOnly,
+            limit,
+          });
+          const params = new URLSearchParams({ afterSequence: String(cursor) });
+          if (presentationOnly) params.set("presentationOnly", "true");
+          if (limit !== undefined) params.set("limit", String(limit));
+          const s3Res = await zeroGamesApp.request(
+            `http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`,
+          );
+          expect(s3Res.status).toBe(200);
+          expect(s3Res.headers.get(PROJECTION_HEADER)).toBe("hit");
+          expect(s3Res.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+          expect(s3Res.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+          expect(await s3Res.json()).toEqual(directPgFrames);
+
+          params.set("compact", "1");
+          const s3CompactRes = await zeroGamesApp.request(
+            `http://localhost/api/games/${formatSlug}/replay-watch-frames?${params}`,
+          );
+          expect(s3CompactRes.status).toBe(200);
+          expect(s3CompactRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+          const compactFrames: unknown = await s3CompactRes.json();
+          const staticFrameIds = new Set((directPgFrames![0]?.players ?? []).map((player) => player.id));
+          const expectedCompactFrames = directPgFrames!.map((frame, index) => {
+            if (index === 0 || staticFrameIds.size === 0) return frame;
+            return {
+              ...frame,
+              players: frame.players.map((player) => {
+                if (!staticFrameIds.has(player.id)) return player;
+                return {
+                  id: player.id,
+                  name: player.name,
+                  status: player.status,
+                  shielded: player.shielded,
+                  ...(player.pressureStatus !== undefined && { pressureStatus: player.pressureStatus }),
+                  ...(player.exposeScore !== undefined && { exposeScore: player.exposeScore }),
+                };
+              }),
+            };
+          });
+          expect(compactFrames).toEqual(expectedCompactFrames);
+        }
+      }
+    }
+    expect(wakes).toBe(4); // 1 initial pres + 1 legacy fallback + 2 replay-frames views, 0 wakes on any S3 hit!
+
+    // 6. Unfinished completed-game presentation (delayed future publication) is NEVER cached in S3 or marked
+    //    publicly cacheable, bypasses any pre-existing finished=false snapshot, and advances once due (F-001).
+    await store.delete(presKey);
+    await db
+      .update(schema.gamePublications)
+      .set({ availableAt: "2099-01-01T00:00:00Z" })
+      .where(and(
+        eq(schema.gamePublications.gameId, formatGameId),
+        eq(schema.gamePublications.publicationSequence, pubSeq),
+      ));
+    const delayedRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=0`,
+    );
+    expect(delayedRes.status).toBe(200);
+    expect(delayedRes.headers.get("Cache-Control")).toBe("private, no-store");
+    const delayedBody = (await delayedRes.json()) as NonNullable<typeof fullExpected>;
+    expect(delayedBody.finished).toBe(false);
+    expect(await store.get(presKey)).toBeNull();
+
+    // Even if a pre-fix finished=false snapshot exists in S3, polling bypasses it once the publication becomes due.
+    await writeCompletedGameViewProjection(db, {
+      id: formatGameId,
+      slug: formatSlug,
+      gameKind: "influence",
+      status: "completed",
+      hiddenAt: null,
+      config: PUBLIC_CONFIG,
+    }, "presentation", delayedBody, { store });
+    await db
+      .update(schema.gamePublications)
+      .set({ availableAt: "2026-01-01T00:00:00Z" })
+      .where(and(
+        eq(schema.gamePublications.gameId, formatGameId),
+        eq(schema.gamePublications.publicationSequence, pubSeq),
+      ));
+    const resumedAfterDue = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${delayedBody.throughSequence}`,
+    );
+    expect(resumedAfterDue.status).toBe(200);
+    expect(resumedAfterDue.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(resumedAfterDue.headers.get("Cache-Control")).toBe(REPLAY_PUBLIC_CACHE_CONTROL);
+    const resumedBody = (await resumedAfterDue.json()) as NonNullable<typeof fullExpected>;
+    expect(resumedBody.finished).toBe(true);
+    expect(resumedBody.throughSequence).toBe(endSeq);
+
+    // 7. Unlisted completed games keep private, no-store and never write public S3 projections (F-008).
+    await store.delete(presKey);
+    await store.delete(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"));
+    await db
+      .update(schema.games)
+      .set({ config: UNLISTED_CONFIG })
+      .where(eq(schema.games.id, formatGameId));
+    const unlistedPresRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${mingleSeq}`,
+    );
+    expect(unlistedPresRes.status).toBe(200);
+    expect(unlistedPresRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(presKey)).toBeNull();
+
+    const unlistedFramesRes = await dbGamesApp.request(
+      `http://localhost/api/games/${formatSlug}/replay-watch-frames?limit=2`,
+    );
+    expect(unlistedFramesRes.status).toBe(200);
+    expect(unlistedFramesRes.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
+
+    // 8. F-012 & F-016: Concurrent hide or public->unlisted mutation between initial route lookup
+    //    and projection lock acquisition must fail closed (404 private, no-store on hide;
+    //    200 private, no-store on unlisted) and never write public S3 views. Deterministic DB
+    //    transaction barriers prove every request completed its outer public lookup and entered
+    //    withGameProjectionLock BEFORE the concurrent mutation commits.
+    const createLockBarrierDb = (expectedEnters: number) => {
+      let entered = 0;
+      const allEnteredGate = { resolve: () => {} };
+      const allEntered = new Promise<void>((resolve) => {
+        allEnteredGate.resolve = resolve;
+      });
+      const barrierDb = new Proxy(db, {
+        get(target, prop, receiver) {
+          if (prop === "transaction") {
+            return (...args: Parameters<DrizzleDB["transaction"]>) => {
+              entered += 1;
+              if (entered >= expectedEnters) allEnteredGate.resolve();
+              return target.transaction(...args);
+            };
+          }
+          return Reflect.get(target, prop, receiver);
+        },
+      });
+      return { barrierDb, allEntered };
+    };
+
+    const awaitBarrierOrFailFast = async (
+      barrier: Promise<void>,
+      racingRequests: readonly Promise<Response>[],
+      label: string,
+    ) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      const timeout = new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new Error(`${label}: timed out waiting for request(s) to reach projection lock`));
+        }, 5_000);
+      });
+      const prematureFinish = racingRequests.map((req, index) =>
+        req.then(
+          (res) => {
+            throw new Error(`${label}: request #${index + 1} finished early with HTTP ${res.status} before reaching projection lock`);
+          },
+          (err) => {
+            throw new Error(`${label}: request #${index + 1} failed early before reaching projection lock: ${String(err)}`);
+          },
+        ),
+      );
+      try {
+        await Promise.race([barrier, timeout, ...prematureFinish]);
+      } finally {
+        if (timer !== null) clearTimeout(timer);
+      }
+    };
+
+    await db
+      .update(schema.games)
+      .set({ config: PUBLIC_CONFIG, hiddenAt: null })
+      .where(eq(schema.games.id, formatGameId));
+    await store.delete(presKey);
+    await store.delete(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"));
+
+    const unlistedLockGate = { enter: () => {}, release: () => {} };
+    const unlistedLockHeld = new Promise<void>((resolve) => {
+      unlistedLockGate.enter = resolve;
+    });
+    const unlistedLockPromise = withGameProjectionLock(db, formatGameId, async (tx) => {
+      unlistedLockGate.enter();
+      await new Promise<void>((resolve) => {
+        unlistedLockGate.release = resolve;
+      });
+      await tx
+        .update(schema.games)
+        .set({ config: UNLISTED_CONFIG })
+        .where(eq(schema.games.id, formatGameId));
+    });
+    let racingUnlistedFramesPromise!: Promise<Response>;
+    try {
+      await unlistedLockHeld;
+      const unlistedBarrier = createLockBarrierDb(1);
+      const racingUnlistedApp = createGameRoutes(unlistedBarrier.barrierDb, wakeOpts);
+      racingUnlistedFramesPromise = Promise.resolve(
+        racingUnlistedApp.request(
+          `http://localhost/api/games/${formatSlug}/replay-watch-frames?limit=1`,
+        ),
+      );
+      await awaitBarrierOrFailFast(
+        unlistedBarrier.allEntered,
+        [racingUnlistedFramesPromise],
+        "unlisted-visibility-race",
+      );
+    } finally {
+      unlistedLockGate.release();
+      await unlistedLockPromise;
+    }
+    const racingUnlistedFrames = await racingUnlistedFramesPromise;
+    expect(racingUnlistedFrames.status).toBe(200);
+    expect(racingUnlistedFrames.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
+
+    // Now race an admin hide against both /replay-watch-frames?limit=1 and /presentation?afterSequence=...
+    await db
+      .update(schema.games)
+      .set({ config: PUBLIC_CONFIG, hiddenAt: null })
+      .where(eq(schema.games.id, formatGameId));
+    const hideLockGate = { enter: () => {}, release: () => {} };
+    const hideLockHeld = new Promise<void>((resolve) => {
+      hideLockGate.enter = resolve;
+    });
+    const hideLockPromise = withGameProjectionLock(db, formatGameId, async (tx) => {
+      hideLockGate.enter();
+      await new Promise<void>((resolve) => {
+        hideLockGate.release = resolve;
+      });
+      await tx
+        .update(schema.games)
+        .set({ hiddenAt: "2026-12-06T12:30:00.000Z" })
+        .where(eq(schema.games.id, formatGameId));
+    });
+    let racingHiddenFramesPromise!: Promise<Response>;
+    let racingHiddenPresPromise!: Promise<Response>;
+    try {
+      await hideLockHeld;
+      const hideBarrier = createLockBarrierDb(2);
+      const racingHiddenApp = createGameRoutes(hideBarrier.barrierDb, wakeOpts);
+      racingHiddenFramesPromise = Promise.resolve(
+        racingHiddenApp.request(
+          `http://localhost/api/games/${formatSlug}/replay-watch-frames?limit=1`,
+        ),
+      );
+      racingHiddenPresPromise = Promise.resolve(
+        racingHiddenApp.request(
+          `http://localhost/api/games/${formatSlug}/presentation?afterSequence=${mingleSeq}`,
+        ),
+      );
+      await awaitBarrierOrFailFast(
+        hideBarrier.allEntered,
+        [racingHiddenFramesPromise, racingHiddenPresPromise],
+        "hidden-visibility-race",
+      );
+    } finally {
+      hideLockGate.release();
+      await hideLockPromise;
+    }
+    const racingHiddenFrames = await racingHiddenFramesPromise;
+    expect(racingHiddenFrames.status).toBe(404);
+    expect(racingHiddenFrames.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(PROJECTION_KEYS.completedGameView(formatSlug, "replay-frames-full"))).toBeNull();
+    const racingHiddenPres = await racingHiddenPresPromise;
+    expect(racingHiddenPres.status).toBe(404);
+    expect(racingHiddenPres.headers.get("Cache-Control")).toBe("private, no-store");
+    expect(await store.get(presKey)).toBeNull();
+  });
+
+  test("resolves season UUIDs and unknown bundle slugs from S3 seasons/index.json with 0 DB queries, with clean fallback on miss", async () => {
+    await seedPublicHouseData();
+    await db
+      .update(schema.seasons)
+      .set({ status: "final", finalizedAt: "2026-10-01T00:00:00.000Z" })
+      .where(eq(schema.seasons.id, "season-1"));
+    const s1Uuid = "03d98fa2-51b7-452e-a05c-ffe4b908673d";
+    const s0Uuid = "6fbf8671-ef4d-45fa-9f6d-0fe6034d04c7";
+    await db.insert(schema.seasons).values([
+      {
+        id: s1Uuid,
+        slug: "season-1-3588af22",
+        name: "Season One UUID",
+        status: "active",
+        ratedPool: "free",
+        createdAt: "2026-12-02T00:00:00.000Z",
+        updatedAt: "2026-12-02T00:00:00.000Z",
+      },
+      {
+        id: s0Uuid,
+        slug: "season-0-543d919f",
+        name: "Season Zero UUID",
+        status: "final",
+        ratedPool: "free",
+        finalizedAt: "2026-11-05T02:43:34.436Z",
+        createdAt: "2026-11-01T00:00:00.000Z",
+        updatedAt: "2026-11-05T02:43:34.436Z",
+      },
+    ]);
+
+    let wakes = 0;
+    const wakeOpts = {
+      store,
+      ensureDatabaseReady: async () => {
+        wakes += 1;
+        return "woken" as const;
+      },
+    };
+    const dbSeasonsApp = createSeasonRoutes(db, wakeOpts);
+    const zeroSeasonsApp = createSeasonRoutes(throwingDbProxy(), wakeOpts);
+
+    // 1. Cold miss by UUID wakes DB once, returns dashboard, and populates both index & by-slug bundle.
+    const coldUuidRes = await dbSeasonsApp.request(`http://localhost/api/seasons/${s0Uuid}`);
+    expect(coldUuidRes.status).toBe(200);
+    expect(coldUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const coldUuidBody = (await coldUuidRes.json()) as { season: { id: string; slug: string } };
+    expect(coldUuidBody.season).toMatchObject({ id: s0Uuid, slug: "season-0-543d919f" });
+    expect(wakes).toBe(1);
+
+    // 2. Second request by UUID and by slug both hit S3 with 0 DB queries!
+    const warmUuidRes = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s0Uuid}`);
+    expect(warmUuidRes.status).toBe(200);
+    expect(warmUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(warmUuidRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await warmUuidRes.json()).toEqual(coldUuidBody);
+
+    const warmSlugRes = await zeroSeasonsApp.request("http://localhost/api/seasons/season-0-543d919f");
+    expect(warmSlugRes.status).toBe(200);
+    expect(warmSlugRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmSlugRes.json()).toEqual(coldUuidBody);
+
+    const warmUuidGamesRes = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s0Uuid}/games`);
+    expect(warmUuidGamesRes.status).toBe(200);
+    expect(warmUuidGamesRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmUuidGamesRes.json()).toMatchObject({ seasonId: s0Uuid, games: [], nextCursor: null });
+    expect(wakes).toBe(1);
+
+    // 3. Cold bundle?season=<UUID> and bundle?season=<unknown> on a completely empty store populate
+    //    seasons/index.json so the immediate second request hits S3 with 0 DB queries (F-004).
+    store.clear();
+    const coldBundleByUuid = await dbSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s0Uuid}`);
+    expect(coldBundleByUuid.status).toBe(200);
+    expect(coldBundleByUuid.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(2);
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+
+    const hitBundleByUuid = await zeroSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s0Uuid}`);
+    expect(hitBundleByUuid.status).toBe(200);
+    expect(hitBundleByUuid.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitBundleByUuid.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await hitBundleByUuid.json()) as { selectedSlug: string }).toMatchObject({
+      selectedSlug: "season-0-543d919f",
+    });
+    expect(wakes).toBe(2);
+
+    store.clear();
+    const coldBundleByUnknown = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=legacy-unknown-slug",
+    );
+    expect(coldBundleByUnknown.status).toBe(200);
+    expect(coldBundleByUnknown.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(3);
+
+    const hitBundleByUnknown = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=legacy-unknown-slug",
+    );
+    expect(hitBundleByUnknown.status).toBe(200);
+    expect(hitBundleByUnknown.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitBundleByUnknown.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect((await hitBundleByUnknown.json()) as { selectedSlug: string }).toMatchObject({
+      selectedSlug: "season-1-3588af22",
+    });
+    expect(wakes).toBe(3);
+
+    // 4. F-013: If receipt-totals DB query fails during a cold bundle build, NO storage PUTs
+    //    (seasons/index.json or seasons/by-slug/*) may have been started before the query settles.
+    store.clear();
+    const startedPuts: string[] = [];
+    let receiptTotalsQueryAttempted = false;
+    const spyingStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        startedPuts.push(key);
+        return store.put(key, body);
+      },
+    };
+    const failingReceiptsDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (fn: (tx: unknown) => Promise<unknown>, config?: unknown) =>
+            target.transaction(async (tx) => {
+              const txProxy = new Proxy(tx, {
+                get(txTarget, txProp, txReceiver) {
+                  if (txProp === "select") {
+                    return (...args: unknown[]) => {
+                      const fields = args[0] as Record<string, unknown> | undefined;
+                      const isReceiptTotalsSelect = Boolean(
+                        fields
+                        && "agentProfileId" in fields
+                        && "totalPoints" in fields
+                        && Object.keys(fields).length === 2,
+                      );
+                      const builder = (txTarget.select as (...a: unknown[]) => { from: (t: unknown) => unknown })(...args);
+                      return new Proxy(builder, {
+                        get(bTarget, bProp, bReceiver) {
+                          if (bProp === "from") {
+                            return (table: unknown) => {
+                              if (isReceiptTotalsSelect && table === schema.competitionReceipts) {
+                                receiptTotalsQueryAttempted = true;
+                                throw new Error("Simulated season receipts DB failure");
+                              }
+                              return bTarget.from(table);
+                            };
+                          }
+                          return Reflect.get(bTarget, bProp, bReceiver);
+                        },
+                      });
+                    };
+                  }
+                  return Reflect.get(txTarget, txProp, txReceiver);
+                },
+              });
+              return fn(txProxy);
+            }, config as Parameters<DrizzleDB["transaction"]>[1]);
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const failingSeasonsApp = createSeasonRoutes(failingReceiptsDb, { store: spyingStore });
+    const failedBundleRes = await failingSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+    );
+    expect(failedBundleRes.status).toBe(500);
+    expect(receiptTotalsQueryAttempted).toBe(true);
+    expect(startedPuts).toEqual([]);
+
+    // 5. F-015: If a season_changed refresh fails after a new season is created,
+    //    seasons/index.json and seasons/default-bundle.json are invalidated so requests
+    //    for the newly created slug or UUID fall back to PostgreSQL instead of serving the
+    //    previous default season from a stale index.
+    await refreshPublicProjectionsForTransition(db, { kind: "season_changed" }, { store });
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).not.toBeNull();
+
+    const s2Uuid = "22222222-51b7-452e-a05c-ffe4b908673e";
+    const s2Slug = "season-2-fresh-index";
+    await db
+      .update(schema.seasons)
+      .set({ status: "final", finalizedAt: "2026-12-03T00:00:00.000Z" })
+      .where(eq(schema.seasons.id, s1Uuid));
+    await db.insert(schema.seasons).values({
+      id: s2Uuid,
+      slug: s2Slug,
+      name: "Season Two Fresh",
+      status: "active",
+      ratedPool: "free",
+      createdAt: "2026-12-04T00:00:00.000Z",
+      updatedAt: "2026-12-04T00:00:00.000Z",
+    });
+
+    const failingSeasonIndexStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === PROJECTION_KEYS.seasonsIndex) {
+          throw new Error("Simulated seasons/index.json PUT failure");
+        }
+        return store.put(key, body);
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      db,
+      { kind: "season_changed", seasonId: s2Uuid, seasonSlug: s2Slug },
+      { store: failingSeasonIndexStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+
+    const newSlugBundleRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s2Slug}`,
+    );
+    expect(newSlugBundleRes.status).toBe(200);
+    expect((await newSlugBundleRes.json()) as { selectedSlug: string }).toMatchObject({
+      selectedSlug: s2Slug,
+    });
+    const newUuidBundleRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s2Uuid}`,
+    );
+    expect(newUuidBundleRes.status).toBe(200);
+    expect(newUuidBundleRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect((await newUuidBundleRes.json()) as { selectedSlug: string }).toMatchObject({
+      selectedSlug: s2Slug,
+    });
+
+    // 6. F-018: Unpublishing a championship whose refresh PUT fails must invalidate the source
+    //    season's by-slug bundle too (not just index/default/championship), and a UUID miss
+    //    must NEVER replace its fresh PostgreSQL dashboard with a stale cached slug bundle.
+    const champId = "champ-unpublish-test";
+    const champSlug = "autumn-crown-secret";
+    await db.insert(schema.championshipEvents).values({
+      id: champId,
+      sourceSeasonId: s1Uuid,
+      slug: champSlug,
+      name: "Autumn Crown Secret",
+      status: "final",
+      published: true,
+      policies: {} as never,
+      createdById: "admin-1",
+      createdAt: "2026-12-03T12:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "championship_changed", eventId: champId },
+      { store },
+    );
+    const s1BundleKey = PROJECTION_KEYS.seasonBundleBySlug("season-1-3588af22");
+    const publishedS1Bundle = await store.get(s1BundleKey);
+    expect(publishedS1Bundle).not.toBeNull();
+    expect(publishedS1Bundle!.body).toContain(champSlug);
+
+    // Unpublish the championship, fail the refresh PUT, and assert every stale bundle exposing it is purged.
+    await db
+      .update(schema.championshipEvents)
+      .set({ published: false })
+      .where(eq(schema.championshipEvents.id, champId));
+    await refreshPublicProjectionsBestEffort(
+      db,
+      { kind: "championship_changed", eventId: champId },
+      { store: failingSeasonIndexStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.championshipBySlug(champSlug))).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+
+    // Neither slug nor UUID reads expose the unpublished championship before retry.
+    const postUnpublishSlugRes = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(postUnpublishSlugRes.status).toBe(200);
+    expect(await postUnpublishSlugRes.text()).not.toContain(champSlug);
+
+    // Even if a stale slug bundle somehow remains while seasons/index.json is absent,
+    // a UUID miss rebuilds the canonical slug bundle from PostgreSQL under the "season-bundle"
+    // lock before exposing seasons/index.json, so the first UUID miss, a second UUID hit, AND
+    // a subsequent slug hit ALL exclude the unpublished championship before any retry (F-018).
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const postUnpublishUuidRes = await dbSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`);
+    expect(postUnpublishUuidRes.status).toBe(200);
+    expect(postUnpublishUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await postUnpublishUuidRes.text()).not.toContain(champSlug);
+
+    const postUnpublishUuidSecondHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(postUnpublishUuidSecondHit.status).toBe(200);
+    expect(postUnpublishUuidSecondHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(postUnpublishUuidSecondHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await postUnpublishUuidSecondHit.text()).not.toContain(champSlug);
+
+    const postUnpublishSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(postUnpublishSlugHit.status).toBe(200);
+    expect(postUnpublishSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(postUnpublishSlugHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await postUnpublishSlugHit.text()).not.toContain(champSlug);
+
+    // 6b. F-018 (blocked slug PUT): While UUID repair's canonical slug PUT is blocked in flight,
+    //     neither seasons/index.json nor the stale slug bundle is exposed to concurrent UUID or slug
+    //     readers; once released, both concurrent and subsequent reads exclude the unpublished championship.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const blockedSlugPutGate = { entered: () => {}, release: () => {} };
+    const blockedSlugPutEntered = new Promise<void>((resolve) => {
+      blockedSlugPutGate.entered = resolve;
+    });
+    const blockedSlugPutReleased = new Promise<void>((resolve) => {
+      blockedSlugPutGate.release = resolve;
+    });
+    let slugPutBlockedOnce = false;
+    const blockingSlugPutStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !slugPutBlockedOnce) {
+          slugPutBlockedOnce = true;
+          blockedSlugPutGate.entered();
+          await blockedSlugPutReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const blockingUuidSeasonsApp = createSeasonRoutes(db, {
+      ...wakeOpts,
+      store: blockingSlugPutStore,
+    });
+    const repairReqPromise = Promise.resolve(
+      blockingUuidSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`),
+    );
+    await blockedSlugPutEntered;
+    let concurrentUuidPromise: Promise<Response>;
+    let concurrentSlugPromise: Promise<Response>;
+    try {
+      // Index has NOT been published yet and stale canonical slug bundle has already been purged.
+      expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+      expect(await store.get(s1BundleKey)).toBeNull();
+      expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+      expect(
+        await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+      ).toBeNull();
+      const wakesBeforeConcurrent = wakes;
+      concurrentUuidPromise = Promise.resolve(
+        dbSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`),
+      );
+      concurrentSlugPromise = Promise.resolve(
+        dbSeasonsApp.request("http://localhost/api/seasons/season-1-3588af22"),
+      );
+      const concurrentDeadline = Date.now() + 3_000;
+      while (wakes < wakesBeforeConcurrent + 2 && Date.now() < concurrentDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(wakes).toBe(wakesBeforeConcurrent + 2);
+    } finally {
+      blockedSlugPutGate.release();
+    }
+    const [repairRes, concurrentUuidRes, concurrentSlugRes] = await Promise.all([
+      repairReqPromise,
+      concurrentUuidPromise!,
+      concurrentSlugPromise!,
+    ]);
+    for (const res of [repairRes, concurrentUuidRes, concurrentSlugRes]) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain(champSlug);
+    }
+    const afterBlockedUuidHit = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`);
+    expect(afterBlockedUuidHit.status).toBe(200);
+    expect(afterBlockedUuidHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBlockedUuidHit.text()).not.toContain(champSlug);
+    const afterBlockedSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterBlockedSlugHit.status).toBe(200);
+    expect(afterBlockedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBlockedSlugHit.text()).not.toContain(champSlug);
+
+    // 6b-ii. F-018 (bundle UUID blocked slug PUT): GET /api/seasons/bundle?season=<uuid> must also
+    //        purge the stale canonical slug bundle BEFORE starting store.put, even though VALID_SLUG_RE
+    //        accepts lowercase UUIDs.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const blockedBundlePutGate = { entered: () => {}, release: () => {} };
+    const blockedBundlePutEntered = new Promise<void>((resolve) => {
+      blockedBundlePutGate.entered = resolve;
+    });
+    const blockedBundlePutReleased = new Promise<void>((resolve) => {
+      blockedBundlePutGate.release = resolve;
+    });
+    let bundleSlugPutBlockedOnce = false;
+    const blockingBundlePutStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !bundleSlugPutBlockedOnce) {
+          bundleSlugPutBlockedOnce = true;
+          blockedBundlePutGate.entered();
+          await blockedBundlePutReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const blockingBundleSeasonsApp = createSeasonRoutes(db, {
+      ...wakeOpts,
+      store: blockingBundlePutStore,
+    });
+    const bundleRepairPromise = Promise.resolve(
+      blockingBundleSeasonsApp.request(`http://localhost/api/seasons/bundle?season=${s1Uuid}`),
+    );
+    await blockedBundlePutEntered;
+    let concurrentBundleSlugPromise: Promise<Response>;
+    try {
+      expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+      expect(await store.get(s1BundleKey)).toBeNull();
+      expect(
+        await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+      ).toBeNull();
+      const wakesBeforeBundleConcurrent = wakes;
+      concurrentBundleSlugPromise = Promise.resolve(
+        dbSeasonsApp.request("http://localhost/api/seasons/season-1-3588af22"),
+      );
+      const bundleConcurrentDeadline = Date.now() + 3_000;
+      while (wakes < wakesBeforeBundleConcurrent + 1 && Date.now() < bundleConcurrentDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(wakes).toBe(wakesBeforeBundleConcurrent + 1);
+    } finally {
+      blockedBundlePutGate.release();
+    }
+    const [bundleRepairRes, concurrentBundleSlugRes] = await Promise.all([
+      bundleRepairPromise,
+      concurrentBundleSlugPromise!,
+    ]);
+    for (const res of [bundleRepairRes, concurrentBundleSlugRes]) {
+      expect(res.status).toBe(200);
+      expect(await res.text()).not.toContain(champSlug);
+    }
+    const afterBundleBlockedSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterBundleBlockedSlugHit.status).toBe(200);
+    expect(afterBundleBlockedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBundleBlockedSlugHit.text()).not.toContain(champSlug);
+    const afterBundleBlockedUuidHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterBundleBlockedUuidHit.status).toBe(200);
+    expect(afterBundleBlockedUuidHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterBundleBlockedUuidHit.text()).not.toContain(champSlug);
+
+    // 6c. F-018 (rejected slug PUT): If replacing the stale canonical slug bundle fails, the
+    //     fresh PostgreSQL response is preserved, the stale slug bundle is deleted, seasons/index.json
+    //     is NOT published, and subsequent UUID and slug requests exclude the unpublished championship.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const rejectingSlugPutStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey) {
+          throw new Error("Simulated canonical slug PUT rejection");
+        }
+        return store.put(key, body);
+      },
+    };
+    const rejectingUuidSeasonsApp = createSeasonRoutes(db, {
+      ...wakeOpts,
+      store: rejectingSlugPutStore,
+    });
+    const rejectedPutUuidRes = await rejectingUuidSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(rejectedPutUuidRes.status).toBe(200);
+    expect(rejectedPutUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await rejectedPutUuidRes.text()).not.toContain(champSlug);
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+    const afterRejectedSlugRes = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterRejectedSlugRes.status).toBe(200);
+    expect(await afterRejectedSlugRes.text()).not.toContain(champSlug);
+    const afterRejectedUuidRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterRejectedUuidRes.status).toBe(200);
+    expect(afterRejectedUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterRejectedUuidRes.text()).not.toContain(champSlug);
+
+    // 6c-ii. F-022 (games-first & index-first with stale slug fixture): Neither first-page
+    //        GET /api/seasons/<uuid>/games nor independent GET /api/seasons can republish
+    //        seasons/index.json pointing to an unvalidated stale by-slug dashboard.
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const gamesFirstRes = await dbSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}/games`);
+    expect(gamesFirstRes.status).toBe(200);
+    expect(gamesFirstRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const afterGamesFirstUuidHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterGamesFirstUuidHit.status).toBe(200);
+    expect(afterGamesFirstUuidHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterGamesFirstUuidHit.text()).not.toContain(champSlug);
+    const afterGamesFirstSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterGamesFirstSlugHit.status).toBe(200);
+    expect(afterGamesFirstSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterGamesFirstSlugHit.text()).not.toContain(champSlug);
+
+    await store.put(s1BundleKey, publishedS1Bundle!.body);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const indexFirstRes = await dbSeasonsApp.request("http://localhost/api/seasons");
+    expect(indexFirstRes.status).toBe(200);
+    expect(indexFirstRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    // Independent index rebuild purged the unvalidated stale slug bundle before publishing index.json.
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+    const afterIndexFirstUuidRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(afterIndexFirstUuidRes.status).toBe(200);
+    expect(afterIndexFirstUuidRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await afterIndexFirstUuidRes.text()).not.toContain(champSlug);
+    const afterIndexFirstSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(afterIndexFirstSlugHit.status).toBe(200);
+    expect(afterIndexFirstSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterIndexFirstSlugHit.text()).not.toContain(champSlug);
+
+    // 6d. F-021: Repeated/persistent season enumeration failures during player_visibility_changed
+    //     after deleting a visible owner must still purge non-default by-slug bundles (using the
+    //     cached seasons/index.json before deleting it) and keep both direct slug and UUID reads
+    //     incapable of serving stale deleted owner identities before background retry.
+    const visibleOwnerId = "season-owner-visibility-test";
+    const visibleOwnerPublicId = "44444444-4444-4444-8444-444444444499";
+    const visibleOwnerAgentId = "44444444-4444-4444-8444-444444444498";
+    await db.insert(schema.users).values({
+      id: visibleOwnerId,
+      publicId: visibleOwnerPublicId,
+      displayName: "Season Visible Owner",
+      handle: "seasonvisibleowner",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: visibleOwnerAgentId,
+      userId: visibleOwnerId,
+      name: "Season Champion Agent",
+      personality: "Measured",
+      personaKey: "honest",
+    });
+    await db.insert(schema.seasonHonors).values({
+      id: "honor-s1-visibility-test",
+      seasonId: s1Uuid,
+      agentChampionAgentProfileId: visibleOwnerAgentId,
+      agentChampionOwnerId: visibleOwnerId,
+      agentChampionNameSnapshot: "Season Champion Agent",
+      agentChampionOwnerNameSnapshot: "Season Visible Owner",
+      agentChampionPoints: 42,
+      architectChampionOwnerId: visibleOwnerId,
+      architectChampionOwnerNameSnapshot: "Season Visible Owner",
+      architectChampionPointsHundredths: 4200,
+      architectContributions: [],
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    const warmedOwnerBundleRaw = await store.get(s1BundleKey);
+    expect(warmedOwnerBundleRaw).not.toBeNull();
+    const warmedOwnerUuidRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(warmedOwnerUuidRes.status).toBe(200);
+    expect(warmedOwnerUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const warmedOwnerUuidText = await warmedOwnerUuidRes.text();
+    expect(warmedOwnerUuidText).toContain("Season Visible Owner");
+    expect(warmedOwnerUuidText).toContain("seasonvisibleowner");
+
+    // Soft-delete the owner and reject EVERY schema.seasons query (both refreshPublicProjectionsForTransition
+    // and invalidateStaleKeysAfterFailure) so DB enumeration is completely unavailable.
+    await db
+      .update(schema.users)
+      .set({ deletedAt: "2026-12-08T00:00:00.000Z" })
+      .where(eq(schema.users.id, visibleOwnerId));
+    let persistentSeasonQueryFailures = 0;
+    const alwaysFailSeasonsQueryDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: Parameters<DrizzleDB["select"]>) => {
+            const builder = target.select(...args);
+            return new Proxy(builder, {
+              get(bTarget, bProp, bReceiver) {
+                if (bProp === "from") {
+                  return (table: unknown) => {
+                    if (table === schema.seasons) {
+                      persistentSeasonQueryFailures += 1;
+                      throw new Error("Simulated persistent schema.seasons enumeration failure");
+                    }
+                    return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
+                  };
+                }
+                return Reflect.get(bTarget, bProp, bReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await refreshPublicProjectionsBestEffort(
+      alwaysFailSeasonsQueryDb,
+      {
+        kind: "player_visibility_changed",
+        userId: visibleOwnerId,
+        userPublicId: visibleOwnerPublicId,
+        previousHandle: "seasonvisibleowner",
+        agentIds: [visibleOwnerAgentId],
+      },
+      { store },
+    );
+    expect(persistentSeasonQueryFailures).toBeGreaterThanOrEqual(2);
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+
+    // Even if a stale non-default slug object survived while seasons/index.json is absent,
+    // neither direct slug reads nor UUID reads accept it without a valid seasons/index.json gate.
+    await store.put(s1BundleKey, warmedOwnerBundleRaw!.body);
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+
+    const postDeleteOwnerSlugRes = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(postDeleteOwnerSlugRes.status).toBe(200);
+    expect(postDeleteOwnerSlugRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const postDeleteOwnerSlugText = await postDeleteOwnerSlugRes.text();
+    expect(postDeleteOwnerSlugText).not.toContain("Season Visible Owner");
+    expect(postDeleteOwnerSlugText).not.toContain("seasonvisibleowner");
+
+    const postDeleteOwnerUuidRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(postDeleteOwnerUuidRes.status).toBe(200);
+    expect(postDeleteOwnerUuidRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    const postDeleteOwnerUuidText = await postDeleteOwnerUuidRes.text();
+    expect(postDeleteOwnerUuidText).not.toContain("Season Visible Owner");
+    expect(postDeleteOwnerUuidText).not.toContain("seasonvisibleowner");
+
+    // 6e. F-025: Readers MUST validate seasons/index.json BEFORE fetching any by-slug or default
+    //     bundle so a concurrent index rebuild that purges a surviving stale bundle and publishes
+    //     a fresh index can never validate pre-purge stale bundle bytes.
+    const exerciseConcurrentIndexRebuildInterleaving = async (
+      label: string,
+      staleKey: string,
+      invokeReader: (interleavingStore: PublicProjectionStore) => Promise<string | null>,
+    ) => {
+      await store.put(staleKey, warmedOwnerBundleRaw!.body);
+      await store.delete(PROJECTION_KEYS.seasonsIndex);
+      const getOrder: string[] = [];
+      let indexGetDelayedOnce = false;
+      const indexGate = { entered: () => {}, release: () => {} };
+      const indexEntered = new Promise<void>((resolve) => {
+        indexGate.entered = resolve;
+      });
+      const indexReleased = new Promise<void>((resolve) => {
+        indexGate.release = resolve;
+      });
+      const interleavingStore: PublicProjectionStore = {
+        ...store,
+        async get(key: string) {
+          getOrder.push(key);
+          if (key === PROJECTION_KEYS.seasonsIndex && !indexGetDelayedOnce) {
+            indexGetDelayedOnce = true;
+            indexGate.entered();
+            await indexReleased;
+          }
+          return store.get(key);
+        },
+      };
+
+      const readerPromise = invokeReader(interleavingStore);
+      await indexEntered;
+      try {
+        // Before index GET returns, no bundle GET may have been issued yet!
+        expect(getOrder, `${label}: seasons/index.json must be read before bundle`).toEqual([
+          PROJECTION_KEYS.seasonsIndex,
+        ]);
+        // Concurrent independent index rebuild purges stale bundle and publishes fresh index.
+        await readPublicSeasonsIndexSnapshot(db, { store });
+        expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+        expect(await store.get(staleKey)).toBeNull();
+      } finally {
+        indexGate.release();
+      }
+      const readerResult = await readerPromise;
+      expect(readerResult ?? "", `${label}: must never return deleted owner`).not.toContain(
+        "Season Visible Owner",
+      );
+      expect(readerResult ?? "", `${label}: must never return deleted owner handle`).not.toContain(
+        "seasonvisibleowner",
+      );
+      expect(getOrder[0], `${label}: first store GET must be seasons/index.json`).toBe(
+        PROJECTION_KEYS.seasonsIndex,
+      );
+    };
+
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "tryReadPublicSeasonBundleFromStore(slug)",
+      s1BundleKey,
+      async (s) => {
+        const res = await tryReadPublicSeasonBundleFromStore("season-1-3588af22", { store: s });
+        return res ? JSON.stringify(res) : null;
+      },
+    );
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "tryReadPublicSeasonBundleByIdOrSlugFromStore(slug)",
+      s1BundleKey,
+      async (s) => {
+        const res = await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", {
+          store: s,
+        });
+        return res ? JSON.stringify(res) : null;
+      },
+    );
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "readPublicSeasonBundleSnapshot(slug)",
+      s1BundleKey,
+      async (s) => {
+        const res = await readPublicSeasonBundleSnapshot(db, "season-1-3588af22", { store: s });
+        expect(res.source).toBe("miss");
+        return res.body;
+      },
+    );
+    await exerciseConcurrentIndexRebuildInterleaving(
+      "readPublicSeasonBundleSnapshot(default)",
+      PROJECTION_KEYS.seasonsDefaultBundle,
+      async (s) => {
+        const res = await readPublicSeasonBundleSnapshot(db, null, { store: s });
+        expect(res.source).toBe("miss");
+        return res.body;
+      },
+    );
+
+    // F-030: Extend index-first ordering regression to tryReadSeasonReceiptTotalsFromStore so
+    // stale receipt totals cannot be fetched before seasons/index.json validation completes.
+    const s1TotalsKey = PROJECTION_KEYS.seasonReceiptTotalsBySlug("season-1-3588af22");
+    const staleTotalsBody = JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: "2026-12-03T00:00:00.000Z",
+      seasonId: s1Uuid,
+      seasonSlug: "season-1-3588af22",
+      totalsByAgent: { "stale-agent-id": 9999 },
+    });
+    await store.put(s1TotalsKey, staleTotalsBody);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const totalsGetOrder: string[] = [];
+    let totalsIndexDelayedOnce = false;
+    const totalsIndexGate = { entered: () => {}, release: () => {} };
+    const totalsIndexEntered = new Promise<void>((resolve) => {
+      totalsIndexGate.entered = resolve;
+    });
+    const totalsIndexReleased = new Promise<void>((resolve) => {
+      totalsIndexGate.release = resolve;
+    });
+    const totalsInterleavingStore: PublicProjectionStore = {
+      ...store,
+      async get(key: string) {
+        totalsGetOrder.push(key);
+        if (key === PROJECTION_KEYS.seasonsIndex && !totalsIndexDelayedOnce) {
+          totalsIndexDelayedOnce = true;
+          totalsIndexGate.entered();
+          await totalsIndexReleased;
+        }
+        return store.get(key);
+      },
+    };
+    const delayedTotalsPromise = tryReadSeasonReceiptTotalsFromStore("season-1-3588af22", {
+      store: totalsInterleavingStore,
+    });
+    await totalsIndexEntered;
+    try {
+      expect(totalsGetOrder).toEqual([PROJECTION_KEYS.seasonsIndex]);
+      await readPublicSeasonsIndexSnapshot(db, { store });
+      expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+      expect(await store.get(s1TotalsKey)).toBeNull();
+    } finally {
+      totalsIndexGate.release();
+    }
+    expect(await delayedTotalsPromise).toBeNull();
+    expect(totalsGetOrder[0]).toBe(PROJECTION_KEYS.seasonsIndex);
+
+    // 6f. F-027: A queued independent index miss waiting behind a blocked canonical repair
+    //     rechecks seasons/index.json under the "season-bundle" lock and reuses the fresh index
+    //     without evicting the newly rebuilt canonical bundle.
+    await store.delete(s1BundleKey);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const queuedRepairGate = { entered: () => {}, release: () => {} };
+    const queuedRepairEntered = new Promise<void>((resolve) => {
+      queuedRepairGate.entered = resolve;
+    });
+    const queuedRepairReleased = new Promise<void>((resolve) => {
+      queuedRepairGate.release = resolve;
+    });
+    let queuedRepairBlockedOnce = false;
+    const queuedRepairStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !queuedRepairBlockedOnce) {
+          queuedRepairBlockedOnce = true;
+          queuedRepairGate.entered();
+          await queuedRepairReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const queuedRepairApp = createSeasonRoutes(db, { store: queuedRepairStore });
+    const queuedRepairPromise = Promise.resolve(
+      queuedRepairApp.request(`http://localhost/api/seasons/${s1Uuid}`),
+    );
+    await queuedRepairEntered;
+    let queuedIndexEnteredLock = false;
+    const lockObservingDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (...args: Parameters<DrizzleDB["transaction"]>) => {
+            queuedIndexEnteredLock = true;
+            return target.transaction(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const queuedIndexPromise = readPublicSeasonsIndexSnapshot(lockObservingDb, { store });
+    try {
+      const waitDeadline = Date.now() + 3_000;
+      while (!queuedIndexEnteredLock && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(queuedIndexEnteredLock).toBe(true);
+    } finally {
+      queuedRepairGate.release();
+    }
+    const [queuedRepairRes, queuedIndexRes] = await Promise.all([
+      queuedRepairPromise,
+      queuedIndexPromise,
+    ]);
+    expect(queuedRepairRes.status).toBe(200);
+    expect(queuedIndexRes.data.seasons.some((s) => s.id === s1Uuid)).toBe(true);
+    // The newly rebuilt canonical slug bundle MUST still be present so the next dashboard read is an S3 hit.
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    const afterQueuedIndexHit = await zeroSeasonsApp.request(`http://localhost/api/seasons/${s1Uuid}`);
+    expect(afterQueuedIndexHit.status).toBe(200);
+    expect(afterQueuedIndexHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(afterQueuedIndexHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+    // 6g. F-026: Failed game_hidden invalidation with persistent schema.seasons lookup failures
+    //     must invalidate seasons/index.json and cached season bundles under lock so hidden season
+    //     games cannot remain visible via slug, UUID, first-page games, or bundle endpoints before retry.
+    const hiddenSeasonGameId = "55555555-5555-4555-8555-555555555551";
+    const hiddenSeasonGameSlug = "secret-season-game-hide";
+    await db.insert(schema.games).values({
+      id: hiddenSeasonGameId,
+      slug: hiddenSeasonGameSlug,
+      seasonId: s1Uuid,
+      gameKind: "influence",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-03T18:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    const warmedHiddenGamesHit = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}/games`,
+    );
+    expect(warmedHiddenGamesHit.status).toBe(200);
+    expect(warmedHiddenGamesHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmedHiddenGamesHit.text()).toContain(hiddenSeasonGameSlug);
+
+    // Commit hiddenAt and run game_hidden with persistent schema.seasons query failures.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T00:00:00.000Z" })
+      .where(eq(schema.games.id, hiddenSeasonGameId));
+    const failuresBeforeHide = persistentSeasonQueryFailures;
+    await refreshPublicProjectionsBestEffort(
+      alwaysFailSeasonsQueryDb,
+      {
+        kind: "game_hidden",
+        gameId: hiddenSeasonGameId,
+        gameSlug: hiddenSeasonGameSlug,
+        seasonId: s1Uuid,
+      },
+      { store },
+    );
+    expect(persistentSeasonQueryFailures).toBeGreaterThanOrEqual(failuresBeforeHide + 2);
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+
+    const postHideUuidGamesRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}/games`,
+    );
+    expect(postHideUuidGamesRes.status).toBe(200);
+    expect(postHideUuidGamesRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await postHideUuidGamesRes.text()).not.toContain(hiddenSeasonGameSlug);
+
+    for (const url of [
+      "http://localhost/api/seasons/season-1-3588af22/games",
+      `http://localhost/api/seasons/${s1Uuid}`,
+      "http://localhost/api/seasons/season-1-3588af22",
+      `http://localhost/api/seasons/bundle?season=${s1Uuid}`,
+    ]) {
+      const res = await zeroSeasonsApp.request(url);
+      expect(res.status, `post-hide ${url}`).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER), `post-hide ${url}`).toBe("hit");
+      const text = await res.text();
+      expect(text, `post-hide ${url} must exclude hidden game slug`).not.toContain(
+        hiddenSeasonGameSlug,
+      );
+      expect(text, `post-hide ${url} must exclude hidden game id`).not.toContain(
+        hiddenSeasonGameId,
+      );
+    }
+
+    // 6g-ii. F-031: Cover empty schema.seasons lookup (no-valid-slug branch) and throwing
+    //        resolveGameContext lookup for both game_hidden and game_completed fallbacks.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(s1TotalsKey)).not.toBeNull();
+    const emptySeasonsSelectDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: Parameters<DrizzleDB["select"]>) => {
+            const builder = target.select(...args);
+            return new Proxy(builder, {
+              get(bTarget, bProp, bReceiver) {
+                if (bProp === "from") {
+                  return (table: unknown) => {
+                    if (table === schema.seasons) {
+                      const emptyChain = {
+                        where: () => emptyChain,
+                        orderBy: () => emptyChain,
+                        limit: () => Promise.resolve([]),
+                        then: (
+                          onFulfilled?: (v: unknown[]) => unknown,
+                          onRejected?: (e: unknown) => unknown,
+                        ) => Promise.resolve([]).then(onFulfilled, onRejected),
+                      };
+                      return emptyChain;
+                    }
+                    return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
+                  };
+                }
+                return Reflect.get(bTarget, bProp, bReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const failingPutForFallbackStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("Simulated transition refresh failure");
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      emptySeasonsSelectDb,
+      {
+        kind: "game_completed",
+        gameId: hiddenSeasonGameId,
+        gameSlug: hiddenSeasonGameSlug,
+        seasonId: s1Uuid,
+      },
+      { store: failingPutForFallbackStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(s1TotalsKey)).toBeNull();
+
+    // Re-warm and exercise throwing resolveGameContext (schema.games select throws) on game_completed.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(s1TotalsKey)).not.toBeNull();
+    const throwingGameContextDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return (...args: Parameters<DrizzleDB["select"]>) => {
+            const builder = target.select(...args);
+            return new Proxy(builder, {
+              get(bTarget, bProp, bReceiver) {
+                if (bProp === "from") {
+                  return (table: unknown) => {
+                    if (table === schema.games) {
+                      throw new Error("Simulated resolveGameContext games lookup failure");
+                    }
+                    return bTarget.from(table as Parameters<typeof bTarget.from>[0]);
+                  };
+                }
+                return Reflect.get(bTarget, bProp, bReceiver);
+              },
+            });
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    await refreshPublicProjectionsBestEffort(
+      throwingGameContextDb,
+      {
+        kind: "game_completed",
+        gameId: hiddenSeasonGameId,
+        gameSlug: hiddenSeasonGameSlug,
+      },
+      { store: failingPutForFallbackStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsDefaultBundle)).toBeNull();
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(s1TotalsKey)).toBeNull();
+
+    // 6h. F-028 & F-029: Active-season receipt misses restore the canonical season bundle,
+    //     receipt totals, and seasons/index.json so the second HTTP request and MCP zero-wake
+    //     read both hit S3 with 0 DB queries; AND if stale receipt totals cannot be overwritten
+    //     or confirmed deleted, seasons/index.json is withheld so stale points never become readable.
+    const receiptGameId = "66666666-6666-4666-8666-666666666661";
+    const receiptGameSlug = "active-season-receipt-recovery";
+    const receiptAgentId = "66666666-6666-4666-8666-666666666662";
+    const receiptRevId = "66666666-6666-4666-8666-666666666663";
+    await db.insert(schema.games).values({
+      id: receiptGameId,
+      slug: receiptGameSlug,
+      seasonId: s2Uuid,
+      gameKind: "influence",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-05T00:00:00.000Z",
+    });
+    await db.insert(schema.agentProfiles).values({
+      id: receiptAgentId,
+      userId: "admin-1",
+      name: "Receipt Agent",
+      personality: "Analytical",
+      personaKey: "strategic",
+    });
+    await db.insert(schema.agentRevisions).values({
+      id: receiptRevId,
+      agentProfileId: receiptAgentId,
+      ordinal: 1,
+      trigger: "profile_create",
+      magnitude: "initial",
+      fingerprint: "fp-active-season-receipt",
+      behaviorSnapshot: await storeJson({}),
+      effectiveRuntimeSnapshot: await storeJson({}),
+      revisionPolicyVersion: "v1",
+    });
+    await db.insert(schema.competitionReceipts).values({
+      id: "66666666-6666-4666-8666-666666666664",
+      seasonId: s2Uuid,
+      gameId: receiptGameId,
+      ownerId: "admin-1",
+      agentProfileId: receiptAgentId,
+      agentRevisionId: receiptRevId,
+      ownerDisplayNameSnapshot: "House Curator",
+      agentNameSnapshot: "Receipt Agent",
+      eligibilityStatus: "eligible",
+      lobbySize: 6,
+      placement: 1,
+      basePoints: 10,
+      fieldBonus: 2,
+      totalPoints: 12,
+      scoringPolicyVersion: "season-scoring-v1",
+      earnedAt: "2026-12-05T01:00:00.000Z",
+    });
+
+    // Warm receipt once, then invalidate seasons/index.json and the active season bundle.
+    const initialReceiptRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(initialReceiptRes.status).toBe(200);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    await store.delete(PROJECTION_KEYS.seasonBundleBySlug(s2Slug));
+
+    // F-028: First post-invalidation HTTP receipt request repairs bundle + totals + index;
+    // second HTTP request AND MCP zero-wake read both hit S3 with 0 DB queries!
+    const repairReceiptRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(repairReceiptRes.status).toBe(200);
+    expect(repairReceiptRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const hitReceiptRes = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(hitReceiptRes.status).toBe(200);
+    expect(hitReceiptRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitReceiptRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const hitReceiptBody = (await hitReceiptRes.json()) as {
+      receipts: Array<{ agentId: string; seasonTotalPoints: number }>;
+    };
+    expect(hitReceiptBody.receipts[0]).toMatchObject({
+      agentId: receiptAgentId,
+      seasonTotalPoints: 12,
+    });
+    const mcpZeroWakeReceipts = await tryZeroWakeReadSeasonGameReceipts(s2Slug, receiptGameSlug, {
+      store,
+    });
+    expect(mcpZeroWakeReceipts).not.toBeNull();
+    expect(mcpZeroWakeReceipts!.receipts[0]).toMatchObject({
+      agentId: receiptAgentId,
+      seasonTotalPoints: 12,
+    });
+
+    // F-029: Seed stale receipt totals with missing index and fail BOTH totals delete and totals
+    // PUT while allowing bundle writes. seasons/index.json MUST remain withheld so neither HTTP
+    // nor MCP receipt readers can serve stale points.
+    const s2TotalsKey = PROJECTION_KEYS.seasonReceiptTotalsBySlug(s2Slug);
+    await store.put(
+      s2TotalsKey,
+      JSON.stringify({
+        schemaVersion: 1,
+        generatedAt: "2026-12-05T00:00:00.000Z",
+        seasonId: s2Uuid,
+        seasonSlug: s2Slug,
+        totalsByAgent: { [receiptAgentId]: 9999 },
+      }),
+    );
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+    const failingTotalsStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s2TotalsKey) {
+          throw new Error("Simulated receipt totals PUT failure");
+        }
+        return store.put(key, body);
+      },
+      async delete(key: string) {
+        if (key === s2TotalsKey) {
+          throw new Error("Simulated receipt totals DELETE failure");
+        }
+        return store.delete(key);
+      },
+    };
+    await refreshPublicSeasonBundleSnapshot(db, s2Slug, { store: failingTotalsStore });
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadSeasonReceiptTotalsFromStore(s2Slug, { store })).toBeNull();
+    expect(await tryZeroWakeReadSeasonGameReceipts(s2Slug, receiptGameSlug, { store })).toBeNull();
+    const postFailedTotalsHttpRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s2Slug}/games/${receiptGameSlug}/receipts`,
+    );
+    expect(postFailedTotalsHttpRes.status).toBe(200);
+    expect(postFailedTotalsHttpRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const postFailedTotalsBody = (await postFailedTotalsHttpRes.json()) as {
+      receipts: Array<{ agentId: string; seasonTotalPoints: number }>;
+    };
+    expect(postFailedTotalsBody.receipts[0]).toMatchObject({
+      agentId: receiptAgentId,
+      seasonTotalPoints: 12,
+    });
+
+    // F-029 (existing index): Even when seasons/index.json already exists before a failed
+    // totals PUT + DELETE, the failure path removes the existing index so stale totals cannot stay readable.
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    await store.put(
+      s2TotalsKey,
+      JSON.stringify({
+        schemaVersion: 1,
+        generatedAt: "2026-12-05T00:00:00.000Z",
+        seasonId: s2Uuid,
+        seasonSlug: s2Slug,
+        totalsByAgent: { [receiptAgentId]: 8888 },
+      }),
+    );
+    await refreshPublicSeasonBundleSnapshot(db, s2Slug, { store: failingTotalsStore });
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadSeasonReceiptTotalsFromStore(s2Slug, { store })).toBeNull();
+    expect(await tryZeroWakeReadSeasonGameReceipts(s2Slug, receiptGameSlug, { store })).toBeNull();
+
+    // 6i. F-032: When game_hidden resolves the season slug cleanly (leaving seasons/index.json
+    //     out of the initial target set) and selective bundle PUT + DELETE failures leave the
+    //     stale by-slug bundle behind, the locked cleanup MUST delete seasons/index.json so
+    //     neither UUID nor slug requests can read the hidden game from the surviving stale bundle.
+    const selectiveHideGameId = "77777777-7777-4777-8777-777777777761";
+    const selectiveHideGameSlug = "selective-bundle-delete-fail-game";
+    await db.insert(schema.games).values({
+      id: selectiveHideGameId,
+      slug: selectiveHideGameSlug,
+      seasonId: s1Uuid,
+      gameKind: "influence",
+      status: "completed",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-03T19:00:00.000Z",
+    });
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect((await store.get(s1BundleKey))!.body).toContain(selectiveHideGameSlug);
+
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T01:00:00.000Z" })
+      .where(eq(schema.games.id, selectiveHideGameId));
+    const selectiveBundleFailStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey) {
+          throw new Error("Simulated selective canonical bundle PUT failure");
+        }
+        return store.put(key, body);
+      },
+      async delete(key: string) {
+        if (key === s1BundleKey) {
+          throw new Error("Simulated selective canonical bundle DELETE failure");
+        }
+        return store.delete(key);
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "game_hidden",
+        gameId: selectiveHideGameId,
+        gameSlug: selectiveHideGameSlug,
+        seasonId: s1Uuid,
+      },
+      { store: selectiveBundleFailStore },
+    );
+    // Even though the stale canonical bundle survived its selective DELETE failure,
+    // seasons/index.json was invalidated under the lock so both UUID and slug reads reject it.
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+
+    const afterSelectiveFailUuidGames = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}/games`,
+    );
+    expect(afterSelectiveFailUuidGames.status).toBe(200);
+    expect(afterSelectiveFailUuidGames.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(await afterSelectiveFailUuidGames.text()).not.toContain(selectiveHideGameSlug);
+    const afterSelectiveFailSlugGames = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22/games",
+    );
+    expect(afterSelectiveFailSlugGames.status).toBe(200);
+    expect(afterSelectiveFailSlugGames.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await afterSelectiveFailSlugGames.text()).not.toContain(selectiveHideGameSlug);
+
+    // 6j. F-033: When broad invalidation includes seasons/index.json, a one-shot initial index
+    //     DELETE rejection followed by a persistent canonical bundle DELETE rejection MUST still
+    //     retry deleting seasons/index.json under the same advisory lock so both UUID and slug
+    //     reads return null.
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s1Uuid, seasonSlug: "season-1-3588af22" },
+      { store },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).not.toBeNull();
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    let indexDeleteAttempts = 0;
+    const flakyInitialIndexDeleteStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("Simulated broad invalidation refresh failure");
+      },
+      async delete(key: string) {
+        if (key === PROJECTION_KEYS.seasonsIndex) {
+          indexDeleteAttempts += 1;
+          if (indexDeleteAttempts === 1) {
+            throw new Error("Simulated transient initial seasons/index.json DELETE failure");
+          }
+        }
+        if (key === s1BundleKey) {
+          throw new Error("Simulated persistent canonical bundle DELETE failure");
+        }
+        return store.delete(key);
+      },
+    };
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "player_visibility_changed",
+        userId: visibleOwnerId,
+        userPublicId: visibleOwnerPublicId,
+      },
+      { store: flakyInitialIndexDeleteStore },
+    );
+    expect(indexDeleteAttempts).toBe(2);
+    expect(await store.get(s1BundleKey)).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await tryReadPublicSeasonBundleByIdOrSlugFromStore(s1Uuid, { store })).toBeNull();
+    expect(
+      await tryReadPublicSeasonBundleByIdOrSlugFromStore("season-1-3588af22", { store }),
+    ).toBeNull();
+
+    // 6k. F-035: Every season bundle embeds publicQueue.todayGame, so hiding a free game MUST
+    //     refresh unrelated finalized season bundles (happy path) AND purge them on failure so
+    //     neither UUID nor slug /api/seasons/bundle lookups can serve the hidden game.
+    const hiddenFreeTodayGameId = "88888888-8888-4888-8888-888888888861";
+    const hiddenFreeTodayGameSlug = "secret-free-today-queue-game";
+    const s0BundleKey = PROJECTION_KEYS.seasonBundleBySlug("season-0-543d919f");
+    await db.insert(schema.games).values({
+      id: hiddenFreeTodayGameId,
+      slug: hiddenFreeTodayGameSlug,
+      seasonId: s2Uuid,
+      trackType: "free",
+      gameKind: "influence",
+      status: "waiting",
+      config: PUBLIC_CONFIG,
+      createdAt: "2026-12-09T12:00:00.000Z",
+    });
+    const warmedFinalizedBundleRes = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+    );
+    expect(warmedFinalizedBundleRes.status).toBe(200);
+    expect(await warmedFinalizedBundleRes.text()).toContain(hiddenFreeTodayGameSlug);
+    const warmedFinalizedSlugHit = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=season-0-543d919f",
+    );
+    expect(warmedFinalizedSlugHit.status).toBe(200);
+    expect(warmedFinalizedSlugHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await warmedFinalizedSlugHit.text()).toContain(hiddenFreeTodayGameSlug);
+
+    // Happy-path game_hidden refreshes unrelated finalized season bundle too.
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T13:00:00.000Z" })
+      .where(eq(schema.games.id, hiddenFreeTodayGameId));
+    await refreshPublicProjectionsForTransition(
+      db,
+      {
+        kind: "game_hidden",
+        gameId: hiddenFreeTodayGameId,
+        gameSlug: hiddenFreeTodayGameSlug,
+        seasonId: s2Uuid,
+      },
+      { store },
+    );
+    for (const bundleUrl of [
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+      "http://localhost/api/seasons/bundle?season=season-0-543d919f",
+    ]) {
+      const res = await zeroSeasonsApp.request(bundleUrl);
+      expect(res.status, `post-hide happy-path ${bundleUrl}`).toBe(200);
+      expect(res.headers.get(PROJECTION_HEADER), `post-hide happy-path ${bundleUrl}`).toBe("hit");
+      const text = await res.text();
+      expect(text, `post-hide happy-path ${bundleUrl}`).not.toContain(hiddenFreeTodayGameSlug);
+      expect(text, `post-hide happy-path ${bundleUrl}`).not.toContain(hiddenFreeTodayGameId);
+    }
+
+    // Failed game_hidden invalidates unrelated finalized season bundle too (even when owning season resolves).
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: null })
+      .where(eq(schema.games.id, hiddenFreeTodayGameId));
+    await refreshPublicProjectionsForTransition(
+      db,
+      { kind: "season_changed", seasonId: s0Uuid, seasonSlug: "season-0-543d919f" },
+      { store },
+    );
+    expect((await store.get(s0BundleKey))!.body).toContain(hiddenFreeTodayGameSlug);
+    await db
+      .update(schema.games)
+      .set({ hiddenAt: "2026-12-09T14:00:00.000Z" })
+      .where(eq(schema.games.id, hiddenFreeTodayGameId));
+    await refreshPublicProjectionsBestEffort(
+      db,
+      {
+        kind: "game_hidden",
+        gameId: hiddenFreeTodayGameId,
+        gameSlug: hiddenFreeTodayGameSlug,
+        seasonId: s2Uuid,
+      },
+      { store: failingPutForFallbackStore },
+    );
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    expect(await store.get(s0BundleKey)).toBeNull();
+    const postFailedHideFinalizedUuid = await dbSeasonsApp.request(
+      `http://localhost/api/seasons/bundle?season=${s0Uuid}`,
+    );
+    expect(postFailedHideFinalizedUuid.status).toBe(200);
+    expect(postFailedHideFinalizedUuid.headers.get(PROJECTION_HEADER)).toBe("miss");
+    const postFailedHideFinalizedUuidText = await postFailedHideFinalizedUuid.text();
+    expect(postFailedHideFinalizedUuidText).not.toContain(hiddenFreeTodayGameSlug);
+    expect(postFailedHideFinalizedUuidText).not.toContain(hiddenFreeTodayGameId);
+    const postFailedHideFinalizedSlug = await zeroSeasonsApp.request(
+      "http://localhost/api/seasons/bundle?season=season-0-543d919f",
+    );
+    expect(postFailedHideFinalizedSlug.status).toBe(200);
+    expect(postFailedHideFinalizedSlug.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await postFailedHideFinalizedSlug.text()).not.toContain(hiddenFreeTodayGameSlug);
+
+    // 7. F-020: Championship invalidation serializes under the "season-bundle" advisory lock so
+    //    an older pre-unpublish bundle PUT already in flight cannot overwrite the invalidation
+    //    and resurrect an unpublished championship in public storage.
+    await db
+      .update(schema.championshipEvents)
+      .set({ published: true })
+      .where(eq(schema.championshipEvents.id, champId));
+    await store.delete(s1BundleKey);
+    await store.delete(PROJECTION_KEYS.seasonsIndex);
+
+    const stalePutGate = { entered: () => {}, release: () => {} };
+    const stalePutEntered = new Promise<void>((resolve) => {
+      stalePutGate.entered = resolve;
+    });
+    const stalePutReleased = new Promise<void>((resolve) => {
+      stalePutGate.release = resolve;
+    });
+    let blockedOnce = false;
+    const blockingOlderWriterStore: PublicProjectionStore = {
+      ...store,
+      async put(key: string, body: string) {
+        if (key === s1BundleKey && !blockedOnce) {
+          blockedOnce = true;
+          stalePutGate.entered();
+          await stalePutReleased;
+        }
+        return store.put(key, body);
+      },
+    };
+    const olderWriterPromise = readPublicSeasonBundleSnapshot(db, "season-1-3588af22", {
+      store: blockingOlderWriterStore,
+    });
+    // Wait until older writer has read the published championship and is paused mid-PUT inside the lock.
+    await stalePutEntered;
+
+    // Admin unpublishes championship while older writer still holds the "season-bundle" lock.
+    await db
+      .update(schema.championshipEvents)
+      .set({ published: false })
+      .where(eq(schema.championshipEvents.id, champId));
+
+    // Refresh fails BEFORE acquiring the "season-bundle" lock (simulating transient listPublicSeasons error),
+    // triggering invalidateStaleKeysAfterFailure which must wait on the "season-bundle" lock.
+    let failFirstSelect = true;
+    let invalidationEnteredLock = false;
+    const failBeforeLockDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select" && failFirstSelect) {
+          failFirstSelect = false;
+          return () => {
+            throw new Error("Simulated pre-lock listPublicSeasons failure");
+          };
+        }
+        if (prop === "transaction") {
+          return (...args: Parameters<DrizzleDB["transaction"]>) => {
+            invalidationEnteredLock = true;
+            return target.transaction(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    let invalidationFinished = false;
+    const failedRefreshPromise = refreshPublicProjectionsBestEffort(
+      failBeforeLockDb,
+      { kind: "championship_changed", eventId: champId },
+      { store },
+    ).finally(() => {
+      invalidationFinished = true;
+    });
+    try {
+      // Wait deterministically until invalidation has reached the "season-bundle" lock acquisition.
+      const waitDeadline = Date.now() + 3_000;
+      while (!invalidationEnteredLock && Date.now() < waitDeadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      expect(invalidationEnteredLock).toBe(true);
+      expect(invalidationFinished).toBe(false);
+    } finally {
+      stalePutGate.release();
+      await Promise.all([olderWriterPromise, failedRefreshPromise]);
+    }
+    // Invalidation ran AFTER the older writer released the lock, so the stale bundle is gone
+    // and subsequent public reads never expose the unpublished championship.
+    expect(await store.get(s1BundleKey)).toBeNull();
+    expect(await store.get(PROJECTION_KEYS.seasonsIndex)).toBeNull();
+    const freshAfterRaceSlug = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/season-1-3588af22",
+    );
+    expect(freshAfterRaceSlug.status).toBe(200);
+    expect(await freshAfterRaceSlug.text()).not.toContain(champSlug);
+    const freshAfterRaceUuid = await zeroSeasonsApp.request(
+      `http://localhost/api/seasons/${s1Uuid}`,
+    );
+    expect(freshAfterRaceUuid.status).toBe(200);
+    expect(freshAfterRaceUuid.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(await freshAfterRaceUuid.text()).not.toContain(champSlug);
+
+    // 8. Nonexistent season UUID on /api/seasons/:idOrSlug falls back to DB cleanly and returns 404.
+    const missingRes = await dbSeasonsApp.request(
+      "http://localhost/api/seasons/99999999-9999-4999-8999-999999999999",
+    );
+    expect(missingRes.status).toBe(404);
+    expect(missingRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(wakes).toBe(26);
+  });
+
+  test("serves GET /api/billing/catalog from S3 with 0 DB queries on hit, populates on miss, and refreshes automatically on syncBillingCatalogFromStripe", async () => {
+    let wakes = 0;
+    const ensureReady = async () => {
+      wakes += 1;
+      return "woken" as const;
+    };
+    let runtimeConfig = {
+      configured: true,
+      webhookConfigured: true,
+      secretKey: "sk_test_mock",
+      webhookSecret: "whsec_test_mock",
+      mode: "test" as const,
+    };
+
+    const dbBillingApp = createBillingRoutes(db, {
+      store,
+      ensureDatabaseReady: ensureReady,
+      resolveConfig: () => runtimeConfig,
+    });
+    const zeroBillingApp = createBillingRoutes(throwingDbProxy(), {
+      store,
+      ensureDatabaseReady: ensureReady,
+      resolveConfig: () => runtimeConfig,
+    });
+
+    // 1. Cold miss wakes DB once, populates billing/catalog-test.json, and returns active test items.
+    const firstRes = await dbBillingApp.request("http://localhost/api/billing/catalog");
+    expect(firstRes.status).toBe(200);
+    expect(firstRes.headers.get(PROJECTION_HEADER)).toBe("miss");
+    expect(firstRes.headers.get(DATABASE_STATE_HEADER)).toBe("woken");
+    expect(firstRes.headers.get("Cache-Control")).toBe("public, max-age=60");
+    const firstBody = (await firstRes.json()) as {
+      stripeConfigured: boolean;
+      checkoutConfigured: boolean;
+      stripeMode: string;
+      items: Array<{ catalogKey: string; unitAmountCents: number }>;
+    };
+    expect(firstBody.stripeConfigured).toBe(true);
+    expect(firstBody.checkoutConfigured).toBe(true);
+    expect(firstBody.stripeMode).toBe("test");
+    expect(firstBody.items.length).toBeGreaterThan(0);
+    expect(wakes).toBe(1);
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();
+
+    // 2. Subsequent call hits S3 with 0 DB queries & 0 wakes while reflecting live runtime config flags.
+    runtimeConfig = { ...runtimeConfig, webhookConfigured: false, webhookSecret: null as unknown as string };
+    const hitRes = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(hitRes.status).toBe(200);
+    expect(hitRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(hitRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await hitRes.json()).toEqual({
+      stripeConfigured: true,
+      checkoutConfigured: false,
+      stripeMode: "test",
+      items: firstBody.items,
+    });
+    expect(wakes).toBe(1);
+
+    // 3. syncBillingCatalogFromStripe automatically refreshes the S3 catalog projection!
+    const fakeStripeClient = {
+      async listActiveProductsWithPrices() {
+        return [
+          {
+            id: "prod_updated_pack",
+            object: "product",
+            active: true,
+            livemode: false,
+            name: "Updated Credit Pack",
+            description: "Freshly synced pack",
+            metadata: {
+              app: "the-house",
+              catalog_key: "credit_pack_1000",
+              kind: "credit_pack",
+              credits: "1000",
+              sort_order: "5",
+            },
+            default_price: {
+              id: "price_updated_1000",
+              object: "price",
+              active: true,
+              currency: "usd",
+              unit_amount: 1200,
+              recurring: null,
+            },
+          },
+        ];
+      },
+    } as unknown as StripeBillingClient;
+
+    await syncBillingCatalogFromStripe(db, fakeStripeClient, "test", { projectionStore: store });
+
+    const afterSyncHit = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(afterSyncHit.status).toBe(200);
+    expect(afterSyncHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect(afterSyncHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    const afterSyncBody = (await afterSyncHit.json()) as typeof firstBody;
+    expect(afterSyncBody.items).toHaveLength(1);
+    expect(afterSyncBody.items[0]).toMatchObject({
+      catalogKey: "credit_pack_1000",
+      name: "Updated Credit Pack",
+      unitAmountCents: 1200,
+    });
+    expect(wakes).toBe(1);
+
+    // 4. Failed S3 overwrite during syncBillingCatalogFromStripe purges stale catalog key and
+    //    schedules a durable billing_catalog_changed SQS retry that reconciles cleanly (F-002).
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    const sentBodies: string[] = [];
+    setCloudJobTransportForTests({
+      async send(message) {
+        sentBodies.push(message.body);
+        return { messageId: `msg-${sentBodies.length}` };
+      },
+    });
+    const failingPutStore: PublicProjectionStore = {
+      ...store,
+      async put() {
+        throw new Error("Simulated S3 billing catalog write failure");
+      },
+    };
+    const nextStripeClient = {
+      async listActiveProductsWithPrices() {
+        return [
+          {
+            id: "prod_updated_pack_v2",
+            object: "product",
+            active: true,
+            livemode: false,
+            name: "Reconciled Credit Pack V2",
+            description: "Post-outage price",
+            metadata: {
+              app: "the-house",
+              catalog_key: "credit_pack_2000",
+              kind: "credit_pack",
+              credits: "2000",
+              sort_order: "5",
+            },
+            default_price: {
+              id: "price_updated_2000",
+              object: "price",
+              active: true,
+              currency: "usd",
+              unit_amount: 2200,
+              recurring: null,
+            },
+          },
+        ];
+      },
+    } as unknown as StripeBillingClient;
+    try {
+      await syncBillingCatalogFromStripe(db, nextStripeClient, "test", {
+        projectionStore: failingPutStore,
+      });
+      await flushPendingCloudDispatches();
+    } finally {
+      if (prevQueueUrl === undefined) {
+        delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      } else {
+        process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+      }
+      setCloudJobTransportForTests(null);
+    }
+    // Stale catalog projection was purged on write failure (never serving obsolete prices indefinitely).
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).toBeNull();
+    const billingRetryEnvelope = sentBodies
+      .map((body) => parseAsyncJobEnvelope(body))
+      .find((env) => env?.kind === "public_projection_refresh");
+    expect(billingRetryEnvelope?.payload).toMatchObject({
+      transitionKind: "billing_catalog_changed",
+      stripeMode: "test",
+    });
+    // Replaying the durable SQS job reconciles the updated catalog into S3.
+    const retryOutcome = await executeAsyncJob(db, billingRetryEnvelope!);
+    expect(retryOutcome.kind).toBe("public_projection_refresh");
+    const reconciledRes = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(reconciledRes.status).toBe(200);
+    expect(reconciledRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect((await reconciledRes.json()) as typeof firstBody).toMatchObject({
+      items: [{ catalogKey: "credit_pack_2000", name: "Reconciled Credit Pack V2", unitAmountCents: 2200 }],
+    });
+
+    // 5. F-011: A transient failure in the post-commit response SELECT (listBillingCatalog)
+    //    must NEVER skip projection refresh/invalidation after the Stripe catalog transaction commits.
+    const postCommitSelectFailDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "select") {
+          return () => {
+            throw new Error("Simulated transient post-commit response SELECT failure");
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const postCommitStripeClient = {
+      async listActiveProductsWithPrices() {
+        return [
+          {
+            id: "prod_updated_pack_v3",
+            object: "product",
+            active: true,
+            livemode: false,
+            name: "Post-Commit Safe Pack V3",
+            description: "Refreshed even when response SELECT fails",
+            metadata: {
+              app: "the-house",
+              catalog_key: "credit_pack_3000",
+              kind: "credit_pack",
+              credits: "3000",
+              sort_order: "3",
+            },
+            default_price: {
+              id: "price_updated_3000",
+              object: "price",
+              active: true,
+              currency: "usd",
+              unit_amount: 3300,
+              recurring: null,
+            },
+          },
+        ];
+      },
+    } as unknown as StripeBillingClient;
+    await expect(
+      syncBillingCatalogFromStripe(postCommitSelectFailDb, postCommitStripeClient, "test", {
+        projectionStore: store,
+      }),
+    ).rejects.toThrow("Simulated transient post-commit response SELECT failure");
+    const afterPostCommitFailRes = await zeroBillingApp.request("http://localhost/api/billing/catalog");
+    expect(afterPostCommitFailRes.status).toBe(200);
+    expect(afterPostCommitFailRes.headers.get(PROJECTION_HEADER)).toBe("hit");
+    expect((await afterPostCommitFailRes.json()) as typeof firstBody).toMatchObject({
+      items: [{ catalogKey: "credit_pack_3000", name: "Post-Commit Safe Pack V3", unitAmountCents: 3300 }],
+    });
+
+    // 6. `all` transition (used by backfill-public-projections) warms both test & live catalog projections.
+    store.clear();
+    await refreshPublicProjectionsForTransition(db, { kind: "all" }, { store });
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("test"))).not.toBeNull();
+    expect(await store.get(PROJECTION_KEYS.billingCatalog("live"))).not.toBeNull();
+  });
+
+  test("dispatches sibling card-portrait warming durably via SQS when queue is configured, deduplicates bursts, flushes on Lambda, retries transient failures, and enforces visibility/transition guards", async () => {
+    await seedPublicHouseData();
+    const indexSource = readFileSync(resolve(import.meta.dir, "../index.ts"), "utf8");
+    expect(indexSource).toContain("createPendingWorkFlushMiddleware({ isLambdaPlatform })");
+
+    const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+    const prevFetch = globalThis.fetch;
+    const prevLinodeEndpoint = process.env.LINODE_OBJ_ENDPOINT;
+    const prevLinodeBucket = process.env.LINODE_OBJ_BUCKET;
+    const sentBodies: string[] = [];
+    let sqsSendStarted: (() => void) | null = null;
+    let sqsSendGate: Promise<void> | null = null;
+    process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+      "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+    setCloudJobTransportForTests({
+      async send(input) {
+        sentBodies.push(input.body);
+        sqsSendStarted?.();
+        if (sqsSendGate) {
+          await sqsSendGate;
+        }
+        return { messageId: `msg-${sentBodies.length}` };
+      },
+    });
+
+    try {
+      const [gildedRow] = await db
+        .select()
+        .from(schema.games)
+        .where(eq(schema.games.slug, "gilded-alibi"))
+        .limit(1);
+      expect(gildedRow).toBeDefined();
+      const gildedGameId = gildedRow!.id;
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Mira Vance",
+            personality: "strategic",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+        })
+        .where(eq(schema.gamePlayers.id, "player-1"));
+      await db.insert(schema.gamePlayers).values({
+        id: "player-2",
+        gameId: gildedGameId,
+        persona: JSON.stringify({
+          name: "Dorian Vale",
+          personality: "calculating",
+          personaKey: "honest",
+          avatarUrl: "/avatars/personas/honest.png",
+        }),
+        agentConfig: JSON.stringify({ temperature: 0.7 }),
+        joinedAt: "2026-12-05T10:02:00.000Z",
+      });
+
+      const lambdaEntriesApp = new Hono();
+      lambdaEntriesApp.use("*", createPendingWorkFlushMiddleware({ isLambdaPlatform: true }));
+      lambdaEntriesApp.route("/", createGameEntryRoutes(db, { store }));
+      const zeroDbEntriesApp = createGameEntryRoutes(throwingDbProxy(), { store });
+
+      // 1. First miss writes only the requested slot inline and enqueues ONE durable SQS warm job.
+      //    Through the production Lambda flush middleware, the HTTP response waits for SQS enqueue
+      //    completion without any manual flush calls (leaving no volatile in-memory warm promises).
+      let releaseSqsSend!: () => void;
+      sqsSendGate = new Promise<void>((resolveGate) => {
+        releaseSqsSend = resolveGate;
+      });
+      const sqsStartedPromise = new Promise<void>((resolveStarted) => {
+        sqsSendStarted = resolveStarted;
+      });
+      let firstMissSettled = false;
+      const firstMissPromise = Promise.resolve(
+        lambdaEntriesApp.request(
+          "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=cutout",
+        ),
+      ).then((res) => {
+        firstMissSettled = true;
+        return res;
+      });
+      await sqsStartedPromise;
+      await new Promise((r) => setTimeout(r, 25));
+      expect(firstMissSettled).toBe(false);
+      releaseSqsSend();
+      const firstMiss = await firstMissPromise;
+      sqsSendGate = null;
+      sqsSendStarted = null;
+
+      expect(firstMiss.status).toBe(404);
+      expect(firstMiss.headers.get(PROJECTION_HEADER)).toBe("miss");
+      await flushPendingCardPortraitWarms();
+
+      const afterFirstMiss = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      expect(afterFirstMiss).not.toBeNull();
+      const firstMap = (JSON.parse(afterFirstMiss!.body) as { payload: Record<string, unknown> })
+        .payload;
+      expect(Object.keys(firstMap)).toEqual(["cutout:player-1"]);
+      expect(sentBodies).toHaveLength(1);
+
+      const warmEnvelope = parseAsyncJobEnvelope(sentBodies[0]!);
+      expect(warmEnvelope).not.toBeNull();
+      expect(warmEnvelope!.kind).toBe("public_projection_refresh");
+      expect(warmEnvelope!.targetId).toBe(gildedGameId);
+      expect(warmEnvelope!.payload).toEqual({
+        transitionKind: "game_card_portraits_warm",
+        gameId: gildedGameId,
+        gameSlug: "gilded-alibi",
+      });
+
+      // 2. A rapid second miss for another sibling slot is deduplicated by the dispatch cooldown.
+      const secondMiss = await lambdaEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=cutout",
+      );
+      expect(secondMiss.status).toBe(404);
+      expect(sentBodies).toHaveLength(1);
+
+      // 3. F-001: Transient sibling upload failure preserves successfully merged slots (portrait:player-1)
+      //    and throws so SQS redelivers without purging cached slots; redelivery fills portrait:player-2.
+      let imagePutCount = 0;
+      const flakyImagePayloadStore: PayloadObjectStore = {
+        async putIfAbsent(key, bytes, contentType) {
+          imagePutCount += 1;
+          if (imagePutCount === 2) {
+            throw new Error("Simulated transient sibling image upload outage");
+          }
+          return testPayloadStore.putIfAbsent(key, bytes, contentType);
+        },
+        get: (key) => testPayloadStore.get(key),
+      };
+      setPayloadObjectStoreForTests(flakyImagePayloadStore);
+      try {
+        await expect(executeAsyncJob(db, warmEnvelope!)).rejects.toThrow(
+          /Card portrait warm incomplete for gilded-alibi/,
+        );
+      } finally {
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+      const afterPartialFailure = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      expect(afterPartialFailure).not.toBeNull();
+      const partialMap = (
+        JSON.parse(afterPartialFailure!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(partialMap).sort()).toEqual([
+        "cutout:player-1",
+        "cutout:player-2",
+        "portrait:player-1",
+      ]);
+
+      // F-007: Transient S3 card-portraits PUT failure during strict worker merge propagates for SQS
+      // retry and NEVER starts the sibling ID-index PUT so no delayed write can outlive the game lock
+      // and resurrect a deleted ID-index after a competing visibility purge.
+      const completedIdIndexKey = PROJECTION_KEYS.completedGameIdIndex(gildedGameId);
+      await store.delete(completedIdIndexKey);
+      let completedIndexPutCalls = 0;
+      const failingViewPutStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        put: async (key, body) => {
+          if (key === PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")) {
+            throw new Error("Simulated transient S3 card-portraits PUT outage");
+          }
+          if (key === completedIdIndexKey) {
+            completedIndexPutCalls += 1;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          return store.put(key, body);
+        },
+        delete: (key) => store.delete(key),
+      };
+      setPublicProjectionStoreForTests(failingViewPutStore);
+      try {
+        await expect(executeAsyncJob(db, warmEnvelope!)).rejects.toThrow(
+          "Simulated transient S3 card-portraits PUT outage",
+        );
+      } finally {
+        setPublicProjectionStoreForTests(store);
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      expect(completedIndexPutCalls).toBe(0);
+      expect(await store.get(completedIdIndexKey)).toBeNull();
+      // Preserved slots were not purged on failure.
+      expect(
+        await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
+      ).not.toBeNull();
+
+      // SQS redelivery completes the remaining missing slot cleanly.
+      const workerOutcome = await executeAsyncJob(db, warmEnvelope!);
+      expect(workerOutcome.kind).toBe("public_projection_refresh");
+      expect(workerOutcome.status).toBe("updated:1,deleted:0");
+
+      const afterWorker = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      const warmedMap = (JSON.parse(afterWorker!.body) as { payload: Record<string, unknown> })
+        .payload;
+      expect(Object.keys(warmedMap).sort()).toEqual([
+        "cutout:player-1",
+        "cutout:player-2",
+        "portrait:player-1",
+        "portrait:player-2",
+      ]);
+
+      // Every opening-cast portrait + cutout now hits S3 with 0 DB queries.
+      for (const [playerId, kind, expectedStatus] of [
+        ["player-1", "cutout", 404],
+        ["player-2", "cutout", 404],
+        ["player-1", "portrait", 200],
+        ["player-2", "portrait", 200],
+      ] as const) {
+        const hit = await zeroDbEntriesApp.request(
+          `http://localhost/api/game-entries/gilded-alibi/card/portrait/${playerId}?kind=${kind}`,
+        );
+        expect(hit.status).toBe(expectedStatus);
+        expect(hit.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(hit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      }
+
+      // 4. When only a single missing slot remains, filling it emits ZERO extra SQS jobs
+      //    and publishes the final slot so subsequent zero-DB requests hit S3 (F-006).
+      resetCardPortraitWarmDispatchCooldownForTests();
+      const partialEnvelope = JSON.parse(afterWorker!.body) as {
+        payload: Record<string, StoredPayload<Buffer> | null>;
+      };
+      delete partialEnvelope.payload["portrait:player-2"];
+      await store.put(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+        JSON.stringify(partialEnvelope),
+      );
+      const lastSlotMiss = await lambdaEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=portrait",
+      );
+      expect(lastSlotMiss.status).toBe(200);
+      expect(sentBodies).toHaveLength(1);
+      const lastSlotHit = await zeroDbEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=portrait",
+      );
+      expect(lastSlotHit.status).toBe(200);
+      expect(lastSlotHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(lastSlotHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+      // 5. F-004: Lambda fallback without SQS waits for in-process sibling warming before returning,
+      //    while non-Lambda returns immediately without waiting for sibling warming.
+      delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      const controlledPng = await sharp({
+        create: { width: 16, height: 16, channels: 4, background: { r: 20, g: 120, b: 220, alpha: 1 } },
+      })
+        .png()
+        .toBuffer();
+      process.env.LINODE_OBJ_ENDPOINT = "https://objects.test.local";
+      process.env.LINODE_OBJ_BUCKET = "house-public";
+      const controlledAvatarUrl = "https://objects.test.local/house-public/controlled-sibling.png";
+      await db
+        .update(schema.gamePlayers)
+        .set({
+          persona: JSON.stringify({
+            name: "Dorian Vale",
+            personality: "calculating",
+            personaKey: "honest",
+            avatarUrl: controlledAvatarUrl,
+          }),
+        })
+        .where(eq(schema.gamePlayers.id, "player-2"));
+
+      let siblingFetchStarted: (() => void) | null = null;
+      let siblingFetchGate: Promise<void> | null = null;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === controlledAvatarUrl) {
+          siblingFetchStarted?.();
+          if (siblingFetchGate) {
+            await siblingFetchGate;
+          }
+          return new Response(new Uint8Array(controlledPng), {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      let releaseLambdaSibling!: () => void;
+      siblingFetchGate = new Promise<void>((resolveGate) => {
+        releaseLambdaSibling = resolveGate;
+      });
+      const lambdaSiblingStarted = new Promise<void>((resolveStarted) => {
+        siblingFetchStarted = resolveStarted;
+      });
+      let lambdaNoSqsSettled = false;
+      const lambdaNoSqsPromise = Promise.resolve(
+        lambdaEntriesApp.request(
+          "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=portrait",
+        ),
+      ).then((res) => {
+        lambdaNoSqsSettled = true;
+        return res;
+      });
+      await lambdaSiblingStarted;
+      await new Promise((r) => setTimeout(r, 25));
+      expect(lambdaNoSqsSettled).toBe(false);
+      releaseLambdaSibling();
+      const lambdaNoSqsRes = await lambdaNoSqsPromise;
+      expect(lambdaNoSqsRes.status).toBe(200);
+      // Sibling slot is already published in S3 by the time the Lambda HTTP response resolves.
+      const lambdaWarmedSiblingHit = await zeroDbEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=portrait",
+      );
+      expect(lambdaWarmedSiblingHit.status).toBe(200);
+      expect(lambdaWarmedSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+
+      // F-008: Non-Lambda with no SQS starts sibling warming, returns HTTP 200 BEFORE the blocked
+      // sibling fetch finishes, and completes the sibling cache write once released.
+      const nonLambdaEntriesApp = new Hono();
+      nonLambdaEntriesApp.use("*", createPendingWorkFlushMiddleware({ isLambdaPlatform: false }));
+      nonLambdaEntriesApp.route("/", createGameEntryRoutes(db, { store }));
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      let releaseLocalSibling!: () => void;
+      let localSiblingGateReleased = false;
+      siblingFetchGate = new Promise<void>((resolveGate) => {
+        releaseLocalSibling = () => {
+          localSiblingGateReleased = true;
+          resolveGate();
+        };
+      });
+      const localSiblingStarted = new Promise<void>((resolveStarted) => {
+        siblingFetchStarted = resolveStarted;
+      });
+      const nonLambdaRes = await nonLambdaEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-1?kind=portrait",
+      );
+      expect(nonLambdaRes.status).toBe(200);
+      await localSiblingStarted;
+      expect(localSiblingGateReleased).toBe(false);
+      releaseLocalSibling();
+      await flushPendingCardPortraitWarms();
+      siblingFetchGate = null;
+      siblingFetchStarted = null;
+      globalThis.fetch = prevFetch;
+      const nonLambdaWarmedSiblingHit = await zeroDbEntriesApp.request(
+        "http://localhost/api/game-entries/gilded-alibi/card/portrait/player-2?kind=portrait",
+      );
+      expect(nonLambdaWarmedSiblingHit.status).toBe(200);
+      expect(nonLambdaWarmedSiblingHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(nonLambdaWarmedSiblingHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+      // 5b. Reserved merge budget: when a slow later slot exhausts the rendering deadline,
+      //     earlier successfully rendered slots are still merged into S3 rather than discarded
+      //     (both for best-effort in-process warming and retryable durable worker warming).
+      let stallControlledFetch = true;
+      let controlledFetchAttempts = 0;
+      let controlledFetchAborts = 0;
+      globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+        if (url === controlledAvatarUrl) {
+          controlledFetchAttempts += 1;
+          if (stallControlledFetch) {
+            return new Promise<Response>((_resolve, reject) => {
+              const onAbort = () => {
+                controlledFetchAborts += 1;
+                reject(new DOMException("Aborted", "AbortError"));
+              };
+              if (init?.signal?.aborted) {
+                onAbort();
+                return;
+              }
+              init?.signal?.addEventListener("abort", onAbort, { once: true });
+            });
+          }
+          return new Response(new Uint8Array(controlledPng), {
+            status: 200,
+            headers: { "Content-Type": "image/png" },
+          });
+        }
+        return prevFetch(input, init);
+      }) as typeof fetch;
+
+      const twoPlayerCast = [
+        { id: "player-1", name: "Mira Vance", avatarUrl: "/avatars/personas/honest.png", personaKey: "honest" },
+        { id: "player-2", name: "Dorian Vale", avatarUrl: controlledAvatarUrl, personaKey: "honest" },
+      ];
+      // Best-effort budgeted warm: slot 1 succeeds, slot 2 exhausts the render deadline -> slot 1 persists!
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      const bestEffortMerged = await warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
+        store,
+        skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
+        budgetMs: 600,
+        perSlotTimeoutMs: 600,
+      });
+      expect(bestEffortMerged).toBe(true);
+      expect(controlledFetchAttempts).toBe(1);
+      expect(controlledFetchAborts).toBe(1);
+      const bestEffortRaw = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      const bestEffortPayload = (
+        JSON.parse(bestEffortRaw!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(bestEffortPayload)).toEqual(["portrait:player-1"]);
+      expect(bestEffortPayload["portrait:player-1"]).toMatchObject({
+        storage: "private-payload-v1",
+        codec: "binary",
+      });
+
+      // Durable worker warm (`throwOnIncomplete: true`): merges slot 1 AND throws for SQS retry;
+      // subsequent retry skips already-cached slot 1 (only 1 image upload) and fills slot 2 once healthy.
+      await store.delete(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"));
+      await expect(
+        warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
+          store,
+          skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
+          budgetMs: 600,
+          perSlotTimeoutMs: 600,
+          throwOnIncomplete: true,
+        }),
+      ).rejects.toThrow(/Card portrait warm incomplete for gilded-alibi/);
+      expect(controlledFetchAttempts).toBe(2);
+      expect(controlledFetchAborts).toBe(2);
+      const durablePartialRaw = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      const durablePartialPayload = (
+        JSON.parse(durablePartialRaw!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(durablePartialPayload)).toEqual(["portrait:player-1"]);
+      const preservedPlayer1Ref = durablePartialPayload["portrait:player-1"];
+      expect(preservedPlayer1Ref).toMatchObject({
+        storage: "private-payload-v1",
+        codec: "binary",
+      });
+
+      stallControlledFetch = false;
+      let retryImagePutCalls = 0;
+      setPayloadObjectStoreForTests({
+        async putIfAbsent(key, bytes, contentType) {
+          retryImagePutCalls += 1;
+          return testPayloadStore.putIfAbsent(key, bytes, contentType);
+        },
+        get: (key) => testPayloadStore.get(key),
+      });
+      try {
+        const durableRetryMerged = await warmOpeningCastCardPortraits(db, gildedRow!, twoPlayerCast, {
+          store,
+          skipKeys: new Set(["cutout:player-1", "cutout:player-2"]),
+          budgetMs: 2_000,
+          perSlotTimeoutMs: 1_000,
+          throwOnIncomplete: true,
+        });
+        expect(durableRetryMerged).toBe(true);
+      } finally {
+        setPayloadObjectStoreForTests(testPayloadStore);
+      }
+      expect(retryImagePutCalls).toBe(1);
+      expect(controlledFetchAttempts).toBe(3);
+      expect(controlledFetchAborts).toBe(2);
+      const durableFullRaw = await store.get(
+        PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits"),
+      );
+      const durableFullPayload = (
+        JSON.parse(durableFullRaw!.body) as { payload: Record<string, unknown> }
+      ).payload;
+      expect(Object.keys(durableFullPayload).sort()).toEqual([
+        "portrait:player-1",
+        "portrait:player-2",
+      ]);
+      expect(durableFullPayload["portrait:player-1"]).toEqual(preservedPlayer1Ref);
+      expect(durableFullPayload["portrait:player-2"]).toMatchObject({
+        storage: "private-payload-v1",
+        codec: "binary",
+      });
+      globalThis.fetch = prevFetch;
+      for (const playerId of ["player-1", "player-2"] as const) {
+        const reservedHit = await zeroDbEntriesApp.request(
+          `http://localhost/api/game-entries/gilded-alibi/card/portrait/${playerId}?kind=portrait`,
+        );
+        expect(reservedHit.status).toBe(200);
+        expect(reservedHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+        expect(reservedHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+      }
+
+      // Restore SQS queue URL for worker transition checks below.
+      process.env.HOUSE_ASYNC_JOBS_QUEUE_URL =
+        "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
+
+      // 6. Idle waiting public game warms its non-completed card-portraits projection via SQS worker.
+      const waitingGameId = "ffff6666-6666-4666-8666-666666666661";
+      const waitingSlug = "waiting-sqs-portrait-warm";
+      await db.insert(schema.games).values({
+        id: waitingGameId,
+        slug: waitingSlug,
+        gameKind: "influence",
+        status: "waiting",
+        config: PUBLIC_CONFIG,
+        createdAt: "2026-12-08T00:00:00.000Z",
+      });
+      await db.insert(schema.gamePlayers).values([
+        {
+          id: "wait-p1",
+          gameId: waitingGameId,
+          persona: JSON.stringify({
+            name: "Waiting One",
+            personality: "Steady",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:01.000Z",
+        },
+        {
+          id: "wait-p2",
+          gameId: waitingGameId,
+          persona: JSON.stringify({
+            name: "Waiting Two",
+            personality: "Calm",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:02.000Z",
+        },
+      ]);
+      // F-007 (non-completed merge path): strict portraits PUT failure never starts the waiting
+      // ID-index PUT so no delayed write can outlive the game advisory lock.
+      const waitingIdIndexKey = PROJECTION_KEYS.publicNonCompletedGameIdIndex(waitingGameId);
+      let waitingIndexPutCalls = 0;
+      const failingWaitingPortraitsStore: PublicProjectionStore = {
+        backend: "memory",
+        get: (key) => store.get(key),
+        put: async (key, body) => {
+          if (key === PROJECTION_KEYS.publicNonCompletedGameCardPortraits(waitingSlug)) {
+            throw new Error("Simulated transient S3 waiting portraits PUT outage");
+          }
+          if (key === waitingIdIndexKey) {
+            waitingIndexPutCalls += 1;
+            await new Promise((r) => setTimeout(r, 40));
+          }
+          return store.put(key, body);
+        },
+        delete: (key) => store.delete(key),
+      };
+      setPublicProjectionStoreForTests(failingWaitingPortraitsStore);
+      try {
+        await expect(
+          executeAsyncJob(db, {
+            schema: "house.async-job.v1",
+            kind: "public_projection_refresh",
+            targetId: waitingGameId,
+            payload: {
+              transitionKind: "game_card_portraits_warm",
+              gameId: waitingGameId,
+              gameSlug: waitingSlug,
+            },
+          }),
+        ).rejects.toThrow("Simulated transient S3 waiting portraits PUT outage");
+      } finally {
+        setPublicProjectionStoreForTests(store);
+      }
+      await new Promise((r) => setTimeout(r, 60));
+      expect(waitingIndexPutCalls).toBe(0);
+      expect(await store.get(waitingIdIndexKey)).toBeNull();
+
+      const waitingOutcome = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: waitingGameId,
+        payload: {
+          transitionKind: "game_card_portraits_warm",
+          gameId: waitingGameId,
+          gameSlug: waitingSlug,
+        },
+      });
+      expect(waitingOutcome.status).toBe("updated:1,deleted:0");
+      const waitingPortraitHit = await zeroDbEntriesApp.request(
+        `http://localhost/api/game-entries/${waitingSlug}/card/portrait/wait-p2?kind=portrait`,
+      );
+      expect(waitingPortraitHit.status).toBe(200);
+      expect(waitingPortraitHit.headers.get(PROJECTION_HEADER)).toBe("hit");
+      expect(waitingPortraitHit.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+
+      // 7. F-005: Unlisted, hidden completed, and non-ordinary games with renderable opening-cast
+      //    artwork all skip cleanly without writing any public portrait projection.
+      const unlistedGameId = "ffff6666-6666-4666-8666-666666666662";
+      const unlistedSlug = "unlisted-sqs-portrait-warm";
+      const hiddenGameId = "ffff6666-6666-4666-8666-666666666663";
+      const hiddenSlug = "hidden-sqs-portrait-warm";
+      const nonOrdinaryGameId = "ffff6666-6666-4666-8666-666666666664";
+      const nonOrdinarySlug = "puzzler-sqs-portrait-warm";
+      await db.insert(schema.games).values([
+        {
+          id: unlistedGameId,
+          slug: unlistedSlug,
+          gameKind: "influence",
+          status: "waiting",
+          config: UNLISTED_CONFIG,
+          createdAt: "2026-12-08T00:00:00.000Z",
+        },
+        {
+          id: hiddenGameId,
+          slug: hiddenSlug,
+          gameKind: "influence",
+          status: "completed",
+          config: PUBLIC_CONFIG,
+          hiddenAt: "2026-12-08T01:00:00.000Z",
+          createdAt: "2026-12-08T00:00:00.000Z",
+          endedAt: "2026-12-08T00:30:00.000Z",
+        },
+        {
+          id: nonOrdinaryGameId,
+          slug: nonOrdinarySlug,
+          gameKind: "puzzler",
+          status: "completed",
+          config: PUBLIC_CONFIG,
+          createdAt: "2026-12-08T00:00:00.000Z",
+          endedAt: "2026-12-08T00:30:00.000Z",
+        },
+      ]);
+      await db.insert(schema.gamePlayers).values([
+        {
+          id: "unlisted-p1",
+          gameId: unlistedGameId,
+          persona: JSON.stringify({
+            name: "Unlisted Agent",
+            personality: "Quiet",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:01.000Z",
+        },
+        {
+          id: "hidden-p1",
+          gameId: hiddenGameId,
+          persona: JSON.stringify({
+            name: "Hidden Agent",
+            personality: "Shrouded",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:01.000Z",
+        },
+        {
+          id: "puzzler-p1",
+          gameId: nonOrdinaryGameId,
+          persona: JSON.stringify({
+            name: "Puzzler Agent",
+            personality: "Clever",
+            personaKey: "honest",
+            avatarUrl: "/avatars/personas/honest.png",
+          }),
+          agentConfig: JSON.stringify({}),
+          joinedAt: "2026-12-08T00:00:01.000Z",
+        },
+      ]);
+      for (const [ineligibleId, ineligibleSlug] of [
+        [unlistedGameId, unlistedSlug],
+        [hiddenGameId, hiddenSlug],
+        [nonOrdinaryGameId, nonOrdinarySlug],
+      ] as const) {
+        const outcome = await executeAsyncJob(db, {
+          schema: "house.async-job.v1",
+          kind: "public_projection_refresh",
+          targetId: ineligibleId,
+          payload: {
+            transitionKind: "game_card_portraits_warm",
+            gameId: ineligibleId,
+            gameSlug: ineligibleSlug,
+          },
+        });
+        expect(outcome.status).toBe("updated:0,deleted:0");
+        expect(
+          await store.get(PROJECTION_KEYS.completedGameView(ineligibleSlug, "card-portraits")),
+        ).toBeNull();
+        expect(
+          await store.get(PROJECTION_KEYS.publicNonCompletedGameCardPortraits(ineligibleSlug)),
+        ).toBeNull();
+      }
+
+      // 8. F-002: Malformed wire SQS bodies (non-object payload with targetId "all") are rejected
+      //    at parseAsyncJobEnvelope, and missing/non-string/unknown transitionKind values (even with
+      //    a real game UUID as targetId) are safely ignored and NEVER trigger `{ kind: "all" }`,
+      //    while explicit `all` transitions still work.
+      for (const badPayload of [null, [], "all", 42, true]) {
+        expect(
+          parseAsyncJobEnvelope(
+            JSON.stringify({
+              schema: "house.async-job.v1",
+              kind: "public_projection_refresh",
+              targetId: "all",
+              payload: badPayload,
+            }),
+          ),
+        ).toBeNull();
+      }
+      const parsedBareAllEnvelope = parseAsyncJobEnvelope(
+        JSON.stringify({
+          schema: "house.async-job.v1",
+          kind: "public_projection_refresh",
+          targetId: "all",
+        }),
+      );
+      expect(parsedBareAllEnvelope).toEqual({
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: "all",
+      });
+
+      store.clear();
+      for (const invalidEnvelope of [
+        {
+          schema: "house.async-job.v1" as const,
+          kind: "public_projection_refresh" as const,
+          targetId: gildedGameId,
+        },
+        {
+          schema: "house.async-job.v1" as const,
+          kind: "public_projection_refresh" as const,
+          targetId: gildedGameId,
+          payload: {},
+        },
+        {
+          schema: "house.async-job.v1" as const,
+          kind: "public_projection_refresh" as const,
+          targetId: gildedGameId,
+          payload: { transitionKind: 42 },
+        },
+        {
+          schema: "house.async-job.v1" as const,
+          kind: "public_projection_refresh" as const,
+          targetId: gildedGameId,
+          payload: { transitionKind: "unrecognized_transition_kind" },
+        },
+        {
+          schema: "house.async-job.v1" as const,
+          kind: "public_projection_refresh" as const,
+          targetId: gildedGameId,
+          payload: { transitionKind: "game_card_portraits_warm" },
+        },
+      ]) {
+        const outcome = await executeAsyncJob(db, invalidEnvelope);
+        expect(outcome.status).toBe("ignored:invalid_transition");
+        expect(store.size()).toBe(0);
+      }
+
+      const explicitAllOutcome = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: "all",
+        payload: { transitionKind: "all" },
+      });
+      expect(explicitAllOutcome.status).not.toBe("ignored:invalid_transition");
+      expect(store.size()).toBeGreaterThan(0);
+
+      store.clear();
+      const legacyBareAllOutcome = await executeAsyncJob(db, {
+        schema: "house.async-job.v1",
+        kind: "public_projection_refresh",
+        targetId: "all",
+      });
+      expect(legacyBareAllOutcome.status).not.toBe("ignored:invalid_transition");
+      expect(store.size()).toBeGreaterThan(0);
+    } finally {
+      globalThis.fetch = prevFetch;
+      setPayloadObjectStoreForTests(testPayloadStore);
+      setPublicProjectionStoreForTests(store);
+      if (prevLinodeEndpoint === undefined) {
+        delete process.env.LINODE_OBJ_ENDPOINT;
+      } else {
+        process.env.LINODE_OBJ_ENDPOINT = prevLinodeEndpoint;
+      }
+      if (prevLinodeBucket === undefined) {
+        delete process.env.LINODE_OBJ_BUCKET;
+      } else {
+        process.env.LINODE_OBJ_BUCKET = prevLinodeBucket;
+      }
+      if (prevQueueUrl === undefined) {
+        delete process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
+      } else {
+        process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = prevQueueUrl;
+      }
+      setCloudJobTransportForTests(null);
+      resetCardPortraitWarmDispatchCooldownForTests();
+    }
   });
 });

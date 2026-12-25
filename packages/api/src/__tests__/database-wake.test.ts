@@ -67,7 +67,12 @@ function createTestApp(options: {
   app.get("/.well-known/oauth-authorization-server", (c) => c.json({ issuer: "house" }));
   app.options("/api/seasons", () => new Response(null, { status: 204 }));
   app.get("/api/seasons", (c) => c.json({ schemaVersion: 1, seasons: [{ id: "s1", slug: "season-1" }] }));
-  app.get("/api/seasons/bundle", (c) => c.json({ schemaVersion: 2, seasons: [] }));
+  app.get("/api/seasons/bundle", async (c) => {
+    if (c.req.query("miss") === "1") {
+      await wake.ensureReady();
+    }
+    return c.json({ schemaVersion: 2, seasons: [] });
+  });
   app.get("/api/seasons/:slug", async (c) => {
     if (c.req.query("miss") === "1") {
       await wake.ensureReady();
@@ -90,6 +95,7 @@ function createTestApp(options: {
   app.get("/api/leaderboard", (c) => c.json({ players: [] }));
   app.get("/api/free-queue/leaderboard", (c) => c.json({ players: [] }));
   app.get("/api/award-definitions", (c) => c.json({ awards: [] }));
+  app.get("/api/billing/catalog", (c) => c.json({ items: [] }));
   app.get("/api/awards/agents/:id", (c) => c.json({ awards: [] }));
   app.get("/api/awards/accounts/:id", (c) => c.json({ awards: [] }));
   app.get("/api/free-queue", (c) => c.json({ count: 0 }));
@@ -516,6 +522,7 @@ describe("serverless Aurora database wake middleware", () => {
       "/api/leaderboard",
       "/api/free-queue/leaderboard",
       "/api/award-definitions",
+      "/api/billing/catalog",
       "/api/awards/agents/a1",
       "/api/awards/accounts/p1",
       "/api/free-queue",
@@ -680,6 +687,22 @@ describe("serverless Aurora database wake middleware", () => {
       trigger: "deferred_miss",
       dbState: "woken",
       route: "/api/seasons/:slug",
+      uaClass: "ssr",
+    });
+
+    // 4. Static route registered before wildcard sibling (/api/seasons/bundle before /api/seasons/:slug)
+    //    logs its own exact route path rather than the wildcard route.
+    wake.invalidate();
+    const res4 = await app.request("http://localhost/api/seasons/bundle?season=unknown&miss=1", {
+      headers: { "User-Agent": "HouseWebSSR/1.0" },
+    });
+    expect(res4.status).toBe(200);
+    expect(events).toHaveLength(4);
+    expect(events[3]).toMatchObject({
+      trigger: "deferred_miss",
+      dbState: "woken",
+      route: "/api/seasons/bundle",
+      queryKeys: ["miss", "season"],
       uaClass: "ssr",
     });
   });

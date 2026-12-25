@@ -32,7 +32,7 @@ export interface PayloadDownloadUrl {
 
 export interface PayloadObjectStore {
   putIfAbsent(key: string, bytes: Uint8Array, contentType: string): Promise<void | boolean>;
-  get(key: string): Promise<Uint8Array>;
+  get(key: string, signal?: AbortSignal): Promise<Uint8Array>;
   head?(key: string): Promise<{ byteLength: number; sha256?: string }>;
   imageDelivery?(ref: StoredPayload, expiresIn?: number, signal?: AbortSignal): Promise<ImageDelivery>;
   binaryDownloadUrl?(
@@ -84,10 +84,54 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
       : undefined;
     return { byteLength: response.ContentLength, ...(sha256 ? { sha256 } : {}) };
   }
-  async get(key: string): Promise<Uint8Array> {
+  async get(key: string, signal?: AbortSignal): Promise<Uint8Array> {
+    const controller = new AbortController();
+    if (signal?.aborted) {
+      controller.abort(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    }
+    const onExternalAbort = () => {
+      controller.abort(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
+    const timer = setTimeout(() => {
+      controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+    }, 60_000);
+    timer.unref?.();
+    const effectiveSignal = controller.signal;
     try {
-      return await (await this.open(key)).transformToByteArray();
-    } catch (error) { throw new Error("Private payload read failed", { cause: error }); }
+      const body = await this.open(key, effectiveSignal);
+      const destroyBody = () => {
+        if ("destroy" in body && typeof body.destroy === "function") {
+          body.destroy();
+        }
+      };
+      if (effectiveSignal.aborted) {
+        destroyBody();
+        throw effectiveSignal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      return await new Promise<Uint8Array>((resolve, reject) => {
+        const onAbort = () => {
+          destroyBody();
+          reject(effectiveSignal.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        effectiveSignal.addEventListener("abort", onAbort, { once: true });
+        body.transformToByteArray().then(
+          (bytes) => {
+            effectiveSignal.removeEventListener("abort", onAbort);
+            resolve(bytes);
+          },
+          (err) => {
+            effectiveSignal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    } catch (error) {
+      throw new Error("Private payload read failed", { cause: error });
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   async imageDelivery(ref: StoredPayload, expiresIn?: number, signal?: AbortSignal): Promise<ImageDelivery> {
@@ -139,11 +183,10 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
     return { url, expiresInSeconds };
   }
 
-  private async open(key: string) {
+  private async open(key: string, signal?: AbortSignal) {
     const { bucket, client } = this.connection();
-    const deadline = AbortSignal.timeout(60_000);
     const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), {
-      abortSignal: deadline,
+      abortSignal: signal ?? AbortSignal.timeout(60_000),
     });
     if (!result.Body) throw new Error("Private payload object has no body");
     return result.Body;
@@ -206,9 +249,31 @@ async function writePayload<T>(bytes: Uint8Array, codec: StoredPayload["codec"],
   return ref;
 }
 
-export async function readPayload(ref: StoredPayload): Promise<Buffer> {
+export async function readPayload(
+  ref: StoredPayload,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer> {
   assertStoredPayload(ref);
-  const stored = await store.get(ref.key);
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  const stored = signal
+    ? await new Promise<Uint8Array>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        store.get(ref.key, signal).then(
+          (bytes) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(bytes);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      })
+    : await store.get(ref.key);
   if (stored.byteLength !== ref.storedByteLength || payloadHash(stored) !== ref.storedSha256) throw new Error("Stored payload integrity mismatch");
   const bytes = ref.codec === "binary" ? Buffer.from(stored) : gunzipSync(stored);
   if (bytes.byteLength !== ref.byteLength || payloadHash(bytes) !== ref.sha256) throw new Error("Decoded payload integrity mismatch");
@@ -266,14 +331,20 @@ export async function mapPayloadBatch<T, R>(items: readonly T[], operation: (ite
 export async function storeJson<T>(value: T): Promise<StoredPayload<T>> {
   return storePayload(Buffer.from(JSON.stringify(value)), "json-gzip");
 }
-export async function readJson<T>(ref: StoredPayload<T>): Promise<T> {
+export async function readJson<T>(
+  ref: StoredPayload<T>,
+  options?: { signal?: AbortSignal },
+): Promise<T> {
   if (ref.codec !== "json-gzip") throw new Error("Expected JSON payload");
-  return JSON.parse((await readPayload(ref)).toString("utf8")) as T;
+  return JSON.parse((await readPayload(ref, options)).toString("utf8")) as T;
 }
 export async function storeText(value: string): Promise<StoredPayload<string>> { return storePayload(Buffer.from(value), "text-gzip"); }
-export async function readText(ref: StoredPayload<string>): Promise<string> {
+export async function readText(
+  ref: StoredPayload<string>,
+  options?: { signal?: AbortSignal },
+): Promise<string> {
   if (ref.codec !== "text-gzip") throw new Error("Expected text payload");
-  return (await readPayload(ref)).toString("utf8");
+  return (await readPayload(ref, options)).toString("utf8");
 }
 export async function storeBinary(value: Uint8Array): Promise<StoredPayload<Buffer>> { return storePayload(value, "binary"); }
 
@@ -289,17 +360,21 @@ export type Hydrated<T> = T extends StoredPayload<infer V> ? V
   : T extends object ? { [K in keyof T]: Hydrated<T[K]> } : T;
 
 /** Explicitly load selected row bodies, including nested join selections. */
-export async function loadPayloads<T>(input: T | PromiseLike<T>): Promise<Hydrated<T>> {
+export async function loadPayloads<T>(
+  input: T | PromiseLike<T>,
+  options?: { signal?: AbortSignal },
+): Promise<Hydrated<T>> {
   const value = await input;
   if (value && typeof value === "object" && decodedReferences.has(value)) {
     assertStoredPayload(value);
-    const body = value.codec === "json-gzip" ? await readJson(value)
-      : value.codec === "text-gzip" ? await readText(value as StoredPayload<string>) : await readPayload(value);
+    const body = value.codec === "json-gzip" ? await readJson(value, options)
+      : value.codec === "text-gzip" ? await readText(value as StoredPayload<string>, options)
+      : await readPayload(value, options);
     return body as Hydrated<T>;
   }
-  if (Array.isArray(value)) return await Promise.all(value.map(item => loadPayloads(item))) as Hydrated<T>;
+  if (Array.isArray(value)) return await Promise.all(value.map(item => loadPayloads(item, options))) as Hydrated<T>;
   if (value && typeof value === "object" && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)) {
-    const entries = await Promise.all(Object.entries(value).map(async ([key, field]) => [key, await loadPayloads(field)]));
+    const entries = await Promise.all(Object.entries(value).map(async ([key, field]) => [key, await loadPayloads(field, options)]));
     return Object.fromEntries(entries) as Hydrated<T>;
   }
   return value as Hydrated<T>;

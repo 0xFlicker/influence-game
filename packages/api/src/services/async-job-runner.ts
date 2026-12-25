@@ -150,10 +150,13 @@ export function parseAsyncJobEnvelope(rawBody: string): AsyncJobEnvelope | null 
     return null;
   }
   if (typeof record.targetId !== "string" || !record.targetId.trim()) return null;
-  const payload =
-    record.payload && typeof record.payload === "object" && !Array.isArray(record.payload)
-      ? (record.payload as Record<string, unknown>)
-      : undefined;
+  let payload: Record<string, unknown> | undefined;
+  if (Object.hasOwn(record, "payload") && record.payload !== undefined) {
+    if (!record.payload || typeof record.payload !== "object" || Array.isArray(record.payload)) {
+      return null;
+    }
+    payload = record.payload as Record<string, unknown>;
+  }
   return {
     schema: "house.async-job.v1",
     kind: record.kind as AsyncJobKind,
@@ -1577,6 +1580,17 @@ export async function executeAsyncJob(
 
     case "public_projection_refresh": {
       const transition = parsePublicProjectionTransition(envelope.payload, envelope.targetId);
+      if (!transition) {
+        console.warn("[async-job-runner] Ignoring unrecognized public_projection_refresh transition", {
+          targetId: envelope.targetId,
+          transitionKind: envelope.payload?.transitionKind ?? null,
+        });
+        return {
+          kind: envelope.kind,
+          targetId: envelope.targetId,
+          status: "ignored:invalid_transition",
+        };
+      }
       try {
         const outcome = await refreshPublicProjectionsForTransition(db, transition);
         return {
@@ -1810,8 +1824,11 @@ export async function executeAsyncJob(
 function parsePublicProjectionTransition(
   payload: Record<string, unknown> | undefined,
   targetId: string,
-): PublicProjectionTransition {
-  const kind = typeof payload?.transitionKind === "string" ? payload.transitionKind : targetId;
+): PublicProjectionTransition | null {
+  const explicitKind = typeof payload?.transitionKind === "string" ? payload.transitionKind : null;
+  // Legacy bare envelopes without a payload may pass `"all"` (or a no-arg transition kind)
+  // as targetId; missing, non-string, or unknown discriminators must never trigger `{ kind: "all" }`.
+  const kind = explicitKind ?? (payload === undefined ? targetId : null);
   const gameId = typeof payload?.gameId === "string" ? payload.gameId : null;
   const gameSlug = typeof payload?.gameSlug === "string" ? payload.gameSlug : null;
   const seasonId = typeof payload?.seasonId === "string" ? payload.seasonId : null;
@@ -1833,11 +1850,19 @@ function parsePublicProjectionTransition(
       ? rawViews
       : undefined;
   const rewarmCompleted = payload?.rewarmCompleted === true;
+  const stripeMode =
+    payload?.stripeMode === "test" || payload?.stripeMode === "live"
+      ? payload.stripeMode
+      : null;
   switch (kind) {
+    case "all":
+      return { kind: "all" };
     case "queue_changed":
       return { kind: "queue_changed" };
     case "award_definitions_changed":
       return { kind: "award_definitions_changed" };
+    case "billing_catalog_changed":
+      return { kind: "billing_catalog_changed", ...(stripeMode ? { stripeMode } : {}) };
     case "auth_settings_changed":
       return { kind: "auth_settings_changed" };
     case "season_changed":
@@ -1847,7 +1872,7 @@ function parsePublicProjectionTransition(
     case "game_live_summary_changed":
       return gameId
         ? { kind: "game_live_summary_changed", gameId, gameSlug, seasonId }
-        : { kind: "all" };
+        : null;
     case "game_changed":
       return {
         kind: "game_changed",
@@ -1861,18 +1886,26 @@ function parsePublicProjectionTransition(
       return { kind: "game_completed", gameId, gameSlug, seasonId };
     case "game_hidden":
       return { kind: "game_hidden", gameId, gameSlug, seasonId };
+    case "game_card_portraits_warm":
+      return gameId
+        ? {
+            kind: "game_card_portraits_warm",
+            gameId,
+            ...(gameSlug ? { gameSlug } : {}),
+          }
+        : null;
     case "agent_profile_updated":
       return agentId
         ? { kind: "agent_profile_updated", agentId, ownerUserId }
-        : { kind: "all" };
+        : null;
     case "agent_visibility_changed":
       return agentId
         ? { kind: "agent_visibility_changed", agentId, ownerUserId, ownerPublicId }
-        : { kind: "all" };
+        : null;
     case "player_profile_updated":
       return userId || userPublicId
         ? { kind: "player_profile_updated", userId, userPublicId, previousHandle }
-        : { kind: "all" };
+        : null;
     case "player_visibility_changed":
       return userId || userPublicId || previousHandle || (agentIds && agentIds.length > 0)
         ? {
@@ -1882,8 +1915,8 @@ function parsePublicProjectionTransition(
             previousHandle,
             ...(agentIds && agentIds.length > 0 ? { agentIds } : {}),
           }
-        : { kind: "all" };
+        : null;
     default:
-      return { kind: "all" };
+      return null;
   }
 }

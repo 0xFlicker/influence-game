@@ -3,7 +3,7 @@ import {readHistoricalHouseResults} from "../services/house-result-association.j
 import { CURRENT_INFLUENCE_DECISION_CONTRACT_VERSION } from "@influence/engine/influence-decision-speech";
 import { houseFullBodyUrl, housePortraitUrl } from "@influence/engine/house-character-art";
 import { audioReadySequence, isCompletedGameAudioSettled } from "../services/audio-frontier.js";
-import { readGamePresentation } from "../services/game-presentation.js";
+import { readGamePresentation, sliceCompletedGamePresentation } from "../services/game-presentation.js";
 import { allianceSessionPresentation } from "@influence/engine/alliance-introductions";
 import { CURRENT_EMPOWER_REVOTE_VERSION, resolveEmpowerRevoteVersion } from "@influence/engine/empower-revote-rules";
 import { creationModelRouting, GameModelRoutingError, stripSeatModelOverrideFromConfig } from "../services/game-model-routing.js";
@@ -101,6 +101,7 @@ import {
 import {
   buildGameWatchState,
   getGameWatchReplayFrames,
+  sliceCompletedReplayWatchFrames,
 } from "../services/game-watch-state.js";
 import {
   buildCompletedGameAlliancesPlaybackProjection,
@@ -167,7 +168,7 @@ import {
 import type { Personality } from "@influence/engine";
 
 import { parseGameVisibility } from "@influence/engine/game-visibility";
-import { isViewerGame } from "../services/game-visibility.js";
+import { isViewerGame, storedGameVisibility } from "../services/game-visibility.js";
 
 // ---------------------------------------------------------------------------
 // Factory — creates a Hono sub-app with injected DB
@@ -1749,25 +1750,28 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     };
     const idOrSlug = c.req.param("id");
     try {
-      if (afterSequence === 0) {
-        const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readGamePresentation>>>(
-          idOrSlug,
-          "presentation",
-          storeOptions,
-        );
-        if (cached) {
-          if (cached.gameKind === "werewolf") {
-            c.header(PROJECTION_HEADER, "hit");
-            c.header(DATABASE_STATE_HEADER, "bypassed");
-            return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
-          }
+      const cached = await readCompletedGameViewProjection<Awaited<ReturnType<typeof readGamePresentation>>>(
+        idOrSlug,
+        "presentation",
+        storeOptions,
+      );
+      if (cached) {
+        if (cached.gameKind === "werewolf") {
           c.header(PROJECTION_HEADER, "hit");
           c.header(DATABASE_STATE_HEADER, "bypassed");
-          if (cached.payload === null) {
-            return c.json({ error: "Game presentation not found" }, 404);
-          }
+          return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
+        }
+        if (cached.payload === null) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
+          return c.json({ error: "Game presentation not found" }, 404);
+        }
+        const sliced = sliceCompletedGamePresentation(cached.payload, afterSequence);
+        if (sliced !== null) {
+          c.header(PROJECTION_HEADER, "hit");
+          c.header(DATABASE_STATE_HEADER, "bypassed");
           c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
-          return c.json(formatPresentation(cached.payload));
+          return c.json(formatPresentation(sliced));
         }
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
@@ -1781,20 +1785,58 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
       let settledCacheable = false;
-      const result = afterSequence === 0 && game.status === "completed"
-        ? await buildAndWriteCompletedGameViewProjection(
-            db,
-            game,
-            "presentation",
-            async (readDb) => {
-              const built = await readGamePresentation(readDb, idOrSlug, afterSequence);
-              const shouldCache = await isCompletedGameAudioSettled(readDb, game);
-              settledCacheable = Boolean(built) && shouldCache;
-              return { payload: built, shouldCache };
-            },
-            storeOptions,
-          )
-        : await readGamePresentation(db, idOrSlug, afterSequence);
+      const isPublicCompletedGame =
+        game.status === "completed"
+        && !game.hiddenAt
+        && storedGameVisibility(game.config) === "public";
+      let result: Awaited<ReturnType<typeof readGamePresentation>>;
+      if (isPublicCompletedGame) {
+        const fullPresentation = await buildAndWriteCompletedGameViewProjection(
+          db,
+          game,
+          "presentation",
+          async (readDb) => {
+            const [freshGame] = await readDb
+              .select({
+                id: schema.games.id,
+                slug: schema.games.slug,
+                gameKind: schema.games.gameKind,
+                status: schema.games.status,
+                hiddenAt: schema.games.hiddenAt,
+                config: schema.games.config,
+              })
+              .from(schema.games)
+              .where(eq(schema.games.id, game.id))
+              .limit(1);
+            if (!freshGame || !isViewerGame(freshGame)) {
+              settledCacheable = false;
+              return { payload: null, shouldCache: false };
+            }
+            const freshIsPublicCompleted =
+              freshGame.status === "completed"
+              && !freshGame.hiddenAt
+              && storedGameVisibility(freshGame.config) === "public";
+            const built = await readGamePresentation(readDb, idOrSlug, 0);
+            const audioSettled = freshIsPublicCompleted
+              ? await isCompletedGameAudioSettled(readDb, freshGame)
+              : false;
+            const shouldCache =
+              freshIsPublicCompleted && audioSettled && (built === null || built.finished);
+            settledCacheable =
+              freshIsPublicCompleted && Boolean(built && built.finished) && audioSettled;
+            return { payload: built, shouldCache };
+          },
+          storeOptions,
+        );
+        if (!fullPresentation) {
+          result = null;
+        } else {
+          const sliced = sliceCompletedGamePresentation(fullPresentation, afterSequence);
+          result = sliced ?? (afterSequence === 0 ? fullPresentation : await readGamePresentation(db, idOrSlug, afterSequence));
+        }
+      } else {
+        result = await readGamePresentation(db, idOrSlug, afterSequence);
+      }
       if (!result) return c.json({ error: "Game presentation not found" }, 404);
       if (settledCacheable) c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
       return c.json(formatPresentation(result));
@@ -1852,25 +1894,23 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
     }
 
     const presentationOnly = presentationOnlyParam === "true";
-    const isCacheableQuery = afterSequence === 0 && limit === undefined;
     const viewName = presentationOnly ? "replay-frames-presentation" : "replay-frames-full";
 
     try {
-      if (isCacheableQuery) {
-        const cached = await readCompletedGameViewProjection<NonNullable<Awaited<ReturnType<typeof getGameWatchReplayFrames>>>>(
-          idOrSlug,
-          viewName,
-          storeOptions,
-        );
-        if (cached) {
-          if (cached.gameKind === "werewolf") {
-            return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
-          }
-          c.header(PROJECTION_HEADER, "hit");
-          c.header(DATABASE_STATE_HEADER, "bypassed");
-          c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
-          return c.json(formatReplayWatchFrames(cached.payload));
+      const cached = await readCompletedGameViewProjection<NonNullable<Awaited<ReturnType<typeof getGameWatchReplayFrames>>>>(
+        idOrSlug,
+        viewName,
+        storeOptions,
+      );
+      if (cached) {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        if (cached.gameKind === "werewolf") {
+          return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
         }
+        c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
+        const sliced = sliceCompletedReplayWatchFrames(cached.payload, { afterSequence, limit });
+        return c.json(formatReplayWatchFrames(sliced));
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
@@ -1883,29 +1923,64 @@ export function createGameRoutes(db: DrizzleDB, options: GameRoutesOptions = {})
       if (game.gameKind === "werewolf") return c.json({ error: "Use the Werewolf game endpoint", href: `/api/werewolf/${encodeURIComponent(idOrSlug)}` }, 409);
 
       let settledCacheable = false;
-      const frames = isCacheableQuery && game.status === "completed"
-        ? await buildAndWriteCompletedGameViewProjection(
-            db,
-            game,
-            viewName,
-            async (readDb) => {
-              const built = await getGameWatchReplayFrames(readDb, idOrSlug, {
-                afterSequence,
-                presentationOnly,
-                limit,
-              });
-              if (!built) return { payload: null, shouldCache: false };
-              const shouldCache = await isCompletedGameAudioSettled(readDb, game);
-              settledCacheable = shouldCache;
-              return { payload: built, shouldCache };
-            },
-            storeOptions,
-          )
-        : await getGameWatchReplayFrames(db, idOrSlug, {
-            afterSequence,
-            presentationOnly,
-            limit,
-          });
+      const isPublicCompletedGame =
+        game.status === "completed"
+        && !game.hiddenAt
+        && storedGameVisibility(game.config) === "public";
+      let frames: Awaited<ReturnType<typeof getGameWatchReplayFrames>>;
+      if (isPublicCompletedGame) {
+        const fullFrames = await buildAndWriteCompletedGameViewProjection(
+          db,
+          game,
+          viewName,
+          async (readDb) => {
+            const [freshGame] = await readDb
+              .select({
+                id: schema.games.id,
+                slug: schema.games.slug,
+                gameKind: schema.games.gameKind,
+                status: schema.games.status,
+                hiddenAt: schema.games.hiddenAt,
+                config: schema.games.config,
+              })
+              .from(schema.games)
+              .where(eq(schema.games.id, game.id))
+              .limit(1);
+            if (!freshGame || !isViewerGame(freshGame)) {
+              settledCacheable = false;
+              return { payload: null, shouldCache: false };
+            }
+            const freshIsPublicCompleted =
+              freshGame.status === "completed"
+              && !freshGame.hiddenAt
+              && storedGameVisibility(freshGame.config) === "public";
+            const built = await getGameWatchReplayFrames(readDb, idOrSlug, {
+              afterSequence: 0,
+              presentationOnly,
+            });
+            if (!built) {
+              settledCacheable = false;
+              return { payload: null, shouldCache: false };
+            }
+            const audioSettled = freshIsPublicCompleted
+              ? await isCompletedGameAudioSettled(readDb, freshGame)
+              : false;
+            const shouldCache = freshIsPublicCompleted && audioSettled;
+            settledCacheable = shouldCache;
+            return { payload: built, shouldCache };
+          },
+          storeOptions,
+        );
+        frames = fullFrames
+          ? sliceCompletedReplayWatchFrames(fullFrames, { afterSequence, limit })
+          : null;
+      } else {
+        frames = await getGameWatchReplayFrames(db, idOrSlug, {
+          afterSequence,
+          presentationOnly,
+          limit,
+        });
+      }
       if (!frames) return c.json({ error: "Game not found" }, 404);
       if (settledCacheable) c.header("Cache-Control", REPLAY_PUBLIC_CACHE_CONTROL);
       return c.json(formatReplayWatchFrames(frames));

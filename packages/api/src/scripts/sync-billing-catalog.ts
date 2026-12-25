@@ -10,6 +10,8 @@
 import { createDB } from "../db/index.js";
 import { runMigrations } from "../db/migrate.js";
 import { isAwsDbSecretConfigured } from "../lib/aws-db-credentials.js";
+import { flushPendingCloudDispatches } from "../services/cloud-job-dispatcher.js";
+import { flushPendingPublicProjectionRefreshes } from "../services/public-read-projections.js";
 import {
   createStripeBillingClient,
   resolveStripeRuntimeConfig,
@@ -30,6 +32,8 @@ const db = createDB(databaseUrl);
 const client = createStripeBillingClient(config.secretKey);
 
 const result = await syncBillingCatalogFromStripe(db, client, config.mode);
+await flushPendingPublicProjectionRefreshes();
+await flushPendingCloudDispatches();
 console.log(
   JSON.stringify(
     {

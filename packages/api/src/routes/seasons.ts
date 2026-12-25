@@ -32,8 +32,9 @@ import {
   readCompletedGameViewProjection,
   readPublicSeasonBundleSnapshot,
   readPublicSeasonsIndexSnapshot,
+  refreshPublicSeasonBundleSnapshot,
   refreshPublicProjectionsBestEffort,
-  refreshSeasonReceiptTotalsProjection,
+  tryReadPublicSeasonBundleByIdOrSlugFromStore,
   tryReadPublicSeasonBundleFromStore,
   tryReadSeasonReceiptTotalsFromStore,
   type PublicProjectionStore,
@@ -120,13 +121,14 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
     c.header("Cache-Control", "private, no-store");
     const param = c.req.param("seasonIdOrSlug").trim();
     try {
-      if (isValidProjectionSlug(param)) {
-        const bundle = await readPublicSeasonBundleSnapshot(db, param, readOptions);
-        if (bundle.data.dashboard && bundle.data.dashboard.season.slug === param) {
-          c.header(PROJECTION_HEADER, bundle.source);
-          c.header(DATABASE_STATE_HEADER, bundle.dbState);
-          return c.json(bundle.data.dashboard);
-        }
+      const cachedBundle = await tryReadPublicSeasonBundleByIdOrSlugFromStore(param, {
+        ...storeOptions,
+        ...(options.now ? { now: options.now } : {}),
+      });
+      if (cachedBundle?.dashboard) {
+        c.header(PROJECTION_HEADER, "hit");
+        c.header(DATABASE_STATE_HEADER, "bypassed");
+        return c.json(cachedBundle.dashboard);
       }
       const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
       c.header(PROJECTION_HEADER, "miss");
@@ -134,6 +136,15 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       const dashboard = await getPublicSeasonDashboard(db, param);
       if (!dashboard) return c.json({ error: "Season not found" }, 404);
       const enrollment = await readSeasonEnrollment(db, dashboard.season, false, options.now?.());
+      // Rebuild the canonical slug bundle and seasons/index.json from current
+      // PostgreSQL state under the "season-bundle" lock so a missing index can
+      // never make a stale by-slug bundle reachable on the next request.
+      if (isValidProjectionSlug(dashboard.season.slug)) {
+        await refreshPublicSeasonBundleSnapshot(db, dashboard.season.slug, {
+          ...storeOptions,
+          ...(options.now ? { now: options.now } : {}),
+        });
+      }
       return c.json({ ...dashboard, enrollment });
     } catch (error) {
       return handleWakeError(c, error);
@@ -219,7 +230,13 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
           storeOptions,
         );
         if (built && !built.data.season.finalizedAt && isValidProjectionSlug(built.seasonSlug)) {
-          await refreshSeasonReceiptTotalsProjection(db, built.seasonId, built.seasonSlug, storeOptions);
+          // Restore the canonical season bundle, receipt totals, and seasons/index.json
+          // in one locked pass so subsequent HTTP and MCP active-season receipt reads
+          // satisfy the freshness gate and hit S3 with zero DB queries.
+          await refreshPublicSeasonBundleSnapshot(db, built.seasonSlug, {
+            ...storeOptions,
+            ...(options.now ? { now: options.now } : {}),
+          });
         }
         if (built && (built.seasonId === seasonIdOrSlug || built.seasonSlug === seasonIdOrSlug)) {
           return c.json({ schemaVersion: 2, ...built.data });
@@ -252,20 +269,23 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       throw error;
     }
     try {
-      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE && isValidProjectionSlug(param)) {
-        const bundle = await readPublicSeasonBundleSnapshot(db, param, readOptions);
-        if (bundle.data.dashboard && bundle.data.dashboard.season.slug === param) {
-          const nextCursor = bundle.data.gamesNextCursor !== undefined
-            ? bundle.data.gamesNextCursor
-            : bundle.data.games.length < PUBLIC_SEASON_GAME_PAGE_SIZE
+      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE) {
+        const cachedBundle = await tryReadPublicSeasonBundleByIdOrSlugFromStore(param, {
+          ...storeOptions,
+          ...(options.now ? { now: options.now } : {}),
+        });
+        if (cachedBundle?.dashboard) {
+          const nextCursor = cachedBundle.gamesNextCursor !== undefined
+            ? cachedBundle.gamesNextCursor
+            : cachedBundle.games.length < PUBLIC_SEASON_GAME_PAGE_SIZE
               ? null
               : undefined;
           if (nextCursor !== undefined) {
-            c.header(PROJECTION_HEADER, bundle.source);
-            c.header(DATABASE_STATE_HEADER, bundle.dbState);
+            c.header(PROJECTION_HEADER, "hit");
+            c.header(DATABASE_STATE_HEADER, "bypassed");
             return c.json({
-              seasonId: bundle.data.dashboard.season.id,
-              games: bundle.data.games,
+              seasonId: cachedBundle.dashboard.season.id,
+              games: cachedBundle.games,
               nextCursor,
             });
           }
@@ -275,7 +295,17 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       c.header(PROJECTION_HEADER, "miss");
       c.header(DATABASE_STATE_HEADER, dbState);
       const result = await getPublicSeasonGames(db, param, query);
-      return result ? c.json(result) : c.json({ error: "Season not found" }, 404);
+      if (!result) return c.json({ error: "Season not found" }, 404);
+      if (!query.cursor && query.limit === PUBLIC_SEASON_GAME_PAGE_SIZE) {
+        // Rebuild the canonical slug bundle before publishing seasons/index.json
+        // under the "season-bundle" lock so a first-page games miss can never
+        // reattach a fresh index to a stale by-slug dashboard.
+        await refreshPublicSeasonBundleSnapshot(db, result.seasonId, {
+          ...storeOptions,
+          ...(options.now ? { now: options.now } : {}),
+        });
+      }
+      return c.json(result);
     } catch (error) {
       if (error instanceof InvalidSeasonGamesQueryError) {
         return c.json({ error: error.message }, 400);

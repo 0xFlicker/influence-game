@@ -91,7 +91,7 @@ import { seedRBAC } from "./db/rbac-seed.js";
 import { createGameRoutes } from "./routes/games.js";
 import { createPublicGamesPageRoutes } from "./routes/public-games-page.js";
 import { PROJECTION_HEADER } from "./lib/public-projection-http.js";
-import { flushPendingPublicProjectionRefreshes } from "./services/public-read-projections.js";
+import { createPendingWorkFlushMiddleware } from "./middleware/pending-work-flush.js";
 import { createProviderModelRoutes } from "./routes/provider-models.js";
 import {
   createAuthRoutes,
@@ -129,7 +129,6 @@ import { reconcileCompletedPostgameMedia } from "./services/postgame-media-coord
 import { assertRuntimeDeploymentSha } from "./services/legal-acceptance.js";
 import {
   broadcastGamePublication,
-  flushPendingCloudWsPushes,
   setServer,
   handleOpen,
   handleClose,
@@ -182,7 +181,6 @@ import {
   installServerShutdownSignalHandlers,
 } from "./server-shutdown.js";
 import { loadSsmEnvironmentIfConfigured } from "./lib/ssm-env-bootstrap.js";
-import { flushPendingCloudDispatches } from "./services/cloud-job-dispatcher.js";
 
 await loadSsmEnvironmentIfConfigured();
 const isLambdaPlatform = process.env.HOUSE_RUNTIME_PLATFORM === "aws-lambda";
@@ -740,20 +738,7 @@ const databaseWake = createDatabaseWakeController(db, {
     fireAndForgetAsyncJob("watch_state_flush", "dirty", { delaySeconds: 2 });
   },
 });
-app.use("*", async (_c, next) => {
-  try {
-    await next();
-  } finally {
-    await Promise.all([
-      flushPendingCloudDispatches(),
-      flushPendingCloudWsPushes(),
-      flushPendingPublicProjectionRefreshes(),
-    ]);
-    // Projection refresh failures enqueue durable SQS retries from their catch
-    // handler; drain any newly registered cloud dispatches before Lambda freezes.
-    await flushPendingCloudDispatches();
-  }
-});
+app.use("*", createPendingWorkFlushMiddleware({ isLambdaPlatform }));
 app.use("*", requestDiagnostics);
 app.use(
   "*",
@@ -940,7 +925,7 @@ const ownerLearningRoutes = createOwnerLearningRoutes(db, wakeRouteOptions);
 app.route("/", ownerLearningRoutes);
 
 // Admin RBAC routes
-const adminRoutes = createAdminRoutes(db);
+const adminRoutes = createAdminRoutes(db, wakeRouteOptions);
 app.route("/", adminRoutes);
 
 // Free game queue routes

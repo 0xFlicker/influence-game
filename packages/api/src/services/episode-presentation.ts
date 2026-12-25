@@ -30,13 +30,17 @@ type EpisodeGame = Pick<typeof schema.games.$inferSelect, "id" | "slug" | "seaso
 const table = schema.gameEpisodePresentations;
 
 /** Approved waiting identities or the frozen opening cast; never roles, strategy or later events. */
-async function readWerewolfEpisodeCast(db: Pick<DrizzleDB, "select">, games: EpisodeGame[]) {
+async function readWerewolfEpisodeCast(
+  db: Pick<DrizzleDB, "select">,
+  games: EpisodeGame[],
+  options?: { signal?: AbortSignal },
+) {
   const gameIds = games.map(game => game.id);
   const waitingIds = games.filter(game => game.status === "waiting").map(game => game.id);
   if (!gameIds.length) return new Map<string, EpisodeCast[]>();
   const [rows, casting] = await Promise.all([
     db.select().from(schema.werewolfEvents).where(and(inArray(schema.werewolfEvents.gameId, gameIds), eq(schema.werewolfEvents.sequence, 1))),
-    readWerewolfCastingPlayers(db, waitingIds),
+    readWerewolfCastingPlayers(db, waitingIds, options),
   ]);
   const castByGame = new Map<string, EpisodeCast[]>([...casting].map(([id, players]) => [id, players.map(player => ({
     id: player.id, name: player.name, avatarUrl: resolveOptionalPublicObjectDeliveryUrl(player.avatarUrl), personaKey: player.personaKey,
@@ -54,7 +58,11 @@ async function readWerewolfEpisodeCast(db: Pick<DrizzleDB, "select">, games: Epi
 const now = () => new Date().toISOString();
 
 /** Public opening identities only, independent of episode copy, scenes and outcomes. */
-export async function readEpisodeCast(db: Pick<DrizzleDB, "select">, games: EpisodeGame[]): Promise<Map<string, EpisodeCast[]>> {
+export async function readEpisodeCast(
+  db: Pick<DrizzleDB, "select">,
+  games: EpisodeGame[],
+  options?: { signal?: AbortSignal },
+): Promise<Map<string, EpisodeCast[]>> {
   const influenceIds = games.filter(game => game.gameKind === "influence").map(game => game.id);
   const waitingInfluenceIds = new Set(games.filter(game => game.gameKind === "influence" && game.status === "waiting").map(game => game.id));
   const [players, wolfCast] = await Promise.all([
@@ -72,7 +80,7 @@ export async function readEpisodeCast(db: Pick<DrizzleDB, "select">, games: Epis
       .leftJoin(schema.agentProfiles, eq(schema.gamePlayers.agentProfileId, schema.agentProfiles.id))
       .leftJoin(schema.users, eq(schema.agentProfiles.userId, schema.users.id))
       .where(inArray(schema.gamePlayers.gameId, influenceIds)).orderBy(asc(schema.gamePlayers.joinedAt), asc(schema.gamePlayers.id)) : Promise.resolve([]),
-    readWerewolfEpisodeCast(db, games.filter(game => game.gameKind === "werewolf")),
+    readWerewolfEpisodeCast(db, games.filter(game => game.gameKind === "werewolf"), options),
   ]);
   const waitingProfiles = [...new Map(
     players
@@ -86,7 +94,7 @@ export async function readEpisodeCast(db: Pick<DrizzleDB, "select">, games: Epis
       }]),
   ).values()];
   const waitingTransparentArtwork = waitingProfiles.length
-    ? await readAgentTransparentArtwork(db, waitingProfiles)
+    ? await readAgentTransparentArtwork(db, waitingProfiles, options)
     : new Map();
   const castByGame = new Map<string, EpisodeCast[]>();
   for (const p of players) {

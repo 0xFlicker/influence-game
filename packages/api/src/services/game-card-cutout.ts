@@ -28,12 +28,16 @@ export async function gameCardCutoutPng(bytes: Buffer, head: HeadRectangle): Pro
   return sharp(normalized).extract(area).resize(480, 600, { fit: "contain", position: "bottom", background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
 }
 
-async function readyPublicCutout(db: DrizzleDB, sourceHash: string): Promise<Buffer | null> {
+async function readyPublicCutout(
+  db: DrizzleDB,
+  sourceHash: string,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer | null> {
   if (!/^[a-f0-9]{64}$/.test(sourceHash)) return null;
   const [cutout] = await db.select({ source: schema.characterCutouts.source, image: schema.characterCutouts.image }).from(schema.characterCutouts)
     .where(and(eq(schema.characterCutouts.sourceHash, sourceHash), eq(schema.characterCutouts.privateSource, false), eq(schema.characterCutouts.status, "ready")))
     .orderBy(desc(schema.characterCutouts.createdAt)).limit(1);
-  return cutout?.image && cutout.source.sha256 === sourceHash ? readPayload(cutout.image) : null;
+  return cutout?.image && cutout.source.sha256 === sourceHash ? readPayload(cutout.image, options) : null;
 }
 
 async function readReadyPublicCutoutSignatures(
@@ -83,13 +87,14 @@ export async function readGameCardCutoutSourceSignatures(
   db: DrizzleDB,
   game: { id: string; gameKind: typeof schema.games.$inferSelect.gameKind; status: string },
   playerIds: readonly string[],
+  options?: { signal?: AbortSignal },
 ): Promise<Map<string, string>> {
   if (!isOrdinaryGameKind(game.gameKind)) return new Map();
   const wanted = new Set(playerIds);
   if (wanted.size === 0) return new Map();
 
   if (game.gameKind === "influence") {
-    const artRows = (await readCharacterArtwork(db, game.id)).filter((item) => wanted.has(item.id));
+    const artRows = (await readCharacterArtwork(db, game.id, undefined, options)).filter((item) => wanted.has(item.id));
     const sourceArtifactIds = [
       ...new Set(artRows.map((a) => a.sourceArtifactId).filter((v): v is string => Boolean(v))),
     ];
@@ -153,7 +158,7 @@ export async function readGameCardCutoutSourceSignatures(
   }
   const openingPlayers = opening.event.payload.players.filter((player) => wanted.has(player.id));
   if (openingPlayers.length === 0) return result;
-  const refs = await werewolfReferenceMetadata(db, game.id, openingPlayers);
+  const refs = await werewolfReferenceMetadata(db, game.id, openingPlayers, { signal: options?.signal });
   const bodyHashes = refs
     .map((ref) => ref.bodyHash)
     .filter((v): v is string => Boolean(v));
@@ -176,20 +181,31 @@ export async function readGameCardCutoutSourceSignatures(
 }
 
 /** Only frozen opening artwork may be composed into a game preview. */
-export async function readGameCardCutout(db: DrizzleDB, game: { id: string; gameKind: "influence" | "werewolf"; status: string }, playerId: string): Promise<Buffer | null> {
+export async function readGameCardCutout(
+  db: DrizzleDB,
+  game: { id: string; gameKind: "influence" | "werewolf"; status: string },
+  playerId: string,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer | null> {
   if (game.gameKind === "influence") {
-    const art = (await readCharacterArtwork(db, game.id)).find(item => item.id === playerId);
+    const art = (await readCharacterArtwork(db, game.id, undefined, options)).find(item => item.id === playerId);
     if (!art || !validHeadRectangle(art.headRectangle)) return null;
     let bytes: Buffer | null = null;
     // Some historical derivatives exist as durable ready jobs but have not been
     // published as profile art. Their exact source hash is frozen with the head box.
-    if (art.headPosition?.confirmation) bytes = await readyPublicCutout(db, art.headPosition.sourceHash);
+    if (art.headPosition?.confirmation) bytes = await readyPublicCutout(db, art.headPosition.sourceHash, options);
     if (!bytes && art.sourceArtifactId) {
       const [cutout] = await db.select({ artifactId: schema.visualCharacterCutouts.artifactId }).from(schema.visualCharacterCutouts)
         .where(eq(schema.visualCharacterCutouts.sourceArtifactId, art.sourceArtifactId));
-      bytes = await readVisualArtifact(db, game.id, cutout?.artifactId ?? art.sourceArtifactId);
+      bytes = await readVisualArtifact(db, game.id, cutout?.artifactId ?? art.sourceArtifactId, options);
     }
-    if (!bytes && art.fullBodyReferenceUrl) bytes = await readVisualProfileImage(art.fullBodyReferenceUrl, { name: "", personaKey: "" }, { db });
+    if (!bytes && art.fullBodyReferenceUrl) {
+      bytes = await readVisualProfileImage(
+        art.fullBodyReferenceUrl,
+        { name: "", personaKey: "" },
+        { db, signal: options?.signal },
+      );
+    }
     return bytes ? gameCardCutoutPng(bytes, art.headRectangle) : null;
   }
   // Waiting seats have no frozen opening snapshot; use their public portraits.
@@ -199,10 +215,12 @@ export async function readGameCardCutout(db: DrizzleDB, game: { id: string; game
   if (!opening || opening.event.type !== "werewolf.started" || opening.event.gameId !== game.id || opening.event.sequence !== 1) return null;
   const player = opening.event.payload.players.find(item => item.id === playerId);
   if (!player) return null;
-  const ref = (await werewolfReferenceMetadata(db, game.id, [player]))[0];
+  const ref = (await werewolfReferenceMetadata(db, game.id, [player], { signal: options?.signal }))[0];
   if (!ref) return null;
   const head = ref.profile.headPosition?.rect;
   if (!validHeadRectangle(head)) return null;
-  const bytes = (ref.bodyHash ? await readyPublicCutout(db, ref.bodyHash) : null) ?? await readWerewolfCharacter(db, game.id, playerId, "body");
+  const bytes =
+    (ref.bodyHash ? await readyPublicCutout(db, ref.bodyHash, options) : null)
+    ?? await readWerewolfCharacter(db, game.id, playerId, "body", undefined, options);
   return bytes ? gameCardCutoutPng(bytes, head) : null;
 }

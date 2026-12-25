@@ -13,7 +13,14 @@ import { createGameRoutes } from "../routes/games.js";
 
 test("live delivery holds an entire phase, then matches replay with stable speech identities", async () => {
   const db = await setupTestDB();
-  const gameId = await insertGame(db, { status: "in_progress" });
+  const gameId = await insertGame(db, {
+    status: "in_progress",
+    config: {
+      maxRounds: 5,
+      modelSelection: { catalogId: "openai:gpt-5.6-luna", reasoningPolicy: "action-policy" },
+      visibility: "public",
+    },
+  });
   await db.update(schema.games).set({ gameKernel: "format" }).where(eq(schema.games.id, gameId));
   const ownerEpoch = await insertOwner(db, gameId);
   const turnId = randomUUID();
