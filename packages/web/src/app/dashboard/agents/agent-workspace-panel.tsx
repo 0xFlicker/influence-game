@@ -10,6 +10,7 @@ export function AgentWorkspacePanel({
   onClose,
   children,
   showCloseButton = true,
+  dismissible = true,
   className,
   anchor,
 }: {
@@ -18,6 +19,7 @@ export function AgentWorkspacePanel({
   onClose: () => void;
   children: ReactNode;
   showCloseButton?: boolean;
+  dismissible?: boolean;
   className?: string;
   anchor?: HTMLElement | null;
 }) {
@@ -78,14 +80,30 @@ export function AgentWorkspacePanel({
       className={[styles.workspacePanel, className].filter(Boolean).join(" ")}
       data-workspace-panel
       aria-label={title}
+      {...(!dismissible ? { closedby: "none" } : {})}
+      onKeyDown={(event) => {
+        if (!dismissible && event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+      }}
       onCancel={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target === event.currentTarget) {
+          event.preventDefault();
+          if (dismissible) onClose();
+        }
       }}
       onClose={(event) => {
-        if (event.target === event.currentTarget) onClose();
+        if (event.target !== event.currentTarget) return;
+        if (!dismissible && open) {
+          event.currentTarget.showModal();
+          return;
+        }
+        onClose();
       }}
       onPointerDown={(event) => {
         pointerDownOnBackdrop.current =
+          dismissible &&
           event.target === event.currentTarget
           && isOutsideDialogBounds(
             event.currentTarget,
@@ -96,7 +114,7 @@ export function AgentWorkspacePanel({
       onClick={(event) => {
         const wasBackdropDown = pointerDownOnBackdrop.current;
         pointerDownOnBackdrop.current = false;
-        if (event.target !== event.currentTarget) return;
+        if (!dismissible || event.target !== event.currentTarget) return;
         const outside = isOutsideDialogBounds(
           event.currentTarget,
           event.clientX,
