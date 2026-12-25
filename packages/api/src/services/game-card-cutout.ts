@@ -28,12 +28,16 @@ export async function gameCardCutoutPng(bytes: Buffer, head: HeadRectangle): Pro
   return sharp(normalized).extract(area).resize(480, 600, { fit: "contain", position: "bottom", background: { r: 0, g: 0, b: 0, alpha: 0 } }).png().toBuffer();
 }
 
-async function readyPublicCutout(db: DrizzleDB, sourceHash: string): Promise<Buffer | null> {
+async function readyPublicCutout(
+  db: DrizzleDB,
+  sourceHash: string,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer | null> {
   if (!/^[a-f0-9]{64}$/.test(sourceHash)) return null;
   const [cutout] = await db.select({ source: schema.characterCutouts.source, image: schema.characterCutouts.image }).from(schema.characterCutouts)
     .where(and(eq(schema.characterCutouts.sourceHash, sourceHash), eq(schema.characterCutouts.privateSource, false), eq(schema.characterCutouts.status, "ready")))
     .orderBy(desc(schema.characterCutouts.createdAt)).limit(1);
-  return cutout?.image && cutout.source.sha256 === sourceHash ? readPayload(cutout.image) : null;
+  return cutout?.image && cutout.source.sha256 === sourceHash ? readPayload(cutout.image, options) : null;
 }
 
 async function readReadyPublicCutoutSignatures(
@@ -188,11 +192,11 @@ export async function readGameCardCutout(
     let bytes: Buffer | null = null;
     // Some historical derivatives exist as durable ready jobs but have not been
     // published as profile art. Their exact source hash is frozen with the head box.
-    if (art.headPosition?.confirmation) bytes = await readyPublicCutout(db, art.headPosition.sourceHash);
+    if (art.headPosition?.confirmation) bytes = await readyPublicCutout(db, art.headPosition.sourceHash, options);
     if (!bytes && art.sourceArtifactId) {
       const [cutout] = await db.select({ artifactId: schema.visualCharacterCutouts.artifactId }).from(schema.visualCharacterCutouts)
         .where(eq(schema.visualCharacterCutouts.sourceArtifactId, art.sourceArtifactId));
-      bytes = await readVisualArtifact(db, game.id, cutout?.artifactId ?? art.sourceArtifactId);
+      bytes = await readVisualArtifact(db, game.id, cutout?.artifactId ?? art.sourceArtifactId, options);
     }
     if (!bytes && art.fullBodyReferenceUrl) {
       bytes = await readVisualProfileImage(
@@ -215,7 +219,7 @@ export async function readGameCardCutout(
   const head = ref.profile.headPosition?.rect;
   if (!validHeadRectangle(head)) return null;
   const bytes =
-    (ref.bodyHash ? await readyPublicCutout(db, ref.bodyHash) : null)
+    (ref.bodyHash ? await readyPublicCutout(db, ref.bodyHash, options) : null)
     ?? await readWerewolfCharacter(db, game.id, playerId, "body", undefined, options);
   return bytes ? gameCardCutoutPng(bytes, head) : null;
 }

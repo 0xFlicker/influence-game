@@ -32,7 +32,7 @@ export interface PayloadDownloadUrl {
 
 export interface PayloadObjectStore {
   putIfAbsent(key: string, bytes: Uint8Array, contentType: string): Promise<void | boolean>;
-  get(key: string): Promise<Uint8Array>;
+  get(key: string, signal?: AbortSignal): Promise<Uint8Array>;
   head?(key: string): Promise<{ byteLength: number; sha256?: string }>;
   imageDelivery?(ref: StoredPayload, expiresIn?: number, signal?: AbortSignal): Promise<ImageDelivery>;
   binaryDownloadUrl?(
@@ -84,9 +84,37 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
       : undefined;
     return { byteLength: response.ContentLength, ...(sha256 ? { sha256 } : {}) };
   }
-  async get(key: string): Promise<Uint8Array> {
+  async get(key: string, signal?: AbortSignal): Promise<Uint8Array> {
     try {
-      return await (await this.open(key)).transformToByteArray();
+      const deadline = AbortSignal.timeout(60_000);
+      const effectiveSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
+      const body = await this.open(key, effectiveSignal);
+      const destroyBody = () => {
+        if ("destroy" in body && typeof body.destroy === "function") {
+          body.destroy();
+        }
+      };
+      if (effectiveSignal.aborted) {
+        destroyBody();
+        throw effectiveSignal.reason ?? new DOMException("Aborted", "AbortError");
+      }
+      return await new Promise<Uint8Array>((resolve, reject) => {
+        const onAbort = () => {
+          destroyBody();
+          reject(effectiveSignal.reason ?? new DOMException("Aborted", "AbortError"));
+        };
+        effectiveSignal.addEventListener("abort", onAbort, { once: true });
+        body.transformToByteArray().then(
+          (bytes) => {
+            effectiveSignal.removeEventListener("abort", onAbort);
+            resolve(bytes);
+          },
+          (err) => {
+            effectiveSignal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
     } catch (error) { throw new Error("Private payload read failed", { cause: error }); }
   }
 
@@ -139,11 +167,12 @@ export class S3PayloadObjectStore implements PayloadObjectStore {
     return { url, expiresInSeconds };
   }
 
-  private async open(key: string) {
+  private async open(key: string, signal?: AbortSignal) {
     const { bucket, client } = this.connection();
     const deadline = AbortSignal.timeout(60_000);
+    const effectiveSignal = signal ? AbortSignal.any([signal, deadline]) : deadline;
     const result = await client.send(new GetObjectCommand({ Bucket: bucket, Key: key }), {
-      abortSignal: deadline,
+      abortSignal: effectiveSignal,
     });
     if (!result.Body) throw new Error("Private payload object has no body");
     return result.Body;
@@ -206,9 +235,31 @@ async function writePayload<T>(bytes: Uint8Array, codec: StoredPayload["codec"],
   return ref;
 }
 
-export async function readPayload(ref: StoredPayload): Promise<Buffer> {
+export async function readPayload(
+  ref: StoredPayload,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer> {
   assertStoredPayload(ref);
-  const stored = await store.get(ref.key);
+  const signal = options?.signal;
+  if (signal?.aborted) {
+    throw signal.reason ?? new DOMException("Aborted", "AbortError");
+  }
+  const stored = signal
+    ? await new Promise<Uint8Array>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        store.get(ref.key, signal).then(
+          (bytes) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(bytes);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      })
+    : await store.get(ref.key);
   if (stored.byteLength !== ref.storedByteLength || payloadHash(stored) !== ref.storedSha256) throw new Error("Stored payload integrity mismatch");
   const bytes = ref.codec === "binary" ? Buffer.from(stored) : gunzipSync(stored);
   if (bytes.byteLength !== ref.byteLength || payloadHash(bytes) !== ref.sha256) throw new Error("Decoded payload integrity mismatch");

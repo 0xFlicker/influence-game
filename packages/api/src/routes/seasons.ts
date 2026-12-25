@@ -135,8 +135,11 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       c.header(DATABASE_STATE_HEADER, dbState);
       const dashboard = await getPublicSeasonDashboard(db, param);
       if (!dashboard) return c.json({ error: "Season not found" }, 404);
+      const enrollment = await readSeasonEnrollment(db, dashboard.season, false, options.now?.());
+      // Populate missing S3 projections for subsequent zero-DB lookups without
+      // ever replacing the fresh PostgreSQL dashboard with a cached bundle.
       if (isValidProjectionSlug(dashboard.season.slug)) {
-        const [bundle] = await Promise.all([
+        await Promise.all([
           readPublicSeasonBundleSnapshot(db, dashboard.season.slug, {
             ...readOptions,
             ensureDatabaseReady: undefined,
@@ -146,11 +149,7 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
             ensureDatabaseReady: undefined,
           }),
         ]);
-        if (bundle.data.dashboard && bundle.data.dashboard.season.id === dashboard.season.id) {
-          return c.json(bundle.data.dashboard);
-        }
       }
-      const enrollment = await readSeasonEnrollment(db, dashboard.season, false, options.now?.());
       return c.json({ ...dashboard, enrollment });
     } catch (error) {
       return handleWakeError(c, error);

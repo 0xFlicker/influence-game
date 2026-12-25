@@ -34,7 +34,11 @@ export async function readVisualProfileImage(
   access?: { db?: Pick<DrizzleDB, "select">; userId?: string; signal?: AbortSignal },
 ): Promise<Buffer> {
   const privateHash = draftImageHash(url);
-  if (privateHash) return readAgentDraftImage(access?.db ?? createDB(), privateHash, access?.userId);
+  if (privateHash) {
+    return readAgentDraftImage(access?.db ?? createDB(), privateHash, access?.userId, {
+      signal: access?.signal,
+    });
+  }
   const source = visualProfileImageSource(url, profile);
   if (source.kind === "bundled") {
     const bytes = await readFile(source.file);

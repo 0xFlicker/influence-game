@@ -3490,15 +3490,40 @@ async function invalidateStaleKeysAfterFailure(
   } else if (transition.kind === "championship_changed") {
     keys.add(PROJECTION_KEYS.seasonsIndex);
     keys.add(PROJECTION_KEYS.seasonsDefaultBundle);
+    const invalidateAllSeasonBundles = async () => {
+      const seasons = await db.select({ slug: schema.seasons.slug }).from(schema.seasons);
+      for (const season of seasons) {
+        if (isValidProjectionSlug(season.slug)) {
+          keys.add(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+          keys.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(season.slug));
+        }
+      }
+    };
     if (transition.eventId) {
       try {
         const [event] = await db
-          .select({ slug: schema.championshipEvents.slug })
+          .select({
+            slug: schema.championshipEvents.slug,
+            sourceSeasonId: schema.championshipEvents.sourceSeasonId,
+          })
           .from(schema.championshipEvents)
           .where(eq(schema.championshipEvents.id, transition.eventId))
           .limit(1);
         if (event?.slug && isValidProjectionSlug(event.slug)) {
           keys.add(PROJECTION_KEYS.championshipBySlug(event.slug));
+        }
+        if (event?.sourceSeasonId) {
+          const [sourceSeason] = await db
+            .select({ slug: schema.seasons.slug })
+            .from(schema.seasons)
+            .where(eq(schema.seasons.id, event.sourceSeasonId))
+            .limit(1);
+          if (sourceSeason?.slug && isValidProjectionSlug(sourceSeason.slug)) {
+            keys.add(PROJECTION_KEYS.seasonBundleBySlug(sourceSeason.slug));
+            keys.add(PROJECTION_KEYS.seasonReceiptTotalsBySlug(sourceSeason.slug));
+          }
+        } else {
+          await invalidateAllSeasonBundles();
         }
         const participants = await resolveChampionshipAwardProfileParticipants(db, transition.eventId);
         for (const agentId of participants.agentIds) {
@@ -3513,6 +3538,12 @@ async function invalidateStaleKeysAfterFailure(
         }
       } catch {
         // Best-effort lookup; still delete all statically known keys below.
+      }
+    } else {
+      try {
+        await invalidateAllSeasonBundles();
+      } catch {
+        // Best-effort lookup; still delete seasonsIndex & seasonsDefaultBundle below.
       }
     }
   } else if (

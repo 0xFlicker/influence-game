@@ -1,4 +1,4 @@
-import { storeFields, loadPayloads } from "./payload-storage.js";
+import { readPayload, storeFields } from "./payload-storage.js";
 import { providerImageUri } from "@influence/engine/provider-images";
 import type { VisualBoundaryGuard, VisualTransaction } from "./visual-execution-boundary.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -25,10 +25,18 @@ export async function storeVisualArtifact(db: DrizzleDB | VisualTransaction, gam
   return stored.id;
 }
 
-export async function readVisualArtifact(db: DrizzleDB | VisualTransaction, gameId: string, artifactId: string): Promise<Buffer> {
-  const [artifact] = await loadPayloads(db.select({ image: artifacts.image }).from(artifacts).where(and(eq(artifacts.id, artifactId), eq(artifacts.gameId, gameId))));
+export async function readVisualArtifact(
+  db: DrizzleDB | VisualTransaction,
+  gameId: string,
+  artifactId: string,
+  options?: { signal?: AbortSignal },
+): Promise<Buffer> {
+  const [artifact] = await db
+    .select({ image: artifacts.image })
+    .from(artifacts)
+    .where(and(eq(artifacts.id, artifactId), eq(artifacts.gameId, gameId)));
   if (!artifact) throw new Error("Visual artifact is unavailable for this game");
-  return artifact.image;
+  return readPayload(artifact.image, options);
 }
 
 /** Preserve authorization and stable identity without embedding binary bytes in frozen contexts. */

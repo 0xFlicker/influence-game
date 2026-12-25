@@ -157,7 +157,7 @@ export async function readWerewolfCharacter(
   const asset = await resolveFrozenWerewolfCharacter(db, gameId, availableHashes ? players : [player], playerId, image, availableHashes);
   if (!asset) return null;
   return "key" in asset
-    ? readPayload(asset)
+    ? readPayload(asset, options)
     : readVisualProfileImage(asset.url, asset.profile, { signal: options?.signal });
 }
 
