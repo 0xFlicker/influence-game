@@ -154,7 +154,7 @@ export async function readWerewolfCharacter(
   const player = players.find(player => player.id === playerId);
   if (!player) return null;
   // Studio's frozen allowlist covers the entire cast and must be validated as a set.
-  const asset = await resolveFrozenWerewolfCharacter(db, gameId, availableHashes ? players : [player], playerId, image, availableHashes);
+  const asset = await resolveFrozenWerewolfCharacter(db, gameId, availableHashes ? players : [player], playerId, image, availableHashes, options);
   if (!asset) return null;
   return "key" in asset
     ? readPayload(asset, options)
@@ -163,8 +163,16 @@ export async function readWerewolfCharacter(
 
 type CharacterSource = { url: string | null; profile: Parameters<typeof readVisualProfileImage>[1] };
 
-async function resolveFrozenWerewolfCharacter(db: Pick<DrizzleDB, "select">, gameId: string, players: readonly WerewolfPlayer[], playerId: string, image: "portrait" | "body", availableHashes?: readonly string[]): Promise<CharacterSource | StoredPayload<Buffer> | null> {
-  const ref = (await werewolfReferenceMetadata(db, gameId, players, { availableHashes })).find(ref => ref.profile.id === playerId);
+async function resolveFrozenWerewolfCharacter(
+  db: Pick<DrizzleDB, "select">,
+  gameId: string,
+  players: readonly WerewolfPlayer[],
+  playerId: string,
+  image: "portrait" | "body",
+  availableHashes?: readonly string[],
+  options?: { signal?: AbortSignal },
+): Promise<CharacterSource | StoredPayload<Buffer> | null> {
+  const ref = (await werewolfReferenceMetadata(db, gameId, players, { availableHashes, signal: options?.signal })).find(ref => ref.profile.id === playerId);
   if (!ref) return null;
   const hash = image === "body" ? (ref.kind === "full_body" ? ref.bodyHash : null) : ref.portraitHash;
   const deliverableDerivativeUrl = (url: string | null): string | null => {

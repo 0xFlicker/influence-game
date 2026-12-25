@@ -32,6 +32,7 @@ import {
   readCompletedGameViewProjection,
   readPublicSeasonBundleSnapshot,
   readPublicSeasonsIndexSnapshot,
+  refreshPublicSeasonBundleSnapshot,
   refreshPublicProjectionsBestEffort,
   refreshSeasonReceiptTotalsProjection,
   tryReadPublicSeasonBundleByIdOrSlugFromStore,
@@ -136,19 +137,14 @@ export function createSeasonRoutes(db: DrizzleDB, options: SeasonRoutesOptions =
       const dashboard = await getPublicSeasonDashboard(db, param);
       if (!dashboard) return c.json({ error: "Season not found" }, 404);
       const enrollment = await readSeasonEnrollment(db, dashboard.season, false, options.now?.());
-      // Populate missing S3 projections for subsequent zero-DB lookups without
-      // ever replacing the fresh PostgreSQL dashboard with a cached bundle.
+      // Rebuild the canonical slug bundle and seasons/index.json from current
+      // PostgreSQL state under the "season-bundle" lock so a missing index can
+      // never make a stale by-slug bundle reachable on the next request.
       if (isValidProjectionSlug(dashboard.season.slug)) {
-        await Promise.all([
-          readPublicSeasonBundleSnapshot(db, dashboard.season.slug, {
-            ...readOptions,
-            ensureDatabaseReady: undefined,
-          }),
-          readPublicSeasonsIndexSnapshot(db, {
-            ...readOptions,
-            ensureDatabaseReady: undefined,
-          }),
-        ]);
+        await refreshPublicSeasonBundleSnapshot(db, dashboard.season.slug, {
+          ...storeOptions,
+          ...(options.now ? { now: options.now } : {}),
+        });
       }
       return c.json({ ...dashboard, enrollment });
     } catch (error) {

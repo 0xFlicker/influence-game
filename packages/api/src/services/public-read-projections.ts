@@ -1657,6 +1657,25 @@ export async function readPublicSeasonBundleSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
+  const built = await buildAndPersistPublicSeasonBundleSnapshot(db, trimmedSlug, store, now);
+
+  const body = JSON.stringify(built.snapshot);
+  return {
+    data: built.snapshot,
+    body,
+    etag: computeProjectionEtag(body),
+    source: "miss",
+    dbState,
+    cacheablePublic: true,
+  };
+}
+
+async function buildAndPersistPublicSeasonBundleSnapshot(
+  db: DrizzleDB,
+  trimmedSlug: string | null,
+  store: PublicProjectionStore,
+  now: Date,
+) {
   const buildAndPersist = async (readDb: DrizzleDB) => {
     const built = await buildPublicSeasonBundleSnapshot(readDb, trimmedSlug, { now });
     const selectedSlug = built.snapshot.selectedSlug;
@@ -1708,21 +1727,30 @@ export async function readPublicSeasonBundleSnapshot(
     await Promise.allSettled(writes);
     return built;
   };
-  const built = store.backend !== "disabled"
-    ? await withSnapshotProjectionLock(db, "season-bundle", (tx) =>
+  return store.backend !== "disabled"
+    ? withSnapshotProjectionLock(db, "season-bundle", (tx) =>
         buildAndPersist(tx as unknown as DrizzleDB),
       )
-    : await buildAndPersist(db);
+    : buildAndPersist(db);
+}
 
-  const body = JSON.stringify(built.snapshot);
-  return {
-    data: built.snapshot,
-    body,
-    etag: computeProjectionEtag(body),
-    source: "miss",
-    dbState,
-    cacheablePublic: true,
-  };
+/**
+ * Unconditionally rebuilds and persists a season's canonical slug bundle and
+ * `seasons/index.json` under the `"season-bundle"` lock without short-circuiting
+ * on any pre-existing cached slug bundle. Used on UUID dashboard misses so a
+ * missing index can never expose a stale by-slug bundle on the next request.
+ */
+export async function refreshPublicSeasonBundleSnapshot(
+  db: DrizzleDB,
+  requestedSlug: string | null,
+  options: Pick<ReadProjectionOptions, "store" | "now"> = {},
+): Promise<PublicSeasonBundleSnapshot | null> {
+  const store = options.store ?? activePublicProjectionStore();
+  if (store.backend === "disabled") return null;
+  const now = options.now?.() ?? new Date();
+  const trimmedSlug = requestedSlug?.trim() ? requestedSlug.trim() : null;
+  const built = await buildAndPersistPublicSeasonBundleSnapshot(db, trimmedSlug, store, now);
+  return built.snapshot;
 }
 
 export async function readPublicGamesOverviewSnapshot(
@@ -3675,6 +3703,26 @@ async function invalidateStaleKeysAfterFailure(
       });
     } catch {
       // Do not perform an unlocked deletion that could race a pre-hide snapshot writer;
+      // the durable public_projection_refresh retry will cleanly refresh under lock.
+    }
+  }
+  const seasonLockedKeys = [...keys].filter(
+    (key) =>
+      key === PROJECTION_KEYS.seasonsIndex
+      || key === PROJECTION_KEYS.seasonsDefaultBundle
+      || key.startsWith("seasons/by-slug/")
+      || key.startsWith("seasons/receipt-totals/"),
+  );
+  for (const key of seasonLockedKeys) {
+    keys.delete(key);
+  }
+  if (seasonLockedKeys.length > 0) {
+    try {
+      await withSnapshotProjectionLock(db, "season-bundle", async () => {
+        await Promise.allSettled(seasonLockedKeys.map((key) => store.delete(key)));
+      });
+    } catch {
+      // Do not perform an unlocked deletion that could race a pre-mutation season writer;
       // the durable public_projection_refresh retry will cleanly refresh under lock.
     }
   }

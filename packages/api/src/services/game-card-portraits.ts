@@ -25,6 +25,18 @@ const DEFAULT_BACKGROUND_CARD_PORTRAIT_SLOT_TIMEOUT_MS = 4_000;
 const pendingCardPortraitWarms = new Set<Promise<void>>();
 const inflightCardPortraitWarmByGameId = new Map<string, Promise<void>>();
 
+function createTimeoutSignal(timeoutMs: number): { signal: AbortSignal; dispose: () => void } {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, Math.max(1, timeoutMs));
+  timer.unref?.();
+  return {
+    signal: controller.signal,
+    dispose: () => clearTimeout(timer),
+  };
+}
+
 export type CardPortraitGameIdentity = Pick<
   typeof schema.games.$inferSelect,
   "id" | "slug" | "seasonId" | "gameKind" | "status" | "hiddenAt" | "config"
@@ -92,6 +104,26 @@ export async function warmOpeningCastCardPortraits(
   const boundedCast = openingCast.slice(0, 4);
   if (boundedCast.length === 0) return false;
 
+  const deadlineMs =
+    options.budgetMs !== undefined ? Date.now() + Math.max(0, options.budgetMs) : null;
+  const createSlotBudget = (): { expired: boolean; signal?: AbortSignal; dispose: () => void } => {
+    if (deadlineMs !== null) {
+      const remainingMs = deadlineMs - Date.now();
+      if (remainingMs <= 0) return { expired: true, dispose: () => {} };
+      const slotTimeoutMs =
+        options.perSlotTimeoutMs !== undefined
+          ? Math.min(options.perSlotTimeoutMs, remainingMs)
+          : remainingMs;
+      const timeout = createTimeoutSignal(slotTimeoutMs);
+      return { expired: false, signal: timeout.signal, dispose: timeout.dispose };
+    }
+    if (options.perSlotTimeoutMs !== undefined) {
+      const timeout = createTimeoutSignal(options.perSlotTimeoutMs);
+      return { expired: false, signal: timeout.signal, dispose: timeout.dispose };
+    }
+    return { expired: false, dispose: () => {} };
+  };
+
   const storeOptions = options.store ? { store: options.store } : {};
   const existingEnvelope = isCompletedPublic
     ? await readCompletedGameViewProjection<Record<string, StoredPayload<Buffer> | null>>(
@@ -122,8 +154,13 @@ export async function warmOpeningCastCardPortraits(
   const pendingIds = [...new Set(pendingSlots.map((slot) => slot.member.id))];
   const hasPendingCutout = pendingSlots.some((slot) => slot.kind === "cutout");
 
-  const [originalSeatRows, originalCutoutSigById] = hasPendingCutout
-    ? await Promise.all([
+  let originalSeatRows: Array<{ id: string; persona: string }> = [];
+  let originalCutoutSigById = new Map<string, string>();
+  if (hasPendingCutout) {
+    const preSigBudget = createSlotBudget();
+    if (preSigBudget.expired) return false;
+    try {
+      [originalSeatRows, originalCutoutSigById] = await Promise.all([
         game.gameKind === "influence"
           ? db
               .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
@@ -135,34 +172,29 @@ export async function warmOpeningCastCardPortraits(
                 ),
               )
           : Promise.resolve([]),
-        readGameCardCutoutSourceSignatures(db, game, pendingIds),
-      ])
-    : [[], new Map<string, string>()];
+        readGameCardCutoutSourceSignatures(
+          db,
+          game,
+          pendingIds,
+          preSigBudget.signal ? { signal: preSigBudget.signal } : undefined,
+        ),
+      ]);
+    } catch {
+      // Timed out or failed collecting cutout signatures; skip cutout warming rather than
+      // holding permits or persisting unverifiable entries.
+      return false;
+    } finally {
+      preSigBudget.dispose();
+    }
+  }
   const originalSeatPersonaById = new Map(originalSeatRows.map((row) => [row.id, row.persona]));
 
   const nextEntries: Record<string, StoredPayload<Buffer> | null> = {};
-  const deadlineMs =
-    options.budgetMs !== undefined ? Date.now() + Math.max(0, options.budgetMs) : null;
-  const createSlotSignal = (): { expired: boolean; signal?: AbortSignal } => {
-    if (deadlineMs !== null) {
-      const remainingMs = deadlineMs - Date.now();
-      if (remainingMs <= 0) return { expired: true };
-      const slotTimeoutMs =
-        options.perSlotTimeoutMs !== undefined
-          ? Math.min(options.perSlotTimeoutMs, remainingMs)
-          : remainingMs;
-      return { expired: false, signal: AbortSignal.timeout(Math.max(1, slotTimeoutMs)) };
-    }
-    if (options.perSlotTimeoutMs !== undefined) {
-      return { expired: false, signal: AbortSignal.timeout(Math.max(1, options.perSlotTimeoutMs)) };
-    }
-    return { expired: false };
-  };
   // Render sequentially inside a single artwork admission permit so sibling
   // warming never multiplies concurrent image decoding/resizing beyond the
   // configured artwork capacity bound.
   for (const { member, kind, portraitKey } of pendingSlots) {
-    const slotBudget = createSlotSignal();
+    const slotBudget = createSlotBudget();
     if (slotBudget.expired) break;
     try {
       const png = await renderGameCardPortraitPng(
@@ -172,9 +204,15 @@ export async function warmOpeningCastCardPortraits(
         kind,
         slotBudget.signal ? { signal: slotBudget.signal } : undefined,
       );
-      nextEntries[portraitKey] = png ? await storeImage(png) : null;
+      if (png) {
+        nextEntries[portraitKey] = await storeImage(png);
+      } else if (!slotBudget.signal?.aborted && (deadlineMs === null || Date.now() < deadlineMs)) {
+        nextEntries[portraitKey] = null;
+      }
     } catch {
       // Transient asset read or budget timeout: leave uncached instead of pinning a false 404.
+    } finally {
+      slotBudget.dispose();
     }
   }
 
@@ -204,22 +242,40 @@ export async function warmOpeningCastCardPortraits(
     const freshCast = ((await readEpisodeCast(tx, [freshGame])).get(game.id) ?? []).slice(0, 4);
     const freshCastById = new Map(freshCast.map((member) => [member.id, member]));
     const hasCutoutEntry = Object.keys(nextEntries).some((key) => key.startsWith("cutout:"));
-    const [freshSeatRows, freshCutoutSigById] = hasCutoutEntry
-      ? await Promise.all([
-          game.gameKind === "influence"
-            ? tx
-                .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
-                .from(schema.gamePlayers)
-                .where(
-                  and(
-                    eq(schema.gamePlayers.gameId, game.id),
-                    inArray(schema.gamePlayers.id, pendingIds),
-                  ),
-                )
-            : Promise.resolve([]),
-          readGameCardCutoutSourceSignatures(tx, freshGame, pendingIds),
-        ])
-      : [[], new Map<string, string>()];
+    let freshSeatRows: Array<{ id: string; persona: string }> = [];
+    let freshCutoutSigById = new Map<string, string>();
+    let canValidateCutouts = false;
+    if (hasCutoutEntry) {
+      const lockSigBudget = createSlotBudget();
+      if (!lockSigBudget.expired) {
+        try {
+          [freshSeatRows, freshCutoutSigById] = await Promise.all([
+            game.gameKind === "influence"
+              ? tx
+                  .select({ id: schema.gamePlayers.id, persona: schema.gamePlayers.persona })
+                  .from(schema.gamePlayers)
+                  .where(
+                    and(
+                      eq(schema.gamePlayers.gameId, game.id),
+                      inArray(schema.gamePlayers.id, pendingIds),
+                    ),
+                  )
+              : Promise.resolve([]),
+            readGameCardCutoutSourceSignatures(
+              tx,
+              freshGame,
+              pendingIds,
+              lockSigBudget.signal ? { signal: lockSigBudget.signal } : undefined,
+            ),
+          ]);
+          canValidateCutouts = true;
+        } catch {
+          canValidateCutouts = false;
+        } finally {
+          lockSigBudget.dispose();
+        }
+      }
+    }
     const freshSeatPersonaById = new Map(freshSeatRows.map((row) => [row.id, row.persona]));
 
     for (const [key, value] of Object.entries(nextEntries)) {
@@ -241,6 +297,7 @@ export async function warmOpeningCastCardPortraits(
         continue;
       }
       if (kind === "cutout") {
+        if (!canValidateCutouts) continue;
         const originalSig = originalCutoutSigById.get(memberId);
         const freshSig = freshCutoutSigById.get(memberId);
         if (originalSig === undefined || freshSig !== originalSig) {
@@ -255,7 +312,7 @@ export async function warmOpeningCastCardPortraits(
         }
       }
       if (value === null) {
-        const recheckBudget = createSlotSignal();
+        const recheckBudget = createSlotBudget();
         if (recheckBudget.expired) continue;
         try {
           if (
@@ -271,6 +328,8 @@ export async function warmOpeningCastCardPortraits(
           }
         } catch {
           continue;
+        } finally {
+          recheckBudget.dispose();
         }
       }
       merged[key] = value;

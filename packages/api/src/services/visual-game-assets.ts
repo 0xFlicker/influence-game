@@ -51,13 +51,29 @@ export async function readVisualProfileImage(
     return image.body;
   }
   const maxBytes = /^characters\/[a-f0-9]{64}\.png$/.test(source.key) ? 32 * 1024 * 1024 : 16_000_000;
-  const timeoutSignal = AbortSignal.timeout(30_000);
-  const signal = access?.signal ? AbortSignal.any([timeoutSignal, access.signal]) : timeoutSignal;
-  const response = await fetch(source.url, { redirect: "error", signal });
-  if (!response.ok || Number(response.headers.get("content-length") ?? 0) > maxBytes) throw new Error("Visual reference download failed");
-  const image = Buffer.from(await response.arrayBuffer());
-  if (image.length > maxBytes) throw new Error("Visual reference exceeds the image upload limit");
-  return image;
+  const controller = new AbortController();
+  const externalSignal = access?.signal;
+  if (externalSignal?.aborted) {
+    controller.abort(externalSignal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  const onExternalAbort = () => {
+    controller.abort(externalSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+  };
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new DOMException("The operation timed out.", "TimeoutError"));
+  }, 30_000);
+  timer.unref?.();
+  try {
+    const response = await fetch(source.url, { redirect: "error", signal: controller.signal });
+    if (!response.ok || Number(response.headers.get("content-length") ?? 0) > maxBytes) throw new Error("Visual reference download failed");
+    const image = Buffer.from(await response.arrayBuffer());
+    if (image.length > maxBytes) throw new Error("Visual reference exceeds the image upload limit");
+    return image;
+  } finally {
+    clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
+  }
 }
 
 export function bundledPersonaAssetRoot(): string {
