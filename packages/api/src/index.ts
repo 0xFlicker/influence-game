@@ -894,7 +894,7 @@ app.route("/", createGameAssetRoutes(db, undefined, wakeRouteOptions));
 app.route("/", createCharacterCutoutRoutes(db));
 // Cross-format audio and post-game production upgrades handle their own game visibility and kind checks.
 app.route("/", createAudioRoutes(db, wakeRouteOptions));
-app.route("/", createProductionUpgradeRoutes(db));
+app.route("/", createProductionUpgradeRoutes(db, wakeRouteOptions));
 const gameRoutes = createGameRoutes(db, wakeRouteOptions);
 app.route("/", gameRoutes);
 
@@ -929,14 +929,14 @@ app.route("/", agentProfileRoutes);
 app.route("/", createVisualReplayProductionRoutes(db));
 app.route("/",createProductionStudioRoutes(db));
 app.route("/",createRenderJobRoutes(db));
-app.route("/", createModerationRoutes(db));
+app.route("/", createModerationRoutes(db, wakeRouteOptions));
 app.route("/", createAccountInferenceRoutes(db));
 app.route("/", createBillingRoutes(db, wakeRouteOptions));
 app.route("/", createCustomGameRoutes(db));
 app.route("/", createAgentMemoryRoutes(db));
 app.route("/", createModelPolicyRoutes(db));
 
-const ownerLearningRoutes = createOwnerLearningRoutes(db);
+const ownerLearningRoutes = createOwnerLearningRoutes(db, wakeRouteOptions);
 app.route("/", ownerLearningRoutes);
 
 // Admin RBAC routes
@@ -944,7 +944,7 @@ const adminRoutes = createAdminRoutes(db);
 app.route("/", adminRoutes);
 
 // Free game queue routes
-app.route("/", createCampaignAttributionRoutes(db));
+app.route("/", createCampaignAttributionRoutes(db, wakeRouteOptions));
 
 const freeQueueRoutes = createFreeQueueRoutes(db, wakeRouteOptions);
 app.route("/", freeQueueRoutes);
@@ -971,7 +971,7 @@ const profileRoutes = createProfileRoutes(db, wakeRouteOptions);
 app.route("/", profileRoutes);
 app.route("/", createDiscordRoutes(db));
 app.route("/", createDiscordAgentRoutes(db));
-app.route("/", createNotificationRoutes(db));
+app.route("/", createNotificationRoutes(db, wakeRouteOptions));
 app.route(
   "/",
   createWatchRoutes(db, {

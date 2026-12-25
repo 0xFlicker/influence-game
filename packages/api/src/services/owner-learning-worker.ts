@@ -23,6 +23,7 @@ import type {
   OwnerLearningTokenReceipt,
 } from "./owner-learning-contracts.js";
 import { enqueueReviewReadyNotificationInTransaction } from "./browser-notifications.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 import { loadNotebookDocumentForProfile } from "./agent-memory.js";
 import { normalizePlaybookNoteStatus } from "@influence/engine/agent-memory-contract";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
@@ -262,8 +263,14 @@ export async function claimOwnerLearningReview(
         leaseExpiresAt,
         claimedAt: nowIso,
         updatedAt: nowIso,
-      }).where(and(...conditions)).returning({ id: schema.agentLearningReviews.id });
-      if (updated.length === 1) return { reviewId: candidate.id, leaseToken, leaseExpiresAt };
+      }).where(and(...conditions)).returning({
+        id: schema.agentLearningReviews.id,
+        ownerUserId: schema.agentLearningReviews.ownerUserId,
+      });
+      if (updated.length === 1) {
+        await syncUserOwnerLearningBestEffort(tx, updated[0]!.ownerUserId);
+        return { reviewId: candidate.id, leaseToken, leaseExpiresAt };
+      }
     }
     return null;
   });
@@ -453,6 +460,9 @@ export async function reserveOwnerLearningCall(
         executionPhase: "call_reservation",
         updatedAt: nowIso,
       }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
+      if (review.stage !== input.stage) {
+        await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
+      }
       return {
         callId,
         ordinal: retryTarget.ordinal,
@@ -508,6 +518,9 @@ export async function reserveOwnerLearningCall(
       retryable: false,
       updatedAt: nowIso,
     }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
+    if (review.stage !== input.stage) {
+      await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
+    }
     return {
       callId,
       ordinal,
@@ -872,6 +885,7 @@ export async function persistOwnerLearningProviderResponse(
           ownerUserId: review.ownerUserId,
           reason: failureCode,
         });
+        await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
         cancelActiveRetry = review.analysisStatus === "running";
       }
     }
@@ -1474,6 +1488,7 @@ export async function persistOwnerLearningCheckpoint(
       payload: event.payload,
       occurredAt: event.occurredAt,
     });
+    await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     return checkpointHash;
   });
 }
@@ -1557,6 +1572,7 @@ export async function finalizeOwnerLearningReview(
       agentProfileId: review.agentProfileId,
       noChange,
     });
+    await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     return true;
   });
 }
@@ -1641,6 +1657,7 @@ export async function retryOwnerLearningReview(
       sql`${schema.agentLearningReviews.resolvedAt} IS NULL`,
     )).returning({ id: schema.agentLearningReviews.id });
     if (updated.length !== 1) return false;
+    await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     const event = createOwnerLearningEvent("review_retried", {
       ownerUserId: review.ownerUserId,
       reviewId: review.id,
@@ -2318,6 +2335,7 @@ export async function runClaimedOwnerLearningReview(
                 leaseExpiresAt: null,
                 updatedAt: nowIso,
               }).where(activeLeaseWhere(review.id, claim.leaseToken, nowIso));
+              await syncUserOwnerLearningBestEffort(tx, lockedReview.ownerUserId);
               return true;
             }
             return false;
@@ -3036,6 +3054,7 @@ async function rebindOwnerLearningEvidenceBeforeFirstCall(
         stage: "evidence_ready",
         updatedAt: nowIso,
       }).where(activeLeaseWhere(input.reviewId, input.leaseToken, nowIso));
+      await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
     }
     return true;
   });
@@ -3659,6 +3678,7 @@ async function failReviewUnderLease(
       reason: failureCode,
     });
   }
+  await syncUserOwnerLearningBestEffort(tx, review.ownerUserId);
   const event = createOwnerLearningEvent("review_failed", {
     ownerUserId: review.ownerUserId,
     reviewId: review.id,

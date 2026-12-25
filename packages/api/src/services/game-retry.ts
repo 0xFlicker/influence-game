@@ -155,5 +155,11 @@ export async function retryFailedGame(db: DrizzleDB, originalGameId: string, act
   if (game.gameKind === "influence" || game.gameKind === "werewolf") {
     await registerWatchableGameBestEffort(game.id, game.gameKind);
   }
+  const { syncUsersShellStateForGameBestEffort } = await import("./shell-state-sync.js");
+  await syncUsersShellStateForGameBestEffort(db, originalGameId, {
+    nextActions: true,
+    ownerLearning: true,
+    productionTasks: true,
+  });
   return { originalGameId, gameId: replacement.replacementGameId };
 }

@@ -6,6 +6,10 @@ import { enqueueAgentScreening } from "./agent-screening-queue.js";
 import { storeImage, storeJson } from "./payload-storage.js";
 import { sha256StableJson } from "./stable-hash.js";
 import { sanitizeOwnerLearningFailureMessage } from "./owner-learning-failure-evidence.js";
+import {
+  syncModerationPendingCountBestEffort,
+  syncUserNextActionsBestEffort,
+} from "./shell-state-sync.js";
 
 /** Resumable, bounded pages. Captures present-day legacy content, never invents history. */
 export async function backfillAgentScreenings(db: DrizzleDB, options: { apply: boolean; after?: string; limit?: number }) {
@@ -40,6 +44,8 @@ export async function backfillAgentScreenings(db: DrizzleDB, options: { apply: b
         // Attach evidence coordinates only; no publication, rating, timestamps or roster changes.
         await tx.update(schema.agentProfiles).set({ latestContentRevisionId: id, contentRevisionId: current.moderationRequired ? null : id }).where(eq(schema.agentProfiles.id, profile.id));
         await enqueueAgentScreening(tx, id);
+        await syncModerationPendingCountBestEffort(tx);
+        await syncUserNextActionsBestEffort(tx, profile.userId);
         return true;
       });
       if (captured) { result.capturedProfiles++; result.queuedProfiles++; }

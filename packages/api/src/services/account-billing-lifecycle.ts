@@ -17,6 +17,7 @@ import {
 import { ownerLearningReviewReservationId } from "./owner-learning-models.js";
 import { ordinaryGameFilter } from "./game-visibility.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 import { tryRefreshGameWatchStateSummary } from "./game-watch-state-summary.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
@@ -565,6 +566,8 @@ export async function teardownAccountSubscriptionsAndWalletInTransaction(
       ),
     )
     .returning({ id: schema.agentLearningReviews.id });
+
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
 
   for (const review of openLearningReviews) {
     const reservationId = ownerLearningReviewReservationId(review.id);

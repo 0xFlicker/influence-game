@@ -19,6 +19,10 @@ import {
 } from "./model-lifecycle-settings.js";
 import { replaceAgentReadySession } from "./campaign-conversions.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import {
+  syncModerationPendingCountBestEffort,
+  syncUserShellAfterProfileMutationBestEffort,
+} from "./shell-state-sync.js";
 
 type Tx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type Profile = typeof schema.agentProfiles.$inferSelect;
@@ -188,6 +192,10 @@ export async function recordContentSubmission(tx: Tx, mutation: AgentProfileMuta
   if (queuedCutoutDemandId) {
     fireAndForgetAsyncJob("character_cutout_dispatch", queuedCutoutDemandId, { delaySeconds: 2 });
   }
+  if (!metadataOnly || closed.length > 0) {
+    await syncModerationPendingCountBestEffort(tx);
+  }
+  await syncUserShellAfterProfileMutationBestEffort(tx, profile.userId);
   return result;
 }
 

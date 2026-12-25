@@ -22,7 +22,7 @@ import {
   type OwnerLearningPublicModelTier,
 } from "./owner-learning-models.js";
 import { readHouseCreditWallet } from "./house-credits.js";
-import { hasActiveGameMasterSubscription } from "./stripe-billing.js";
+import { readGameMasterPassStatus } from "./stripe-billing.js";
 
 const OWNER_LEARNING_ROLLING_START_MS = OWNER_LEARNING_FREE_ROLLING_HOURS * 60 * 60 * 1_000;
 const OWNER_LEARNING_GAME_MASTER_ROLLING_START_MS = OWNER_LEARNING_GAME_MASTER_ROLLING_HOURS * 60 * 60 * 1_000;
@@ -232,10 +232,77 @@ export class OwnerLearningEligibilityError extends Error {
   }
 }
 
-export async function getOwnerLearningEligibleInputs(
+export interface OwnerLearningEligibleInputsCachedState {
+  data: OwnerLearningEligibleInputs;
+  /** Non-null when metered earned credit is currently waiting on rolling cooldown; flips to balance=1 at/after this ms with 0 DB queries. */
+  cooldownExpiresAtMs: number | null;
+  /** Non-null when Game Master access comes solely from a time-limited comp pass; revalidates once at/after expiry. */
+  compPassExpiresAtMs: number | null;
+}
+
+export function projectOwnerLearningEligibleInputsAtTime(
+  cached: OwnerLearningEligibleInputsCachedState,
+  nowMs = Date.now(),
+): { hit: true; data: OwnerLearningEligibleInputs } | { hit: false } {
+  if (cached.compPassExpiresAtMs !== null && nowMs >= cached.compPassExpiresAtMs) {
+    return { hit: false };
+  }
+  if (
+    cached.cooldownExpiresAtMs === null
+    || nowMs < cached.cooldownExpiresAtMs
+    || cached.data.credit.mode !== "metered"
+    || cached.data.credit.balance !== 0
+    || cached.data.credit.nextAvailableAt === null
+  ) {
+    return { hit: true, data: cached.data };
+  }
+
+  const credit: OwnerLearningPublishedCredit = {
+    ...cached.data.credit,
+    mode: "metered",
+    balance: 1,
+    nextAvailableAt: null,
+  };
+  const profiles = cached.data.profiles.map((profile) => {
+    const shouldSurfaceBanner =
+      profile.prompt.threshold != null && !profile.prompt.suppressedByDismissal;
+    const prominent =
+      profile.prompt.threshold === 3 && !profile.prompt.suppressedByDismissal;
+    return {
+      ...profile,
+      prompt: {
+        ...profile.prompt,
+        prominent,
+        shouldSurfaceBanner,
+      },
+    };
+  });
+  const nudgeableProfile = profiles.find((profile) => profile.prompt.shouldSurfaceBanner) ?? null;
+  const topFreshProfile = nudgeableProfile
+    ?? profiles.find((profile) => profile.prompt.threshold != null)
+    ?? null;
+  return {
+    hit: true,
+    data: {
+      ...cached.data,
+      credit,
+      profiles,
+      recommendedAgentProfileId: nudgeableProfile?.agentProfileId ?? profiles[0]?.agentProfileId ?? null,
+      prompt: {
+        threshold: topFreshProfile?.prompt.threshold ?? cached.data.prompt.threshold,
+        prominent: Boolean(nudgeableProfile?.prompt.prominent),
+        suppressedByDismissal: topFreshProfile
+          ? topFreshProfile.prompt.suppressedByDismissal
+          : cached.data.prompt.suppressedByDismissal,
+      },
+    },
+  };
+}
+
+export async function loadOwnerLearningEligibleInputsWithMeta(
   db: OwnerLearningEligibilityDB,
   input: { ownerUserId: string; now?: Date },
-): Promise<OwnerLearningEligibleInputs> {
+): Promise<OwnerLearningEligibleInputsCachedState> {
   const now = input.now ?? new Date();
   const [
     profileRows,
@@ -246,7 +313,7 @@ export async function getOwnerLearningEligibleInputs(
     successfulReviewGameRows,
     unlimited,
     privileged,
-    hasGameMasterPass,
+    gameMasterStatus,
     wallet,
   ] = await Promise.all([
     db.select().from(schema.agentProfiles)
@@ -289,9 +356,10 @@ export async function getOwnerLearningEligibleInputs(
       )),
     userHasRole(db, input.ownerUserId, "sysop"),
     userHasAnyRole(db, input.ownerUserId, ["admin", "sysop"]),
-    hasActiveGameMasterSubscription(db, input.ownerUserId),
+    readGameMasterPassStatus(db, input.ownerUserId, undefined, now.toISOString()),
     readHouseCreditWallet(db, input.ownerUserId, { ledgerLimit: 0 }),
   ]);
+  const hasGameMasterPass = gameMasterStatus.active;
   const canSelectModelTier = privileged || hasGameMasterPass;
 
   const werewolfRows = await loadOwnedWerewolfSeatRows(db, input.ownerUserId);
@@ -534,7 +602,7 @@ export async function getOwnerLearningEligibleInputs(
       && legacyGlobalDismissalWatermark != null
       && compareOwnerLearningCompletion(earnedCredit.latestEligibleCompletion, legacyGlobalDismissalWatermark) <= 0);
 
-  return {
+  const data: OwnerLearningEligibleInputs = {
     eligibilityPolicyVersion: OWNER_LEARNING_ELIGIBILITY_POLICY_VERSION,
     credit,
     canSelectModelTier,
@@ -570,6 +638,22 @@ export async function getOwnerLearningEligibleInputs(
     },
     openReview: openReviewRows[0] ?? null,
   };
+
+  return {
+    data,
+    cooldownExpiresAtMs:
+      credit.mode === "metered" && credit.balance === 0 && nextAvailableAt !== null
+        ? nextEligibleMs
+        : null,
+    compPassExpiresAtMs: gameMasterStatus.compPassExpiresAtMs,
+  };
+}
+
+export async function getOwnerLearningEligibleInputs(
+  db: OwnerLearningEligibilityDB,
+  input: { ownerUserId: string; now?: Date },
+): Promise<OwnerLearningEligibleInputs> {
+  return (await loadOwnerLearningEligibleInputsWithMeta(db, input)).data;
 }
 
 export async function validateOwnerLearningSelection(

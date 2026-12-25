@@ -21,6 +21,13 @@ import {
   estimateAudioClipUsd,
   type GeminiAudioDeliveryMode,
 } from "./audio-provider.js";
+import {
+  syncUserOwnerLearningBestEffort,
+  syncUserProductionTasksBestEffort,
+} from "./shell-state-sync.js";
+import { isCloudAuthStateActive } from "../lib/aws-dynamodb-auth-state.js";
+
+const UUID_TARGET_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export { STUDIO_SESSION_ID_HEADER };
 
@@ -578,6 +585,29 @@ export async function reserveCreditHold(
       }
     }
 
+    let previousAudioOwnerId: string | null = null;
+    if (input.operationKind === "audio_track" && isCloudAuthStateActive()) {
+      const [priorHold] = await tx
+        .select({ userId: schema.creditHolds.userId })
+        .from(schema.creditHolds)
+        .where(and(
+          eq(schema.creditHolds.operationKind, "audio_track"),
+          eq(schema.creditHolds.targetId, targetId),
+        ))
+        .orderBy(desc(schema.creditHolds.createdAt), desc(schema.creditHolds.id))
+        .limit(1);
+      if (priorHold?.userId) {
+        previousAudioOwnerId = priorHold.userId;
+      } else if (UUID_TARGET_RE.test(targetId)) {
+        const [trackRow] = await tx
+          .select({ createdById: schema.gameAudioTracks.createdById })
+          .from(schema.gameAudioTracks)
+          .where(eq(schema.gameAudioTracks.id, targetId))
+          .limit(1);
+        previousAudioOwnerId = trackRow?.createdById ?? null;
+      }
+    }
+
     const nowMs = Date.now();
     const cutoffMs = account.protectedExpiredGrantCutoffAt?.getTime() ?? null;
     const now = cutoffMs !== null && nowMs <= cutoffMs ? new Date(cutoffMs + 1) : new Date(nowMs);
@@ -605,6 +635,14 @@ export async function reserveCreditHold(
       })
       .where(eq(schema.creditAccounts.userId, userId))
       .returning();
+
+    await syncUserOwnerLearningBestEffort(tx, userId);
+    if (input.operationKind === "visual_scene" || input.operationKind === "audio_track") {
+      await syncUserProductionTasksBestEffort(tx, userId);
+      if (previousAudioOwnerId && previousAudioOwnerId !== userId) {
+        await syncUserProductionTasksBestEffort(tx, previousAudioOwnerId);
+      }
+    }
 
     return {
       hold: hold!,
@@ -915,6 +953,11 @@ export async function settleCreditHold(
       });
     }
 
+    await syncUserOwnerLearningBestEffort(tx, hold.userId);
+    if (hold.operationKind === "visual_scene" || hold.operationKind === "audio_track") {
+      await syncUserProductionTasksBestEffort(tx, hold.userId);
+    }
+
     return {
       hold: updatedHold!,
       ledgerEntry: ledgerEntry!,
@@ -1027,6 +1070,11 @@ export async function releaseCreditHold(
       })
       .where(eq(schema.creditAccounts.userId, account.userId))
       .returning();
+
+    await syncUserOwnerLearningBestEffort(tx, hold.userId);
+    if (hold.operationKind === "visual_scene" || hold.operationKind === "audio_track") {
+      await syncUserProductionTasksBestEffort(tx, hold.userId);
+    }
 
     if (sweptExpiredGrantMc > 0) {
       await tx.insert(schema.creditLedgerEntries).values({
@@ -1428,6 +1476,7 @@ export async function recordDirectLedgerEntry(
         .where(eq(schema.creditAccounts.userId, userId))
         .returning();
       updatedAccount = row!;
+      await syncUserOwnerLearningBestEffort(tx, userId);
     }
 
     const [ledgerEntry] = await tx

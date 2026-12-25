@@ -643,8 +643,9 @@ function wrapDrizzleTransactions(db: ReturnType<typeof drizzle<typeof schema>>) 
     return tx;
   };
   db.transaction = ((fn: Parameters<typeof rawTransaction>[0], config?: Parameters<typeof rawTransaction>[1]) =>
-    withPostCommitCloudWakeups(() =>
-      rawTransaction((tx) => fn(wrapSavepoints(tx)), config),
+    withPostCommitCloudWakeups(
+      () => rawTransaction((tx) => fn(wrapSavepoints(tx)), config),
+      db as DrizzleDB,
     )) as typeof db.transaction;
   return db;
 }

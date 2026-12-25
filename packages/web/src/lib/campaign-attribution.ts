@@ -41,6 +41,7 @@ export interface StoredCampaignAttribution {
 }
 
 const STORAGE_KEY = "house:campaign-attribution";
+const SYNCED_TOUCH_STORAGE_KEY = "house:campaign-attribution-synced";
 let pendingLandingTouch: CampaignTouch | null = null;
 const LABEL_VALUE = /^[a-zA-Z0-9_. -]{1,100}$/;
 const CLICK_ID_VALUE = /^[a-zA-Z0-9_.-]{1,512}$/;
@@ -160,11 +161,29 @@ export function getStoredCampaignAttribution(): StoredCampaignAttribution {
   return readStored();
 }
 
+export function getSyncedCampaignAttributionKey(): string | null {
+  try {
+    return globalThis.localStorage?.getItem(SYNCED_TOUCH_STORAGE_KEY) ?? null;
+  } catch {
+    return null;
+  }
+}
+
+export function setSyncedCampaignAttributionKey(key: string | null): void {
+  try {
+    if (key) globalThis.localStorage?.setItem(SYNCED_TOUCH_STORAGE_KEY, key);
+    else globalThis.localStorage?.removeItem(SYNCED_TOUCH_STORAGE_KEY);
+  } catch {
+    // Ignore storage quota or private-mode errors.
+  }
+}
+
 export function clearCampaignAttribution(options?: { keepPending?: boolean }): void {
   if (!options?.keepPending) pendingLandingTouch = null;
   clearShareAttribution();
   try {
     globalThis.localStorage?.removeItem(STORAGE_KEY);
+    globalThis.localStorage?.removeItem(SYNCED_TOUCH_STORAGE_KEY);
     globalThis.localStorage?.removeItem("house:campaign-account");
   } catch {
     // Nothing to clear when storage is blocked.

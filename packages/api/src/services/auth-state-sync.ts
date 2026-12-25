@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { and, eq, gt, isNull, sql } from "drizzle-orm";
 import type { DrizzleDB } from "../db/index.js";
 import { schema } from "../db/index.js";
@@ -14,6 +14,7 @@ import {
   type CloudMcpOAuthRefreshToken,
   type CloudOwnerLearningActiveMcpGrant,
   type CloudTokenFamilyState,
+  type CloudUserAnalyticsPreferenceSnapshot,
   type CloudUserAuthSnapshot,
   type CloudWebRefreshToken,
 } from "../lib/aws-dynamodb-auth-state.js";
@@ -25,7 +26,12 @@ import {
 } from "./legal-acceptance.js";
 import { OWNER_LEARNING_MCP_READ_SCOPES } from "./owner-learning-mcp-policy.js";
 import { parseMcpOAuthScopeSet } from "./mcp-scope-policy.js";
+import { stableJson } from "./stable-hash.js";
 import { enqueueAsyncJobWithOutboxFallback } from "./cloud-job-dispatcher.js";
+import {
+  backfillGlobalCloudShellStateFromDb,
+  syncUserOwnerLearningBestEffort,
+} from "./shell-state-sync.js";
 
 const ZERO_WALLET_ADDRESS = "0x0000000000000000000000000000000000000000";
 const RETROSPECTIVE_RECOVERY_ROLES = new Set(["sysop", "admin", "producer"]);
@@ -63,6 +69,53 @@ export function isTokenIssuedAfterUserRevocation(
 ): boolean {
   if (snapshot.revokedBeforeMs <= 0) return true;
   return tokenCreatedAtMs >= snapshot.revokedBeforeMs;
+}
+
+export function hashWebUserAgent(userAgent: unknown): string | null {
+  const normalized = typeof userAgent === "string"
+    && userAgent.length > 0
+    && userAgent.length <= 1024
+    && !/[\x00-\x1f\x7f]/.test(userAgent)
+    ? userAgent
+    : null;
+  if (!normalized) return null;
+  return createHash("sha256").update(normalized).digest("hex").slice(0, 24);
+}
+
+export function hashAttributionTouch(touch: unknown): string | null {
+  if (!touch || typeof touch !== "object" || Array.isArray(touch)) return null;
+  return createHash("sha256").update(stableJson(touch)).digest("hex").slice(0, 24);
+}
+
+export interface PublicAnalyticsPreference {
+  analytics: boolean;
+  advertising: boolean;
+  version: string;
+  analyticsExplicit?: boolean;
+  advertisingExplicit?: boolean;
+  webUserAgentSynced?: boolean;
+}
+
+export function projectSnapshotAnalyticsPreference(
+  snapshot: CloudUserAuthSnapshot | null | undefined,
+  currentUserAgent?: string | null,
+): PublicAnalyticsPreference | null {
+  const pref = snapshot?.analyticsPreference;
+  if (!pref) return null;
+  const webUserAgentSynced = currentUserAgent === undefined
+    ? undefined
+    : !pref.advertising || (
+      pref.webUserAgentHash !== undefined
+      && pref.webUserAgentHash === hashWebUserAgent(currentUserAgent)
+    );
+  return {
+    analytics: pref.analytics,
+    advertising: pref.advertising,
+    version: pref.version,
+    ...(pref.analyticsExplicit !== undefined ? { analyticsExplicit: pref.analyticsExplicit } : {}),
+    ...(pref.advertisingExplicit !== undefined ? { advertisingExplicit: pref.advertisingExplicit } : {}),
+    ...(webUserAgentSynced !== undefined ? { webUserAgentSynced } : {}),
+  };
 }
 
 export function projectSnapshotLegalAcceptance(snapshot: CloudUserAuthSnapshot) {
@@ -147,7 +200,7 @@ export async function loadUserAuthSnapshotFromDb(
 
   if (!user) return null;
 
-  const [[service], rbac, legal, loginMethods] = await Promise.all([
+  const [[service], rbac, legal, loginMethods, [analyticsPref], [attributionRow]] = await Promise.all([
     db
       .select({ enabled: schema.servicePrincipals.enabled })
       .from(schema.servicePrincipals)
@@ -155,6 +208,25 @@ export async function loadUserAuthSnapshotFromDb(
     getPermissionsForUser(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
     projectLoginMethodsLocal(db, user.id),
+    db
+      .select({
+        analytics: schema.userAnalyticsPreferences.analytics,
+        advertising: schema.userAnalyticsPreferences.advertising,
+        analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
+        advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
+        updatedAt: schema.userAnalyticsPreferences.updatedAt,
+        webUserAgent: schema.userAnalyticsPreferences.webUserAgent,
+      })
+      .from(schema.userAnalyticsPreferences)
+      .where(eq(schema.userAnalyticsPreferences.userId, user.id))
+      .limit(1),
+    db
+      .select({
+        lastTouch: schema.userCampaignAttribution.lastTouch,
+      })
+      .from(schema.userCampaignAttribution)
+      .where(eq(schema.userCampaignAttribution.userId, user.id))
+      .limit(1),
   ]);
 
   const nowMs = options.nowMs ?? Date.now();
@@ -166,6 +238,17 @@ export async function loadUserAuthSnapshotFromDb(
     options.existingRevokedBeforeMs ?? 0,
     bannedOrDeletedMs,
   );
+  const analyticsPreference: CloudUserAnalyticsPreferenceSnapshot | null = analyticsPref
+    ? {
+      analytics: analyticsPref.analytics === true,
+      advertising: analyticsPref.advertising === true,
+      version: analyticsPref.updatedAt,
+      analyticsExplicit: analyticsPref.analyticsExplicit === true,
+      advertisingExplicit: analyticsPref.advertisingExplicit === true,
+      webUserAgentHash: hashWebUserAgent(analyticsPref.webUserAgent),
+      lastAttributionTouchHash: hashAttributionTouch(attributionRow?.lastTouch ?? null),
+    }
+    : null;
 
   return {
     userId: user.id,
@@ -188,6 +271,7 @@ export async function loadUserAuthSnapshotFromDb(
       }
       : null,
     loginMethods,
+    analyticsPreference,
     revokedBeforeMs,
     updatedAtMs: nowMs,
   };
@@ -353,8 +437,10 @@ export async function syncUserAuthSnapshotToCloud(
   } = {},
 ): Promise<CloudUserAuthSnapshot | null> {
   if (!isCloudAuthStateActive()) return null;
-  return upsertUserSnapshotWithMonotonicWatermark(
+  let previousRoles: string[] | null = null;
+  const synced = await upsertUserSnapshotWithMonotonicWatermark(
     async (existing) => {
+      previousRoles = existing ? existing.roles : null;
       const mergedRevokedBeforeMs = Math.max(
         existing?.revokedBeforeMs ?? 0,
         options.revokedBeforeMs ?? 0,
@@ -371,6 +457,16 @@ export async function syncUserAuthSnapshotToCloud(
       enqueueReconciliationOnFailure: options.enqueueReconciliationOnFailure,
     },
   );
+  if (synced && previousRoles !== null) {
+    const prevSet = new Set(previousRoles);
+    const rolesChanged =
+      prevSet.size !== synced.roles.length
+      || synced.roles.some((role) => !prevSet.has(role));
+    if (rolesChanged && "execute" in db) {
+      await syncUserOwnerLearningBestEffort(db as DrizzleDB, userId);
+    }
+  }
+  return synced;
 }
 
 export async function recordOwnerLearningPendingOfferInCloud(
@@ -1117,6 +1213,12 @@ export async function backfillCloudAuthStateFromDb(
   await runWithConcurrency(pendingOffers, 10, async ({ ownerUserId }) => {
     const written = await recordOwnerLearningPendingOfferInCloud(ownerUserId, nowMs, { strict: true });
     if (written) writtenPendingOffers += 1;
+  });
+
+  // 8. Global zero-wake shell metadata (moderation pending count + active season).
+  await backfillGlobalCloudShellStateFromDb(db, {
+    nowMs,
+    reconcile: options.reconcile === true,
   });
 
   await transport.markSeeded(nowMs);

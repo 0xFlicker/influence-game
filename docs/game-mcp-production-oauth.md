@@ -537,8 +537,29 @@ validation, JSON-RPC handshake/discovery, static MCP App resources
 (`ui://influence/app`, `ui://influence/playback`), static tools (`get_rules`,
 `search_rules`, `list_archetypes`, `list_agent_voices`), and browser auth
 (`requireAuth`, `optionalAuth`, `GET /api/auth/me`, `POST /api/auth/refresh`,
-`POST /api/auth/logout`) run against strongly consistent DynamoDB items with
-zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
+`POST /api/auth/logout`), plus the five authenticated global-shell endpoints
+(`POST /api/attribution/retain`, `GET /api/moderation/pending-count`,
+`GET /api/billing/production-tasks`, `GET /api/account/next-actions`, and
+`GET /api/agent-learning/eligible-inputs`) run against strongly consistent
+DynamoDB items with zero Aurora Serverless v2 wakes (`X-House-Db-State: bypassed`).
+
+- **Automatic write-through shell state:** User analytics/advertising
+  preferences (plus hashed User-Agent and last-touch attribution fingerprints)
+  live on `user:<userId>` and are exposed additively on `GET /api/auth/me` so
+  unchanged page loads avoid redundant `POST /api/attribution/retain` calls
+  while explicit consent choices, GPC downgrades, and new campaign touches wake
+  PostgreSQL and write through to DynamoDB. Global moderation pending counts
+  (`meta:moderation-pending-count:v1`), active-season queue metadata
+  (`meta:active-season:v1`), and per-user bounded shell summaries
+  (`shell:prod-tasks:<userId>`, `shell:next-actions:<userId>`,
+  `shell:learning-eligible:<userId>`) lazy-populate on first miss and update
+  automatically post-commit whenever PostgreSQL mutates while Aurora is already
+  awake, using monotonic generation epochs (`markShellStateDirty` + conditional
+  `commitShellStateIfGeneration`) so slower writers or backfills never overwrite
+  newer mutations, read-time evaluation for time windows (7-day production task
+  recency, season open/close/suppression windows, rolling 24h learning
+  cooldown), and durable `auth_state_shell_sync` SQS/outbox reconciliation on
+  transient DynamoDB write errors.
 
 - **Seeded-state prerequisite & known wake exceptions:** Before `meta:seeded:v1`
   is written, DynamoDB cache misses fall through to PostgreSQL via

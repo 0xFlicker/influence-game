@@ -1,9 +1,15 @@
 import { executeModerationRead, executeModerationWrite } from "../services/moderation-commands.js";
 import { Hono } from "hono";
 import sharp from "sharp";
-import { type DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
-import { ModerationError, bulkApproveLegacyModerationQueue, moderationAuthority, readModerationReceipt, listModerationRecovery, listModerationQueue, readModerationReview, readModerationEvidence, readModerationPendingCount } from "../services/moderation-intake.js";
+import {
+  authStateUnavailableResponse,
+  databaseWakingResponse,
+} from "../middleware/database-wake.js";
+import { ModerationError, bulkApproveLegacyModerationQueue, moderationAuthority, readModerationReceipt, listModerationRecovery, listModerationQueue, readModerationReview, readModerationEvidence } from "../services/moderation-intake.js";
+import { readModerationPendingCountZeroWake } from "../services/shell-state-sync.js";
 
 function object(value: unknown, keys: string[]): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value) || Object.keys(value).some(key => !keys.includes(key))) throw new ModerationError("invalid_input", "Invalid command fields.", 400);
@@ -28,23 +34,49 @@ function choice<const T extends string>(body: Record<string, unknown>, key: stri
   return value as T;
 }
 
-export function createModerationRoutes(db: DrizzleDB) {
+export interface ModerationRouteOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  now?: () => number;
+}
+
+export function createModerationRoutes(
+  db: DrizzleDB,
+  options: ModerationRouteOptions = {},
+) {
   const app = new Hono<AuthEnv>();
   app.use("/api/moderation/*", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
     c.header("X-Content-Type-Options", "nosniff");
     await next();
   });
-  app.use("/api/moderation/*", requireAuth(db));
+  app.use("/api/moderation/*", requireAuth(db, {
+    ensureDatabaseReady: options.ensureDatabaseReady,
+  }));
   app.onError((error, c) => {
     if (error instanceof ModerationError) return c.json({ error: error.message, code: error.code }, error.status);
     if (error instanceof SyntaxError) return c.json({ error: "Invalid JSON", code: "invalid_input" }, 400);
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
+    }
     console.error("[moderation] Request failed", error);
     return c.json({ error: "Moderation request failed. Refresh before retrying.", code: "moderation_failed" }, 500);
   });
   app.get("/api/moderation/pending-count", async c => {
     object(c.req.query(), []);
-    return c.json(await readModerationPendingCount(db, c.get("user").id));
+    return c.json(await readModerationPendingCountZeroWake(
+      db,
+      c.get("user").id,
+      c.get("authSnapshot"),
+      {
+        ensureDatabaseReady: options.ensureDatabaseReady,
+        ...(options.now ? { nowMs: options.now() } : {}),
+      },
+    ));
   });
   app.get("/api/moderation/screening-overview", async c => {
     object(c.req.query(), []);

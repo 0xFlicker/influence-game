@@ -1,12 +1,16 @@
 import { Hono } from "hono";
-import type { DrizzleDB } from "../db/index.js";
+import { isTransientDatabaseWakeError, type DrizzleDB } from "../db/index.js";
 import type { GameResultsNotificationMode } from "../db/schema.js";
+import { isDynamoAuthUnavailableError } from "../lib/aws-dynamodb-auth-state.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
 import { requireAuth, type AuthEnv } from "../middleware/auth.js";
 import {
+  authStateUnavailableResponse,
+  databaseWakingResponse,
+} from "../middleware/database-wake.js";
+import {
   deletePushSubscription,
   GAME_RESULTS_NOTIFICATION_MODES,
-  getAccountNextActionSummary,
   getNotificationSettings,
   NotificationValidationError,
   sendTestPushToUser,
@@ -14,11 +18,32 @@ import {
   updateNotificationPreferences,
   upsertPushSubscription,
 } from "../services/browser-notifications.js";
+import { readAccountNextActionSummaryZeroWake } from "../services/shell-state-sync.js";
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
-export function createNotificationRoutes(db: DrizzleDB) {
+export interface NotificationRouteOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+  now?: () => number;
+}
+
+export function createNotificationRoutes(
+  db: DrizzleDB,
+  options: NotificationRouteOptions = {},
+) {
   const app = new Hono<AuthEnv>();
+
+  app.onError((error, c) => {
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
+    }
+    throw error;
+  });
 
   app.use("/api/notifications/*", async (c, next) => {
     c.header("Cache-Control", "private, no-store");
@@ -30,9 +55,14 @@ export function createNotificationRoutes(db: DrizzleDB) {
     await next();
   });
 
-  app.get("/api/account/next-actions", requireAuth(db), async (c) => {
+  app.get("/api/account/next-actions", requireAuth(db, {
+    ensureDatabaseReady: options.ensureDatabaseReady,
+  }), async (c) => {
     const userId = c.get("user").id;
-    const summary = await getAccountNextActionSummary(db, userId);
+    const summary = await readAccountNextActionSummaryZeroWake(db, userId, {
+      ensureDatabaseReady: options.ensureDatabaseReady,
+      ...(options.now ? { now: new Date(options.now()) } : {}),
+    });
     return c.json(summary);
   });
 

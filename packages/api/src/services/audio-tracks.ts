@@ -41,6 +41,10 @@ import {
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
 import {
+  syncAudioTrackOwnerProductionTasksBestEffort,
+  syncUserProductionTasksBestEffort,
+} from "./shell-state-sync.js";
+import {
   audioTrackHoldKey,
   computeFixedAudioUpgradeMillicredits,
   estimateAudioClipsQuote,
@@ -802,6 +806,7 @@ export async function queueSparseAudioGenerate(
         readyEventSequence: options.coverage === "partial" || allReused ? source.throughEventSequence : 0,
         createdById: userId,
       }).returning();
+      if (userId) await syncUserProductionTasksBestEffort(tx, userId);
 
       for (const { item, priorVersion } of reusableFromHistory) {
         const [insertedClip] = await tx.insert(clips).values({
@@ -1173,6 +1178,7 @@ export async function queueSparseAudioGenerate(
         forceCreditEnforcement: options.forceCreditEnforcement,
         fixedPrice: options.fixedPrice,
       });
+      if (userId) await syncUserProductionTasksBestEffort(tx, userId);
     } else {
       await tx.update(tracks).set({
         coverage: nextCoverage,
@@ -1183,6 +1189,7 @@ export async function queueSparseAudioGenerate(
         readyEventSequence: source.throughEventSequence,
         updatedAt: new Date(),
       }).where(eq(tracks.id, lockedTrack!.id));
+      if (userId) await syncUserProductionTasksBestEffort(tx, userId);
       // Record zero-cost history-reuse replay identity so mismatched replays fail closed.
       const zeroHold = await reserveCreditHold(tx, {
         idempotencyKey: keys.expected,
@@ -1336,6 +1343,7 @@ export async function retryAudioTrack(
       budgetUsd: Math.max(track.budgetUsd, existingReservedFloorUsd) + missingBudgetUsd,
       updatedAt: new Date(),
     }).where(eq(tracks.id, trackId));
+    await syncAudioTrackOwnerProductionTasksBestEffort(tx, trackId, track.createdById);
   });
   fireAndForgetAsyncJob("audio_track", trackId);
 }
@@ -1416,6 +1424,7 @@ export async function runAudioTrack(
     )).orderBy(asc(tracks.createdAt)).for("update", { skipLocked: true }).limit(1);
     if (!next) return null;
     const [claimed] = await tx.update(tracks).set({ status: "running", leaseId: crypto.randomUUID(), leaseExpiresAt: new Date(Date.now() + 300_000), retryAfterAt: null, updatedAt: new Date() }).where(eq(tracks.id, next.id)).returning();
+    await syncAudioTrackOwnerProductionTasksBestEffort(tx, claimed!.id, claimed!.createdById);
     return claimed!;
   });
   if (!track) return false;
@@ -2039,6 +2048,7 @@ export async function runAudioTrack(
             serviceTier: effectiveServiceTier,
             evidence,
           }).where(eq(schema.gameAudioAttempts.id, attemptId));
+          await syncAudioTrackOwnerProductionTasksBestEffort(tx, track.id, track.createdById);
         });
         consecutiveProviderFailures[clipProvider] = 0;
         succeeded = true;
@@ -2420,6 +2430,7 @@ export async function runAudioTrack(
                     evidence,
                   }).where(eq(schema.gameAudioAttempts.id, attemptId));
                 }
+                await syncAudioTrackOwnerProductionTasksBestEffort(tx, track.id, track.createdById);
               });
             }
 
@@ -2521,6 +2532,7 @@ export async function runAudioTrack(
       await tx.update(schema.productionRetrospectiveRetakes).set({ publishedAt: new Date() })
         .where(and(eq(schema.productionRetrospectiveRetakes.trackId, track.id), sql`${schema.productionRetrospectiveRetakes.publishedAt} IS NULL`));
       await finalizeAudioTrackMetering(tx, track.id, "ready");
+      await syncAudioTrackOwnerProductionTasksBestEffort(tx, track.id, track.createdById);
     });
     const [completedGame] = await db.select({ gameKind: schema.games.gameKind }).from(schema.games).where(eq(schema.games.id, track.gameId));
     if (completedGame && completedGame.gameKind !== "puzzler") {
@@ -2542,6 +2554,7 @@ export async function runAudioTrack(
         updatedAt: new Date(),
       }).where(guard).returning({ id: tracks.id });
       if (requeued.length > 0) {
+        await syncAudioTrackOwnerProductionTasksBestEffort(db, track.id, track.createdById);
         fireAndForgetAsyncJob("audio_track", track.id, { delaySeconds: error.delaySeconds });
       }
       return true;
@@ -2549,6 +2562,7 @@ export async function runAudioTrack(
     if (error instanceof RequeueBatchPollAudioTrack) {
       const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id });
       if (requeued.length > 0) {
+        await syncAudioTrackOwnerProductionTasksBestEffort(db, track.id, track.createdById);
         fireAndForgetAsyncJob("audio_track", track.id, {
           delaySeconds: error.delaySeconds,
           payload: {
@@ -2563,6 +2577,7 @@ export async function runAudioTrack(
       const requeued = await db.update(tracks).set({ status: "queued", leaseId: null, leaseExpiresAt: null, error: null, updatedAt: new Date() }).where(guard).returning({ id: tracks.id, geminiBatchState: tracks.geminiBatchState });
       const activeBatch = requeued[0]?.geminiBatchState;
       if (requeued.length > 0) {
+        await syncAudioTrackOwnerProductionTasksBestEffort(db, track.id, track.createdById);
         fireAndForgetAsyncJob("audio_track", track.id, {
           delaySeconds: 5,
           ...(activeBatch?.jobName
@@ -2587,6 +2602,7 @@ export async function runAudioTrack(
       }).where(guard).returning({ id: tracks.id, coverage: tracks.coverage });
       if (updated) {
         await finalizeAudioTrackMetering(tx, track.id, "failed");
+        await syncAudioTrackOwnerProductionTasksBestEffort(tx, track.id, track.createdById);
       }
       return updated ?? null;
     });

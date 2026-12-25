@@ -4,6 +4,7 @@ import {
   enqueueInfluenceCompletionNotificationsInTransaction,
   maybeEnqueueThreeGameReviewReminders,
 } from "./browser-notifications.js";
+import { syncUsersShellStateForGameBestEffort } from "./shell-state-sync.js";
 import { assertInfluenceRetrospectiveCompletion } from "./game-retrospective-completion.js";
 import { randomUUID } from "crypto";
 import { and, asc, eq, inArray, isNull, sql } from "drizzle-orm";
@@ -1290,6 +1291,11 @@ export async function settleCapturedGameCompletion(
     if (compactionJobIds.length > 0) {
       dispatchAgentMemoryCompactionWakeups(compactionJobIds);
     }
+    await syncUsersShellStateForGameBestEffort(db, gameId, {
+      nextActions: true,
+      ownerLearning: true,
+      ...(completedOwnerUserIds.length > 0 ? { knownOwnerUserIds: completedOwnerUserIds } : {}),
+    });
     if (completedOwnerUserIds.length > 0) {
       await maybeEnqueueThreeGameReviewReminders(db, {
         gameId,

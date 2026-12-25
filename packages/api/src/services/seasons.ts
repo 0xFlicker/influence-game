@@ -17,6 +17,7 @@ import {
 import {
   projectWaitingOwnedRosterInTransaction,
 } from "./owned-seat-projection.js";
+import { syncActiveSeasonBestEffort } from "./shell-state-sync.js";
 
 type DrizzleTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 type DatabaseExecutor = DrizzleDB | DrizzleTransaction;
@@ -86,6 +87,7 @@ export async function createSeason(
       updatedAt: now,
     }).returning())[0];
     if (!inserted) throw new Error("Season insert returned no row");
+    await syncActiveSeasonBestEffort(tx);
     return inserted;
   });
 }
@@ -162,6 +164,7 @@ export async function closeSeason(
       updatedAt: closedAt,
     }).where(eq(schema.seasons.id, seasonId)).returning())[0];
     if (!updated) throw new Error("Season close returned no row");
+    await syncActiveSeasonBestEffort(tx);
     return updated;
   });
 }
@@ -410,6 +413,7 @@ export async function finalizeSeason(
     if (!honor) throw new Error("Season honor insert returned no row");
     await tx.update(schema.seasons).set({ status: "final", finalizedAt, updatedAt: finalizedAt })
       .where(eq(schema.seasons.id, seasonId));
+    await syncActiveSeasonBestEffort(tx);
     return honor;
   });
 }

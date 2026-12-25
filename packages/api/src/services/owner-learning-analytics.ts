@@ -7,6 +7,7 @@ import { getOwnerLearningEligibleInputs } from "./owner-learning-eligibility.js"
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import type { OwnerLearningEvent } from "./owner-learning-events.js";
 import { recordOwnerLearningPendingOfferInCloud } from "./auth-state-sync.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 
 type AnalyticsTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -128,6 +129,7 @@ export async function dismissOwnerLearningPrompt(
         occurredAt: nowIso,
       }, { completionWatermark: watermark(latestGame) });
       await insertEvent(tx, event);
+      await syncUserOwnerLearningBestEffort(tx, input.ownerUserId);
       return { recorded: true };
     }
 
@@ -177,6 +179,7 @@ export async function dismissOwnerLearningPrompt(
       occurredAt: nowIso,
     }, { completionWatermark: watermark(completion) });
     await insertEvent(tx, event);
+    await syncUserOwnerLearningBestEffort(tx, input.ownerUserId);
     return { recorded: true };
   });
 }

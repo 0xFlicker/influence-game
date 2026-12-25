@@ -5,7 +5,12 @@ import { schema } from "../db/index.js";
 import { getPermissionsForUser } from "../db/rbac.js";
 import { createSessionToken } from "../middleware/auth.js";
 import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
-import { projectSnapshotLegalAcceptance } from "./auth-state-sync.js";
+import {
+  hashWebUserAgent,
+  projectSnapshotAnalyticsPreference,
+  projectSnapshotLegalAcceptance,
+  type PublicAnalyticsPreference,
+} from "./auth-state-sync.js";
 import { projectAuthenticatedPublicIdentity } from "./authenticated-public-identity.js";
 import type { AuthenticatedAccount } from "./account-authentication.js";
 import { projectCurrentLegalAcceptance } from "./legal-acceptance.js";
@@ -37,7 +42,7 @@ export async function projectLoginMethods(
  */
 export async function issueInfluenceSessionFromSnapshot(
   snapshot: CloudUserAuthSnapshot,
-  options?: { authenticatedAt?: number },
+  options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   const legal = projectSnapshotLegalAcceptance(snapshot);
   const token = await createSessionToken(snapshot.userId, {
@@ -70,6 +75,7 @@ export async function issueInfluenceSessionFromSnapshot(
       permissions: snapshot.permissions,
       loginMethods: snapshot.loginMethods,
       legal,
+      analyticsPreference: projectSnapshotAnalyticsPreference(snapshot, options?.requestUserAgent),
     },
   };
 }
@@ -81,13 +87,25 @@ export async function issueInfluenceSessionFromSnapshot(
 export async function issueInfluenceSession(
   db: SessionProjectionDB,
   user: AuthenticatedAccount,
-  options?: { authenticatedAt?: number },
+  options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   await bootstrapSysop(db);
-  const [resolved, loginMethods, legal] = await Promise.all([
+  const [resolved, loginMethods, legal, [analyticsPref]] = await Promise.all([
     getPermissionsForUser(db, user.id),
     projectLoginMethods(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
+    db
+      .select({
+        analytics: schema.userAnalyticsPreferences.analytics,
+        advertising: schema.userAnalyticsPreferences.advertising,
+        analyticsExplicit: schema.userAnalyticsPreferences.analyticsExplicit,
+        advertisingExplicit: schema.userAnalyticsPreferences.advertisingExplicit,
+        updatedAt: schema.userAnalyticsPreferences.updatedAt,
+        webUserAgent: schema.userAnalyticsPreferences.webUserAgent,
+      })
+      .from(schema.userAnalyticsPreferences)
+      .where(eq(schema.userAnalyticsPreferences.userId, user.id))
+      .limit(1),
   ]);
   const token = await createSessionToken(user.id, {
     ...resolved,
@@ -102,6 +120,22 @@ export async function issueInfluenceSession(
       : {}),
   });
 
+  const analyticsPreference: PublicAnalyticsPreference | null = analyticsPref
+    ? {
+      analytics: analyticsPref.analytics === true,
+      advertising: analyticsPref.advertising === true,
+      version: analyticsPref.updatedAt,
+      analyticsExplicit: analyticsPref.analyticsExplicit === true,
+      advertisingExplicit: analyticsPref.advertisingExplicit === true,
+      ...(options?.requestUserAgent !== undefined
+        ? {
+          webUserAgentSynced: analyticsPref.advertising !== true
+            || hashWebUserAgent(analyticsPref.webUserAgent) === hashWebUserAgent(options.requestUserAgent),
+        }
+        : {}),
+    }
+    : null;
+
   return {
     token,
     user: {
@@ -112,6 +146,7 @@ export async function issueInfluenceSession(
       permissions: resolved.permissions,
       loginMethods,
       legal,
+      analyticsPreference,
     },
   };
 }

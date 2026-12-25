@@ -55,6 +55,7 @@ export type AsyncJobKind =
   | "public_projection_refresh"
   | "auth_state_snapshot_sync"
   | "auth_state_owner_learning_sync"
+  | "auth_state_shell_sync"
   | "web_push_delivery"
   | "agent_memory_compaction"
   | "watch_state_flush";
@@ -85,9 +86,15 @@ let customTransport: CloudJobTransport | null = null;
 let customOutboxStore: CloudWakeupOutboxStore | null = null;
 let retryDelaysMs: readonly number[] = [50, 150];
 
+interface PostCommitScope {
+  rootDb?: DrizzleDB;
+  staged: Array<() => Promise<void>>;
+  tasks: Map<string, (db: DrizzleDB) => Promise<void>>;
+}
+
 const memoryWakeupOutbox = new Map<string, PersistedCloudWakeup>();
 const inFlightDispatches = new Set<Promise<void>>();
-const postCommitWakeupStorage = new AsyncLocalStorage<Array<() => Promise<void>>>();
+const postCommitWakeupStorage = new AsyncLocalStorage<PostCommitScope>();
 let lastOpportunisticDrainAt = 0;
 
 export function setCloudJobTransportForTests(transport: CloudJobTransport | null): void {
@@ -315,19 +322,41 @@ function trackDispatch(promise: Promise<void>): void {
 }
 
 /**
- * Buffers all `fireAndForgetAsyncJob` / `fireAndForgetDiscordRoleSync` calls made
- * inside a database transaction and dispatches them only after the outer
- * transaction commits (discarding buffered wakeups on rollback).
+ * Buffers all `fireAndForgetAsyncJob` / `fireAndForgetDiscordRoleSync` calls
+ * and deduplicated post-commit database sync tasks made inside a database
+ * transaction, dispatching them only after the outer transaction commits
+ * (discarding buffered entries on rollback).
  */
-export async function withPostCommitCloudWakeups<T>(fn: () => Promise<T>): Promise<T> {
+export async function withPostCommitCloudWakeups<T>(
+  fn: () => Promise<T>,
+  rootDb?: DrizzleDB,
+): Promise<T> {
   const existing = postCommitWakeupStorage.getStore();
   if (existing) {
     return withNestedCloudWakeupScope(fn);
   }
-  const staged: Array<() => Promise<void>> = [];
-  const result = await postCommitWakeupStorage.run(staged, fn);
-  if (staged.length > 0) {
-    const flushPromise = Promise.all(staged.map((run) => run())).then(() => undefined);
+  const scope: PostCommitScope = {
+    rootDb,
+    staged: [],
+    tasks: new Map(),
+  };
+  const result = await postCommitWakeupStorage.run(scope, fn);
+  const runners: Array<() => Promise<void>> = [...scope.staged];
+  if (scope.rootDb && scope.tasks.size > 0) {
+    const dbForTasks = scope.rootDb;
+    for (const [taskKey, task] of scope.tasks.entries()) {
+      runners.push(() =>
+        task(dbForTasks).catch((error) => {
+          console.error(
+            `[post-commit-task] Best-effort post-commit task failed (${taskKey}):`,
+            error instanceof Error ? error.message : error,
+          );
+        }),
+      );
+    }
+  }
+  if (runners.length > 0) {
+    const flushPromise = Promise.all(runners.map((run) => run())).then(() => undefined);
     trackDispatch(flushPromise);
     await flushPromise;
   }
@@ -335,19 +364,47 @@ export async function withPostCommitCloudWakeups<T>(fn: () => Promise<T>): Promi
 }
 
 /**
- * Isolates wakeups buffered inside a nested savepoint (`tx.transaction(...)`) so
- * a savepoint rollback discards its staged wakeups while a savepoint commit
- * promotes them to the enclosing transaction's buffer.
+ * Isolates wakeups and post-commit tasks buffered inside a nested savepoint
+ * (`tx.transaction(...)`) so a savepoint rollback discards its staged entries
+ * while a savepoint commit promotes them to the enclosing transaction's buffer.
  */
 export async function withNestedCloudWakeupScope<T>(fn: () => Promise<T>): Promise<T> {
   const parent = postCommitWakeupStorage.getStore();
   if (!parent) {
     return withPostCommitCloudWakeups(fn);
   }
-  const nested: Array<() => Promise<void>> = [];
+  const nested: PostCommitScope = {
+    rootDb: parent.rootDb,
+    staged: [],
+    tasks: new Map(),
+  };
   const result = await postCommitWakeupStorage.run(nested, fn);
-  parent.push(...nested);
+  parent.staged.push(...nested.staged);
+  for (const [key, task] of nested.tasks.entries()) {
+    parent.tasks.set(key, task);
+  }
   return result;
+}
+
+/**
+ * Registers a deduplicated post-commit callback if currently executing inside
+ * a `db.transaction(...)` scope with a root `DrizzleDB`. Returns `true` when
+ * buffered for post-commit execution, or `false` when called outside a
+ * transaction so the caller can execute immediately.
+ */
+export function registerPostCommitDbTask(
+  dedupeKey: string,
+  fn: (db: DrizzleDB) => Promise<void>,
+): boolean {
+  const scope = postCommitWakeupStorage.getStore();
+  if (!scope?.rootDb) return false;
+  scope.tasks.set(dedupeKey, fn);
+  return true;
+}
+
+/** Tracks an out-of-band best-effort promise so Lambda awaits it before freezing. */
+export function trackCloudSideEffect(promise: Promise<void>): void {
+  trackDispatch(promise);
 }
 
 async function sendWithRetryOrPersist(
@@ -760,7 +817,7 @@ export function fireAndForgetAsyncJob(
 
   const txBuffer = postCommitWakeupStorage.getStore();
   if (txBuffer) {
-    txBuffer.push(execute);
+    txBuffer.staged.push(execute);
     return;
   }
   trackDispatch(execute());
@@ -790,7 +847,7 @@ export function fireAndForgetDiscordRoleSync(
 
   const txBuffer = postCommitWakeupStorage.getStore();
   if (txBuffer) {
-    txBuffer.push(execute);
+    txBuffer.staged.push(execute);
     return;
   }
   trackDispatch(execute());
@@ -842,9 +899,9 @@ export function fireAndForgetDiscordAnnouncement(
       env,
     );
 
-  const txBuffer = postCommitWakeupStorage.getStore();
-  if (txBuffer) {
-    txBuffer.push(execute);
+  const txScope = postCommitWakeupStorage.getStore();
+  if (txScope) {
+    txScope.staged.push(execute);
     return;
   }
   trackDispatch(execute());

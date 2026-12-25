@@ -18,6 +18,7 @@ import {
 } from "./house-credits.js";
 import { enqueueStripeSubscriptionCancellationInTransaction } from "./account-billing-lifecycle.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 
 export const STRIPE_API_VERSION = "2026-11-18.endive" as const;
 export const STRIPE_INTEGRATION_IDENTIFIER = "hosted_web_0001" as const;
@@ -315,12 +316,12 @@ export async function readActiveCompPass(
   return activeComp ?? null;
 }
 
-export async function hasActiveGameMasterSubscription(
+export async function readGameMasterPassStatus(
   db: Pick<DrizzleDB, "select">,
   userId: string,
   mode: StripeMode = resolveStripeRuntimeConfig().mode,
-): Promise<boolean> {
-  const nowIso = new Date().toISOString();
+  nowIso: string = new Date().toISOString(),
+): Promise<{ active: boolean; compPassExpiresAtMs: number | null }> {
   const [[activeSub], activeComp] = await Promise.all([
     db
       .select({
@@ -346,9 +347,25 @@ export async function hasActiveGameMasterSubscription(
     activeSub?.planId !== UNRECOGNIZED_SUBSCRIPTION_PLAN_ID &&
     isSubscriptionEntitled(activeSub?.status)
   ) {
-    return true;
+    return { active: true, compPassExpiresAtMs: null };
   }
-  return Boolean(activeComp);
+  if (activeComp) {
+    const expiresAtMs = Date.parse(normalizeCompTimestamp(activeComp.expiresAt));
+    return {
+      active: true,
+      compPassExpiresAtMs: Number.isFinite(expiresAtMs) ? expiresAtMs : null,
+    };
+  }
+  return { active: false, compPassExpiresAtMs: null };
+}
+
+export async function hasActiveGameMasterSubscription(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  mode: StripeMode = resolveStripeRuntimeConfig().mode,
+): Promise<boolean> {
+  const status = await readGameMasterPassStatus(db, userId, mode);
+  return status.active;
 }
 
 export async function grantAdminCompPass(
@@ -530,6 +547,7 @@ export async function grantAdminCompPass(
     }
 
     const wallet = await readHouseCreditWallet(tx, userId);
+    await syncUserOwnerLearningBestEffort(tx, userId);
     return {
       applied: true,
       compPass: mapSafeCompPass(created),
@@ -642,6 +660,9 @@ export async function revokeAdminCompPass(
       )
       .returning({ id: schema.billingCompPasses.id });
 
+    if (revoked.length > 0) {
+      await syncUserOwnerLearningBestEffort(tx, userId);
+    }
     return {
       revokedCount: revoked.length,
       revokedAt: revoked.length > 0 ? nowIso : null,
@@ -2480,6 +2501,7 @@ async function syncFreshSubscriptionInTx(
         updatedAt: now,
       },
     });
+  await syncUserOwnerLearningBestEffort(tx, userId);
 
   // If this subscription reached terminal `canceled` and the user has no other
   // active/trialing subscription in this mode, expire unused monthly allowance

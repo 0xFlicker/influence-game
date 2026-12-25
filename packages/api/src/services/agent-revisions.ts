@@ -15,6 +15,7 @@ import {
   recalibrateRatingForRevision,
   type EffectiveAgentRuntimeSnapshot,
 } from "./revision-policy.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 
 type DrizzleTransaction = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -100,6 +101,9 @@ export async function ensureActiveAgentRevisionInTransaction(
     if (profileState.currentRevisionId !== current.id) {
       await tx.update(schema.agentProfiles).set({ currentRevisionId: current.id })
         .where(eq(schema.agentProfiles.id, input.profile.id));
+      if (profileState.userId) {
+        await syncUserOwnerLearningBestEffort(tx, profileState.userId);
+      }
     }
     return { revision: current, created: false, ratingRecalibrated: false };
   }
@@ -114,6 +118,9 @@ export async function ensureActiveAgentRevisionInTransaction(
   const created = true;
   await tx.update(schema.agentProfiles).set({ currentRevisionId: revision.id })
     .where(eq(schema.agentProfiles.id, input.profile.id));
+  if (profileState.userId) {
+    await syncUserOwnerLearningBestEffort(tx, profileState.userId);
+  }
 
   const currentRating = (await tx
     .select()
@@ -231,7 +238,7 @@ async function lockAndLoadRevisionState(
   tx: DrizzleTransaction,
   agentProfileId: string,
 ): Promise<{
-  profileState: Pick<typeof schema.agentProfiles.$inferSelect, "currentRevisionId">;
+  profileState: Pick<typeof schema.agentProfiles.$inferSelect, "currentRevisionId" | "userId">;
   pointedCurrent: Hydrated<typeof schema.agentRevisions.$inferSelect> | undefined;
   latest: Hydrated<typeof schema.agentRevisions.$inferSelect> | undefined;
 }> {
@@ -242,7 +249,10 @@ async function lockAndLoadRevisionState(
     FOR UPDATE
   `);
 
-  const profileState = (await tx.select({ currentRevisionId: schema.agentProfiles.currentRevisionId })
+  const profileState = (await tx.select({
+    currentRevisionId: schema.agentProfiles.currentRevisionId,
+    userId: schema.agentProfiles.userId,
+  })
     .from(schema.agentProfiles)
     .where(eq(schema.agentProfiles.id, agentProfileId))
     .limit(1))[0];

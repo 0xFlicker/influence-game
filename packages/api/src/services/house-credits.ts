@@ -11,6 +11,7 @@ import { schema, type DrizzleDB } from "../db/index.js";
 import type { CreditLedgerEntryType as HouseCreditEntryHint } from "../db/billing-schema.js";
 import { ensureCreditAccount, type CreditAccountRow } from "./credit-metering.js";
 import { isViewerGame } from "./game-visibility.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 
 export type CreditTx = Parameters<Parameters<DrizzleDB["transaction"]>[0]>[0];
 
@@ -754,6 +755,8 @@ export async function grantSubscriptionMonthlyCredits(
     })
     .returning();
 
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
+
   return {
     wallet: toWalletSnapshot(updated!),
     entry: mapLedgerRowForWallet(entry!),
@@ -836,6 +839,8 @@ export async function grantPurchasedCredits(
       createdAt: now,
     })
     .returning();
+
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
 
   return {
     wallet: toWalletSnapshot(updated!),
@@ -1037,6 +1042,8 @@ export async function reconcileRefundedPackCredits(
       })
       .returning();
 
+    await syncUserOwnerLearningBestEffort(tx, input.userId);
+
     return {
       wallet: toWalletSnapshot(updated!),
       entry: mapLedgerRowForWallet(entry!),
@@ -1122,6 +1129,8 @@ export async function reconcileRefundedPackCredits(
       createdAt: now,
     })
     .returning();
+
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
 
   return {
     wallet: toWalletSnapshot(updated!),
@@ -1266,6 +1275,8 @@ export async function expireMonthlyAllowanceOnCancellation(
     })
     .returning();
 
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
+
   return {
     wallet: toWalletSnapshot(updated!),
     entry: mapLedgerRowForWallet(entry!),
@@ -1388,6 +1399,8 @@ export async function reserveHouseCredits(
     purchasedBalanceAfterMillicredits: updated!.purchasedMillicredits,
     createdAt: now,
   });
+
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
 
   return {
     wallet: toWalletSnapshot(updated!),
@@ -1578,6 +1591,8 @@ export async function settleHouseCredits(
     createdAt: now,
   });
 
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
+
   return {
     wallet: toWalletSnapshot(updatedAccount!),
     reservation: settled!,
@@ -1750,6 +1765,8 @@ export async function refundHouseCredits(
     purchasedBalanceAfterMillicredits: updatedAccount!.purchasedMillicredits,
     createdAt: now,
   });
+
+  await syncUserOwnerLearningBestEffort(tx, input.userId);
 
   return {
     wallet: toWalletSnapshot(updatedAccount!),

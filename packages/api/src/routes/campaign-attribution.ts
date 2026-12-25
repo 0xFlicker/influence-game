@@ -17,41 +17,156 @@
 import { Hono } from "hono";
 import { eq } from "drizzle-orm";
 import { uuid } from "@influence/engine/operational-errors";
-import { schema } from "../db/index.js";
+import { isTransientDatabaseWakeError, schema } from "../db/index.js";
 import type { DrizzleDB } from "../db/index.js";
 import { requireAuth, requirePermission, type AuthEnv } from "../middleware/auth.js";
+import {
+  authStateUnavailableResponse,
+  databaseWakingResponse,
+} from "../middleware/database-wake.js";
+import {
+  isCloudAuthStateActive,
+  isDynamoAuthUnavailableError,
+} from "../lib/aws-dynamodb-auth-state.js";
 import { parseJsonBody } from "../lib/parse-json-body.js";
+import {
+  hashAttributionTouch,
+  hashWebUserAgent,
+  syncUserAuthSnapshotToCloud,
+} from "../services/auth-state-sync.js";
 import { getShareAttributionReport } from "../services/share-attribution-report.js";
 import {
   getCampaignReport,
+  isNonDirectTouch,
   retainUserAttribution,
   retainBrowserUserAgent,
   syncAnalyticsPreference,
+  validateCampaignTouch,
 } from "../services/campaign-conversions.js";
 
-export function createCampaignAttributionRoutes(db: DrizzleDB) {
+export interface CampaignAttributionRouteOptions {
+  ensureDatabaseReady?: () => Promise<"warm" | "woken">;
+  onDatabaseWakeFailure?: () => void;
+}
+
+export function createCampaignAttributionRoutes(
+  db: DrizzleDB,
+  options: CampaignAttributionRouteOptions = {},
+) {
   const app = new Hono<AuthEnv>();
 
-  app.post("/api/attribution/retain", requireAuth(db), async (c) => {
+  app.onError((error, c) => {
+    if (isTransientDatabaseWakeError(error)) {
+      options.onDatabaseWakeFailure?.();
+      return databaseWakingResponse(c, error);
+    }
+    if (isDynamoAuthUnavailableError(error)) {
+      return authStateUnavailableResponse(c, error);
+    }
+    throw error;
+  });
+
+  app.post("/api/attribution/retain", requireAuth(db, {
+    ensureDatabaseReady: options.ensureDatabaseReady,
+  }), async (c) => {
     const user = c.get("user");
     const body = await parseJsonBody(c, "POST /api/attribution/retain");
     if (typeof body?.analytics !== "boolean" || typeof body?.advertising !== "boolean" || (body.advertisingExplicit !== undefined && typeof body.advertisingExplicit !== "boolean") || (body.analyticsExplicit !== undefined && typeof body.analyticsExplicit !== "boolean") || (body.explicitChoice !== undefined && typeof body.explicitChoice !== "boolean") || (body.expectedVersion !== undefined && typeof body.expectedVersion !== "string")) {
       return c.json({ error: "analytics and advertising must be booleans; preference metadata must have valid types" }, 400);
     }
+
+    const reqAnalytics = body.analytics === true;
+    const reqExplicitChoice = body.explicitChoice === true;
+    const reqExpectedVersion = typeof body.expectedVersion === "string" ? body.expectedVersion : undefined;
+    const reqAnalyticsExplicit = body.analyticsExplicit === true;
+    const reqAdvertising = body.advertising === true && c.req.header("Sec-GPC") !== "1";
+    const reqAdvertisingExplicit = body.advertisingExplicit === true;
+
+    const requestUa = c.req.header("User-Agent");
+    const requestUaHash = hashWebUserAgent(requestUa);
+    const snapshot = c.get("authSnapshot");
+    const prev = snapshot?.analyticsPreference ?? null;
+    if (isCloudAuthStateActive() && prev && !reqExplicitChoice) {
+      const allowed = reqAnalytics && prev.analytics !== false;
+      const adsAllowed = reqAdvertising && prev.advertising !== false;
+      const versionMatches = reqExpectedVersion === prev.version;
+      const affirmative = allowed && (prev.analyticsExplicit === true || (reqAnalyticsExplicit && versionMatches));
+      const adsAffirmative = adsAllowed && (prev.advertisingExplicit === true || (reqAdvertisingExplicit && versionMatches));
+      const permissionChanged = prev.analytics !== allowed || prev.advertising !== adsAllowed;
+      const explicitFlagsChanged =
+        (prev.analyticsExplicit === true) !== affirmative
+        || (prev.advertisingExplicit === true) !== adsAffirmative;
+      const validFirstTouch = validateCampaignTouch(body.firstTouch);
+      const validLastTouch = validateCampaignTouch(body.lastTouch);
+      const hasNonDirectFirst = isNonDirectTouch(validFirstTouch);
+      const hasNonDirectLast = isNonDirectTouch(validLastTouch);
+      const hasNonDirectTouch = hasNonDirectFirst || hasNonDirectLast;
+      const effectiveLastTouch = hasNonDirectLast ? validLastTouch : (hasNonDirectFirst ? validFirstTouch : null);
+      const incomingLastTouchHash = effectiveLastTouch ? hashAttributionTouch(effectiveLastTouch) : null;
+      const touchAlreadyPersisted = Boolean(
+        incomingLastTouchHash
+        && prev.lastAttributionTouchHash
+        && prev.lastAttributionTouchHash === incomingLastTouchHash,
+      );
+      const needsAttributionWrite =
+        (allowed || adsAllowed)
+        && versionMatches
+        && hasNonDirectTouch
+        && !touchAlreadyPersisted;
+      const uaMatchesSnapshot = prev.webUserAgentHash !== undefined && requestUaHash === prev.webUserAgentHash;
+      const needsUaWrite =
+        adsAllowed
+        && versionMatches
+        && prev.webUserAgentHash !== undefined
+        && !uaMatchesSnapshot;
+      const needsInitialUaCheck = adsAllowed && versionMatches && prev.webUserAgentHash === undefined;
+
+      if (
+        !permissionChanged
+        && !explicitFlagsChanged
+        && !needsAttributionWrite
+        && !needsUaWrite
+        && !needsInitialUaCheck
+      ) {
+        return c.json({
+          analytics: prev.analytics,
+          advertising: prev.advertising,
+          version: prev.version,
+          webUserAgentSynced: !prev.advertising || uaMatchesSnapshot,
+        });
+      }
+    }
+
+    await options.ensureDatabaseReady?.();
     const preference = await db.transaction(async tx => {
       // GPC applies to advertising measurement / sharing, not first-party product analytics.
-      const allowed = await syncAnalyticsPreference(tx, user.id, body.analytics === true, body.explicitChoice === true, typeof body.expectedVersion === "string" ? body.expectedVersion : undefined, body.analyticsExplicit === true, body.advertising === true && c.req.header("Sec-GPC") !== "1", body.advertisingExplicit === true);
+      const allowed = await syncAnalyticsPreference(tx, user.id, reqAnalytics, reqExplicitChoice, reqExpectedVersion, reqAnalyticsExplicit, reqAdvertising, reqAdvertisingExplicit);
       const [saved] = await tx.select().from(schema.userAnalyticsPreferences).where(eq(schema.userAnalyticsPreferences.userId, user.id));
+      let effectiveWebUserAgent = saved!.webUserAgent;
       // A delayed touch from before withdrawal cannot reappear after re-enabling.
       // Initial sync returns the version; the next browser write supplies it.
-      if ((allowed || saved!.advertising) && body.expectedVersion === saved!.updatedAt) {
-        await retainBrowserUserAgent(tx, user.id, c.req.header("User-Agent"));
+      if ((allowed || saved!.advertising) && reqExpectedVersion === saved!.updatedAt) {
+        await retainBrowserUserAgent(tx, user.id, requestUa);
+        if (saved!.advertising) {
+          effectiveWebUserAgent = typeof requestUa === "string" && requestUa.length > 0 && requestUa.length <= 1024 && !/[\x00-\x1f\x7f]/.test(requestUa)
+            ? requestUa
+            : null;
+        }
         await retainUserAttribution(tx, {
           userId: user.id, channel: "web", firstTouch: body.firstTouch, lastTouch: body.lastTouch,
         });
       }
-      return { analytics: allowed, advertising: saved!.advertising === true, version: saved!.updatedAt };
+      const adsSaved = saved!.advertising === true;
+      return {
+        analytics: allowed,
+        advertising: adsSaved,
+        version: saved!.updatedAt,
+        webUserAgentSynced: !adsSaved || hashWebUserAgent(effectiveWebUserAgent) === requestUaHash,
+      };
     });
+    if (isCloudAuthStateActive()) {
+      await syncUserAuthSnapshotToCloud(db, user.id);
+    }
     return c.json(preference);
   });
 

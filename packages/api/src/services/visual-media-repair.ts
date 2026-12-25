@@ -11,6 +11,7 @@ import { recordVisualOperationEvent } from "./visual-diagnostics.js";
 import { visualSceneOperationScope, visualUncertainAttemptScope } from "./visual-render-journal.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
 import { refreshPublicProjectionsBestEffort } from "./public-read-projections.js";
+import { syncUserProductionTasksBestEffort } from "./shell-state-sync.js";
 import { readGameVisualImageModel } from "./visual-policy.js";
 import {
   computeFixedVisualSceneMillicredits,
@@ -255,6 +256,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
           localization: { count: visible.length, verifiedParticipantIds: visible, anchors: shots.mode === "scene" ? image!.anchors : [] },
           verificationVersion: "producer-review-v1", createdAt });
         receipt = { accepted: true, code: "reviewed", message: "Review saved. Publish this version when ready.", jobId: id, versionId: id, version };
+        await syncUserProductionTasksBestEffort(tx, operatorId);
       } else {
         if (options.oneAtATime) {
           const [pending] = await tx.select({ id: jobs.id }).from(jobs).where(and(eq(jobs.gameId, gameId), sql`${jobs.status} IN ('queued','rendering','verifying')`)).limit(1);
@@ -474,6 +476,7 @@ export async function controlVisualMedia(db: DrizzleDB, gameId: string, operator
 
         const id = randomUUID(), version = input.expectedVersion + 1;
         await tx.insert(jobs).values(await storeFields({ id, gameId, sceneId: scene.id, version, operatorId, mode: input.action, plan, renderContext, sourceImageId, sourceVersionId, reusePrefix, autoPublishVerified: options.autoPublishVerified ?? false, status: "queued", createdAt: new Date().toISOString() }, {"renderContext":"json-gzip"}));
+        await syncUserProductionTasksBestEffort(tx, operatorId);
         const quote = estimateVisualSceneQuote({
           imageModel: renderContext.imageModel,
           sceneCount: 1,

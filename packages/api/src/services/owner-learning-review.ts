@@ -45,6 +45,7 @@ import {
 } from "./owner-learning-eligibility.js";
 import { createOwnerLearningEvent } from "./owner-learning-events.js";
 import { fireAndForgetAsyncJob } from "./cloud-job-dispatcher.js";
+import { syncUserOwnerLearningBestEffort } from "./shell-state-sync.js";
 import { readMatchNarrativePage } from "./match-narrative-read-model.js";
 import { readAgentMemoryPlaybookSummaryForReview } from "./agent-memory.js";
 
@@ -468,6 +469,7 @@ export async function startOwnerLearningReview(
       analysisTrack: paidAnalysisTrack,
       creditConsumed: eligibleInputs.credit.mode === "metered" && creditQuote.consumesEarnedCredit,
     });
+    await syncUserOwnerLearningBestEffort(tx, input.ownerUserId);
     return {
       status: "started" as const,
       reviewId,

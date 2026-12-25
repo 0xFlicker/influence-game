@@ -266,6 +266,11 @@ export async function runEpisodeJob(db: DrizzleDB, generate = generateEpisodeCop
         gameId: job.gameId,
         views: EPISODE_DEPENDENT_COMPLETED_GAME_VIEWS,
       });
+      const { syncUsersShellStateForGameBestEffort } = await import("./shell-state-sync.js");
+      await syncUsersShellStateForGameBestEffort(db, job.gameId, {
+        ownerLearning: true,
+        productionTasks: true,
+      });
     }
   } catch (error) {
     await db.update(table).set({ status: "failed", failure: error instanceof Error ? error.message : "House naming failed", leaseToken: null, leaseUntil: null, updatedAt: now() }).where(guard);

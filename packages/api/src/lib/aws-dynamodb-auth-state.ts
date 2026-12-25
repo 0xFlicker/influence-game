@@ -21,6 +21,16 @@ export interface CloudUserLoginMethodsSnapshot {
   farcaster: boolean;
 }
 
+export interface CloudUserAnalyticsPreferenceSnapshot {
+  analytics: boolean;
+  advertising: boolean;
+  version: string;
+  analyticsExplicit?: boolean;
+  advertisingExplicit?: boolean;
+  webUserAgentHash?: string | null;
+  lastAttributionTouchHash?: string | null;
+}
+
 export interface CloudUserAuthSnapshot {
   userId: string;
   publicId: string;
@@ -36,11 +46,30 @@ export interface CloudUserAuthSnapshot {
   permissions: string[];
   legalAcceptance: CloudUserLegalSnapshot | null;
   loginMethods: CloudUserLoginMethodsSnapshot;
+  analyticsPreference?: CloudUserAnalyticsPreferenceSnapshot | null;
   /** Tokens issued before this timestamp (ms) are rejected even after an unban. */
   revokedBeforeMs: number;
   updatedAtMs: number;
   /** Strictly monotonic per-user snapshot revision for optimistic concurrency. */
   revision?: number;
+}
+
+export const MAX_SHELL_STATE_PAYLOAD_BYTES = 250_000;
+
+export type CloudShellStateKey =
+  | "meta:moderation-pending-count:v1"
+  | "meta:active-season:v1"
+  | `shell:prod-tasks:${string}`
+  | `shell:next-actions:${string}`
+  | `shell:learning-eligible:${string}`;
+
+export interface CloudShellStateRecord<T = unknown> {
+  pk: CloudShellStateKey;
+  generation: number;
+  dirty: boolean;
+  oversized: boolean;
+  payload: T | null;
+  updatedAtMs: number;
 }
 
 export interface CloudMcpOAuthClient {
@@ -324,6 +353,23 @@ export interface CloudAuthStateTransport {
     ttlEpochSeconds: number,
     reusedTokenHash?: string,
   ): Promise<void>;
+
+  getShellState<T = unknown>(pk: CloudShellStateKey): Promise<CloudShellStateRecord<T> | null>;
+  batchGetShellStates(
+    pks: readonly CloudShellStateKey[],
+  ): Promise<Map<CloudShellStateKey, CloudShellStateRecord<unknown>>>;
+  markShellStateDirty(
+    pk: CloudShellStateKey,
+    nowMs: number,
+    options?: { ttlEpochSeconds?: number },
+  ): Promise<number>;
+  commitShellStateIfGeneration<T = unknown>(
+    pk: CloudShellStateKey,
+    expectedGeneration: number | null,
+    payload: T | null,
+    nowMs: number,
+    options?: { ttlEpochSeconds?: number },
+  ): Promise<boolean>;
 }
 
 const SEED_MARKER_PK = "meta:seeded:v1";
@@ -576,6 +622,21 @@ function overlayWebRefreshToken(item: DynamoItem | undefined): CloudWebRefreshTo
     replacedAtMs: Number.isFinite(replacedAtMs) ? replacedAtMs : null,
     revokedAtMs: Number.isFinite(revokedAtMs) ? revokedAtMs : null,
     reusedAtMs: Number.isFinite(reusedAtMs) ? reusedAtMs : null,
+  };
+}
+
+function overlayShellState<T>(item: DynamoItem | undefined): CloudShellStateRecord<T> | null {
+  const pk = item?.pk?.S;
+  if (!pk) return null;
+  const generation = item?.generation?.N !== undefined ? Number(item.generation.N) : 0;
+  const updatedAtMs = item?.updatedAtMs?.N !== undefined ? Number(item.updatedAtMs.N) : 0;
+  return {
+    pk: pk as CloudShellStateKey,
+    generation: Number.isFinite(generation) ? generation : 0,
+    dirty: item?.dirty?.BOOL === true,
+    oversized: item?.oversized?.BOOL === true,
+    payload: parseJsonPayload<T>(item),
+    updatedAtMs: Number.isFinite(updatedAtMs) ? updatedAtMs : 0,
   };
 }
 
@@ -1538,6 +1599,129 @@ export function createAwsSigV4AuthStateTransport(
         }
       }
     },
+
+    async getShellState<T = unknown>(pk: CloudShellStateKey): Promise<CloudShellStateRecord<T> | null> {
+      const item = await getItem(pk);
+      return overlayShellState<T>(item);
+    },
+
+    async batchGetShellStates(
+      pks: readonly CloudShellStateKey[],
+    ): Promise<Map<CloudShellStateKey, CloudShellStateRecord<unknown>>> {
+      const rawMap = await batchGetItems([...pks]);
+      const out = new Map<CloudShellStateKey, CloudShellStateRecord<unknown>>();
+      for (const [key, item] of rawMap.entries()) {
+        const parsed = overlayShellState<unknown>(item);
+        if (parsed) out.set(key as CloudShellStateKey, parsed);
+      }
+      return out;
+    },
+
+    async markShellStateDirty(
+      pk: CloudShellStateKey,
+      nowMs: number,
+      markOptions?: { ttlEpochSeconds?: number },
+    ): Promise<number> {
+      const ttl = markOptions?.ttlEpochSeconds;
+      const setClauses = ["dirty = :dirty", "updatedAtMs = :nowMs"];
+      const values: Record<string, DynamoAttributeValue> = {
+        ":one": { N: "1" },
+        ":dirty": { BOOL: true },
+        ":nowMs": { N: String(Math.floor(nowMs)) },
+      };
+      const names: Record<string, string> = {};
+      if (ttl !== undefined) {
+        setClauses.push("#ttl = :ttl");
+        names["#ttl"] = "ttl";
+        values[":ttl"] = { N: String(Math.floor(ttl)) };
+      }
+      const res = await ddbRequest<{ Attributes?: DynamoItem }>("UpdateItem", {
+        TableName: config.tableName,
+        Key: { pk: { S: pk } },
+        UpdateExpression: `ADD generation :one SET ${setClauses.join(", ")}`,
+        ...(Object.keys(names).length > 0 ? { ExpressionAttributeNames: names } : {}),
+        ExpressionAttributeValues: values,
+        ReturnValues: "ALL_NEW",
+      });
+      const gen = Number(res.Attributes?.generation?.N ?? 1);
+      return Number.isFinite(gen) ? gen : 1;
+    },
+
+    async commitShellStateIfGeneration<T = unknown>(
+      pk: CloudShellStateKey,
+      expectedGeneration: number | null,
+      payload: T | null,
+      nowMs: number,
+      commitOptions?: { ttlEpochSeconds?: number },
+    ): Promise<boolean> {
+      const serialized = payload === null ? null : JSON.stringify(payload);
+      const oversized = serialized !== null
+        && Buffer.byteLength(serialized, "utf8") > MAX_SHELL_STATE_PAYLOAD_BYTES;
+      const storedPayload = oversized ? null : serialized;
+      const ttl = commitOptions?.ttlEpochSeconds;
+
+      try {
+        if (expectedGeneration === null) {
+          const item: DynamoItem = {
+            pk: { S: pk },
+            generation: { N: "1" },
+            dirty: { BOOL: false },
+            oversized: { BOOL: oversized },
+            updatedAtMs: { N: String(Math.floor(nowMs)) },
+          };
+          if (storedPayload !== null) item.payload = { S: storedPayload };
+          if (ttl !== undefined) item.ttl = { N: String(Math.floor(ttl)) };
+          await ddbRequest("PutItem", {
+            TableName: config.tableName,
+            Item: item,
+            ConditionExpression:
+              "attribute_not_exists(pk) OR (attribute_exists(#ttl) AND #ttl <= :nowSeconds)",
+            ExpressionAttributeNames: { "#ttl": "ttl" },
+            ExpressionAttributeValues: {
+              ":nowSeconds": { N: String(Math.floor(nowMs / 1000)) },
+            },
+          });
+          return true;
+        }
+
+        const setClauses = [
+          "dirty = :dirty",
+          "oversized = :oversized",
+          "updatedAtMs = :nowMs",
+        ];
+        const values: Record<string, DynamoAttributeValue> = {
+          ":expectedGen": { N: String(Math.floor(expectedGeneration)) },
+          ":dirty": { BOOL: false },
+          ":oversized": { BOOL: oversized },
+          ":nowMs": { N: String(Math.floor(nowMs)) },
+        };
+        const names: Record<string, string> = {};
+        if (storedPayload !== null) {
+          setClauses.push("payload = :payload");
+          values[":payload"] = { S: storedPayload };
+        }
+        if (ttl !== undefined) {
+          setClauses.push("#ttl = :ttl");
+          names["#ttl"] = "ttl";
+          values[":ttl"] = { N: String(Math.floor(ttl)) };
+        }
+        const removeClause = storedPayload === null ? " REMOVE payload" : "";
+        await ddbRequest("UpdateItem", {
+          TableName: config.tableName,
+          Key: { pk: { S: pk } },
+          UpdateExpression: `SET ${setClauses.join(", ")}${removeClause}`,
+          ConditionExpression: "attribute_exists(pk) AND generation = :expectedGen",
+          ...(Object.keys(names).length > 0 ? { ExpressionAttributeNames: names } : {}),
+          ExpressionAttributeValues: values,
+        });
+        return true;
+      } catch (error) {
+        if (error instanceof DynamoAuthRequestError && error.isConditionalCheckFailed) {
+          return false;
+        }
+        throw error;
+      }
+    },
   };
 }
 
@@ -1934,6 +2118,81 @@ export function createInMemoryCloudAuthStateTransport(
           );
         }
       }
+    },
+
+    async getShellState<T = unknown>(pk: CloudShellStateKey) {
+      return getLive<CloudShellStateRecord<T>>(pk);
+    },
+
+    async batchGetShellStates(pks) {
+      const out = new Map<CloudShellStateKey, CloudShellStateRecord<unknown>>();
+      for (const pk of pks) {
+        const rec = getLive<CloudShellStateRecord<unknown>>(pk);
+        if (rec) out.set(pk, rec);
+      }
+      return out;
+    },
+
+    async markShellStateDirty(pk, tsMs, markOptions) {
+      const existing = getLive<CloudShellStateRecord<unknown>>(pk);
+      const nextGen = (existing?.generation ?? 0) + 1;
+      const existingEntry = items.get(pk);
+      const next: CloudShellStateRecord<unknown> = {
+        pk,
+        generation: nextGen,
+        dirty: true,
+        oversized: existing?.oversized ?? false,
+        payload: existing?.payload ?? null,
+        updatedAtMs: Math.floor(tsMs),
+      };
+      setLive(pk, next, markOptions?.ttlEpochSeconds ?? existingEntry?.ttlEpochSeconds);
+      return nextGen;
+    },
+
+    async commitShellStateIfGeneration<T = unknown>(
+      pk: CloudShellStateKey,
+      expectedGeneration: number | null,
+      payload: T | null,
+      tsMs: number,
+      commitOptions?: { ttlEpochSeconds?: number },
+    ) {
+      const serialized = payload === null ? null : JSON.stringify(payload);
+      const oversized = serialized !== null
+        && Buffer.byteLength(serialized, "utf8") > MAX_SHELL_STATE_PAYLOAD_BYTES;
+      const existing = getLive<CloudShellStateRecord<unknown>>(pk);
+      if (expectedGeneration === null) {
+        if (existing !== null) return false;
+        setLive(
+          pk,
+          {
+            pk,
+            generation: 1,
+            dirty: false,
+            oversized,
+            payload: oversized ? null : payload,
+            updatedAtMs: Math.floor(tsMs),
+          } satisfies CloudShellStateRecord<T>,
+          commitOptions?.ttlEpochSeconds,
+        );
+        return true;
+      }
+      if (!existing || existing.generation !== expectedGeneration) {
+        return false;
+      }
+      const existingEntry = items.get(pk);
+      setLive(
+        pk,
+        {
+          pk,
+          generation: existing.generation,
+          dirty: false,
+          oversized,
+          payload: oversized ? null : payload,
+          updatedAtMs: Math.floor(tsMs),
+        } satisfies CloudShellStateRecord<T>,
+        commitOptions?.ttlEpochSeconds ?? existingEntry?.ttlEpochSeconds,
+      );
+      return true;
     },
   };
 }

@@ -244,6 +244,12 @@ export function createWerewolfAdminRoutes(db: DrizzleDB) {
         gameId: rows[0]!.id,
         gameSlug: rows[0]!.slug,
       });
+      const { syncUsersShellStateForGameBestEffort } = await import("../services/shell-state-sync.js");
+      await syncUsersShellStateForGameBestEffort(db, rows[0]!.id, {
+        nextActions: true,
+        ownerLearning: true,
+        productionTasks: true,
+      });
       return c.json({ hidden: body.hidden });
     }
     return c.json({ error: "Werewolf game not found" }, 404);
