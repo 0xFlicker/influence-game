@@ -650,9 +650,9 @@ describe("screening policy contracts", () => {
     expect(recoveredProvider.calls).toHaveLength(0);
     expect(recovered).toMatchObject({ status: "incomplete", failureCode: "provider_auth_failed" });
   });
-  test("treats pre-dispatch aborted OIDC auth errors as interrupted rather than provider_auth_failed", async () => {
+  test("pre-dispatch aborted OIDC auth releases unused attempt and requeues cleanly; post-dispatch abort and lease loss preserve safety invariants", async () => {
     await create("Play fairly.");
-    const job = await run({
+    const abortJob = await run({
       async invoke() {
         throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
           beforeProviderDispatch: true,
@@ -660,9 +660,51 @@ describe("screening policy contracts", () => {
         });
       },
     });
-    expect(job).toMatchObject({ status: "incomplete", failureCode: "interrupted" });
+    expect(abortJob).toMatchObject({ status: "pending", failureCode: null, owner: null, leaseUntil: null });
+    expect(await db.select().from(schema.agentScreeningAttempts).where(eq(schema.agentScreeningAttempts.screeningId, abortJob.id))).toHaveLength(0);
+
+    // Next claim completes normally from attempt ordinal 1 without hitting interrupted_dispatch
+    const recoveredProvider = provider(JSON.stringify(clear));
+    const completed = await run(recoveredProvider.impl);
+    expect(completed).toMatchObject({ status: "completed", failureCode: null, recommendation: "no_concern" });
+    expect(recoveredProvider.calls.map(call => call.stage)).toEqual(["moderation", "luna"]);
+
+    // Lease loss during a pre-dispatch abort deletes the unused reservation without hijacking the replacement owner
+    const leased = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Lease Race Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    const [leasedJob] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, leased.profile.latestContentRevisionId!));
+    const claimed = (await claimAgentScreening(db))!;
+    expect(claimed.id).toBe(leasedJob!.id);
+    await executeAgentScreening(db, claimed, {
+      async invoke() {
+        await db.update(schema.agentScreenings).set({ owner: "replacement-owner" }).where(eq(schema.agentScreenings.id, claimed.id));
+        throw new AwsOidcAuthError("Provider authentication aborted before dispatch", {
+          beforeProviderDispatch: true,
+          aborted: true,
+        });
+      },
+    });
+    const [afterLeaseLoss] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.id, claimed.id));
+    expect(afterLeaseLoss).toMatchObject({ status: "running", owner: "replacement-owner", failureCode: null });
+    expect(await db.select().from(schema.agentScreeningAttempts).where(eq(schema.agentScreeningAttempts.screeningId, claimed.id))).toHaveLength(0);
+    await db.update(schema.agentScreenings).set({ status: "completed", owner: null, leaseUntil: null }).where(eq(schema.agentScreenings.id, claimed.id));
+
+    // Aborted OIDC refresh AFTER an initial HTTP 401 dispatch (beforeProviderDispatch: false) preserves uncertainty
+    const postDispatch = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Post Dispatch Abort", personality: "Independent.", creationRequestId: randomUUID() });
+    const postDispatchJob = await run({
+      async invoke() {
+        throw new AwsOidcAuthError("Provider authentication aborted during 401 refresh", {
+          beforeProviderDispatch: false,
+          aborted: true,
+        });
+      },
+    });
+    expect(postDispatchJob).toMatchObject({ status: "incomplete", failureCode: "transport_uncertain" });
+    const postDispatchRead = (await readAgentScreening(db, postDispatch.profile.latestContentRevisionId!))!;
+    expect(postDispatchRead.failureDetail).toBe("Provider authentication aborted during 401 refresh");
+    expect(postDispatchRead.attempts).toHaveLength(1);
+    expect(postDispatchRead.attempts[0]).toMatchObject({ outcome: "failed", errorDetail: "Provider authentication aborted during 401 refresh" });
   });
-  test("surfaces failure details retroactively for legacy transportError payloads and redacts credentials from provider error messages", async () => {
+  test("surfaces failure details retroactively for legacy transportError payloads, redacts free-text secrets, and never logs unexpected worker exception messages", async () => {
     const legacy = await create("Historical transport error.");
     const [legacyJob] = await db.select().from(schema.agentScreenings).where(eq(schema.agentScreenings.contentRevisionId, legacy.profile.latestContentRevisionId!));
     await db.insert(schema.agentScreeningAttempts).values({
@@ -671,17 +713,26 @@ describe("screening policy contracts", () => {
       stage: "moderation",
       ordinal: 1,
       request: await storeJson({ schemaVersion: 1, evidence: { model: "omni-moderation-latest" } }),
-      response: await storeJson({ schemaVersion: 1, evidence: { transportError: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)" } }),
+      response: await storeJson({
+        schemaVersion: 1,
+        evidence: {
+          transportError: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error); x-api-key: rotated-secret access_token=temporary-value",
+        },
+      }),
       outcome: "failed",
     });
     await db.update(schema.agentScreenings).set({ status: "incomplete", failureCode: "transport_uncertain" }).where(eq(schema.agentScreenings.id, legacyJob!.id));
     const legacyRead = (await readAgentScreening(db, legacy.profile.latestContentRevisionId!))!;
     expect(legacyRead.failureCode).toBe("transport_uncertain");
-    expect(legacyRead.failureDetail).toBe("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
+    expect(legacyRead.failureDetail).toContain("OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)");
+    expect(legacyRead.failureDetail).toContain("x-api-key: [REDACTED]");
+    expect(legacyRead.failureDetail).toContain("access_token=[REDACTED]");
+    expect(legacyRead.failureDetail).not.toContain("rotated-secret");
+    expect(legacyRead.failureDetail).not.toContain("temporary-value");
     expect(legacyRead.attempts[0]).toMatchObject({
       httpStatus: null,
       providerCode: null,
-      errorDetail: "OpenAI OIDC token exchange failed (HTTP 401: invalid_request_error)",
+      errorDetail: legacyRead.failureDetail,
     });
 
     const httpErr = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "HTTP Error Agent", personality: "Independent.", creationRequestId: randomUUID() });
@@ -693,7 +744,7 @@ describe("screening policy contracts", () => {
             error: {
               type: "invalid_request_error",
               code: null,
-              message: "Rejected header Authorization: Bearer super-secret-token-xyz on image input",
+              message: "Rejected Authorization: Bearer super-secret-token-xyz key sk-proj-1234567890abcdef123456 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ0ZXN0In0.sig1234567890",
             },
           }),
         };
@@ -701,13 +752,81 @@ describe("screening policy contracts", () => {
     });
     expect(httpJob).toMatchObject({ status: "incomplete", failureCode: "request_error" });
     const httpRead = (await readAgentScreening(db, httpErr.profile.latestContentRevisionId!))!;
-    expect(httpRead.failureDetail).toContain("Bearer [REDACTED]");
-    expect(httpRead.failureDetail).not.toContain("super-secret-token-xyz");
+    expect(httpRead.failureDetail).toBe("Rejected Authorization: [REDACTED] key [REDACTED] jwt [REDACTED]");
     expect(httpRead.attempts[0]).toMatchObject({
       httpStatus: 400,
       providerCode: "invalid_request_error",
       errorDetail: httpRead.failureDetail,
     });
+
+    // Unexpected execution exceptions (e.g., DB/storage errors with sensitive parameters) never log raw exception messages
+    const unexpected = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Unexpected Exception Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    const unexpectedJob = (await claimAgentScreening(db))!;
+    expect(unexpectedJob.contentRevisionId).toBe(unexpected.profile.latestContentRevisionId!);
+    const warnings: unknown[][] = [];
+    const originalWarn = console.warn;
+    console.warn = (...args: unknown[]) => { warnings.push(args); };
+    try {
+      setPayloadObjectStoreForTests({
+        get: key => testPayloadStore.get(key),
+        async putIfAbsent() {
+          throw new Error("insert into agent_screenings values ('secret-user-content', 'db-param-42')");
+        },
+      });
+      await executeAgentScreening(db, unexpectedJob, provider(JSON.stringify(clear)).impl);
+    } finally {
+      console.warn = originalWarn;
+      setPayloadObjectStoreForTests(testPayloadStore);
+    }
+    const serializedWarnings = JSON.stringify(warnings);
+    expect(serializedWarnings).toContain("evidence_or_execution_failed");
+    expect(serializedWarnings).not.toContain("secret-user-content");
+    expect(serializedWarnings).not.toContain("db-param-42");
+  });
+  test("attributes failureDetail only to the terminal attempt, never to superseded retries or post-completion publication failures", async () => {
+    // Mixed attempts: attempt 1 hits 429 rate limit, attempts 2 & 3 return HTTP 200 malformed JSON -> failureCode=malformed_output, failureDetail=null
+    const mixed = await create("Mixed attempts character.");
+    let modCalls = 0;
+    const mixedJob = await run({
+      async invoke(stage) {
+        if (stage === "moderation") {
+          modCalls += 1;
+          if (modCalls === 1) {
+            return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Rate limit hit on attempt 1" } }) };
+          }
+          return { status: 200, body: "{}" };
+        }
+        return luna(JSON.stringify(clear));
+      },
+    });
+    expect(mixedJob).toMatchObject({ status: "incomplete", failureCode: "malformed_output" });
+    const mixedRead = (await readAgentScreening(db, mixed.profile.latestContentRevisionId!))!;
+    expect(mixedRead.failureDetail).toBeNull();
+    expect(mixedRead.attempts).toHaveLength(3);
+    expect(mixedRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, outcome: "retryable", errorDetail: "Rate limit hit on attempt 1" });
+    expect(mixedRead.attempts[2]).toMatchObject({ ordinal: 3, httpStatus: 200, outcome: "retryable", errorDetail: null });
+
+    // Completed screening with a recovered retry followed by a publication failure leaves failureDetail null
+    const pubFail = await createOwnedAgentProfile(db, { ...ctx, bypassRosterLimit: true }, { name: "Publication Conflict Agent", personality: "Independent.", creationRequestId: randomUUID() });
+    let retryCalls = 0;
+    const pubJob = await run({
+      async invoke(stage) {
+        if (stage === "moderation") {
+          retryCalls += 1;
+          if (retryCalls === 1) {
+            return { status: 429, body: JSON.stringify({ error: { code: "rate_limit_exceeded", message: "Transient rate limit before recovery" } }) };
+          }
+          return response(safety);
+        }
+        return luna(JSON.stringify(clear));
+      },
+    });
+    expect(pubJob.status).toBe("completed");
+    await db.update(schema.agentScreenings).set({ failureCode: "publication_roster_conflict" }).where(eq(schema.agentScreenings.id, pubJob.id));
+    const pubRead = (await readAgentScreening(db, pubFail.profile.latestContentRevisionId!))!;
+    expect(pubRead.failureCode).toBe("publication_roster_conflict");
+    expect(pubRead.failureDetail).toBeNull();
+    expect(pubRead.attempts[0]).toMatchObject({ ordinal: 1, httpStatus: 429, errorDetail: "Transient rate limit before recovery" });
   });
   test("malformed moderation responses and provider failures are never clearance", () => {
     for (const value of [{}, { model: "omni", results: [] }, { model: "omni", results: [{ flagged: false, categories: {}, category_scores: {} }] }]) {

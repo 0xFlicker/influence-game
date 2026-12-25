@@ -52,6 +52,24 @@ function retainedResponse(envelope: Record<string, unknown>): ScreeningResponse 
   return { status: evidence.status, body: evidence.body };
 }
 
+class PreDispatchScreeningRequeue extends Error {
+  constructor() {
+    super("pre_dispatch_requeued");
+  }
+}
+
+async function releaseUnusedAttempt(db: DrizzleDB, job: Job, attemptId: string, requeueJob: boolean): Promise<boolean> {
+  return db.transaction(async tx => {
+    await tx.delete(attempts).where(and(eq(attempts.id, attemptId), isNull(attempts.response), isNull(attempts.outcome)));
+    if (!requeueJob) return false;
+    const released = await tx.update(jobs)
+      .set({ status: "pending", owner: null, leaseUntil: null })
+      .where(liveLease(job))
+      .returning({ id: jobs.id });
+    return released.length > 0;
+  });
+}
+
 async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request: Record<string, unknown>, snapshot: Record<string, unknown>, hashes: string[], provider: ScreeningProvider, signal: AbortSignal) {
   // Accepted stages are reused after restart. Unknown dispatches never spend again automatically.
   let [attempt] = await db.select().from(attempts).where(and(eq(attempts.screeningId, job.id), eq(attempts.stage, stage)))
@@ -72,14 +90,28 @@ async function runStage(db: DrizzleDB, job: Job, stage: ScreeningStage, request:
         if (!owned || signal.aborted) throw new ScreeningFailure("lease_lost");
         [attempt] = await tx.insert(attempts).values({ id: randomUUID(), screeningId: job.id, stage, ordinal, request: requestObject }).returning();
       });
-      await assertLease(db, job, signal);
+      try {
+        await assertLease(db, job, signal);
+      } catch (error) {
+        const requeued = await releaseUnusedAttempt(db, job, attempt!.id, signal.aborted);
+        if (requeued) throw new PreDispatchScreeningRequeue();
+        throw error;
+      }
       let response: ScreeningResponse;
       try {
         response = await provider.invoke(stage, request, AbortSignal.any([signal, AbortSignal.timeout(90_000)]));
       } catch (error) {
         if (error instanceof AwsOidcAuthError) {
           if (error.aborted) {
-            throw new ScreeningFailure("interrupted");
+            if (error.beforeProviderDispatch === true) {
+              const requeued = await releaseUnusedAttempt(db, job, attempt!.id, true);
+              if (requeued) throw new PreDispatchScreeningRequeue();
+              throw new ScreeningFailure("lease_lost");
+            }
+            const detail = sanitizeScreeningErrorDetail(error.message) ?? "Provider authentication aborted after dispatch";
+            const evidence = await storeJson(sanitized({ transportError: detail }));
+            await db.update(attempts).set({ response: evidence, outcome: "failed" }).where(and(eq(attempts.id, attempt!.id), isNull(attempts.response)));
+            throw new ScreeningFailure("transport_uncertain", false, detail);
           }
           const detail = sanitizeScreeningErrorDetail(error.message) ?? "Provider authentication failed";
           const evidence = await storeJson(sanitized({
@@ -370,15 +402,22 @@ export async function executeAgentScreening(
     const completedRows = await db.update(jobs).set({ status: "completed", recommendation: refused || safetyFlagged ? "review" : result.recommendation, result: stored, finishedAt: sql`now()`, owner: null, leaseUntil: null, failureCode: null }).where(liveLease(job)).returning({ id: jobs.id });
     finished = completedRows.length > 0;
   } catch (error) {
+    if (error instanceof PreDispatchScreeningRequeue) {
+      console.warn("[agent-screening] Requeued after pre-dispatch cancellation", { screeningId: job.id });
+      return;
+    }
     const failureCode = error instanceof ScreeningFailure ? error.code : "evidence_or_execution_failed";
     const failureDetail = error instanceof ScreeningFailure
       ? sanitizeScreeningErrorDetail(error.detail)
-      : sanitizeScreeningErrorDetail(error instanceof Error ? error.message : null);
+      : null;
     await db.update(jobs).set({ status: "incomplete", failureCode, finishedAt: sql`now()`, owner: null, leaseUntil: null }).where(liveLease(job));
     console.warn("[agent-screening] Assessment incomplete", {
       screeningId: job.id,
       failureCode,
       ...(failureDetail ? { failureDetail } : {}),
+      ...(!(error instanceof ScreeningFailure)
+        ? { errorName: error instanceof Error && error.name ? error.name : "UnknownError" }
+        : {}),
     });
     return;
   }

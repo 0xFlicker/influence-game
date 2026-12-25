@@ -133,13 +133,21 @@ export async function readAgentScreening(db: DrizzleDB, revisionId: string) {
     attempts.map((attempt, index) => [attempt.id, operations[index]!]),
   );
   let failureDetail: string | null = null;
-  if (job.failureCode !== null) {
-    for (let index = orderedAttempts.length - 1; index >= 0; index -= 1) {
-      const operation = operationByAttemptId.get(orderedAttempts[index]!.id);
-      if (operation && operation.outcome !== "accepted" && operation.errorDetail) {
-        failureDetail = operation.errorDetail;
-        break;
-      }
+  if (
+    job.status === "incomplete"
+    && job.failureCode !== null
+    && !job.failureCode.startsWith("publication_")
+    && orderedAttempts.length > 0
+  ) {
+    const terminalOperation = operationByAttemptId.get(
+      orderedAttempts[orderedAttempts.length - 1]!.id,
+    );
+    if (
+      terminalOperation
+      && (terminalOperation.outcome === "failed" || terminalOperation.outcome === "retryable")
+      && terminalOperation.errorDetail
+    ) {
+      failureDetail = terminalOperation.errorDetail;
     }
   }
   return {

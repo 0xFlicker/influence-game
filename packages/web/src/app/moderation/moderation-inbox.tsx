@@ -146,7 +146,7 @@ const SCREENING_FAILURE_SUMMARIES: Record<string, string> = {
   evidence_unavailable: "Submission evidence could not be loaded",
   evidence_or_execution_failed: "Screening failed unexpectedly",
   publication_failed: "Screening finished, but automatic publication failed",
-  publication_roster_conflict: "Screening finished, but roster limit blocked automatic publication",
+  publication_roster_conflict: "Screening finished, but a waiting-game roster conflict blocked automatic publication",
   publication_ancestor_review: "Screening finished, but an earlier revision still requires review",
   publication_reserved_name: "Screening finished, but a reserved name blocked automatic publication",
 };

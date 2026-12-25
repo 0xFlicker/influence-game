@@ -5,13 +5,26 @@ import { COLLUSION_SCREENING_INSTRUCTIONS, COLLUSION_SCREENING_SCHEMA, SCREENING
 import { prepareOwnerLearningDurableValue } from "./owner-learning-failure-evidence.js";
 
 const MAX_SCREENING_ERROR_DETAIL_CHARS = 240;
+const FREE_TEXT_CREDENTIAL_PAIR_RE = /\b(authorization|proxy-authorization|cookie|set-cookie|x-api-key|x-auth-token|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|session[_-]?token|subject[_-]?token|client[_-]?secret|secret[_-]?access[_-]?key|private[_-]?key|signing[_-]?key|password|passwd|secret|token|signature)["']?\s*([=:])\s*(?:(?:Bearer|Basic)\s+)?("[^"]*"|'[^']*'|\[REDACTED\]|[^\s,;}\]]+)/gi;
+const FREE_TEXT_API_KEY_RE = /\b(?:sk|rk|pk|xai)-(?:proj-|ant-|svcacct-|admin-|live-|test-)?[A-Za-z0-9_-]{12,}\b/g;
+const FREE_TEXT_AWS_KEY_ID_RE = /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g;
+const FREE_TEXT_JWT_RE = /\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g;
+const FREE_TEXT_EMAIL_RE = /\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi;
 
 export function sanitizeScreeningErrorDetail(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const parsed = JSON.parse(prepareOwnerLearningDurableValue({ detail: raw }).body) as {
     evidence?: { detail?: unknown };
   };
-  const redacted = typeof parsed.evidence?.detail === "string" ? parsed.evidence.detail : "";
+  let redacted = typeof parsed.evidence?.detail === "string" ? parsed.evidence.detail : "";
+  redacted = redacted
+    .replace(FREE_TEXT_JWT_RE, "[REDACTED]")
+    .replace(FREE_TEXT_API_KEY_RE, "[REDACTED]")
+    .replace(FREE_TEXT_AWS_KEY_ID_RE, "[REDACTED]")
+    .replace(FREE_TEXT_EMAIL_RE, "[REDACTED]")
+    .replace(FREE_TEXT_CREDENTIAL_PAIR_RE, (_match, key: string, sep: string) =>
+      sep === ":" ? `${key}: [REDACTED]` : `${key}=[REDACTED]`,
+    );
   const collapsed = redacted.replace(/\s+/g, " ").trim();
   if (!collapsed) return null;
   return collapsed.length > MAX_SCREENING_ERROR_DETAIL_CHARS
