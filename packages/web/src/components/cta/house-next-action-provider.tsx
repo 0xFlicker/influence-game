@@ -245,7 +245,7 @@ export function HouseNextActionProvider({
       });
   }, [accountId, authenticated]);
 
-  const refreshAccountSignals = useCallback((options?: { force?: boolean }) => {
+  const refreshAccountSignals = useCallback((options?: { force?: boolean; allowFailureRetry?: boolean }) => {
     if (!authenticated || !accountId || !getAuthToken()) {
       return;
     }
@@ -256,8 +256,9 @@ export function HouseNextActionProvider({
       }
       const lastAttempt = lastAccountSignalsAttemptRef.current;
       const hasSucceededForAccount = lastAccountSignalsSuccessRef.current?.ownerId === accountId;
+      const bypassBurstAfterFailure = Boolean(options?.allowFailureRetry && !hasSucceededForAccount);
       if (
-        hasSucceededForAccount
+        !bypassBurstAfterFailure
         && lastAttempt?.ownerId === accountId
         && nowMs - lastAttempt.atMs < SIGNAL_BURST_DEDUPE_MS
       ) {
@@ -318,7 +319,10 @@ export function HouseNextActionProvider({
       // Reserve `force: true` for mutation-driven returns from suppressed routes;
       // ordinary stale navigations respect the in-flight guard while retrying
       // immediately once a failed request has completed.
-      refreshAccountSignals({ force: returningFromSuppressed });
+      refreshAccountSignals({
+        force: returningFromSuppressed,
+        allowFailureRetry: !isFreshForAccount,
+      });
     }
   }, [accountId, authenticated, pathname, refreshAccountSignals]);
 

@@ -1831,6 +1831,21 @@ describe("zero-wake logged-in shell state (PostgreSQL write-through & reconcilia
     expect(adminProdAfterTransfer.tasks.some((t) => t.gameId === audioGameId)).toBe(true);
     expect(getEnsureReadyCalls()).toBe(0);
 
+    // F-016: Non-UUID synthetic audio_track hold targets (e.g. "track-up") succeed cleanly without UUID parse error!
+    await expect(
+      db.transaction(async (tx) => {
+        await reserveCreditHold(tx, {
+          idempotencyKey: `audio_track:track-up:${randomUUID()}`,
+          userId: admin.id,
+          gameId: audioGameId,
+          operationKind: "audio_track",
+          targetId: "track-up",
+          holdMillicredits: 0,
+          isProducer: true,
+        });
+      }),
+    ).resolves.toBeUndefined();
+
     // 6. F-011: Explicit reconcile repairs clean but stale global shell records while respecting concurrent live writes
     const freshTransport = createInMemoryCloudAuthStateTransport();
     setCloudAuthStateTransportForTests(freshTransport);

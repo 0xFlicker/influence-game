@@ -25,6 +25,9 @@ import {
   syncUserOwnerLearningBestEffort,
   syncUserProductionTasksBestEffort,
 } from "./shell-state-sync.js";
+import { isCloudAuthStateActive } from "../lib/aws-dynamodb-auth-state.js";
+
+const UUID_TARGET_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export { STUDIO_SESSION_ID_HEADER };
 
@@ -583,7 +586,7 @@ export async function reserveCreditHold(
     }
 
     let previousAudioOwnerId: string | null = null;
-    if (input.operationKind === "audio_track") {
+    if (input.operationKind === "audio_track" && isCloudAuthStateActive()) {
       const [priorHold] = await tx
         .select({ userId: schema.creditHolds.userId })
         .from(schema.creditHolds)
@@ -595,7 +598,7 @@ export async function reserveCreditHold(
         .limit(1);
       if (priorHold?.userId) {
         previousAudioOwnerId = priorHold.userId;
-      } else {
+      } else if (UUID_TARGET_RE.test(targetId)) {
         const [trackRow] = await tx
           .select({ createdById: schema.gameAudioTracks.createdById })
           .from(schema.gameAudioTracks)

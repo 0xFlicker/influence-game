@@ -484,6 +484,13 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
       await new Promise((r) => setTimeout(r, 20));
     });
 
+    // F-017: Even after a settled failure, auth:session-ready within 2s still respects the burst guard!
+    await act(async () => {
+      dom.dispatchEvent(new dom.Event("auth:session-ready"));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(nextActionsCalls).toBe(1);
+
     // 2. F-010: Because initial fetch failed, navigating within 60s DOES retry and succeed!
     pathname = "/seasons";
     view.rerender(
