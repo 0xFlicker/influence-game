@@ -311,6 +311,7 @@ export function AgentCreateContent({
         quota={rosterQuota.data}
         accountId={account?.id}
         quotaStale={rosterQuota.isError || rosterQuota.isRefetchError}
+        quotaChecking={rosterQuota.isFetching}
         onRefreshQuota={async () => {
           const result = await rosterQuota.refetch();
           if (result.isError) {

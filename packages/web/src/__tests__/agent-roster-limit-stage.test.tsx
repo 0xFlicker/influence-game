@@ -109,6 +109,9 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
   let agentsFixture: SavedAgent[] = [];
   let shouldFailList = false;
   let shouldFailQuota = false;
+  let quotaFetcherOverride:
+    | ((signal?: AbortSignal) => Promise<AgentRosterQuota>)
+    | null = null;
   let quotaPlan: "free" | "game_master" = "free";
   let quotaLimit = 2;
   let deleteHandler: ((id: string) => Promise<{ ok: boolean }>) | null = null;
@@ -147,7 +150,10 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
   const actualBillingApi = await import("@/lib/billing-api");
   mock.module("@/lib/billing-api", () => ({
     ...actualBillingApi,
-    getAgentRosterQuota: async (): Promise<AgentRosterQuota> => {
+    getAgentRosterQuota: async (signal?: AbortSignal): Promise<AgentRosterQuota> => {
+      if (quotaFetcherOverride) {
+        return quotaFetcherOverride(signal);
+      }
       if (shouldFailQuota) {
         throw new Error("Quota service temporarily unavailable");
       }
@@ -219,14 +225,22 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     };
 
     const unitClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
     });
     let user1StandaloneQuotaFetches = 0;
+    let user1NestedChildQuotaFetches = 0;
     let otherUserStandaloneQuotaFetches = 0;
     await unitClient.fetchQuery({
       queryKey: ["agent-roster-quota", "user-1"],
       queryFn: async () => {
         user1StandaloneQuotaFetches += 1;
+        return freeQuota5;
+      },
+    });
+    await unitClient.fetchQuery({
+      queryKey: ["agent-roster-quota", "user-1", "extra"],
+      queryFn: async () => {
+        user1NestedChildQuotaFetches += 1;
         return freeQuota5;
       },
     });
@@ -336,6 +350,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       ).toBeTruthy();
     });
     expect(user1StandaloneQuotaFetches).toBe(2);
+    expect(user1NestedChildQuotaFetches).toBe(1);
     expect(otherUserStandaloneQuotaFetches).toBe(1);
     expect(invalidatedTuples).toContainEqual(["agent-roster-limit-cast", "user-1"]);
     expect(invalidatedTuples).toContainEqual(["agent-collection", "user-1"]);
@@ -356,7 +371,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     };
     agentsFixture = Array.from({ length: 10 }, (_, idx) => makeAgent(idx + 1));
     const overTenClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
     const overTenView = render(
       <QueryClientProvider client={overTenClient}>
@@ -382,7 +397,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     agentsFixture = [1, 2, 3, 4].map((n) => makeAgent(n));
 
     const mobileClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
     const mobileView = render(
       <QueryClientProvider client={mobileClient}>
@@ -443,7 +458,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     deletedIds.length = 0;
 
     const integrationClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
     });
     const otherAccountQuota: AgentRosterQuota = {
       activeCount: 9,
@@ -492,6 +507,9 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     expect(
       integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "other-user"]),
     ).toEqual(otherAccountQuota);
+    expect(
+      integrationClient.getQueryState(["agent-roster-quota", "other-user"])?.isInvalidated,
+    ).toBe(false);
     // At exact 2/2 limit, tooltip accurately promises freeing a slot
     expect(
       parentView.getByLabelText("Archive Competitor 2").getAttribute("title"),
@@ -551,6 +569,140 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     expect(
       integrationClient.getQueryData<AgentRosterQuota>(["agent-roster-quota", "other-user"]),
     ).toEqual(otherAccountQuota);
+    expect(
+      integrationClient.getQueryState(["agent-roster-quota", "other-user"])?.isInvalidated,
+    ).toBe(false);
+
+    await act(async () => {
+      cleanup();
+    });
+
+    // 5b. F-002 interrupted post-archive quota refresh + remount while revalidation is in flight
+    quotaPlan = "free";
+    quotaLimit = 2;
+    agentsFixture = [makeAgent(1), makeAgent(2)];
+    shouldFailQuota = false;
+    quotaFetcherOverride = null;
+    const interruptedClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 60_000 } },
+    });
+    const firstMount = render(
+      <QueryClientProvider client={interruptedClient}>
+        <InfluenceAuthContext.Provider value={authState}>
+          <AgentCreateContent />
+        </InfluenceAuthContext.Provider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(firstMount.getByLabelText("Archive Competitor 2")).toBeTruthy();
+    });
+
+    // Hold post-archive quota refetch open with AbortSignal support, then unmount mid-flight
+    let postArchiveRequestStarted!: () => void;
+    const postArchiveStartedPromise = new Promise<void>((resolve) => {
+      postArchiveRequestStarted = resolve;
+    });
+    quotaFetcherOverride = (signal) =>
+      new Promise<AgentRosterQuota>((_resolve, reject) => {
+        postArchiveRequestStarted();
+        signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+
+    fireEvent.click(firstMount.getByLabelText("Archive Competitor 2"));
+    fireEvent.click(firstMount.getByText("Archive agent"));
+    await postArchiveStartedPromise;
+
+    // Unmount while quota refresh is still pending -> TanStack cancels request and keeps cached blocked quota
+    await act(async () => {
+      firstMount.unmount();
+    });
+
+    // Remount with a held revalidation request -> archive button MUST be disabled while quota is revalidating!
+    let resolveRemountQuota!: (quota: AgentRosterQuota) => void;
+    quotaFetcherOverride = () =>
+      new Promise<AgentRosterQuota>((resolve) => {
+        resolveRemountQuota = resolve;
+      });
+    const remountDuringCheck = render(
+      <QueryClientProvider client={interruptedClient}>
+        <InfluenceAuthContext.Provider value={authState}>
+          <AgentCreateContent />
+        </InfluenceAuthContext.Provider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(remountDuringCheck.getByLabelText("Archive Competitor 1")).toBeTruthy();
+    });
+    expect(
+      (remountDuringCheck.getByLabelText("Archive Competitor 1") as HTMLButtonElement).disabled,
+    ).toBe(true);
+
+    // Once remount quota resolves to 1/2 (canCreate: true), AgentForm unlocks cleanly
+    await act(async () => {
+      resolveRemountQuota({
+        activeCount: 1,
+        limit: 2,
+        remaining: 1,
+        canCreate: true,
+        unlimited: false,
+        planId: "free",
+        grandfatheredOverLimit: false,
+      });
+    });
+    await waitFor(() => {
+      expect(remountDuringCheck.getByTestId("mock-agent-form")).toBeTruthy();
+    });
+    quotaFetcherOverride = null;
+
+    await act(async () => {
+      cleanup();
+    });
+
+    // 5c. F-008: Background quota failure while archive confirmation modal is open surfaces retry inside dialog
+    agentsFixture = [makeAgent(1), makeAgent(2)];
+    shouldFailQuota = false;
+    const modalStaleClient = new QueryClient({
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
+    });
+    const modalStaleView = render(
+      <QueryClientProvider client={modalStaleClient}>
+        <InfluenceAuthContext.Provider value={authState}>
+          <AgentCreateContent />
+        </InfluenceAuthContext.Provider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(modalStaleView.getByLabelText("Archive Competitor 2")).toBeTruthy();
+    });
+    fireEvent.click(modalStaleView.getByLabelText("Archive Competitor 2"));
+    const openConfirmDialog = modalStaleView.getByRole("dialog", { hidden: true });
+    expect(openConfirmDialog.hasAttribute("open")).toBe(true);
+
+    // Trigger a failing background quota refetch while confirmation dialog is open
+    shouldFailQuota = true;
+    await act(async () => {
+      await modalStaleClient.refetchQueries({
+        queryKey: ["agent-roster-quota", "user-1"],
+        exact: true,
+      });
+    });
+    await waitFor(() => {
+      expect(openConfirmDialog.textContent).toMatch(/couldn’t refresh your latest roster quota/i);
+      expect(openConfirmDialog.textContent).toMatch(/Retry quota check/i);
+    });
+    expect(openConfirmDialog.textContent).not.toMatch(/Archive agent/);
+
+    // Clicking "Retry quota check" inside the dialog recovers and closes the stale modal
+    shouldFailQuota = false;
+    const dialogRetryBtn = Array.from(openConfirmDialog.querySelectorAll("button")).find(
+      (btn) => btn.textContent === "Retry quota check",
+    )!;
+    fireEvent.click(dialogRetryBtn);
+    await waitFor(() => {
+      expect(modalStaleView.queryByRole("dialog", { hidden: true })).toBeNull();
+    });
 
     await act(async () => {
       cleanup();
@@ -561,7 +713,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     quotaLimit = 10;
     agentsFixture = Array.from({ length: 10 }, (_, idx) => makeAgent(idx + 1));
     const gmClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
     const gmView = render(
       <QueryClientProvider client={gmClient}>
@@ -595,7 +747,7 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
     // 7. Cast load error & retry state
     shouldFailList = true;
     const errorClient = new QueryClient({
-      defaultOptions: { queries: { retry: false } },
+      defaultOptions: { queries: { retry: false, gcTime: 0 } },
     });
     const errorView = render(
       <QueryClientProvider client={errorClient}>
@@ -630,4 +782,4 @@ test("AgentRosterLimitStage & AgentCreateContent handle pagination, swipe, Escap
       }
     }
   }
-});
+}, 20_000);

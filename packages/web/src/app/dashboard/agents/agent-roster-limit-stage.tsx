@@ -68,11 +68,13 @@ export function AgentRosterLimitStage({
   quota,
   accountId,
   quotaStale = false,
+  quotaChecking = false,
   onRefreshQuota,
 }: {
   quota: AgentRosterQuota;
   accountId?: string | null;
   quotaStale?: boolean;
+  quotaChecking?: boolean;
   onRefreshQuota?: () => Promise<void>;
 }) {
   const queryClient = useQueryClient();
@@ -170,8 +172,8 @@ export function AgentRosterLimitStage({
     );
   }
 
-  async function handleRetryQuotaRefresh() {
-    if (retryingQuotaRefresh) return;
+  async function handleRetryQuotaRefresh(): Promise<boolean> {
+    if (retryingQuotaRefresh) return false;
     setRetryingQuotaRefresh(true);
     try {
       await refreshAuthoritativeQuota();
@@ -180,12 +182,14 @@ export function AgentRosterLimitStage({
         queryClient.invalidateQueries({ queryKey: ["agent-roster-limit-cast", accountId] }),
         queryClient.invalidateQueries({ queryKey: ["agent-collection", accountId] }),
       ]);
+      return true;
     } catch (error) {
       setQuotaRefreshError(
         error instanceof Error
           ? error.message
           : "Could not refresh your roster quota. Retry before archiving another agent.",
       );
+      return false;
     } finally {
       setRetryingQuotaRefresh(false);
     }
@@ -197,8 +201,10 @@ export function AgentRosterLimitStage({
       ? "We couldn’t refresh your latest roster quota. Retry the quota check before archiving another agent."
       : null);
 
+  const archiveBlockedByQuota = Boolean(quotaRecoveryMessage) || quotaChecking;
+
   async function handleConfirmArchive() {
-    if (!archiveTarget || archiving || quotaRecoveryMessage) return;
+    if (!archiveTarget || archiving || archiveBlockedByQuota) return;
     const target = archiveTarget;
     setArchiving(true);
     setArchiveError(null);
@@ -467,14 +473,16 @@ export function AgentRosterLimitStage({
                           <button
                             type="button"
                             className={styles.archiveButton}
-                            disabled={archiving || Boolean(quotaRecoveryMessage)}
+                            disabled={archiving || archiveBlockedByQuota}
                             aria-label={`Archive ${agent.name}`}
                             title={
                               quotaRecoveryMessage
                                 ? "Refresh roster quota before archiving another agent"
-                                : archivesNeededToCreate === 1
-                                  ? `Archive ${agent.name} to free a slot`
-                                  : `Archive ${agent.name}`
+                                : quotaChecking
+                                  ? "Checking latest roster quota…"
+                                  : archivesNeededToCreate === 1
+                                    ? `Archive ${agent.name} to free a slot`
+                                    : `Archive ${agent.name}`
                             }
                             onClick={() => {
                               setArchiveError(null);
@@ -552,9 +560,9 @@ export function AgentRosterLimitStage({
         open={Boolean(archiveTarget)}
         title={archiveTarget ? `Archive ${archiveTarget.name}?` : "Archive agent"}
         className={styles.confirmDialog}
-        dismissible={!archiving}
+        dismissible={!archiving && !retryingQuotaRefresh}
         onClose={() => {
-          if (!archiving) setArchiveTarget(null);
+          if (!archiving && !retryingQuotaRefresh) setArchiveTarget(null);
         }}
         showCloseButton={false}
       >
@@ -565,7 +573,12 @@ export function AgentRosterLimitStage({
               }${upgradeUnlocksAfterArchive ? " (or upgrade)" : ""} before creating a new one.`
             : "Game history is retained. Archiving frees a roster slot immediately."}
         </p>
-        {archiveError && (
+        {quotaRecoveryMessage && (
+          <p role="alert" className={styles.confirmError}>
+            {quotaRecoveryMessage}
+          </p>
+        )}
+        {archiveError && !quotaRecoveryMessage && (
           <p role="alert" className={styles.confirmError}>
             {archiveError}
           </p>
@@ -574,19 +587,38 @@ export function AgentRosterLimitStage({
           <button
             type="button"
             className={styles.confirmCancel}
-            disabled={archiving}
+            disabled={archiving || retryingQuotaRefresh}
             onClick={() => setArchiveTarget(null)}
           >
             Cancel
           </button>
-          <button
-            type="button"
-            className={styles.confirmArchive}
-            disabled={archiving}
-            onClick={() => void handleConfirmArchive()}
-          >
-            {archiving ? "Archiving…" : "Archive agent"}
-          </button>
+          {quotaRecoveryMessage ? (
+            <button
+              type="button"
+              className={styles.confirmArchive}
+              disabled={retryingQuotaRefresh}
+              onClick={() => {
+                void handleRetryQuotaRefresh().then((ok) => {
+                  if (ok) setArchiveTarget(null);
+                });
+              }}
+            >
+              {retryingQuotaRefresh ? "Checking quota…" : "Retry quota check"}
+            </button>
+          ) : (
+            <button
+              type="button"
+              className={styles.confirmArchive}
+              disabled={archiving || quotaChecking}
+              onClick={() => void handleConfirmArchive()}
+            >
+              {archiving
+                ? "Archiving…"
+                : quotaChecking
+                  ? "Checking quota…"
+                  : "Archive agent"}
+            </button>
+          )}
         </div>
       </AgentWorkspacePanel>
     </section>
