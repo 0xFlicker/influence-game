@@ -24,6 +24,10 @@ import {
 } from "@/components/campaigns/season-one-entry";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch } from "@/lib/api";
+import {
+  clearRootScrollPaddingContribution,
+  setRootScrollPaddingContribution,
+} from "@/lib/root-scroll-padding";
 import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import styles from "./homepage.module.css";
 
@@ -256,11 +260,8 @@ export function HomepageAiBar({
     if (!dockEl) return;
     const host = (dockEl.closest("main") as HTMLElement | null) ?? dockEl.parentElement;
     if (!host) return;
-    const prevScrollPaddingBottom =
-      typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
     let lastMeasuredDockHeight = 0;
     let lastPublishedDockHeight = "";
-    let lastPublishedScrollPaddingBottom = "";
     let lastConsentBannerHeightRaw =
       typeof document !== "undefined"
         ? document.documentElement.style.getPropertyValue("--consent-banner-height")
@@ -321,14 +322,11 @@ export function HomepageAiBar({
         dockFlowRef.current = nextFlow;
 
         if (typeof document !== "undefined") {
-          const nextScrollPaddingBottom = `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`;
-          if (
-            lastPublishedScrollPaddingBottom !== nextScrollPaddingBottom
-            || document.documentElement.style.scrollPaddingBottom !== nextScrollPaddingBottom
-          ) {
-            lastPublishedScrollPaddingBottom = nextScrollPaddingBottom;
-            document.documentElement.style.scrollPaddingBottom = nextScrollPaddingBottom;
-          }
+          setRootScrollPaddingContribution(
+            document,
+            "homepage-ai-dock",
+            `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`,
+          );
         }
 
         if (fitsSticky) {
@@ -424,7 +422,7 @@ export function HomepageAiBar({
         window.removeEventListener("resize", onResize);
       }
       if (typeof document !== "undefined") {
-        document.documentElement.style.scrollPaddingBottom = prevScrollPaddingBottom;
+        clearRootScrollPaddingContribution(document, "homepage-ai-dock");
       }
       resizeObserver?.disconnect();
       consentObserver?.disconnect();

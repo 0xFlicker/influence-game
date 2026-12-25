@@ -188,12 +188,14 @@ describe("homepage broadcast revamp contract", () => {
     expect(homeCssSource).not.toContain("stageDrift");
 
     const nextActionDockRule = nextActionCssSource.match(/^\.dock\s*\{[^}]*\}/m)?.[0] ?? "";
+    expect(nextActionDockRule.length).toBeGreaterThan(0);
     expect(nextActionDockRule).not.toContain("backdrop-filter:");
 
     // Scene/beat entrance animations release their promoted layers on completion (`backwards`)
     // and never blank the cast to opacity 0 on scene switches.
     for (const keyframeName of ["actorEnterLeft", "actorEnterRight", "actorEnterCenter"]) {
       const kfBlock = homeCssSource.match(new RegExp(`@keyframes\\s+${keyframeName}\\s*\\{[\\s\\S]*?\\n\\}`))?.[0] ?? "";
+      expect(kfBlock.length).toBeGreaterThan(0);
       expect(kfBlock).not.toMatch(/opacity:\s*0\s*;/);
       expect(homeCssSource).toMatch(new RegExp(`animation:\\s*${keyframeName}\\s+[^;]+\\bbackwards\\s*;`));
     }
@@ -203,6 +205,7 @@ describe("homepage broadcast revamp contract", () => {
     // Live stage backdrop and cast <img> elements decode synchronously so pre-decoded bitmaps paint
     // without an async-decode blank frame on swap.
     expect(stageSource).not.toContain('decoding="async"');
-    expect(stageSource).toContain('decoding="sync"');
+    const syncMatches = stageSource.match(/decoding="sync"/g) ?? [];
+    expect(syncMatches.length).toBe(2);
   });
 });
