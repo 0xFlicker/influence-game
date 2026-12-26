@@ -498,9 +498,86 @@ describe("authenticated public identity session projection", () => {
       emailPassword: true,
       farcaster: false,
     });
+    expect(body.walletOnlyConnection).toBe(false);
     expect(JSON.stringify(body)).not.toContain("did:privy:must-stay-private");
     expect(JSON.stringify(body)).not.toContain("user_must_stay_private");
     expect(JSON.stringify(body)).not.toContain("user_retired_must_stay_private");
+  });
+
+  test("GET /api/auth/me reports walletOnlyConnection true only when a wallet is the sole connection", async () => {
+    const app = new Hono();
+    app.route("/", createAuthRoutes(db));
+
+    // 1. Privy external wallet only (no connected email, no Clerk, no Farcaster) -> true
+    await db.insert(schema.users).values({
+      id: "wallet-only-privy",
+      walletAddress: "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "wallet-only-privy",
+      provider: "privy",
+      providerSubject: "did:privy:wallet-only-privy",
+    });
+
+    // 2. Privy WITH verified email claim and an embedded wallet -> false
+    await db.insert(schema.users).values({
+      id: "privy-email-with-embedded",
+      walletAddress: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "privy-email-with-embedded",
+      provider: "privy",
+      providerSubject: "did:privy:privy-email-with-embedded",
+    });
+    await db.insert(schema.verifiedEmailClaims).values({
+      emailHash: hashAccountEmail("privy-email@example.test"),
+      userId: "privy-email-with-embedded",
+      state: "active",
+    });
+
+    // 3. Legacy Privy email user (legacyEmailHash) with wallet -> false
+    await db.insert(schema.users).values({
+      id: "legacy-email-with-wallet",
+      walletAddress: "0xcccccccccccccccccccccccccccccccccccccccc",
+      legacyEmailHash: hashAccountEmail("legacy-email@example.test"),
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "legacy-email-with-wallet",
+      provider: "privy",
+      providerSubject: "did:privy:legacy-email-with-wallet",
+    });
+
+    // 4. Farcaster user with attached primary EOA -> false
+    await db.insert(schema.users).values({
+      id: "farcaster-with-eoa",
+      walletAddress: "0xdddddddddddddddddddddddddddddddddddddddd",
+      displayName: "Farcaster Player",
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "farcaster-with-eoa",
+      provider: "farcaster",
+      providerSubject: "424242",
+    });
+
+    const cases = [
+      ["wallet-only-privy", true],
+      ["privy-email-with-embedded", false],
+      ["legacy-email-with-wallet", false],
+      ["farcaster-with-eoa", false],
+    ] as const;
+
+    for (const [userId, expected] of cases) {
+      const token = await createSessionToken(userId);
+      const res = await app.request("/api/auth/me", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json() as { walletOnlyConnection: boolean };
+      expect(body.walletOnlyConnection).toBe(expected);
+    }
   });
 
   test("login returns the updated row and retains the resolved user projection", async () => {
@@ -1739,6 +1816,14 @@ describe("managed authentication routes", () => {
     }));
     const influenceToken = await createSessionToken("wallet-owner");
 
+    const beforeLinkMe = await app.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${influenceToken}` },
+    });
+    expect(beforeLinkMe.status).toBe(200);
+    expect(await beforeLinkMe.json()).toMatchObject({
+      walletOnlyConnection: true,
+    });
+
     const expired = await managedRequest(
       app,
       "/api/auth/managed/link",
@@ -1756,7 +1841,21 @@ describe("managed authentication routes", () => {
       influenceToken,
     );
     expect(linked.status).toBe(200);
+    expect(await linked.json()).toMatchObject({
+      user: {
+        id: "wallet-owner",
+        walletOnlyConnection: false,
+      },
+    });
     expect(await db.select().from(schema.authenticationCredentials)).toHaveLength(2);
+
+    const afterLinkMe = await app.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${influenceToken}` },
+    });
+    expect(afterLinkMe.status).toBe(200);
+    expect(await afterLinkMe.json()).toMatchObject({
+      walletOnlyConnection: false,
+    });
   });
 
   test("pending, locked, malformed, oversized, timed-out, and burst requests issue no session", async () => {

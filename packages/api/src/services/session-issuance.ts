@@ -6,6 +6,8 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { createSessionToken } from "../middleware/auth.js";
 import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
 import {
+  computeWalletOnlyConnection,
+  hasConnectedAccountEmail,
   hashWebUserAgent,
   projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
@@ -74,6 +76,7 @@ export async function issueInfluenceSessionFromSnapshot(
       roles: snapshot.roles,
       permissions: snapshot.permissions,
       loginMethods: snapshot.loginMethods,
+      walletOnlyConnection: snapshot.walletOnlyConnection === true,
       legal,
       analyticsPreference: projectSnapshotAnalyticsPreference(snapshot, options?.requestUserAgent),
     },
@@ -90,9 +93,10 @@ export async function issueInfluenceSession(
   options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   await bootstrapSysop(db);
-  const [resolved, loginMethods, legal, [analyticsPref]] = await Promise.all([
+  const [resolved, loginMethods, hasConnectedEmail, legal, [analyticsPref]] = await Promise.all([
     getPermissionsForUser(db, user.id),
     projectLoginMethods(db, user.id),
+    hasConnectedAccountEmail(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
     db
       .select({
@@ -145,6 +149,11 @@ export async function issueInfluenceSession(
       roles: resolved.roles,
       permissions: resolved.permissions,
       loginMethods,
+      walletOnlyConnection: computeWalletOnlyConnection({
+        walletAddress: user.walletAddress,
+        hasConnectedEmail,
+        loginMethods,
+      }),
       legal,
       analyticsPreference,
     },

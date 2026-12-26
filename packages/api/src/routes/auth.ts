@@ -93,6 +93,8 @@ import {
   type CloudUserAuthSnapshot,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
+  computeWalletOnlyConnection,
+  hasConnectedAccountEmail,
   hashWebUserAgent,
   isSnapshotActiveHuman,
   projectSnapshotAnalyticsPreference,
@@ -1197,11 +1199,13 @@ export function createAuthRoutes(
     const requestUaHash = hashWebUserAgent(requestUserAgent);
 
     let loginMethods: CloudUserAuthSnapshot["loginMethods"];
+    let walletOnlyConnection: boolean;
     let legal: ReturnType<typeof projectSnapshotLegalAcceptance>;
     let analyticsPreference: PublicAnalyticsPreference | null;
 
     if (snapshot) {
       loginMethods = snapshot.loginMethods;
+      walletOnlyConnection = snapshot.walletOnlyConnection === true;
       legal = projectSnapshotLegalAcceptance(snapshot);
       try {
         analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(
@@ -1216,8 +1220,9 @@ export function createAuthRoutes(
         throw error;
       }
     } else {
-      const [methods, currentLegal, prefRow] = await Promise.all([
+      const [methods, hasConnectedEmail, currentLegal, prefRow] = await Promise.all([
         projectLoginMethods(db, user.id),
+        hasConnectedAccountEmail(db, user.id),
         projectCurrentLegalAcceptance(db, user.id),
         db
           .select({
@@ -1234,6 +1239,11 @@ export function createAuthRoutes(
           .then((rows) => rows[0] ?? null),
       ]);
       loginMethods = methods;
+      walletOnlyConnection = computeWalletOnlyConnection({
+        walletAddress: user.walletAddress,
+        hasConnectedEmail,
+        loginMethods: methods,
+      });
       legal = currentLegal;
       const initialPref: PublicAnalyticsPreference | null = prefRow
         ? {
@@ -1262,6 +1272,7 @@ export function createAuthRoutes(
       roles,
       permissions,
       loginMethods,
+      walletOnlyConnection,
       legal,
       analyticsPreference,
     });

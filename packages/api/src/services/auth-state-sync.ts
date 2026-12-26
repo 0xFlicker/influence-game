@@ -179,6 +179,52 @@ async function projectLoginMethodsLocal(
   };
 }
 
+export function computeWalletOnlyConnection(input: {
+  walletAddress: string | null;
+  hasConnectedEmail: boolean;
+  loginMethods: {
+    privy: boolean;
+    emailPassword: boolean;
+    farcaster?: boolean;
+  };
+}): boolean {
+  const normalizedWallet = input.walletAddress?.trim().toLowerCase() ?? null;
+  if (!normalizedWallet || normalizedWallet === ZERO_WALLET_ADDRESS) {
+    return false;
+  }
+  return !input.hasConnectedEmail
+    && !input.loginMethods.emailPassword
+    && !input.loginMethods.farcaster;
+}
+
+export async function hasConnectedAccountEmail(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  legacyEmailHash?: string | null,
+): Promise<boolean> {
+  if (legacyEmailHash) return true;
+  const [activeClaim, userRow] = await Promise.all([
+    db
+      .select({ emailHash: schema.verifiedEmailClaims.emailHash })
+      .from(schema.verifiedEmailClaims)
+      .where(and(
+        eq(schema.verifiedEmailClaims.userId, userId),
+        eq(schema.verifiedEmailClaims.state, "active"),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+    legacyEmailHash === undefined
+      ? db
+        .select({ legacyEmailHash: schema.users.legacyEmailHash })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+  return Boolean(activeClaim) || Boolean(userRow?.legacyEmailHash);
+}
+
 export async function loadUserAuthSnapshotFromDb(
   db: Pick<DrizzleDB, "select">,
   userId: string,
@@ -190,6 +236,7 @@ export async function loadUserAuthSnapshotFromDb(
       publicId: schema.users.publicId,
       handle: schema.users.handle,
       walletAddress: schema.users.walletAddress,
+      legacyEmailHash: schema.users.legacyEmailHash,
       displayName: schema.users.displayName,
       createdAt: schema.users.createdAt,
       deletedAt: schema.users.deletedAt,
@@ -200,7 +247,7 @@ export async function loadUserAuthSnapshotFromDb(
 
   if (!user) return null;
 
-  const [[service], rbac, legal, loginMethods, [analyticsPref], [attributionRow]] = await Promise.all([
+  const [[service], rbac, legal, loginMethods, hasConnectedEmail, [analyticsPref], [attributionRow]] = await Promise.all([
     db
       .select({ enabled: schema.servicePrincipals.enabled })
       .from(schema.servicePrincipals)
@@ -208,6 +255,7 @@ export async function loadUserAuthSnapshotFromDb(
     getPermissionsForUser(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
     projectLoginMethodsLocal(db, user.id),
+    hasConnectedAccountEmail(db, user.id, user.legacyEmailHash),
     db
       .select({
         analytics: schema.userAnalyticsPreferences.analytics,
@@ -271,6 +319,11 @@ export async function loadUserAuthSnapshotFromDb(
       }
       : null,
     loginMethods,
+    walletOnlyConnection: computeWalletOnlyConnection({
+      walletAddress: user.walletAddress,
+      hasConnectedEmail,
+      loginMethods,
+    }),
     analyticsPreference,
     revokedBeforeMs,
     updatedAtMs: nowMs,

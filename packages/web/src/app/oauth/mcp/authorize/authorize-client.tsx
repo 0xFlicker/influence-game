@@ -19,6 +19,10 @@ import {
 } from "@/lib/api";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import {
+  resolveHouseAccountDisplay,
+  type HouseAccountDisplay,
+} from "@/lib/account-display";
+import {
   describeMcpOAuthClient,
   parseMcpOAuthSearchParams,
   summarizeRequestedMcpScopes,
@@ -354,10 +358,10 @@ export function McpOAuthAuthorizeClient() {
     }
   }, [selectionScopeKey]);
 
-  const signedInLabel = user?.displayName
-    ?? (user?.handle ? `@${user.handle}` : null)
-    ?? user?.walletAddress
-    ?? null;
+  const accountDisplay = useMemo(
+    () => (user ? resolveHouseAccountDisplay(user, { fallbackLabel: "Your House account" }) : null),
+    [user],
+  );
   const showHeaderAccountBar =
     ready
     && authenticated
@@ -380,8 +384,13 @@ export function McpOAuthAuthorizeClient() {
         <div className={styles.headerRight}>
           {showHeaderAccountBar ? (
             <>
-              {signedInLabel && (
-                <span className={styles.headerUser}>{signedInLabel}</span>
+              {accountDisplay && (
+                <span
+                  className={styles.headerUser}
+                  title={accountDisplay.walletTitle ?? undefined}
+                >
+                  {accountDisplay.primaryName}
+                </span>
               )}
               <button
                 type="button"
@@ -610,9 +619,7 @@ export function McpOAuthAuthorizeClient() {
                   )}
                   onSelectedScopesChange={(scopes) =>
                     setSavedScopeSelection({ key: selectionScopeKey, scopes })}
-                  displayName={user?.displayName}
-                  handle={user?.handle}
-                  walletAddress={user?.walletAddress}
+                  accountDisplay={accountDisplay ?? resolveHouseAccountDisplay(null, { fallbackLabel: "Your House account" })}
                   submitting={submitting}
                   signingOut={signingOut}
                   onSwitchAccount={allowWebsiteAccountSwitch ? handleSignOut : undefined}
@@ -649,11 +656,13 @@ function isProducerAuthorizationRequest(request: McpOAuthAuthorizeRequest): bool
 function ConnectionBridge({
   accountName,
   accountDetail,
+  accountTitle,
   clientName,
   clientDetail,
 }: {
   accountName: string;
   accountDetail: string;
+  accountTitle?: string;
   clientName: string;
   clientDetail: string;
 }) {
@@ -665,7 +674,7 @@ function ConnectionBridge({
           <img src="/logo.png" alt="" />
         </span>
         <span className={styles.bridgeKicker}>The House</span>
-        <strong className={styles.bridgeName}>{accountName}</strong>
+        <strong className={styles.bridgeName} title={accountTitle}>{accountName}</strong>
         <span className={styles.bridgeMeta}>{accountDetail}</span>
       </div>
       <span className={styles.bridgeLink} aria-hidden="true">
@@ -692,9 +701,7 @@ function ConsentDetails({
   clientInfo,
   selectedScopes,
   onSelectedScopesChange,
-  displayName,
-  handle,
-  walletAddress,
+  accountDisplay,
   submitting,
   signingOut,
   onSwitchAccount,
@@ -704,9 +711,7 @@ function ConsentDetails({
   clientInfo: McpOAuthClientDisplay | null;
   selectedScopes: McpOAuthScope[];
   onSelectedScopesChange: (scopes: McpOAuthScope[]) => void;
-  displayName?: string | null;
-  handle?: string | null;
-  walletAddress?: string | null;
+  accountDisplay: HouseAccountDisplay;
   submitting: McpOAuthDecision | null;
   signingOut: boolean;
   onSwitchAccount?: () => void;
@@ -749,15 +754,14 @@ function ConsentDetails({
   }, [onSelectedScopesChange, preview.grantableScopes, selectedScopes]);
 
   const canApprove = selectedScopes.length > 0 && submitting === null && !signingOut;
-  const primaryAccountName = displayName ?? walletAddress ?? "Current user";
-  const showHandle = Boolean(handle && displayName && displayName !== `@${handle}`);
 
   return (
     <div>
       {clientInfo && (
         <ConnectionBridge
-          accountName={primaryAccountName}
-          accountDetail={showHandle ? `@${handle}` : "Active House session"}
+          accountName={accountDisplay.primaryName}
+          accountDetail={accountDisplay.secondaryHandle ?? "Active House session"}
+          accountTitle={accountDisplay.walletTitle ?? undefined}
           clientName={clientInfo.name}
           clientDetail={clientInfo.hostLabel}
         />
@@ -767,14 +771,15 @@ function ConsentDetails({
         <dl className={styles.accountDetails}>
           <div>
             <dt className={styles.detailLabel}>Signed in as</dt>
-            <dd className={styles.detailValue}>
-              {primaryAccountName}
-              {showHandle ? <span className={styles.detailHandle}>@{handle}</span> : null}
+            <dd
+              className={styles.detailValue}
+              title={accountDisplay.walletTitle ?? undefined}
+            >
+              {accountDisplay.primaryName}
+              {accountDisplay.secondaryHandle ? (
+                <span className={styles.detailHandle}>{accountDisplay.secondaryHandle}</span>
+              ) : null}
             </dd>
-          </div>
-          <div>
-            <dt className={styles.detailLabel}>Wallet</dt>
-            <dd className={styles.detailValue}>{walletAddress ?? "No wallet"}</dd>
           </div>
         </dl>
         {onSwitchAccount && (

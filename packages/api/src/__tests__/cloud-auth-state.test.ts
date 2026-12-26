@@ -605,10 +605,29 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     });
     expect(meRes.status).toBe(200);
     expect(meRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    const meBody = await meRes.json() as { id: string; handle: string; loginMethods: { emailPassword: boolean } };
+    const meBody = await meRes.json() as { id: string; handle: string; loginMethods: { emailPassword: boolean }; walletOnlyConnection: boolean };
     expect(meBody.id).toBe(userId);
     expect(meBody.handle).toBe("webuser");
     expect(meBody.loginMethods.emailPassword).toBe(true);
+    expect(meBody.walletOnlyConnection).toBe(false);
+
+    // Wallet-only Privy snapshot surfaces walletOnlyConnection: true at 0 DB queries
+    const walletOnlyId = "user-zero-wake-wallet-only";
+    await transport.putUserSnapshot(makeSnapshot(walletOnlyId, nowMs, {
+      walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
+      loginMethods: { privy: true, emailPassword: false, farcaster: false },
+      walletOnlyConnection: true,
+    }));
+    const walletOnlyJwt = await createSessionToken(walletOnlyId, { roles: ["player"], permissions: [] });
+    const walletOnlyMeRes = await app.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${walletOnlyJwt}` },
+    });
+    expect(walletOnlyMeRes.status).toBe(200);
+    expect(walletOnlyMeRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await walletOnlyMeRes.json()).toMatchObject({
+      id: walletOnlyId,
+      walletOnlyConnection: true,
+    });
 
     // POST /api/auth/refresh -> rotates cookie, 0 DB
     const refresh1 = await app.request(`${TEST_ORIGIN}/api/auth/refresh`, {

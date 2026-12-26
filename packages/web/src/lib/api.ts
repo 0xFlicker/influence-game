@@ -2334,6 +2334,8 @@ export interface AuthMe extends AuthenticatedPublicIdentity {
     emailPassword: boolean;
     farcaster?: boolean;
   };
+  /** True only when a wallet is the user's sole connection (e.g., Privy without a connected email). */
+  walletOnlyConnection?: boolean;
   legal: {
     termsVersion: string;
     privacyVersion: string;
