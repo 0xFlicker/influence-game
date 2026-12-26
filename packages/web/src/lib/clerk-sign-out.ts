@@ -86,6 +86,7 @@ interface InFlightClerkSignOut {
   providerSignOutStarted: boolean;
   trackIncomplete: boolean;
   fullSignOutRequested: boolean;
+  activeFullSignOutWaiters: number;
   timedOut: boolean;
   sessionId?: string;
 }
@@ -181,6 +182,23 @@ function hasRemainingClerkSession(
   if (clerk.session) return true;
   const sessions = clerk.client?.sessions;
   return Boolean(sessions && sessions.length > 0);
+}
+
+function hasClerkSessionId(
+  clerk: Pick<ClerkSignOutTarget, "session" | "client">,
+  sessionId: string,
+): boolean {
+  if (clerk.session?.id === sessionId) return true;
+  const sessions = clerk.client?.sessions;
+  return Boolean(
+    sessions?.some(
+      (entry) =>
+        typeof entry === "object"
+        && entry !== null
+        && "id" in entry
+        && (entry as { id?: unknown }).id === sessionId,
+    ),
+  );
 }
 
 /**
@@ -314,12 +332,45 @@ function finalizeResolvedOperation(
     activeSignOutOperation = null;
   }
   if (activeSignOutOperation !== null) return;
-  if (operation.sessionId && operation.fullSignOutRequested && hasRemainingClerkSession(clerk)) {
-    return;
-  }
+
   if (!operation.sessionId || !hasRemainingClerkSession(clerk)) {
     clearPersistedIncompleteReason();
     setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+    return;
+  }
+
+  // A targeted session sign-out resolved while another Clerk session remains.
+  if (operation.activeFullSignOutWaiters > 0) {
+    // An active full-logout waiter is about to reserve the replacement operation.
+    return;
+  }
+
+  if (operation.fullSignOutRequested) {
+    // A full logout previously timed out waiting on this targeted operation;
+    // sessions still remain, so transition out of inFlight to actionable recovery.
+    writePersistedIncompleteReason("timeout");
+    setClerkSignOutState({
+      status: "incomplete",
+      reason: "timeout",
+      inFlight: false,
+    });
+    return;
+  }
+
+  if (!hasClerkSessionId(clerk, operation.sessionId)) {
+    // Pure targeted sign-out removed its requested session and no full logout is pending.
+    clearPersistedIncompleteReason();
+    setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+    return;
+  }
+
+  if (operation.trackIncomplete || clerkSignOutState.status !== "idle") {
+    writePersistedIncompleteReason("sign_out_failed");
+    setClerkSignOutState({
+      status: "incomplete",
+      reason: "sign_out_failed",
+      inFlight: false,
+    });
   }
 }
 
@@ -407,19 +458,38 @@ export async function signOutClerkInPlace(
     if (activeSignOutOperation) {
       const existing = activeSignOutOperation;
       if (trackIncomplete) existing.trackIncomplete = true;
-      if (wantsFullSignOut) existing.fullSignOutRequested = true;
+      let countedAsFullWaiter = false;
+      if (wantsFullSignOut) {
+        existing.fullSignOutRequested = true;
+        existing.activeFullSignOutWaiters += 1;
+        countedAsFullWaiter = true;
+      }
+      const releaseFullWaiter = () => {
+        if (!countedAsFullWaiter) return;
+        countedAsFullWaiter = false;
+        existing.activeFullSignOutWaiters = Math.max(0, existing.activeFullSignOutWaiters - 1);
+      };
       const wasAlreadyTimedOut = existing.timedOut;
       try {
         const raced = await raceWithTimeout(existing.promise, deadline - Date.now());
         if (raced.timedOut) {
+          releaseFullWaiter();
           handleOperationTimeout(existing);
         }
         const satisfied =
           !hasRemainingClerkSession(clerk)
-          || (Boolean(options?.sessionId) && clerk.session?.id !== options?.sessionId)
+          || (Boolean(options?.sessionId) && !hasClerkSessionId(clerk, options!.sessionId!))
           || (!existing.sessionId && wantsFullSignOut);
+        releaseFullWaiter();
         if (satisfied) {
-          if (activeSignOutOperation === null && (!existing.sessionId || !hasRemainingClerkSession(clerk))) {
+          if (
+            activeSignOutOperation === null
+            && (
+              !existing.sessionId
+              || !hasRemainingClerkSession(clerk)
+              || (Boolean(options?.sessionId) && !existing.fullSignOutRequested && !hasClerkSessionId(clerk, options!.sessionId!))
+            )
+          ) {
             clearPersistedIncompleteReason();
             setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
           }
@@ -429,6 +499,7 @@ export async function signOutClerkInPlace(
         // has sessions remaining: loop back through the shared reservation gate.
         continue;
       } catch (error) {
+        releaseFullWaiter();
         if (
           !wasAlreadyTimedOut
           || retriedAfterTimedOutRejection
@@ -457,6 +528,7 @@ export async function signOutClerkInPlace(
       providerSignOutStarted: false,
       trackIncomplete,
       fullSignOutRequested: wantsFullSignOut,
+      activeFullSignOutWaiters: 0,
       timedOut: false,
       sessionId: options?.sessionId,
     };

@@ -532,6 +532,118 @@ describe("signOutClerkInPlace", () => {
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
   });
 
+  test("clears in-flight timeout state when a late targeted signOut removes its session while another session remains", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    let resolveTargeted!: () => void;
+    const targetedDone = new Promise<void>((resolve) => { resolveTargeted = resolve; });
+    const sessions: Array<{ id: string }> = [{ id: "sess-a" }, { id: "sess-b" }];
+
+    const clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut(callback, options) {
+        expect(options?.sessionId).toBe("sess-a");
+        await targetedDone;
+        sessions.splice(0, 1);
+        clerk.session = sessions[0] ?? null;
+        await callback?.();
+      },
+    };
+
+    await expect(
+      signOutClerkInPlace(clerk, {
+        sessionId: "sess-a",
+        trackIncomplete: false,
+        loadTimeoutMs: 10,
+        totalTimeoutMs: 15,
+      }),
+    ).rejects.toThrow("Clerk sign-out timed out.");
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "timeout",
+      inFlight: true,
+    });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+
+    resolveTargeted();
+    await targetedDone;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    // sess-a is removed and no full logout is pending, so state returns cleanly to idle even with sess-b remaining.
+    expect(clerk.session?.id).toBe("sess-b");
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
+  test("transitions out of inFlight to actionable incomplete recovery if a timed-out full logout joined a targeted signOut that leaves sessions", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    let resolveTargeted!: () => void;
+    const targetedDone = new Promise<void>((resolve) => { resolveTargeted = resolve; });
+    const sessions: Array<{ id: string }> = [{ id: "sess-a" }, { id: "sess-b" }];
+
+    const clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut(callback, options) {
+        if (options?.sessionId === "sess-a") {
+          await targetedDone;
+          sessions.splice(0, 1);
+          clerk.session = sessions[0] ?? null;
+        } else {
+          sessions.length = 0;
+          clerk.session = null;
+        }
+        await callback?.();
+      },
+    };
+
+    const targeted = signOutClerkInPlace(clerk, {
+      sessionId: "sess-a",
+      trackIncomplete: false,
+      loadTimeoutMs: 10,
+      totalTimeoutMs: 15,
+    });
+    const full = signOutClerkInPlace(clerk, {
+      loadTimeoutMs: 10,
+      totalTimeoutMs: 15,
+    });
+
+    const [targetedError, fullError] = await Promise.all([
+      targeted.then(() => null, (error: unknown) => error),
+      full.then(() => null, (error: unknown) => error),
+    ]);
+    expect(targetedError).toBeInstanceOf(Error);
+    expect((targetedError as Error).message).toBe("Clerk sign-out timed out.");
+    expect(fullError).toBeInstanceOf(Error);
+    expect((fullError as Error).message).toBe("Clerk sign-out timed out.");
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "timeout",
+      inFlight: true,
+    });
+
+    // Late targeted completion removes sess-a while sess-b remains; inFlight must drop to false so Finish signing out is actionable.
+    resolveTargeted();
+    await targetedDone;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "timeout",
+      inFlight: false,
+    });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+
+    // Completing the follow-up full sign-out clears sess-b and returns to idle.
+    await signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
   test("omits redirectUrl on non-HTTP(S) URLs while still passing a no-redirect callback", async () => {
     setBrowserUrl("about:blank");
     const clerk = createRealisticClerkDouble();
