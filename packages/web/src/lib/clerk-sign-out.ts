@@ -458,28 +458,34 @@ export function createClerkSignOutController(): ClerkSignOutController {
   ): void {
     if (operation.finalized) return;
     operation.finalized = true;
+    const prevSnapshot = getClerkSignOutState();
     if (activeSignOutOperation === operation) {
       activeSignOutOperation = null;
     }
     if (activeSignOutOperation !== null) return;
 
-    if (!operation.sessionId || !hasRemainingClerkSession(clerk)) {
+    if (!operation.sessionId) {
       clearAllPersistedIncompleteMarkers();
-      setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+      clerkSignOutState = IDLE_CLERK_SIGN_OUT_STATE;
+      if (getClerkSignOutState() !== prevSnapshot) {
+        notify();
+      }
       return;
     }
 
-    // Update ONLY this targeted session's own key; never delete the full-logout
-    // key or any other session's key while other sessions remain.
+    // Targeted session sign-out: update ONLY this targeted session's own key;
+    // never delete the full-logout key or another session's key even if this
+    // tab's local session list becomes empty (another tab may still hold an
+    // active session or pending sign-out). Unrelated markers are cleared only
+    // by a completed full sign-out or explicit loaded-client reconciliation.
     if (!hasClerkSessionId(clerk, operation.sessionId)) {
       clearPersistedSessionMarker(operation.sessionId);
     } else if (operation.trackIncomplete || clerkSignOutState.status !== "idle") {
       writePersistedSessionMarker(operation.sessionId, "sign_out_failed");
     }
 
-    // A targeted session sign-out resolved while another Clerk session remains.
     if (operation.activeFullSignOutWaiters > 0) {
-      // An active full-logout waiter is about to reserve the replacement operation.
+      // An active full-logout waiter is about to reserve the replacement full sign-out.
       return;
     }
 
@@ -487,17 +493,10 @@ export function createClerkSignOutController(): ClerkSignOutController {
       writePersistedFullMarker(outstandingFullSignOutReason() ?? "timeout");
     }
 
-    const remaining = outstandingIncompleteReason();
-    if (remaining !== null) {
-      setClerkSignOutState({
-        status: "incomplete",
-        reason: remaining,
-        inFlight: false,
-      });
-      return;
+    clerkSignOutState = IDLE_CLERK_SIGN_OUT_STATE;
+    if (getClerkSignOutState() !== prevSnapshot) {
+      notify();
     }
-
-    setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
   }
 
   function finalizeRejectedOperation(
@@ -506,6 +505,7 @@ export function createClerkSignOutController(): ClerkSignOutController {
   ): void {
     if (operation.finalized) return;
     operation.finalized = true;
+    const prevSnapshot = getClerkSignOutState();
     if (activeSignOutOperation === operation) {
       activeSignOutOperation = null;
     }
@@ -516,11 +516,10 @@ export function createClerkSignOutController(): ClerkSignOutController {
       const markerSessionId =
         operation.fullSignOutRequested ? undefined : operation.sessionId;
       writePersistedIncompleteMarker(reason, markerSessionId);
-      setClerkSignOutState({
-        status: "incomplete",
-        reason,
-        inFlight: false,
-      });
+      clerkSignOutState = IDLE_CLERK_SIGN_OUT_STATE;
+      if (getClerkSignOutState() !== prevSnapshot) {
+        notify();
+      }
     }
   }
 
@@ -534,15 +533,23 @@ export function createClerkSignOutController(): ClerkSignOutController {
       operation.trackIncomplete = true;
     }
     if (operation.trackIncomplete && activeSignOutOperation === operation) {
+      const prevSnapshot = getClerkSignOutState();
       const reason: ClerkSignOutFailureReason = inFlight ? "timeout" : "load_timeout";
       const markerSessionId =
         operation.fullSignOutRequested ? undefined : operation.sessionId;
       writePersistedIncompleteMarker(reason, markerSessionId);
-      setClerkSignOutState({
-        status: "incomplete",
-        reason,
-        inFlight,
-      });
+      if (inFlight) {
+        setClerkSignOutState({
+          status: "incomplete",
+          reason,
+          inFlight: true,
+        });
+      } else {
+        clerkSignOutState = IDLE_CLERK_SIGN_OUT_STATE;
+        if (getClerkSignOutState() !== prevSnapshot) {
+          notify();
+        }
+      }
     }
     throw new Error(
       inFlight
@@ -598,12 +605,18 @@ export function createClerkSignOutController(): ClerkSignOutController {
             handleOperationTimeout(existing);
           }
           const satisfied =
-            !hasRemainingClerkSession(clerk)
-            || (Boolean(options?.sessionId) && !hasClerkSessionId(clerk, options!.sessionId!))
-            || (!existing.sessionId && wantsFullSignOut);
+            (!existing.sessionId && (wantsFullSignOut || !hasRemainingClerkSession(clerk)))
+            || (Boolean(options?.sessionId) && !hasClerkSessionId(clerk, options!.sessionId!));
           if (satisfied) {
             releaseFullWaiter();
             finalizeResolvedOperation(existing, clerk);
+            if (options?.sessionId && options.sessionId !== existing.sessionId) {
+              const prevSnapshot = getClerkSignOutState();
+              clearPersistedSessionMarker(options.sessionId);
+              if (activeSignOutOperation === null && getClerkSignOutState() !== prevSnapshot) {
+                notify();
+              }
+            }
             return;
           }
           // Ensure the finished operation is cleared from activeSignOutOperation
