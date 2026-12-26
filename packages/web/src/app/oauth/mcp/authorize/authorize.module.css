@@ -383,8 +383,8 @@
 
 .accountDetails {
   margin: 0;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, auto));
+  display: flex;
+  flex-wrap: wrap;
   gap: 10px 28px;
   min-width: 0;
   flex: 1;
@@ -797,7 +797,6 @@
     padding: 20px 16px;
   }
 
-  .accountDetails,
   .debugGrid {
     grid-template-columns: 1fr;
   }

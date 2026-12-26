@@ -22,6 +22,14 @@ const cliSessionClientSource = readFileSync(
   join(import.meta.dir, "../app/auth/cli/cli-session-client.tsx"),
   "utf8",
 );
+const authWrapperSource = readFileSync(
+  join(import.meta.dir, "../components/authentication-wrapper.tsx"),
+  "utf8",
+);
+const authRouteSource = readFileSync(
+  join(import.meta.dir, "../components/authentication-route.tsx"),
+  "utf8",
+);
 
 describe("parseMcpOAuthSearchParams", () => {
   it("parses a complete authorization-code request", () => {
@@ -154,6 +162,15 @@ describe("MCP OAuth authentication boundary", () => {
   it("shares the OAuth theme custom property scope with the CLI authorization surface", () => {
     expect(authorizeStylesSource).toMatch(/\.theme,\s*\.shell\s*\{[\s\S]*--gold-ink:[\s\S]*--ink:[\s\S]*--line-strong:/);
     expect(cliSessionClientSource).toContain("styles.theme");
+  });
+
+  it("removes wallet labels and copy from OAuth authorization and login screens", () => {
+    expect(authorizeClientSource).not.toContain("No wallet");
+    expect(authorizeClientSource).not.toMatch(/>Wallet</);
+    expect(authorizeClientSource).toContain("resolveHouseAccountDisplay");
+    expect(authWrapperSource).not.toMatch(/Privy email or wallet/i);
+    expect(authRouteSource).not.toMatch(/Privy email or wallet/i);
+    expect(authRouteSource).not.toMatch(/or your wallet/i);
   });
 });
 

@@ -1,3 +1,5 @@
+import path from "node:path";
+import { inspectReleaseMigrationFiles } from "../db/migrate.js";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { testUserIdForWallet, grantTestAuthority } from "./rbac-fixtures.js";
 /**
@@ -498,9 +500,313 @@ describe("authenticated public identity session projection", () => {
       emailPassword: true,
       farcaster: false,
     });
+    expect(body.walletOnlyConnection).toBe(false);
+    expect(body.walletOnlyLoginAddress).toBeNull();
     expect(JSON.stringify(body)).not.toContain("did:privy:must-stay-private");
     expect(JSON.stringify(body)).not.toContain("user_must_stay_private");
     expect(JSON.stringify(body)).not.toContain("user_retired_must_stay_private");
+  });
+
+  test("0229 auth credential login wallet migration passes additive release migration checks", () => {
+    expect(
+      inspectReleaseMigrationFiles([
+        path.resolve(import.meta.dir, "../../drizzle/0229_auth_credential_login_wallet.sql"),
+      ]),
+    ).toEqual([]);
+  });
+
+  test("GET /api/auth/me reports walletOnlyConnection true only when a verified external Privy login wallet is the sole connection", async () => {
+    const app = new Hono();
+    app.route("/", createAuthRoutes(db));
+
+    const embedded = "0x1111111111111111111111111111111111111111";
+    const external = "0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    // 1. Privy external wallet only with a distinct embedded product wallet -> true, exposes ONLY external login wallet
+    await db.insert(schema.users).values({
+      id: "wallet-only-privy",
+      walletAddress: embedded,
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "wallet-only-privy",
+      provider: "privy",
+      providerSubject: "did:privy:wallet-only-privy",
+      loginWalletAddress: external,
+    });
+
+    // 2. Privy credential without verified loginWalletAddress (e.g. embedded-only or unverified legacy row) -> fails closed
+    await db.insert(schema.users).values({
+      id: "privy-unverified-wallet",
+      walletAddress: "0x2222222222222222222222222222222222222222",
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "privy-unverified-wallet",
+      provider: "privy",
+      providerSubject: "did:privy:privy-unverified-wallet",
+      loginWalletAddress: null,
+    });
+
+    // 3. Account with stored walletAddress and NO active credentials -> fails closed
+    await db.insert(schema.users).values({
+      id: "no-active-credentials",
+      walletAddress: "0x3333333333333333333333333333333333333333",
+      displayName: null,
+    });
+
+    // 4. Privy WITH verified email claim and a verified loginWalletAddress -> active email claim independently suppresses wallet display
+    await db.insert(schema.users).values({
+      id: "privy-email-with-embedded",
+      walletAddress: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "privy-email-with-embedded",
+      provider: "privy",
+      providerSubject: "did:privy:privy-email-with-embedded",
+      loginWalletAddress: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    });
+    await db.insert(schema.verifiedEmailClaims).values({
+      emailHash: hashAccountEmail("privy-email@example.test"),
+      userId: "privy-email-with-embedded",
+      state: "active",
+    });
+
+    // 5. Legacy Privy email user (legacyEmailHash) with wallet -> legacyEmailHash independently suppresses wallet display
+    await db.insert(schema.users).values({
+      id: "legacy-email-with-wallet",
+      walletAddress: "0xcccccccccccccccccccccccccccccccccccccccc",
+      legacyEmailHash: hashAccountEmail("legacy-email@example.test"),
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      userId: "legacy-email-with-wallet",
+      provider: "privy",
+      providerSubject: "did:privy:legacy-email-with-wallet",
+      loginWalletAddress: "0xcccccccccccccccccccccccccccccccccccccccc",
+    });
+
+    // 6. Privy wallet-only user who also has Farcaster linked -> Farcaster independently suppresses wallet display
+    await db.insert(schema.users).values({
+      id: "farcaster-with-eoa",
+      walletAddress: "0xdddddddddddddddddddddddddddddddddddddddd",
+      displayName: "Farcaster Player",
+    });
+    await db.insert(schema.authenticationCredentials).values([
+      {
+        userId: "farcaster-with-eoa",
+        provider: "privy",
+        providerSubject: "did:privy:farcaster-with-eoa",
+        loginWalletAddress: "0xdddddddddddddddddddddddddddddddddddddddd",
+      },
+      {
+        userId: "farcaster-with-eoa",
+        provider: "farcaster",
+        providerSubject: "424242",
+      },
+    ]);
+
+    const cases: Array<[string, boolean, string | null]> = [
+      ["wallet-only-privy", true, external],
+      ["privy-unverified-wallet", false, null],
+      ["no-active-credentials", false, null],
+      ["privy-email-with-embedded", false, null],
+      ["legacy-email-with-wallet", false, null],
+      ["farcaster-with-eoa", false, null],
+    ];
+
+    for (const [userId, expectedFlag, expectedAddress] of cases) {
+      const token = await createSessionToken(userId);
+      const res = await app.request("/api/auth/me", {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      expect(res.status).toBe(200);
+      const body = await res.json() as {
+        walletOnlyConnection: boolean;
+        walletOnlyLoginAddress: string | null;
+      };
+      expect(body.walletOnlyConnection).toBe(expectedFlag);
+      expect(body.walletOnlyLoginAddress).toBe(expectedAddress);
+    }
+  });
+
+  test("Privy external-wallet login with a distinct embedded wallet records and exposes only the external login wallet", async () => {
+    const embedded = "0x1111111111111111111111111111111111111111";
+    const external = "0x2222222222222222222222222222222222222222";
+    const app = new Hono();
+    app.route("/", createAuthRoutes(db, {
+      verifyPrivyToken: async () => "did:privy:distinct-external",
+      isInviteRequired: async () => false,
+      getPrivyUser: async () => ({
+        id: "did:privy:distinct-external",
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [
+          {
+            type: "wallet",
+            address: embedded,
+            chainType: "ethereum",
+            walletClientType: "privy",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+          {
+            type: "wallet",
+            address: external,
+            chainType: "ethereum",
+            walletClientType: "metamask",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+        ],
+      }),
+    }));
+
+    const loginRes = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: "privy-token",
+        intent: "create_account",
+        turnstileToken: crypto.randomUUID(),
+        ...CURRENT_LEGAL_CONSENT,
+      }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginBody = await loginRes.json() as {
+      token: string;
+      user: {
+        walletAddress: string | null;
+        walletOnlyConnection: boolean;
+        walletOnlyLoginAddress: string | null;
+      };
+    };
+    expect(loginBody.user.walletAddress).toBe(embedded);
+    expect(loginBody.user.walletOnlyConnection).toBe(true);
+    expect(loginBody.user.walletOnlyLoginAddress).toBe(external);
+
+    const meRes = await app.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${loginBody.token}` },
+    });
+    expect(meRes.status).toBe(200);
+    expect(await meRes.json()).toMatchObject({
+      walletAddress: embedded,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: external,
+    });
+
+    // Clearing loginWalletAddress (simulating a pre-migration credential row) fails closed until next Privy sign-in
+    // re-verifies and repopulates loginWalletAddress.
+    await db
+      .update(schema.authenticationCredentials)
+      .set({ loginWalletAddress: null })
+      .where(eq(schema.authenticationCredentials.providerSubject, "did:privy:distinct-external"));
+    const staleMeRes = await app.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${loginBody.token}` },
+    });
+    expect(staleMeRes.status).toBe(200);
+    expect(await staleMeRes.json()).toMatchObject({
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    });
+
+    const reloginRes = await app.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: "privy-token",
+        intent: "sign_in",
+      }),
+    });
+    expect(reloginRes.status).toBe(200);
+    expect(await reloginRes.json()).toMatchObject({
+      user: {
+        walletAddress: embedded,
+        walletOnlyConnection: true,
+        walletOnlyLoginAddress: external,
+      },
+    });
+
+    // F-008: A rejected duplicate create_account presenting a changed external wallet with the same
+    // embedded wallet must not mutate loginWalletAddress in SQL; a subsequent sign_in updates it cleanly.
+    const nextExternal = "0x5555555555555555555555555555555555555555";
+    const rotatedApp = new Hono();
+    rotatedApp.route("/", createAuthRoutes(db, {
+      verifyPrivyToken: async () => "did:privy:distinct-external",
+      isInviteRequired: async () => false,
+      getPrivyUser: async () => ({
+        id: "did:privy:distinct-external",
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [
+          {
+            type: "wallet",
+            address: embedded,
+            chainType: "ethereum",
+            walletClientType: "privy",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+          {
+            type: "wallet",
+            address: nextExternal,
+            chainType: "ethereum",
+            walletClientType: "metamask",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+        ],
+      }),
+    }));
+
+    const duplicateCreateRes = await rotatedApp.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: "privy-token",
+        intent: "create_account",
+        turnstileToken: crypto.randomUUID(),
+        ...CURRENT_LEGAL_CONSENT,
+      }),
+    });
+    expect(duplicateCreateRes.status).toBe(409);
+    expect(await duplicateCreateRes.json()).toMatchObject({
+      code: "ACCOUNT_ALREADY_EXISTS",
+    });
+
+    const unchangedMeRes = await rotatedApp.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${loginBody.token}` },
+    });
+    expect(unchangedMeRes.status).toBe(200);
+    expect(await unchangedMeRes.json()).toMatchObject({
+      walletAddress: embedded,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: external,
+    });
+
+    const rotatedSignInRes = await rotatedApp.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: "privy-token",
+        intent: "sign_in",
+      }),
+    });
+    expect(rotatedSignInRes.status).toBe(200);
+    expect(await rotatedSignInRes.json()).toMatchObject({
+      user: {
+        walletAddress: embedded,
+        walletOnlyConnection: true,
+        walletOnlyLoginAddress: nextExternal,
+      },
+    });
   });
 
   test("login returns the updated row and retains the resolved user projection", async () => {
@@ -1700,6 +2006,7 @@ describe("managed authentication routes", () => {
       userId: "wallet-owner",
       provider: "privy",
       providerSubject: "did:privy:wallet-owner",
+      loginWalletAddress: external,
     });
     const app = new Hono();
     app.route("/", createAuthRoutes(db, {
@@ -1739,6 +2046,15 @@ describe("managed authentication routes", () => {
     }));
     const influenceToken = await createSessionToken("wallet-owner");
 
+    const beforeLinkMe = await app.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${influenceToken}` },
+    });
+    expect(beforeLinkMe.status).toBe(200);
+    expect(await beforeLinkMe.json()).toMatchObject({
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: external,
+    });
+
     const expired = await managedRequest(
       app,
       "/api/auth/managed/link",
@@ -1756,7 +2072,23 @@ describe("managed authentication routes", () => {
       influenceToken,
     );
     expect(linked.status).toBe(200);
+    expect(await linked.json()).toMatchObject({
+      user: {
+        id: "wallet-owner",
+        walletOnlyConnection: false,
+        walletOnlyLoginAddress: null,
+      },
+    });
     expect(await db.select().from(schema.authenticationCredentials)).toHaveLength(2);
+
+    const afterLinkMe = await app.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${influenceToken}` },
+    });
+    expect(afterLinkMe.status).toBe(200);
+    expect(await afterLinkMe.json()).toMatchObject({
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    });
   });
 
   test("pending, locked, malformed, oversized, timed-out, and burst requests issue no session", async () => {

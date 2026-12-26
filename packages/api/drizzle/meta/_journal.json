@@ -1604,6 +1604,13 @@
       "when": 1797671000000,
       "tag": "0228_admin_comp_passes",
       "breakpoints": true
+    },
+    {
+      "idx": 229,
+      "version": "7",
+      "when": 1797672000000,
+      "tag": "0229_auth_credential_login_wallet",
+      "breakpoints": true
     }
   ]
 }

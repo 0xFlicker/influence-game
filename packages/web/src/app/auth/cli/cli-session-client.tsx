@@ -6,6 +6,7 @@ import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
+import { resolveHouseAccountDisplay } from "@/lib/account-display";
 import { apiFetch, ApiError, AUTH_TOKEN_KEY, getAuthToken, type AuthMe } from "@/lib/api";
 import styles from "@/app/oauth/mcp/authorize/authorize.module.css";
 
@@ -37,6 +38,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const busy = phase === "checking" || phase === "sending" || switchTransition !== null || loggingOut;
   const allowWebsiteAuth = !isMiniApp && !suppressWebsiteAuthChrome;
   const allowSignUp = allowWebsiteAuth && MANAGED_AUTH_MODE !== "existing-only" && typeof openCreateAccount === "function";
+  const accountDisplay = resolveHouseAccountDisplay(account, { fallbackLabel: "Your account" });
 
   useEffect(() => () => {
     switchActiveRef.current = false;
@@ -236,11 +238,14 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
                 <img src="/logo.png" alt="" />
               </span>
               <span className={styles.bridgeKicker}>The House</span>
-              <strong className={styles.bridgeName}>
-                {authenticated ? account?.displayName ?? "Your account" : allowSignUp ? "Sign in or create account" : "Sign in"}
+              <strong
+                className={styles.bridgeName}
+                title={authenticated ? accountDisplay.walletTitle ?? undefined : undefined}
+              >
+                {authenticated ? accountDisplay.primaryName : allowSignUp ? "Sign in or create account" : "Sign in"}
               </strong>
               <span className={styles.bridgeMeta}>
-                {authenticated ? "Active session" : "Browser sign-in"}
+                {authenticated ? (accountDisplay.secondaryHandle ?? "Active session") : "Browser sign-in"}
               </span>
             </div>
             <span className={styles.bridgeLink} aria-hidden="true">
@@ -311,7 +316,16 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
               <div className={styles.accountCard}>
                 <div>
                   <span className={styles.detailLabel}>Signed in</span>
-                  <p className={styles.detailValue}>Signed in as {account?.displayName}.</p>
+                  <p
+                    className={styles.detailValue}
+                    title={accountDisplay.walletTitle ?? undefined}
+                  >
+                    Signed in as {accountDisplay.primaryName}
+                    {accountDisplay.secondaryHandle ? (
+                      <span className={styles.detailHandle}>{accountDisplay.secondaryHandle}</span>
+                    ) : null}
+                    .
+                  </p>
                 </div>
                 {allowWebsiteAuth && typeof logout === "function" && (
                   <button

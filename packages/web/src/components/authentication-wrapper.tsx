@@ -678,8 +678,8 @@ function PrivyOnlyEntry({
       </h2>
       <p className="influence-copy text-sm">
         {isCreate
-          ? "Create your House account with Privy email or wallet."
-          : "Sign in to your House account with Privy email or wallet."}
+          ? "Create your House account with Privy."
+          : "Sign in to your House account with Privy."}
       </p>
       {isCreate ? (
         <SignupAvailabilityGate>

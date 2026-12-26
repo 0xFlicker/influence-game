@@ -6,9 +6,13 @@ import { getPermissionsForUser } from "../db/rbac.js";
 import { createSessionToken } from "../middleware/auth.js";
 import type { CloudUserAuthSnapshot } from "../lib/aws-dynamodb-auth-state.js";
 import {
+  computeWalletOnlyConnection,
+  hasConnectedAccountEmail,
   hashWebUserAgent,
+  projectCredentialAuthState,
   projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
+  projectSnapshotWalletOnlyConnection,
   type PublicAnalyticsPreference,
 } from "./auth-state-sync.js";
 import { projectAuthenticatedPublicIdentity } from "./authenticated-public-identity.js";
@@ -74,6 +78,7 @@ export async function issueInfluenceSessionFromSnapshot(
       roles: snapshot.roles,
       permissions: snapshot.permissions,
       loginMethods: snapshot.loginMethods,
+      ...projectSnapshotWalletOnlyConnection(snapshot),
       legal,
       analyticsPreference: projectSnapshotAnalyticsPreference(snapshot, options?.requestUserAgent),
     },
@@ -90,9 +95,10 @@ export async function issueInfluenceSession(
   options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   await bootstrapSysop(db);
-  const [resolved, loginMethods, legal, [analyticsPref]] = await Promise.all([
+  const [resolved, credentialState, hasConnectedEmail, legal, [analyticsPref]] = await Promise.all([
     getPermissionsForUser(db, user.id),
-    projectLoginMethods(db, user.id),
+    projectCredentialAuthState(db, user.id),
+    hasConnectedAccountEmail(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
     db
       .select({
@@ -144,7 +150,12 @@ export async function issueInfluenceSession(
       ...projectAuthenticatedPublicIdentity(user),
       roles: resolved.roles,
       permissions: resolved.permissions,
-      loginMethods,
+      loginMethods: credentialState.loginMethods,
+      ...computeWalletOnlyConnection({
+        privyLoginWallets: credentialState.privyLoginWallets,
+        hasConnectedEmail,
+        loginMethods: credentialState.loginMethods,
+      }),
       legal,
       analyticsPreference,
     },

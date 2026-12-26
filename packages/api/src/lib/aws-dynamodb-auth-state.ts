@@ -46,6 +46,10 @@ export interface CloudUserAuthSnapshot {
   permissions: string[];
   legalAcceptance: CloudUserLegalSnapshot | null;
   loginMethods: CloudUserLoginMethodsSnapshot;
+  /** True only when a verified external login wallet is the account's sole active connection (no connected email, password, or Farcaster). */
+  walletOnlyConnection?: boolean;
+  /** Verified external login wallet address ONLY when `walletOnlyConnection` is true; never an embedded product wallet. */
+  walletOnlyLoginAddress?: string | null;
   analyticsPreference?: CloudUserAnalyticsPreferenceSnapshot | null;
   /** Tokens issued before this timestamp (ms) are rejected even after an unban. */
   revokedBeforeMs: number;

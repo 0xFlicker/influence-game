@@ -5,6 +5,7 @@ import Link from "next/link";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { GameLogo } from "@/components/game-logo";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
+import { resolveHouseAccountDisplay } from "@/lib/account-display";
 import { useAuth } from "@/hooks/use-auth";
 import {
   beginTrackedAccountSwitch,
@@ -574,11 +575,9 @@ export function HouseAccessDenied({
     };
   }, []);
 
-  const signedInLabel =
-    account?.displayName
-    ?? (account?.handle ? `@${account.handle}` : null)
-    ?? account?.walletAddress
-    ?? "Current account";
+  const signedInDisplay = resolveHouseAccountDisplay(account, {
+    fallbackLabel: "Current account",
+  });
 
   async function handleSwitchAccount() {
     if (switchPending) return;
@@ -649,7 +648,12 @@ export function HouseAccessDenied({
             <div className={styles.accountStrip}>
               <div className={styles.accountIdentity}>
                 <span className={styles.accountLabel}>Signed in as</span>
-                <span className={styles.accountValue}>{signedInLabel}</span>
+                <span
+                  className={styles.accountValue}
+                  title={signedInDisplay.walletTitle ?? undefined}
+                >
+                  {signedInDisplay.primaryName}
+                </span>
               </div>
               <button
                 type="button"

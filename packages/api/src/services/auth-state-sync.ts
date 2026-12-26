@@ -160,23 +160,133 @@ export function projectSnapshotMcpCapabilities(snapshot: CloudUserAuthSnapshot |
   };
 }
 
-async function projectLoginMethodsLocal(
+export async function projectCredentialAuthState(
   db: Pick<DrizzleDB, "select">,
   userId: string,
-) {
+): Promise<{
+  loginMethods: {
+    privy: boolean;
+    emailPassword: boolean;
+    farcaster: boolean;
+  };
+  privyLoginWallets: string[];
+}> {
   const credentials = await db
-    .select({ provider: schema.authenticationCredentials.provider })
+    .select({
+      provider: schema.authenticationCredentials.provider,
+      loginWalletAddress: schema.authenticationCredentials.loginWalletAddress,
+    })
     .from(schema.authenticationCredentials)
     .where(and(
       eq(schema.authenticationCredentials.userId, userId),
       isNull(schema.authenticationCredentials.retiredAt),
     ));
   const providers = new Set(credentials.map((credential) => credential.provider));
+  const privyLoginWallets = credentials
+    .filter((credential) => credential.provider === "privy" && typeof credential.loginWalletAddress === "string")
+    .map((credential) => credential.loginWalletAddress!);
   return {
-    privy: providers.has("privy"),
-    emailPassword: providers.has("clerk"),
-    farcaster: providers.has("farcaster"),
+    loginMethods: {
+      privy: providers.has("privy"),
+      emailPassword: providers.has("clerk"),
+      farcaster: providers.has("farcaster"),
+    },
+    privyLoginWallets,
   };
+}
+
+export function computeWalletOnlyConnection(input: {
+  privyLoginWallets: readonly string[];
+  hasConnectedEmail: boolean;
+  loginMethods: {
+    privy: boolean;
+    emailPassword: boolean;
+    farcaster?: boolean;
+  };
+}): {
+  walletOnlyConnection: boolean;
+  walletOnlyLoginAddress: string | null;
+} {
+  if (
+    !input.loginMethods.privy
+    || input.loginMethods.emailPassword
+    || input.loginMethods.farcaster
+    || input.hasConnectedEmail
+  ) {
+    return {
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    };
+  }
+  const normalizedWallets = [...new Set(
+    input.privyLoginWallets
+      .map((address) => address.trim().toLowerCase())
+      .filter((address) => address.length > 0 && address !== ZERO_WALLET_ADDRESS),
+  )];
+  if (normalizedWallets.length !== 1) {
+    return {
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    };
+  }
+  return {
+    walletOnlyConnection: true,
+    walletOnlyLoginAddress: normalizedWallets[0]!,
+  };
+}
+
+export function projectSnapshotWalletOnlyConnection(
+  snapshot: CloudUserAuthSnapshot,
+): {
+  walletOnlyConnection: boolean;
+  walletOnlyLoginAddress: string | null;
+} {
+  const normalized = snapshot.walletOnlyLoginAddress?.trim().toLowerCase() ?? null;
+  if (
+    snapshot.walletOnlyConnection === true
+    && snapshot.loginMethods.privy
+    && !snapshot.loginMethods.emailPassword
+    && !snapshot.loginMethods.farcaster
+    && normalized
+    && normalized !== ZERO_WALLET_ADDRESS
+  ) {
+    return {
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: normalized,
+    };
+  }
+  return {
+    walletOnlyConnection: false,
+    walletOnlyLoginAddress: null,
+  };
+}
+
+export async function hasConnectedAccountEmail(
+  db: Pick<DrizzleDB, "select">,
+  userId: string,
+  legacyEmailHash?: string | null,
+): Promise<boolean> {
+  if (legacyEmailHash) return true;
+  const [activeClaim, userRow] = await Promise.all([
+    db
+      .select({ emailHash: schema.verifiedEmailClaims.emailHash })
+      .from(schema.verifiedEmailClaims)
+      .where(and(
+        eq(schema.verifiedEmailClaims.userId, userId),
+        eq(schema.verifiedEmailClaims.state, "active"),
+      ))
+      .limit(1)
+      .then((rows) => rows[0] ?? null),
+    legacyEmailHash === undefined
+      ? db
+        .select({ legacyEmailHash: schema.users.legacyEmailHash })
+        .from(schema.users)
+        .where(eq(schema.users.id, userId))
+        .limit(1)
+        .then((rows) => rows[0] ?? null)
+      : Promise.resolve(null),
+  ]);
+  return Boolean(activeClaim) || Boolean(userRow?.legacyEmailHash);
 }
 
 export async function loadUserAuthSnapshotFromDb(
@@ -190,6 +300,7 @@ export async function loadUserAuthSnapshotFromDb(
       publicId: schema.users.publicId,
       handle: schema.users.handle,
       walletAddress: schema.users.walletAddress,
+      legacyEmailHash: schema.users.legacyEmailHash,
       displayName: schema.users.displayName,
       createdAt: schema.users.createdAt,
       deletedAt: schema.users.deletedAt,
@@ -200,14 +311,15 @@ export async function loadUserAuthSnapshotFromDb(
 
   if (!user) return null;
 
-  const [[service], rbac, legal, loginMethods, [analyticsPref], [attributionRow]] = await Promise.all([
+  const [[service], rbac, legal, credentialState, hasConnectedEmail, [analyticsPref], [attributionRow]] = await Promise.all([
     db
       .select({ enabled: schema.servicePrincipals.enabled })
       .from(schema.servicePrincipals)
       .where(eq(schema.servicePrincipals.userId, user.id)),
     getPermissionsForUser(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
-    projectLoginMethodsLocal(db, user.id),
+    projectCredentialAuthState(db, user.id),
+    hasConnectedAccountEmail(db, user.id, user.legacyEmailHash),
     db
       .select({
         analytics: schema.userAnalyticsPreferences.analytics,
@@ -270,7 +382,12 @@ export async function loadUserAuthSnapshotFromDb(
         acceptedAt: legal.acceptedAt,
       }
       : null,
-    loginMethods,
+    loginMethods: credentialState.loginMethods,
+    ...computeWalletOnlyConnection({
+      privyLoginWallets: credentialState.privyLoginWallets,
+      hasConnectedEmail,
+      loginMethods: credentialState.loginMethods,
+    }),
     analyticsPreference,
     revokedBeforeMs,
     updatedAtMs: nowMs,

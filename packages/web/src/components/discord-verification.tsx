@@ -8,6 +8,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
+import { resolveHouseAccountDisplay } from "@/lib/account-display";
 import { apiFetch } from "@/lib/api";
 import { HOUSE_DISCORD_URL } from "@/lib/product-identity";
 import { DISCORD_ATTEMPT_KEY, DISCORD_CALLBACK_KEY, newDiscordBrowserNonce, readDiscordCallback, type DiscordBrowserAttempt } from "@/lib/discord-verification";
@@ -124,7 +125,14 @@ export function DiscordVerification() {
               <button type="button" className={styles.textButton} onClick={() => window.location.reload()}>Reload page</button>
             </> : <p className={styles.loading} role="status">Connecting with Farcaster…</p>}
           </div>
-        </> : <DiscordSession key={account.publicId} accountId={account.publicId} accountName={account.handle ? `@${account.handle}` : account.displayName ?? "your House account"} onSwitchHouseAccount={allowWebsiteAccountSwitch ? handleSwitchHouseAccount : undefined} />}
+        </> : (() => {
+          const discordDisplay = resolveHouseAccountDisplay(account, { fallbackLabel: "your House account" });
+          const discordAccountName =
+            account.handle && !discordDisplay.isWalletFallback
+              ? `@${account.handle}`
+              : discordDisplay.primaryName;
+          return <DiscordSession key={account.publicId} accountId={account.publicId} accountName={discordAccountName} onSwitchHouseAccount={allowWebsiteAccountSwitch ? handleSwitchHouseAccount : undefined} />;
+        })()}
         {switchError && <p role="alert" className={styles.error}>{switchError}</p>}
         <p className={styles.privacy}><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="3" /><path d="M8 10V7a4 4 0 0 1 8 0v3" /></svg>Private connection. No access to your messages.</p>
       </section>

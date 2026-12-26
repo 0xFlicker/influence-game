@@ -379,6 +379,9 @@ async function resolveInTransaction(
     if (!await knownEvidenceIsConsistent(tx, user, input.evidence)) {
       return { status: "support_blocked" };
     }
+    if (input.allowAccountCreation !== true) {
+      await syncCredentialLoginWallet(tx, credential, input.evidence);
+    }
     return { status: "authenticated", user, created: false };
   }
 
@@ -566,6 +569,7 @@ async function authenticateKnownCredential(
   ) {
     return { status: "support_blocked" };
   }
+  await syncCredentialLoginWallet(tx, credential, evidence);
   return { status: "authenticated", user, created: false };
 }
 
@@ -712,6 +716,7 @@ async function insertCredentialAndClaim(
     userId,
     provider: evidence.provider,
     providerSubject: evidence.subject,
+    loginWalletAddress: loginWalletAddressForEvidence(evidence),
   });
 
   if (evidence.owner.kind === "email") {
@@ -734,6 +739,26 @@ async function insertCredentialAndClaim(
       state: "active",
     });
   }
+}
+
+function loginWalletAddressForEvidence(evidence: VerifiedProviderEvidence): string | null {
+  return evidence.provider === "privy" && evidence.owner.kind === "external_wallet"
+    ? evidence.owner.address.toLowerCase()
+    : null;
+}
+
+async function syncCredentialLoginWallet(
+  tx: AuthenticationTransaction,
+  credential: typeof schema.authenticationCredentials.$inferSelect,
+  evidence: VerifiedProviderEvidence,
+): Promise<void> {
+  if (credential.provider !== "privy") return;
+  const nextLoginWallet = loginWalletAddressForEvidence(evidence);
+  if ((credential.loginWalletAddress ?? null) === nextLoginWallet) return;
+  await tx
+    .update(schema.authenticationCredentials)
+    .set({ loginWalletAddress: nextLoginWallet })
+    .where(eq(schema.authenticationCredentials.id, credential.id));
 }
 
 function getProjectedWalletAddress(evidence: VerifiedProviderEvidence): string | null {

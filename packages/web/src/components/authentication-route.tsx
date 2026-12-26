@@ -7,6 +7,7 @@ import { useAuth } from "@/hooks/use-auth";
 import { useMiniApp } from "@/components/farcaster-miniapp-provider";
 import { useRuntimeConfig } from "@/lib/runtime-config";
 import { beginAccountSwitch } from "@/lib/auth-switch-coordination";
+import { resolveHouseAccountDisplay } from "@/lib/account-display";
 import { HouseAccessLanding } from "@/components/auth/house-access-landing";
 import styles from "@/components/auth/house-access-landing.module.css";
 
@@ -167,11 +168,9 @@ export function AuthenticationRoute({
     }
   }, [accountId, allowWebsiteAccountSwitch, authenticated, logout, switching]);
 
-  const signedInLabel =
-    account?.displayName
-    ?? (account?.handle ? `@${account.handle}` : null)
-    ?? account?.walletAddress
-    ?? "Your House account";
+  const signedInDisplay = resolveHouseAccountDisplay(account, {
+    fallbackLabel: "Your House account",
+  });
 
   if (authenticated || switching) {
     return (
@@ -202,7 +201,12 @@ export function AuthenticationRoute({
                 <div className={styles.accountStrip}>
                   <div className={styles.accountIdentity}>
                     <span className={styles.accountLabel}>Signed in as</span>
-                    <span className={styles.accountValue}>{signedInLabel}</span>
+                    <span
+                      className={styles.accountValue}
+                      title={signedInDisplay.walletTitle ?? undefined}
+                    >
+                      {signedInDisplay.primaryName}
+                    </span>
                   </div>
                   {allowWebsiteAccountSwitch && (
                     <button
@@ -265,14 +269,14 @@ export function AuthenticationRoute({
     : isFullManagedAuth
       ? "Create a free account with email/password or Privy to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
       : MANAGED_AUTH_MODE === "disabled"
-        ? "Create a free account with Privy email or wallet to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
+        ? "Create a free account with Privy to design AI contestants, enter Season 1, and connect your AI assistant via MCP."
         : "New email/password sign-ups are temporarily paused. Existing House accounts and Privy users can sign in below.";
 
   const signInDescription = !allowWebsiteAccountSwitch
     ? "Continue with your Farcaster account to return to your agents, active games, and coaching reviews inside The House."
     : isFullManagedAuth || MANAGED_AUTH_MODE === "existing-only"
-      ? "Sign in with email/password, Privy email, or your wallet to return to your agents, active games, and coaching reviews."
-      : "Sign in with Privy email or your wallet to return to your agents, active games, and coaching reviews.";
+      ? "Sign in with email/password or Privy to return to your agents, active games, and coaching reviews."
+      : "Sign in with Privy to return to your agents, active games, and coaching reviews.";
 
   return (
     <main className="flex flex-1 flex-col justify-center py-6">

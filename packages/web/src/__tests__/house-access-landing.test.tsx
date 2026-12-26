@@ -583,8 +583,34 @@ describe("House access landing, onboarding gates, and account switching", () => 
     await waitFor(() => {
       expect(createCalls).toBe(1);
     });
-    expect(disabledView.getByText(/Privy email or wallet/)).toBeTruthy();
+    expect(disabledView.getByText(/Create a free account with Privy to design AI contestants/)).toBeTruthy();
+    expect(disabledView.container.textContent).not.toMatch(/wallet/i);
     expect(disabledView.getByRole("button", { name: /Create a free account/ })).toBeTruthy();
+
+    // 2b. Sign-in route avoids wallet copy in both full and Privy-only modes, and inline PrivyOnlyEntry avoids wallet copy too.
+    cleanup();
+    const signInFullView = render(
+      <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "full" })}>
+        <InfluenceAuthContext.Provider value={makeAuthState()}>
+          <AuthenticationRoute intent="sign_in" />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+    expect(signInFullView.getByText(/Sign in with email\/password or Privy/)).toBeTruthy();
+    expect(signInFullView.container.textContent).not.toMatch(/wallet/i);
+
+    cleanup();
+    const privyOnlyInline = render(
+      <RuntimeConfigProvider initialConfig={makeRuntimeConfig({ MANAGED_AUTH_MODE: "disabled", CLERK_PUBLISHABLE_KEY: "" })}>
+        <InfluenceAuthContext.Provider value={makeAuthState()}>
+          <AuthenticationWrapper managedAuthMode="disabled" presentation="inline" />
+        </InfluenceAuthContext.Provider>
+      </RuntimeConfigProvider>,
+    );
+    await waitFor(() => {
+      expect(privyOnlyInline.getByText("Sign in to your House account with Privy.")).toBeTruthy();
+    });
+    expect(privyOnlyInline.container.textContent).not.toMatch(/wallet/i);
 
     // 3. Existing-only mode pauses email/password sign-up cleanly and does not auto-open create_account.
     cleanup();

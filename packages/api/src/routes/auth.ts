@@ -75,7 +75,6 @@ import {
 import {
   issueInfluenceSession,
   issueInfluenceSessionFromSnapshot,
-  projectLoginMethods,
 } from "../services/session-issuance.js";
 import {
   issueCloudWebSessionRefreshToken,
@@ -93,10 +92,14 @@ import {
   type CloudUserAuthSnapshot,
 } from "../lib/aws-dynamodb-auth-state.js";
 import {
+  computeWalletOnlyConnection,
+  hasConnectedAccountEmail,
   hashWebUserAgent,
   isSnapshotActiveHuman,
+  projectCredentialAuthState,
   projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
+  projectSnapshotWalletOnlyConnection,
   resolveUserAuthSnapshot,
   syncUserAuthSnapshotToCloud,
   type PublicAnalyticsPreference,
@@ -282,22 +285,41 @@ export function createAuthRoutes(
     const now = new Date(nowMs());
     const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
     const requestUserAgent = c.req.header("User-Agent") ?? null;
-    const { session, refresh } = await db.transaction(async (tx) => {
-      if (options?.revokeCookieToken) {
-        await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
+    let session: Awaited<ReturnType<typeof issueInfluenceSession>>;
+    let refresh: Awaited<ReturnType<typeof issueWebSessionRefreshToken>>;
+    try {
+      const issued = await db.transaction(async (tx) => {
+        if (options?.revokeCookieToken) {
+          await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
+        }
+        const projected = await issueInfluenceSession(tx, user, {
+          authenticatedAt: authenticatedAtSeconds,
+          requestUserAgent,
+        });
+        const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
+          authenticatedAt: new Date(authenticatedAtSeconds * 1000),
+          now,
+        });
+        return { session: projected, refresh: issuedRefresh };
+      });
+      session = issued.session;
+      refresh = issued.refresh;
+    } catch (err) {
+      if (isCloudAuthStateActive()) {
+        try {
+          await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });
+        } catch (syncErr) {
+          console.error(
+            "[auth] Failed to synchronize user snapshot after SQL session issuance failure:",
+            syncErr instanceof Error ? syncErr.message : syncErr,
+          );
+        }
       }
-      const projected = await issueInfluenceSession(tx, user, {
-        authenticatedAt: authenticatedAtSeconds,
-        requestUserAgent,
-      });
-      const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
-        authenticatedAt: new Date(authenticatedAtSeconds * 1000),
-        now,
-      });
-      return { session: projected, refresh: issuedRefresh };
-    });
+      throw err;
+    }
     if (isCloudAuthStateActive()) {
       try {
+        await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });
         if (options?.revokeCookieToken) {
           await revokeWebSessionRefreshToken(db, options.revokeCookieToken, { now });
         }
@@ -305,7 +327,6 @@ export function createAuthRoutes(
           authenticatedAt: new Date(authenticatedAtSeconds * 1000),
           now,
         });
-        await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });
       } catch (err) {
         console.error("[auth] Failed to persist session to DynamoDB auth state:", err instanceof Error ? err.message : err);
         return authStateUnavailableResponse(c, err);
@@ -1197,11 +1218,16 @@ export function createAuthRoutes(
     const requestUaHash = hashWebUserAgent(requestUserAgent);
 
     let loginMethods: CloudUserAuthSnapshot["loginMethods"];
+    let walletOnlyConnection: boolean;
+    let walletOnlyLoginAddress: string | null;
     let legal: ReturnType<typeof projectSnapshotLegalAcceptance>;
     let analyticsPreference: PublicAnalyticsPreference | null;
 
     if (snapshot) {
       loginMethods = snapshot.loginMethods;
+      const walletOnly = projectSnapshotWalletOnlyConnection(snapshot);
+      walletOnlyConnection = walletOnly.walletOnlyConnection;
+      walletOnlyLoginAddress = walletOnly.walletOnlyLoginAddress;
       legal = projectSnapshotLegalAcceptance(snapshot);
       try {
         analyticsPreference = await enforceRequestGpcOnAnalyticsPreference(
@@ -1216,8 +1242,9 @@ export function createAuthRoutes(
         throw error;
       }
     } else {
-      const [methods, currentLegal, prefRow] = await Promise.all([
-        projectLoginMethods(db, user.id),
+      const [credentialState, hasConnectedEmail, currentLegal, prefRow] = await Promise.all([
+        projectCredentialAuthState(db, user.id),
+        hasConnectedAccountEmail(db, user.id),
         projectCurrentLegalAcceptance(db, user.id),
         db
           .select({
@@ -1233,7 +1260,14 @@ export function createAuthRoutes(
           .limit(1)
           .then((rows) => rows[0] ?? null),
       ]);
-      loginMethods = methods;
+      loginMethods = credentialState.loginMethods;
+      const walletOnly = computeWalletOnlyConnection({
+        privyLoginWallets: credentialState.privyLoginWallets,
+        hasConnectedEmail,
+        loginMethods: credentialState.loginMethods,
+      });
+      walletOnlyConnection = walletOnly.walletOnlyConnection;
+      walletOnlyLoginAddress = walletOnly.walletOnlyLoginAddress;
       legal = currentLegal;
       const initialPref: PublicAnalyticsPreference | null = prefRow
         ? {
@@ -1262,6 +1296,8 @@ export function createAuthRoutes(
       roles,
       permissions,
       loginMethods,
+      walletOnlyConnection,
+      walletOnlyLoginAddress,
       legal,
       analyticsPreference,
     });
