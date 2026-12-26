@@ -24,6 +24,10 @@ import {
 } from "@/components/campaigns/season-one-entry";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
 import { apiFetch } from "@/lib/api";
+import {
+  clearRootScrollPaddingContribution,
+  setRootScrollPaddingContribution,
+} from "@/lib/root-scroll-padding";
 import { useCreatorBarTransition } from "@/components/creator-bar-transition";
 import styles from "./homepage.module.css";
 
@@ -256,13 +260,20 @@ export function HomepageAiBar({
     if (!dockEl) return;
     const host = (dockEl.closest("main") as HTMLElement | null) ?? dockEl.parentElement;
     if (!host) return;
-    const prevScrollPaddingBottom =
-      typeof document !== "undefined" ? document.documentElement.style.scrollPaddingBottom : "";
     let lastMeasuredDockHeight = 0;
+    let lastPublishedDockHeight = "";
+    let lastConsentBannerHeightRaw =
+      typeof document !== "undefined"
+        ? document.documentElement.style.getPropertyValue("--consent-banner-height")
+        : "";
     let prevUsableBottom: number | null = null;
     let prevViewportWidth: number | null = null;
 
     const syncDockLayout = () => {
+      if (typeof document !== "undefined") {
+        lastConsentBannerHeightRaw =
+          document.documentElement.style.getPropertyValue("--consent-banner-height");
+      }
       let measured = Math.ceil(dockEl.getBoundingClientRect().height);
       const dialogEl = ideasDialogRef.current;
       if (
@@ -275,7 +286,11 @@ export function HomepageAiBar({
       }
       if (measured > 0) {
         lastMeasuredDockHeight = measured;
-        host.style.setProperty("--ai-dock-height", `${measured}px`);
+        const nextDockHeight = `${measured}px`;
+        if (lastPublishedDockHeight !== nextDockHeight) {
+          lastPublishedDockHeight = nextDockHeight;
+          host.style.setProperty("--ai-dock-height", nextDockHeight);
+        }
       }
 
       if (typeof window !== "undefined" && window.innerHeight > 0 && measured > 0) {
@@ -307,7 +322,11 @@ export function HomepageAiBar({
         dockFlowRef.current = nextFlow;
 
         if (typeof document !== "undefined") {
-          document.documentElement.style.scrollPaddingBottom = `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`;
+          setRootScrollPaddingContribution(
+            document,
+            "homepage-ai-dock",
+            `${consentHeight + (fitsSticky ? measured + 16 : 16)}px`,
+          );
         }
 
         if (fitsSticky) {
@@ -376,9 +395,18 @@ export function HomepageAiBar({
     const resizeObserver =
       typeof ResizeObserver !== "undefined" ? new ResizeObserver(syncDockLayout) : null;
     resizeObserver?.observe(dockEl);
+    const onRootStyleMutation = () => {
+      const nextConsentHeightRaw =
+        typeof document !== "undefined"
+          ? document.documentElement.style.getPropertyValue("--consent-banner-height")
+          : "";
+      if (nextConsentHeightRaw === lastConsentBannerHeightRaw) return;
+      lastConsentBannerHeightRaw = nextConsentHeightRaw;
+      syncDockLayout();
+    };
     const consentObserver =
       typeof MutationObserver !== "undefined" && typeof document !== "undefined"
-        ? new MutationObserver(syncDockLayout)
+        ? new MutationObserver(onRootStyleMutation)
         : null;
     if (consentObserver && document.documentElement) {
       consentObserver.observe(document.documentElement, {
@@ -394,7 +422,7 @@ export function HomepageAiBar({
         window.removeEventListener("resize", onResize);
       }
       if (typeof document !== "undefined") {
-        document.documentElement.style.scrollPaddingBottom = prevScrollPaddingBottom;
+        clearRootScrollPaddingContribution(document, "homepage-ai-dock");
       }
       resizeObserver?.disconnect();
       consentObserver?.disconnect();

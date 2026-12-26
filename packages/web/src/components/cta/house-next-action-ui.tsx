@@ -13,6 +13,10 @@ import {
 } from "@/lib/browser-notifications";
 import type { HouseNextAction } from "./house-next-action-model";
 import { useHouseNextAction } from "./house-next-action-context";
+import {
+  clearRootScrollPaddingContribution,
+  setRootScrollPaddingContribution,
+} from "@/lib/root-scroll-padding";
 import { NotificationPermissionOverlay } from "./notification-permission-overlay";
 import styles from "./house-next-action.module.css";
 
@@ -600,16 +604,14 @@ export function HouseNextActionDock() {
 
   useEffect(() => {
     if (!hasAction || !dockElement) return;
-    const root = document.documentElement;
     const spacer = spacerRef.current;
-    const previousScrollPaddingBottom = root.style.scrollPaddingBottom;
 
     const syncClearance = () => {
       const measured = Math.ceil(dockElement.getBoundingClientRect().height) + DOCK_CLEARANCE_GAP_PX;
       if (measured > 0) {
         const value = `calc(${measured}px + env(safe-area-inset-bottom))`;
-        root.style.scrollPaddingBottom = value;
-        if (spacer) spacer.style.height = value;
+        setRootScrollPaddingContribution(document, "house-cta-dock", value);
+        if (spacer && spacer.style.height !== value) spacer.style.height = value;
       }
     };
 
@@ -625,7 +627,7 @@ export function HouseNextActionDock() {
     return () => {
       observer?.disconnect();
       window.removeEventListener("resize", syncClearance);
-      root.style.scrollPaddingBottom = previousScrollPaddingBottom;
+      clearRootScrollPaddingContribution(document, "house-cta-dock");
       if (spacer) spacer.style.height = "";
     };
   }, [hasAction, dockElement]);

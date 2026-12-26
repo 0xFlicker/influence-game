@@ -4,6 +4,11 @@ import { renderToStaticMarkup } from "react-dom/server";
 import { Window } from "happy-dom";
 import { AGENT_EDITOR_DRAFT_VERSION } from "../app/dashboard/agents/agent-editor-storage";
 import { readCampaignIdea } from "../components/campaigns/season-one-entry";
+import {
+  HouseNextActionContext,
+  type HouseNextActionContextValue,
+} from "../components/cta/house-next-action-context";
+import { HouseNextActionDock } from "../components/cta/house-next-action-ui";
 import { HomepageAiBar } from "../components/home/homepage-ai-bar";
 import { HomepageBroadcastStage } from "../components/home/homepage-broadcast-stage";
 import { HomepageHero } from "../components/home/homepage-hero";
@@ -256,6 +261,11 @@ describe("HomepageBroadcastStage", () => {
     // Sub-phase 1: Head-attached thought bubble + trailing thought dots + minimal 3-control bar
     expect(view.getByText("Claudia thinks")).toBeTruthy();
     expect(view.getByText(/Lock his vote before revealing mine/)).toBeTruthy();
+    const stageImgs = Array.from(view.container.querySelectorAll("img"));
+    expect(stageImgs.length).toBeGreaterThanOrEqual(3);
+    expect(stageImgs[0]?.getAttribute("decoding")).toBe("sync");
+    expect(view.getByAltText("Claudia").getAttribute("decoding")).toBe("sync");
+    expect(view.getByAltText("Milo").getAttribute("decoding")).toBe("sync");
     expect(view.container.querySelectorAll("[data-thought-tail]").length).toBe(3);
     expect(view.container.querySelector("[data-in-scene-thinking]")).toBeTruthy();
     expect(view.getByRole("link", { name: /Watch/ }).getAttribute("href")).toBe(
@@ -5553,6 +5563,213 @@ describe("HomepageAiBar", () => {
       } else {
         win.turnstile = previousTurnstile;
       }
+    }
+  });
+
+  test("ignores unrelated root style mutations, skips redundant writes, and preserves scrollPaddingBottom across shared CTA dock cleanup", () => {
+    const prevMutationObserver = globalThis.MutationObserver;
+    const prevResizeObserver = globalThis.ResizeObserver;
+    const prevInnerWidth = window.innerWidth;
+    const prevInnerHeight = window.innerHeight;
+    const mutationObserverState: {
+      target: Node | null;
+      options: MutationObserverInit | undefined;
+      disconnected: boolean;
+    } = {
+      target: null,
+      options: undefined,
+      disconnected: false,
+    };
+    let observerCallback: (() => void) | null = null;
+    const resizeCallbacks = new Map<Element, () => void>();
+
+    globalThis.MutationObserver = class MockMutationObserver {
+      constructor(cb: MutationCallback) {
+        observerCallback = () => {
+          if (!mutationObserverState.disconnected && mutationObserverState.target === document.documentElement) {
+            cb([], this as unknown as MutationObserver);
+          }
+        };
+      }
+      observe(target: Node, options?: MutationObserverInit) {
+        mutationObserverState.target = target;
+        mutationObserverState.options = options;
+        mutationObserverState.disconnected = false;
+      }
+      disconnect() {
+        mutationObserverState.disconnected = true;
+      }
+      takeRecords() { return []; }
+    } as unknown as typeof MutationObserver;
+
+    globalThis.ResizeObserver = class MockResizeObserver {
+      private cb: ResizeObserverCallback;
+      constructor(cb: ResizeObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        resizeCallbacks.set(target, () => this.cb([], this as unknown as ResizeObserver));
+      }
+      unobserve(target: Element) {
+        resizeCallbacks.delete(target);
+      }
+      disconnect() {}
+    } as unknown as typeof ResizeObserver;
+
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1440 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 900 });
+
+    const rootStyle = document.documentElement.style;
+    const origScrollPaddingDesc = Object.getOwnPropertyDescriptor(
+      Object.getPrototypeOf(rootStyle),
+      "scrollPaddingBottom",
+    );
+    let scrollPaddingWrites = 0;
+    let backingScrollPadding = rootStyle.scrollPaddingBottom;
+    Object.defineProperty(rootStyle, "scrollPaddingBottom", {
+      configurable: true,
+      get() {
+        return origScrollPaddingDesc?.get
+          ? origScrollPaddingDesc.get.call(rootStyle)
+          : backingScrollPadding;
+      },
+      set(val: string) {
+        scrollPaddingWrites += 1;
+        backingScrollPadding = val;
+        origScrollPaddingDesc?.set?.call(rootStyle, val);
+      },
+    });
+
+    const makeCtaCtx = (showAction: boolean): HouseNextActionContextValue => ({
+      authenticated: true,
+      summary: null,
+      eligibleReview: null,
+      productionTasks: null,
+      pushEnv: {
+        supported: false,
+        isIos: false,
+        isStandalone: false,
+        requiresIosHomeScreen: false,
+        permission: "default",
+      },
+      currentBrowserSubscribed: false,
+      vapidPublicKey: "",
+      selectAction: ({ placement }) =>
+        placement === "dock" && showAction ? { kind: "create_first_agent" } : null,
+      enablePush: async () => ({ status: "unsupported", error: "unsupported" }),
+      endPushRecovery: () => {},
+      dismissAction: () => {},
+      refresh: () => {},
+      openProductionTasks: () => {},
+      openProfileOnboarding: null,
+    });
+
+    try {
+      const renderTree = (showAiBar: boolean, showCtaDock: boolean) => (
+        <HouseNextActionContext.Provider value={makeCtaCtx(showCtaDock)}>
+          <main>
+            <RuntimeConfigProvider initialConfig={BASE_RUNTIME_CONFIG}>
+              <InfluenceAuthContext.Provider value={makeAuthState({ authenticated: true })}>
+                {showAiBar && <HomepageAiBar />}
+              </InfluenceAuthContext.Provider>
+            </RuntimeConfigProvider>
+          </main>
+          <HouseNextActionDock />
+        </HouseNextActionContext.Provider>
+      );
+
+      const view = render(renderTree(true, false));
+      expect(mutationObserverState.target).toBe(document.documentElement);
+      expect(mutationObserverState.options).toEqual({ attributes: true, attributeFilter: ["style"] });
+
+      const mainEl = view.container.querySelector("main") as HTMLElement;
+      const origSetProperty = mainEl.style.setProperty.bind(mainEl.style);
+      let dockHeightWrites = 0;
+      mainEl.style.setProperty = (prop: string, val: string | null, priority?: string) => {
+        if (prop === "--ai-dock-height") dockHeightWrites += 1;
+        origSetProperty(prop, val, priority);
+      };
+
+      const dockEl = view.container.querySelector("main > div") as HTMLElement;
+      dockEl.getBoundingClientRect = () =>
+        ({ left: 0, top: 818, width: 1440, height: 82, right: 1440, bottom: 900, x: 0, y: 818, toJSON: () => ({}) }) as DOMRect;
+
+      act(() => {
+        resizeCallbacks.get(dockEl)?.();
+      });
+      expect(dockHeightWrites).toBe(1);
+      expect(document.documentElement.style.scrollPaddingBottom).toBe("98px");
+      const writesAfterFirstSync = scrollPaddingWrites;
+
+      // Repeated ResizeObserver callbacks with unchanged dock height skip BOTH --ai-dock-height
+      // and scrollPaddingBottom writes.
+      act(() => {
+        resizeCallbacks.get(dockEl)?.();
+      });
+      expect(dockHeightWrites).toBe(1);
+      expect(scrollPaddingWrites).toBe(writesAfterFirstSync);
+
+      // Mounting HouseNextActionDock combines both contributions with max(...) without triggering
+      // HomepageAiBar's consentObserver to clobber it.
+      view.rerender(renderTree(true, true));
+      const ctaSection = view.container.querySelector("section") as HTMLElement;
+      expect(ctaSection).toBeTruthy();
+      ctaSection.getBoundingClientRect = () =>
+        ({ left: 1084, top: 736, width: 340, height: 148, right: 1424, bottom: 884, x: 1084, y: 736, toJSON: () => ({}) }) as DOMRect;
+      act(() => {
+        resizeCallbacks.get(ctaSection)?.();
+        observerCallback?.();
+      });
+      expect(document.documentElement.style.scrollPaddingBottom).toBe(
+        "max(98px, calc(180px + env(safe-area-inset-bottom)))",
+      );
+      expect(dockHeightWrites).toBe(1);
+
+      // Consent banner appearing while CTA dock is mounted updates HomepageAiBar's contribution
+      // cleanly to 218px inside max(...).
+      document.documentElement.style.setProperty("--consent-banner-height", "120px");
+      act(() => {
+        observerCallback?.();
+      });
+      expect(document.documentElement.style.scrollPaddingBottom).toBe(
+        "max(218px, calc(180px + env(safe-area-inset-bottom)))",
+      );
+
+      // Dismissing HouseNextActionDock removes ONLY its contribution and keeps HomepageAiBar's
+      // updated 218px clearance instead of restoring a stale mount-time 98px snapshot (F-001).
+      view.rerender(renderTree(true, false));
+      expect(document.documentElement.style.scrollPaddingBottom).toBe("218px");
+
+      // Re-mounting CTA dock and unmounting HomepageAiBar leaves CTA dock's clearance intact.
+      view.rerender(renderTree(true, true));
+      const ctaSection2 = view.container.querySelector("section") as HTMLElement;
+      ctaSection2.getBoundingClientRect = () =>
+        ({ left: 1084, top: 736, width: 340, height: 148, right: 1424, bottom: 884, x: 1084, y: 736, toJSON: () => ({}) }) as DOMRect;
+      act(() => {
+        resizeCallbacks.get(ctaSection2)?.();
+      });
+      expect(document.documentElement.style.scrollPaddingBottom).toBe(
+        "max(218px, calc(180px + env(safe-area-inset-bottom)))",
+      );
+
+      view.rerender(renderTree(false, true));
+      expect(mutationObserverState.disconnected).toBe(true);
+      expect(document.documentElement.style.scrollPaddingBottom).toBe(
+        "calc(180px + env(safe-area-inset-bottom))",
+      );
+
+      // Dismissing the final dock restores baseline (empty).
+      view.rerender(renderTree(false, false));
+      expect(document.documentElement.style.scrollPaddingBottom).toBe("");
+
+      document.documentElement.style.removeProperty("--consent-banner-height");
+      view.unmount();
+    } finally {
+      Reflect.deleteProperty(rootStyle, "scrollPaddingBottom");
+      globalThis.MutationObserver = prevMutationObserver;
+      globalThis.ResizeObserver = prevResizeObserver;
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight });
     }
   });
 });

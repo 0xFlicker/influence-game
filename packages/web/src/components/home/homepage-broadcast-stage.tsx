@@ -469,7 +469,7 @@ function StageActorFigure({
               src={src}
               alt={actor.name}
               loading="eager"
-              decoding="async"
+              decoding="sync"
               fetchPriority={active ? "high" : undefined}
               className={styles.stageActorImg}
               onLoad={(event) => {
@@ -2693,7 +2693,7 @@ export function HomepageBroadcastStage({
           src={backdropUrl}
           alt=""
           loading="eager"
-          decoding="async"
+          decoding="sync"
           fetchPriority="high"
           data-pending-load={backdropPendingSwap ? "true" : undefined}
           className={styles.stageBackdropImg}
