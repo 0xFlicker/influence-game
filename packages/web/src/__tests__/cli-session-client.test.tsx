@@ -16,7 +16,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   const originalFetch = globalThis.fetch;
   const names = ["window", "document", "navigator", "localStorage", "HTMLElement", "Node", "Event", "CustomEvent", "StorageEvent"] as const;
   const saved = new Map(names.map(name => [name, Object.getOwnPropertyDescriptor(globalThis, name)]));
-  let dom: Window, authenticated: boolean, ready: boolean, accountId: string, signIns: number, createAccounts: number, logouts: number;
+  let dom: Window, authenticated: boolean, ready: boolean, loggingOut: boolean, accountId: string, signIns: number, createAccounts: number, logouts: number;
   let logoutHook: (() => Promise<void>) | null = null;
   mock.module("next/navigation", () => ({
     usePathname: () => "/auth/cli",
@@ -26,6 +26,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     useAuth: () => ({
       ready,
       authenticated,
+      loggingOut,
       account: authenticated
         ? {
           id: accountId,
@@ -61,7 +62,7 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
   beforeEach(() => {
     dom = new Window({ url: "https://house.example/auth/cli" });
     for (const name of names) Object.defineProperty(globalThis, name, { configurable: true, value: dom[name] });
-    authenticated = true; ready = true; accountId = "operator"; signIns = 0; createAccounts = 0; logouts = 0; logoutHook = null;
+    authenticated = true; ready = true; loggingOut = false; accountId = "operator"; signIns = 0; createAccounts = 0; logouts = 0; logoutHook = null;
     localStorage.setItem(AUTH_TOKEN_KEY, "private-app-jwt"); localStorage.setItem(authGenerationKey, "generation-one");
     setApiBase("https://house.example");
   });
@@ -299,5 +300,56 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
       expect(signIns).toBe(0);
       await act(async () => cleanup());
     }
+  });
+
+  test("clicking Sign out in Nav on the CLI page waits for logout settlement before opening sign-in", async () => {
+    let resolveLogout!: () => void;
+    const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+    const view = render(
+      <>
+        <Nav />
+        <CliSessionClient request={request} />
+      </>,
+    );
+
+    logoutHook = async () => {
+      loggingOut = true;
+      authenticated = false;
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      view.rerender(
+        <>
+          <Nav />
+          <CliSessionClient request={request} />
+        </>,
+      );
+      try {
+        await logoutDone;
+      } finally {
+        loggingOut = false;
+        view.rerender(
+          <>
+            <Nav />
+            <CliSessionClient request={request} />
+          </>,
+        );
+      }
+    };
+
+    fireEvent.click(view.getAllByRole("button", { name: "Sign out" })[0]!);
+    await waitFor(() => expect(logouts).toBe(1));
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(signIns).toBe(0);
+    expect(view.queryByRole("button", { name: "Open sign in" })).toBeNull();
+    expect(view.getAllByText("Signing out…").length).toBeGreaterThanOrEqual(2);
+
+    await act(async () => {
+      resolveLogout();
+      await logoutDone;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+    expect(signIns).toBe(1);
+    expect(view.getByRole("button", { name: "Open sign in" })).toBeTruthy();
   });
 }

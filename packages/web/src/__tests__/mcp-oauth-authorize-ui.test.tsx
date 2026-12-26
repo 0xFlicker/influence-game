@@ -733,6 +733,156 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       expect(view.getByRole("button", { name: "Sign out and switch account" })).toBeTruthy();
     });
 
+    test("switches accounts from a 403 manage-images denial without losing the OAuth request, then approves as producer", async () => {
+      const manageImagesPreview: McpOAuthAuthorizePreview = {
+        ...multiScopePreview,
+        scope: "assets:manage",
+        grantableScopes: [
+          {
+            scope: "assets:manage",
+            label: "Manage game images",
+            description: "Upload, update, replace, and delete game images.",
+            group: "assets",
+            requiredScopes: [],
+          },
+        ],
+        defaultSelectedScopes: [],
+        selectedScopes: [],
+        hasProducerRole: true,
+      };
+      const inspectTokens: string[] = [];
+      let resolveLogout!: () => void;
+      const logoutPromise = new Promise<void>((resolve) => {
+        resolveLogout = resolve;
+      });
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (!url.includes("/api/oauth/mcp/authorize")) {
+          return new Response(JSON.stringify(makeRuntimeConfig()), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        const authHeader = new Headers(init?.headers).get("Authorization") ?? "";
+        const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        if (body.decision === "inspect") {
+          inspectTokens.push(authHeader);
+          if (authHeader === "Bearer producer-token") {
+            return new Response(JSON.stringify(manageImagesPreview), {
+              status: 200,
+              headers: { "Content-Type": "application/json" },
+            });
+          }
+          return new Response(
+            JSON.stringify({
+              error: "access_denied",
+              error_description: "No requested MCP scopes are grantable by the current user",
+            }),
+            { status: 403, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ redirectTo: "http://127.0.0.1:34567/oauth/callback?code=ok&state=state-123" }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }) as unknown as typeof fetch;
+
+      let signInAsProducer!: () => void;
+      function DeniedSwitchHarness() {
+        const [authenticated, setAuthenticated] = useState(true);
+        const [loggingOut, setLoggingOut] = useState(false);
+        const [account, setAccount] = useState<AuthMe | null>(sampleUser1);
+        signInAsProducer = () => {
+          storeAuthToken("producer-token");
+          setAuthenticated(true);
+          setAccount(sampleUser2);
+        };
+        return (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider
+              value={makeAuthState({
+                authenticated,
+                loggingOut,
+                account,
+                logout: async () => {
+                  setLoggingOut(true);
+                  clearAuthToken();
+                  setAuthenticated(false);
+                  setAccount(null);
+                  try {
+                    await logoutPromise;
+                  } finally {
+                    setLoggingOut(false);
+                  }
+                },
+              })}
+            >
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+      }
+
+      const view = render(<DeniedSwitchHarness />);
+      await waitFor(() => {
+        expect(view.getByRole("button", { name: "Sign out and switch account" })).toBeTruthy();
+      });
+
+      fireEvent.click(view.getByRole("button", { name: "Sign out and switch account" }));
+      await act(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      });
+      expect(view.getByText("Signing out…")).toBeTruthy();
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+
+      await act(async () => {
+        resolveLogout();
+        await logoutPromise;
+      });
+      await waitFor(() => {
+        expect(view.getByTestId("inline-auth-wrapper")).toBeTruthy();
+      });
+
+      // Sign in as the producer account on the same OAuth page and verify inspect succeeds.
+      await act(async () => {
+        signInAsProducer();
+      });
+      await waitFor(() => {
+        expect(view.getByText("Manage game images")).toBeTruthy();
+        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+      expect(inspectTokens).toEqual([
+        "Bearer test-oauth-session-token",
+        "Bearer producer-token",
+      ]);
+    });
+
+    test("waits for external loggingOut settlement before mounting inline auth", async () => {
+      const renderWithLoggingOut = (loggingOut: boolean) => (
+        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+          <InfluenceAuthContext.Provider
+            value={makeAuthState({
+              authenticated: false,
+              account: null,
+              loggingOut,
+            })}
+          >
+            <McpOAuthAuthorizeClient />
+          </InfluenceAuthContext.Provider>
+        </RuntimeConfigProvider>
+      );
+
+      const view = render(renderWithLoggingOut(true));
+      expect(view.getByText("Signing out…")).toBeTruthy();
+      expect(view.queryByTestId("inline-auth-wrapper")).toBeNull();
+
+      view.rerender(renderWithLoggingOut(false));
+      await waitFor(() => {
+        expect(view.getByTestId("inline-auth-wrapper")).toBeTruthy();
+      });
+    });
+
     test("renders onboarding context + embedded inline sign-in/sign-up when signed out, and Switch account waits for provider logout settlement before mounting inline auth", async () => {
       let resolveProviderLogout!: () => void;
       const logoutPromise = new Promise<void>((resolve) => {

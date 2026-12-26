@@ -27,6 +27,7 @@ export function AuthenticationRoute({
     openSignIn,
     openCreateAccount,
     logout,
+    loggingOut = false,
   } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
   const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
@@ -37,8 +38,8 @@ export function AuthenticationRoute({
   const releaseSwitchRef = useRef<(() => void) | null>(null);
   const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
-  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
-  const switching = Boolean(switchTransition && !switchReadyToOpen);
+  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated && !loggingOut);
+  const switching = Boolean((switchTransition && !switchReadyToOpen) || loggingOut);
   const isFullManagedAuth = MANAGED_AUTH_MODE === "full";
   const createAccountAvailable =
     isFullManagedAuth || MANAGED_AUTH_MODE === "disabled";
@@ -93,7 +94,7 @@ export function AuthenticationRoute({
         && accountId !== switchTransition.previousAccountId;
       const hasReplacementSession =
         authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
-      if (!switchTransition.logoutSettled) return;
+      if (!switchTransition.logoutSettled || loggingOut) return;
       if (authenticated && !hasReplacementSession) return;
       let cancelled = false;
       queueMicrotask(() => {
@@ -119,7 +120,7 @@ export function AuthenticationRoute({
         cancelled = true;
       };
     }
-    if (!ready || authenticated || openedRef.current || !allowWebsiteAccountSwitch) return;
+    if (!ready || authenticated || loggingOut || openedRef.current || !allowWebsiteAccountSwitch) return;
     if (intent === "create_account" && !createAccountAvailable) return;
     openedRef.current = true;
     queueMicrotask(openAuthentication);
@@ -129,6 +130,7 @@ export function AuthenticationRoute({
     authenticated,
     createAccountAvailable,
     intent,
+    loggingOut,
     openAuthentication,
     openCreateAccount,
     openSignIn,

@@ -14,7 +14,7 @@ type SwitchTransition = { previousAccountId: string | null; logoutSettled: boole
 class CliHandoffError extends Error {}
 
 export function CliSessionClient({ request }: { request: CliSessionRequest }) {
-  const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout, loggingOut = false } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
   const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const scope = JSON.stringify([request.apiOrigin, request.callbackUrl, request.state, authenticated, account?.id]);
@@ -29,9 +29,10 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const releaseSwitchRef = useRef<(() => void) | null>(null);
   const accountId = account?.id ?? null;
   const phase = handoff.scope === scope ? handoff.phase : "idle";
-  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
+  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated && !loggingOut);
   const switchingAccount = Boolean(switchTransition && !switchReadyToOpen);
-  const busy = phase === "checking" || phase === "sending" || switchTransition !== null;
+  const signingOut = Boolean(switchingAccount || loggingOut);
+  const busy = phase === "checking" || phase === "sending" || switchTransition !== null || loggingOut;
   const allowWebsiteAuth = !isMiniApp && !suppressWebsiteAuthChrome;
   const allowSignUp = allowWebsiteAuth && MANAGED_AUTH_MODE !== "existing-only" && typeof openCreateAccount === "function";
 
@@ -91,7 +92,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
         && accountId !== switchTransition.previousAccountId;
       const hasReplacementSession =
         authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
-      if (!switchTransition.logoutSettled) return;
+      if (!switchTransition.logoutSettled || loggingOut) return;
       if (authenticated && !hasReplacementSession) return;
       let cancelled = false;
       queueMicrotask(() => {
@@ -111,10 +112,10 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
         cancelled = true;
       };
     }
-    if (!ready || authenticated || openedSignIn.current || !allowWebsiteAuth) return;
+    if (!ready || authenticated || loggingOut || openedSignIn.current || !allowWebsiteAuth) return;
     openedSignIn.current = true;
     queueMicrotask(openSignIn);
-  }, [accountId, allowWebsiteAuth, authenticated, openSignIn, ready, switchTransition]);
+  }, [accountId, allowWebsiteAuth, authenticated, loggingOut, openSignIn, ready, switchTransition]);
 
   async function handleSwitchAccount() {
     if (!logout || busy || !allowWebsiteAuth) return;
@@ -246,9 +247,11 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
             <p role="status" className="mt-6 text-sm text-white/75">
               Preparing sign-in…
             </p>
-          ) : switchingAccount ? (
+          ) : signingOut ? (
             <p role="status" className="mt-6 text-sm text-white/75">
-              Signing out so you can switch accounts…
+              {switchingAccount
+                ? "Signing out so you can switch accounts…"
+                : "Signing out…"}
             </p>
           ) : !authenticated ? (
             <div className={styles.decisionBar}>

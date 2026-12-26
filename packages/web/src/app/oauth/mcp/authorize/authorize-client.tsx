@@ -84,7 +84,7 @@ export function McpOAuthAuthorizeClient() {
     [searchKey],
   );
 
-  const { ready, authenticated, logout, runFarcasterMiniAppLogin } = useAuth();
+  const { ready, authenticated, logout, loggingOut = false, runFarcasterMiniAppLogin } = useAuth();
   const runtimeConfig = useRuntimeConfig();
   const {
     isMiniApp,
@@ -122,7 +122,7 @@ export function McpOAuthAuthorizeClient() {
   const [inspectAttempt, setInspectAttempt] = useState(0);
 
   const selectionScopeKey = `${searchKey}::${user?.id ?? ""}`;
-  const signingOut = signOutTransition?.status === "pending";
+  const signingOut = signOutTransition?.status === "pending" || Boolean(loggingOut);
   const clientInfo = useMemo<McpOAuthClientDisplay | null>(
     () => (parsed.ok ? describeMcpOAuthClient(parsed.request) : null),
     [parsed],
@@ -149,7 +149,7 @@ export function McpOAuthAuthorizeClient() {
   }, [miniAppBusy, runFarcasterMiniAppLogin]);
 
   const handleSignOut = useCallback(async () => {
-    if (signOutTransition?.status === "pending" || submitting !== null) return;
+    if (signOutTransition?.status === "pending" || loggingOut || submitting !== null) return;
     const previousUserId = user?.id ?? null;
     signOutActiveRef.current = true;
     signOutSawSignedOutRef.current = !authenticated;
@@ -177,7 +177,7 @@ export function McpOAuthAuthorizeClient() {
         signOutFailed: true,
       });
     }
-  }, [authenticated, logout, signOutTransition?.status, submitting, user?.id]);
+  }, [authenticated, loggingOut, logout, signOutTransition?.status, submitting, user?.id]);
 
   useEffect(() => {
     if (signOutTransition?.status === "pending") {
@@ -190,7 +190,7 @@ export function McpOAuthAuthorizeClient() {
         || (signOutTransition.previousUserId !== null
           && user !== null
           && user.id !== signOutTransition.previousUserId);
-      if (!signedOutConfirmed || !signOutTransition.logoutSettled) {
+      if (!signedOutConfirmed || !signOutTransition.logoutSettled || loggingOut) {
         setFlow({ kind: "signing_out" });
         return;
       }
@@ -230,6 +230,11 @@ export function McpOAuthAuthorizeClient() {
 
     if (!ready || !runtimeConfig.ready) {
       setFlow({ kind: "checking" });
+      return;
+    }
+
+    if (loggingOut) {
+      setFlow({ kind: "signing_out" });
       return;
     }
 
@@ -298,6 +303,7 @@ export function McpOAuthAuthorizeClient() {
     user,
     authError,
     runtimeConfig.ready,
+    loggingOut,
     signOutTransition,
     inspectAttempt,
   ]);

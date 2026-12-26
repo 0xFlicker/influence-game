@@ -25,6 +25,7 @@ import {
   type InfluenceSessionResult,
 } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
+import { signOutClerkInPlace } from "@/lib/clerk-sign-out";
 import type { ProviderAuthenticationAttempt } from "@/lib/auth-session-coordinator";
 
 export type PasswordFlowIntent =
@@ -707,7 +708,7 @@ export function ClerkPasswordFlow({
   async function switchAccount(): Promise<void> {
     await run(async () => {
       const session = clerk.session;
-      if (session) await clerk.signOut({ sessionId: session.id });
+      if (session) await signOutClerkInPlace(clerk, { sessionId: session.id });
       for (const resource of [signInRef.current, signUpRef.current]) {
         const result = await resource.reset();
         const message = clerkErrorMessage(result, "Could not switch accounts. Try again.");

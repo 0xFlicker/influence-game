@@ -50,7 +50,7 @@ function Introduction({ eyebrow, title, children }: { eyebrow?: string; title: s
 }
 
 export function DiscordVerification() {
-  const { ready, authenticated, account, openSignIn, openCreateAccount, logout, runFarcasterMiniAppLogin } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout, loggingOut = false, runFarcasterMiniAppLogin } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
   const {
     isMiniApp,
@@ -67,7 +67,7 @@ export function DiscordVerification() {
   const allowSignUp = allowWebsiteAccountSwitch && MANAGED_AUTH_MODE !== "existing-only";
 
   async function handleSwitchHouseAccount() {
-    if (switchingAccount || !allowWebsiteAccountSwitch) return;
+    if (switchingAccount || loggingOut || !allowWebsiteAccountSwitch) return;
     const releaseSwitch = beginAccountSwitch();
     setSwitchingAccount(true);
     setSwitchError(null);
@@ -104,7 +104,7 @@ export function DiscordVerification() {
     </header>
     <main className={styles.main}>
       <section className={styles.panel} aria-label="Connect your accounts">
-        {!ready ? <><Introduction title="The House × Discord">One connection. Your House identity, inside the community.</Introduction><p className={styles.loading} role="status">Loading your account…</p></> : switchingAccount ? <><Introduction title="The House × Discord">Switching your House account before connecting Discord.</Introduction><p className={styles.loading} role="status">Signing out…</p></> : !authenticated || !account ? <>
+        {!ready ? <><Introduction title="The House × Discord">One connection. Your House identity, inside the community.</Introduction><p className={styles.loading} role="status">Loading your account…</p></> : (switchingAccount || loggingOut) ? <><Introduction title="The House × Discord">Switching your House account before connecting Discord.</Introduction><p className={styles.loading} role="status">Signing out…</p></> : !authenticated || !account ? <>
           <Introduction title="The House × Discord">Bring your House identity into Discord. Connect once to receive your community and staff roles.</Introduction>
           <AccountPair />
           <div className={styles.actions}>

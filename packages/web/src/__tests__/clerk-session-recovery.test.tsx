@@ -89,9 +89,18 @@ function mountRecovery(newSignup = false, passwordErrorCode = "session_exists", 
     loaded: true,
     isSignedIn: true,
     session: newSignup || !showExistingSession ? null : session,
-    signOut: async ({ sessionId }: { sessionId: string }) => {
-      providerCalls.push(`sign-out:${sessionId}`);
+    signOut: async (
+      callbackOrOptions?: (() => void | Promise<unknown>) | { sessionId?: string; redirectUrl?: string },
+      maybeOptions?: { sessionId?: string; redirectUrl?: string },
+    ) => {
+      const hasCallback = typeof callbackOrOptions === "function";
+      const options = hasCallback ? maybeOptions : callbackOrOptions;
+      if (!hasCallback) {
+        throw new Error("Expected no-redirect signOut callback to stay on the current page");
+      }
+      providerCalls.push(`sign-out:${options?.sessionId ?? ""}`);
       if (signOutFails) throw new Error("Could not switch accounts. Try again.");
+      await callbackOrOptions();
       clerk.session = null;
       clerk.__internal_lastEmittedResources.session = null;
     },
