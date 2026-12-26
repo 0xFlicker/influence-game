@@ -14,7 +14,7 @@ type SwitchTransition = { previousAccountId: string | null; logoutSettled: boole
 class CliHandoffError extends Error {}
 
 export function CliSessionClient({ request }: { request: CliSessionRequest }) {
-  const { ready, authenticated, account, openSignIn, openCreateAccount, logout } = useAuth();
+  const { ready, authenticated, account, openSignIn, openCreateAccount, logout, loggingOut = false } = useAuth();
   const { MANAGED_AUTH_MODE } = useRuntimeConfig();
   const { isMiniApp, suppressWebsiteAuthChrome } = useMiniApp();
   const scope = JSON.stringify([request.apiOrigin, request.callbackUrl, request.state, authenticated, account?.id]);
@@ -22,6 +22,8 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
+  const loggingOutRef = useRef(loggingOut);
+  loggingOutRef.current = loggingOut;
   const openedSignIn = useRef(false);
   const switchActiveRef = useRef(false);
   const switchSawSignedOutRef = useRef(false);
@@ -29,9 +31,10 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const releaseSwitchRef = useRef<(() => void) | null>(null);
   const accountId = account?.id ?? null;
   const phase = handoff.scope === scope ? handoff.phase : "idle";
-  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated);
+  const switchReadyToOpen = Boolean(switchTransition?.logoutSettled && !authenticated && !loggingOut);
   const switchingAccount = Boolean(switchTransition && !switchReadyToOpen);
-  const busy = phase === "checking" || phase === "sending" || switchTransition !== null;
+  const signingOut = Boolean(switchingAccount || loggingOut);
+  const busy = phase === "checking" || phase === "sending" || switchTransition !== null || loggingOut;
   const allowWebsiteAuth = !isMiniApp && !suppressWebsiteAuthChrome;
   const allowSignUp = allowWebsiteAuth && MANAGED_AUTH_MODE !== "existing-only" && typeof openCreateAccount === "function";
 
@@ -67,17 +70,28 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
       if ([AUTH_GENERATION_KEY, AUTH_TOKEN_KEY, "influence_auth_broadcast"].includes(event.key ?? "")) invalidate();
     };
     window.addEventListener("auth:session-ready", invalidate);
+    window.addEventListener("auth:logout-started", invalidate);
     window.addEventListener("auth:session-cleared", invalidate);
     window.addEventListener("auth:expired", invalidate);
     window.addEventListener("storage", onStorage);
     return () => {
       active.current?.abort(); active.current = null;
       window.removeEventListener("auth:session-ready", invalidate);
+      window.removeEventListener("auth:logout-started", invalidate);
       window.removeEventListener("auth:session-cleared", invalidate);
       window.removeEventListener("auth:expired", invalidate);
       window.removeEventListener("storage", onStorage);
     };
   }, [scope]);
+
+  useEffect(() => {
+    if (!loggingOut) return;
+    active.current?.abort();
+    active.current = null;
+    setHandoff((currentHandoff) => (
+      currentHandoff.phase === "idle" ? currentHandoff : { scope, phase: "idle" }
+    ));
+  }, [loggingOut, scope]);
 
   useEffect(() => {
     if (switchTransition) {
@@ -91,7 +105,7 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
         && accountId !== switchTransition.previousAccountId;
       const hasReplacementSession =
         authenticated && (switchSawSignedOutRef.current || replacedByAnotherAccount);
-      if (!switchTransition.logoutSettled) return;
+      if (!switchTransition.logoutSettled || loggingOut) return;
       if (authenticated && !hasReplacementSession) return;
       let cancelled = false;
       queueMicrotask(() => {
@@ -111,10 +125,10 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
         cancelled = true;
       };
     }
-    if (!ready || authenticated || openedSignIn.current || !allowWebsiteAuth) return;
+    if (!ready || authenticated || loggingOut || openedSignIn.current || !allowWebsiteAuth) return;
     openedSignIn.current = true;
     queueMicrotask(openSignIn);
-  }, [accountId, allowWebsiteAuth, authenticated, openSignIn, ready, switchTransition]);
+  }, [accountId, allowWebsiteAuth, authenticated, loggingOut, openSignIn, ready, switchTransition]);
 
   async function handleSwitchAccount() {
     if (!logout || busy || !allowWebsiteAuth) return;
@@ -154,7 +168,11 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     const generation = localStorage.getItem(AUTH_GENERATION_KEY);
     const controller = new AbortController();
     active.current?.abort(); active.current = controller;
-    const current = () => active.current === controller && getAuthToken() === token && localStorage.getItem(AUTH_GENERATION_KEY) === generation;
+    const current = () =>
+      !loggingOutRef.current
+      && active.current === controller
+      && getAuthToken() === token
+      && localStorage.getItem(AUTH_GENERATION_KEY) === generation;
     const timeout = setTimeout(() => controller.abort(), 10_000);
     let callbackStarted = false;
     setHandoff({ scope, phase: "checking" });
@@ -246,9 +264,11 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
             <p role="status" className="mt-6 text-sm text-white/75">
               Preparing sign-in…
             </p>
-          ) : switchingAccount ? (
+          ) : signingOut ? (
             <p role="status" className="mt-6 text-sm text-white/75">
-              Signing out so you can switch accounts…
+              {switchingAccount
+                ? "Signing out so you can switch accounts…"
+                : "Signing out…"}
             </p>
           ) : !authenticated ? (
             <div className={styles.decisionBar}>

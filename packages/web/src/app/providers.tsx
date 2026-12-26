@@ -28,6 +28,7 @@ import {
   type AuthenticatedPublicIdentity,
 } from "@/lib/api";
 import { InfluenceAuthProvider, useAuth } from "@/hooks/use-auth";
+import { signOutClerkInPlace } from "@/lib/clerk-sign-out";
 import { isE2EMode } from "@/lib/wallet-adapter";
 import { InviteCodeModal } from "@/components/invite-code-modal";
 import { PublicIdentityOnboarding } from "@/components/public-identity-onboarding";
@@ -308,7 +309,7 @@ function ClerkInfluenceAuth({
 }) {
   const clerk = useClerk();
   const clerkLogout = useCallback(async () => {
-    await clerk.signOut();
+    await signOutClerkInPlace(clerk);
   }, [clerk]);
   return (
     <InfluenceAuthProvider clerkLogout={clerkLogout} managedAuthEnabled privyAppId={privyAppId}>

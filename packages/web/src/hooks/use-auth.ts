@@ -797,6 +797,9 @@ export function InfluenceAuthProvider({
 
   const logout = useCallback(async () => {
     setLoggingOutCount((count) => count + 1);
+    if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent("auth:logout-started"));
+    }
     try {
       pendingPrivyProofResolution.current?.(null);
       pendingPrivyProofResolution.current = null;

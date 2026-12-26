@@ -25,6 +25,14 @@ import {
   type InfluenceSessionResult,
 } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
+import {
+  clearIncompleteClerkSignOutIfNoSession,
+  getClerkSignOutState,
+  IDLE_CLERK_SIGN_OUT_STATE,
+  signOutClerkInPlace,
+  subscribeClerkSignOutState,
+  type ClerkSignOutState,
+} from "@/lib/clerk-sign-out";
 import type { ProviderAuthenticationAttempt } from "@/lib/auth-session-coordinator";
 
 export type PasswordFlowIntent =
@@ -367,7 +375,12 @@ export function ClerkPasswordFlow({
   reversePrivyToken?: string;
 }) {
   const clerk = useClerk();
-  const { session: clerkSession } = useSession();
+  const { isLoaded: clerkSessionLoaded, session: clerkSession } = useSession();
+  const clerkSignOutState = useSyncExternalStore<ClerkSignOutState>(
+    subscribeClerkSignOutState,
+    getClerkSignOutState,
+    () => IDLE_CLERK_SIGN_OUT_STATE,
+  );
   const { signIn, errors: signInErrors, fetchStatus: signInFetchStatus } =
     useSignIn();
   const { signUp, errors: signUpErrors, fetchStatus: signUpFetchStatus } =
@@ -408,7 +421,13 @@ export function ClerkPasswordFlow({
     signInFetchStatus === "fetching" || signUpFetchStatus === "fetching";
   const busy = localBusy || providerBusy;
   const challengePending = useSyncExternalStore(subscribeSignupProof, signupProofPending, () => false);
-  const recoveryEmail = verifiedSessionEmail(clerkSession);
+  const clerkSignOutPending = clerkSignOutState.status === "signing_out";
+  const clerkSignOutTimedOutInFlight =
+    clerkSignOutState.status === "incomplete" && clerkSignOutState.inFlight;
+  const clerkSignOutIncomplete =
+    clerkSignOutState.status === "incomplete" && !clerkSignOutState.inFlight;
+  const clerkSignOutBlocksRecovery = clerkSignOutState.status !== "idle";
+  const recoveryEmail = clerkSignOutBlocksRecovery ? null : verifiedSessionEmail(clerkSession);
   const activeBusy = busy && !challengePending;
   const isAccountCreationStep =
     intent === "create_account"
@@ -457,9 +476,15 @@ export function ClerkPasswordFlow({
   }, [initialEmail, intent]);
 
   useEffect(() => {
+    if (!clerkSignOutIncomplete || !clerkSessionLoaded) return;
+    clearIncompleteClerkSignOutIfNoSession(clerk);
+  }, [clerk, clerkSession, clerkSessionLoaded, clerkSignOutIncomplete]);
+
+  useEffect(() => {
     if (
       resumedCompletionRef.current
       || currentSignupOwnsCompletionRef.current
+      || clerkSignOutBlocksRecovery
       || intent !== "link_password"
       || !clerkSession
     ) {
@@ -468,7 +493,7 @@ export function ClerkPasswordFlow({
     resumedCompletionRef.current = true;
     setStep("link_confirmation");
     setStatus("Your verified email/password sign-in is ready to link.");
-  }, [clerkSession, intent]);
+  }, [clerkSession, clerkSignOutBlocksRecovery, intent]);
 
   async function finalizeSignIn(): Promise<string> {
     const result = await signInRef.current.finalize();
@@ -670,22 +695,29 @@ export function ClerkPasswordFlow({
   }
 
   async function attemptPasswordSignIn(): Promise<void> {
-    if (await resumeMatchingClerkSession({
-      session: clerk.session,
-      emailAddress: email,
-      exchange: recoverClerkSession,
-    })) return;
+    if (
+      getClerkSignOutState().status === "idle"
+      && await resumeMatchingClerkSession({
+        session: clerk.session,
+        emailAddress: email,
+        exchange: recoverClerkSession,
+      })
+    ) return;
     const currentSignIn = signInRef.current;
     const outcome = await runClerkPasswordAttempt({
       signIn: currentSignIn,
       emailAddress: email.trim(),
       password,
       continueSignIn,
-      resumeSessionExists: () => resumeMatchingClerkSession({
-        session: clerk.session,
-        emailAddress: email,
-        exchange: recoverClerkSession,
-      }),
+      resumeSessionExists: () => (
+        getClerkSignOutState().status === "idle"
+          ? resumeMatchingClerkSession({
+            session: clerk.session,
+            emailAddress: email,
+            exchange: recoverClerkSession,
+          })
+          : Promise.resolve(false)
+      ),
     });
     if (outcome === "account_missing") {
       setAcceptedLegalTerms(false);
@@ -707,7 +739,12 @@ export function ClerkPasswordFlow({
   async function switchAccount(): Promise<void> {
     await run(async () => {
       const session = clerk.session;
-      if (session) await clerk.signOut({ sessionId: session.id });
+      if (session) {
+        await signOutClerkInPlace(clerk, {
+          sessionId: session.id,
+          trackIncomplete: false,
+        });
+      }
       for (const resource of [signInRef.current, signUpRef.current]) {
         const result = await resource.reset();
         const message = clerkErrorMessage(result, "Could not switch accounts. Try again.");
@@ -722,6 +759,30 @@ export function ClerkPasswordFlow({
       setCredentialsStarted(true);
       setStatus("");
     }, "Switching accounts…");
+  }
+
+  async function finishIncompleteSignOut(): Promise<void> {
+    await run(async () => {
+      await signOutClerkInPlace(clerk, {
+        loadTimeoutMs: 5_000,
+        totalTimeoutMs: 8_000,
+        trackIncomplete: true,
+      });
+      for (const resource of [signInRef.current, signUpRef.current]) {
+        if (typeof resource?.reset !== "function") continue;
+        const result = await resource.reset();
+        const message = clerkErrorMessage(result, "Could not finish signing out. Try again.");
+        if (message) throw new Error(message);
+      }
+      setEmail("");
+      setPassword("");
+      setCode("");
+      setManagedToken(null);
+      setAcceptedLegalTerms(false);
+      currentSignupOwnsCompletionRef.current = false;
+      setCredentialsStarted(false);
+      setStatus("");
+    }, "Finishing sign-out…");
   }
 
   async function beginClerkAccountCreation(): Promise<void> {
@@ -1460,6 +1521,71 @@ export function ClerkPasswordFlow({
       : intent === "link_password"
         ? "Add email/password"
         : "Create account";
+
+  if (clerkSignOutPending) {
+    return (
+      <FlowPanel heading="Finishing sign-out…" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
+        <p role="status" className="influence-copy text-sm">
+          Finishing sign-out of your previous account before opening sign-in.
+        </p>
+      </FlowPanel>
+    );
+  }
+
+  if (clerkSignOutTimedOutInFlight) {
+    return (
+      <FlowPanel heading="Sign-out is taking longer than expected" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
+        <p role="status" className="influence-copy text-sm">
+          Still waiting for your previous email/password sign-out to finish. Wait
+          a moment or reload this page to keep your request and finish signing
+          out.
+        </p>
+        <button
+          type="button"
+          className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
+          onClick={() => window.location.reload()}
+        >
+          Reload page
+        </button>
+      </FlowPanel>
+    );
+  }
+
+  if (clerkSignOutIncomplete) {
+    const loadFailed =
+      clerk.status === "error"
+      || (!clerk.loaded && clerkSignOutState.reason === "load_error");
+    return (
+      <FlowPanel heading="Finish signing out" headingRef={headingRef}>
+        <p className="influence-copy text-sm">
+          {loadFailed
+            ? "Your previous email/password sign-in could not be cleared because the sign-in provider did not load. Reload this page to keep your request and finish signing out."
+            : "Your previous email/password sign-in could not be cleared automatically. Finish signing out before switching to another account."}
+        </p>
+        {!loadFailed && (
+          <button
+            type="button"
+            disabled={busy}
+            className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
+            onClick={() => void finishIncompleteSignOut()}
+          >
+            {busy ? "Finishing sign-out…" : "Finish signing out"}
+          </button>
+        )}
+        <button
+          type="button"
+          disabled={busy}
+          className={loadFailed
+            ? "influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
+            : "influence-link text-sm"}
+          onClick={() => window.location.reload()}
+        >
+          Reload page
+        </button>
+        <FlowMessages error={flowError} status={status} busy={activeBusy} creating={false} errorRef={errorRef} captchaRef={setCaptchaElement} captchaVisible={captchaVisible} />
+      </FlowPanel>
+    );
+  }
 
   if ((isSignIn || isCreateAccount) && recoveryEmail && !reversePrivyToken && !credentialsStarted) {
     return (
