@@ -565,7 +565,7 @@ describe("signOutClerkInPlace", () => {
       reason: "timeout",
       inFlight: true,
     });
-    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("session:sess-a:timeout");
 
     resolveTargeted();
     await targetedDone;
@@ -642,6 +642,119 @@ describe("signOutClerkInPlace", () => {
     await signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
     expect(getClerkSignOutState()).toEqual({ status: "idle" });
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
+  test("preserves an outstanding full-logout marker across chained targeted replacements while another session remains", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    let resolveA!: () => void;
+    let resolveB!: () => void;
+    const doneA = new Promise<void>((resolve) => { resolveA = resolve; });
+    const doneB = new Promise<void>((resolve) => { resolveB = resolve; });
+    const sessions: Array<{ id: string }> = [{ id: "sess-a" }, { id: "sess-b" }, { id: "sess-c" }];
+
+    const clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut(callback, options) {
+        if (options?.sessionId === "sess-a") {
+          await doneA;
+          const idx = sessions.findIndex((s) => s.id === "sess-a");
+          if (idx >= 0) sessions.splice(idx, 1);
+          clerk.session = sessions[0] ?? null;
+        } else if (options?.sessionId === "sess-b") {
+          await doneB;
+          const idx = sessions.findIndex((s) => s.id === "sess-b");
+          if (idx >= 0) sessions.splice(idx, 1);
+          clerk.session = sessions[0] ?? null;
+        } else {
+          sessions.length = 0;
+          clerk.session = null;
+        }
+        await callback?.();
+      },
+    };
+
+    const targetedA = signOutClerkInPlace(clerk, {
+      sessionId: "sess-a",
+      trackIncomplete: false,
+      loadTimeoutMs: 500,
+      totalTimeoutMs: 500,
+    });
+    const targetedB = signOutClerkInPlace(clerk, {
+      sessionId: "sess-b",
+      trackIncomplete: false,
+      loadTimeoutMs: 500,
+      totalTimeoutMs: 500,
+    });
+    const timedOutFull = signOutClerkInPlace(clerk, {
+      loadTimeoutMs: 10,
+      totalTimeoutMs: 15,
+    });
+
+    await expect(timedOutFull).rejects.toThrow("Clerk sign-out timed out.");
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+
+    // A settles -> B reserves its own replacement targeted operation and completes -> C still remains!
+    resolveA();
+    await targetedA;
+    resolveB();
+    await targetedB;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(sessions.map((s) => s.id)).toEqual(["sess-c"]);
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "timeout",
+      inFlight: false,
+    });
+  });
+
+  test("targeted switch in a separate module instance does not erase another tab's failed full-logout marker while sessions remain", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    const sessions: Array<{ id: string }> = [{ id: "sess-a" }, { id: "sess-b" }];
+
+    // Tab 1 fails a full logout, persisting the full-logout marker.
+    const tab1Clerk = createRealisticClerkDouble({
+      loaded: true,
+      sessionId: "sess-a",
+      failSignOut: new Error("tab-1 failure"),
+    });
+    await expect(signOutClerkInPlace(tab1Clerk)).rejects.toThrow("tab-1 failure");
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("sign_out_failed");
+
+    // Tab 2 (independent module instance sharing localStorage) completes a targeted switch for sess-a while sess-b remains.
+    const tab2Href = new URL("../lib/clerk-sign-out.ts?tab2-targeted-switch", import.meta.url).href;
+    const tab2Module = (await import(tab2Href)) as typeof import("../lib/clerk-sign-out");
+    const tab2Clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut(callback, options) {
+        expect(options?.sessionId).toBe("sess-a");
+        sessions.splice(0, 1);
+        tab2Clerk.session = sessions[0] ?? null;
+        await callback?.();
+      },
+    };
+
+    await tab2Module.signOutClerkInPlace(tab2Clerk, {
+      sessionId: "sess-a",
+      trackIncomplete: false,
+      loadTimeoutMs: 500,
+      totalTimeoutMs: 500,
+    });
+
+    expect(sessions.map((s) => s.id)).toEqual(["sess-b"]);
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("sign_out_failed");
+    expect(tab2Module.getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "sign_out_failed",
+      inFlight: false,
+    });
   });
 
   test("omits redirectUrl on non-HTTP(S) URLs while still passing a no-redirect callback", async () => {

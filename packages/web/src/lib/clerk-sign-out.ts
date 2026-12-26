@@ -54,6 +54,7 @@ export const CLERK_SIGN_OUT_PENDING_KEY = "influence_clerk_sign_out_pending";
 
 const DEFAULT_CLERK_TOTAL_TIMEOUT_MS = 2_500;
 const DEFAULT_CLERK_LOAD_TIMEOUT_MS = 1_500;
+const SESSION_MARKER_PREFIX = "session:";
 
 const ACCESS_REQUEST_ALLOWED_QUERY_KEYS: Record<string, readonly string[]> = {
   "/oauth/mcp/authorize": [
@@ -81,6 +82,10 @@ const PERSISTED_INCOMPLETE_STATES: Record<
   timeout: { status: "incomplete", reason: "timeout", inFlight: false },
 };
 
+type PersistedSignOutMarker =
+  | { scope: "full"; reason: ClerkSignOutFailureReason }
+  | { scope: "session"; sessionId: string; reason: ClerkSignOutFailureReason };
+
 interface InFlightClerkSignOut {
   promise: Promise<void>;
   providerSignOutStarted: boolean;
@@ -101,6 +106,7 @@ class ClerkSignOutPhaseError extends Error {
 }
 
 let clerkSignOutState: ClerkSignOutState = IDLE_CLERK_SIGN_OUT_STATE;
+let pendingFullSignOutReason: ClerkSignOutFailureReason | null = null;
 let activeSignOutOperation: InFlightClerkSignOut | null = null;
 const listeners = new Set<() => void>();
 
@@ -119,32 +125,72 @@ function isClerkSignOutFailureReason(value: string | null): value is ClerkSignOu
   );
 }
 
-function readPersistedIncompleteReason(): ClerkSignOutFailureReason | null {
+function readPersistedIncompleteMarker(): PersistedSignOutMarker | null {
   if (typeof window === "undefined") return null;
   try {
     const raw = window.localStorage?.getItem(CLERK_SIGN_OUT_PENDING_KEY) ?? null;
-    return isClerkSignOutFailureReason(raw) ? raw : null;
+    if (!raw) return null;
+    if (isClerkSignOutFailureReason(raw)) {
+      return { scope: "full", reason: raw };
+    }
+    if (raw.startsWith(SESSION_MARKER_PREFIX)) {
+      const separator = raw.lastIndexOf(":");
+      if (separator > SESSION_MARKER_PREFIX.length) {
+        const sessionId = raw.slice(SESSION_MARKER_PREFIX.length, separator);
+        const reason = raw.slice(separator + 1);
+        if (sessionId && isClerkSignOutFailureReason(reason)) {
+          return { scope: "session", sessionId, reason };
+        }
+      }
+    }
+    return null;
   } catch {
     return null;
   }
 }
 
-function writePersistedIncompleteReason(reason: ClerkSignOutFailureReason): void {
+function writePersistedIncompleteMarker(
+  reason: ClerkSignOutFailureReason,
+  sessionId?: string,
+): void {
+  if (!sessionId) {
+    pendingFullSignOutReason = reason;
+  }
   if (typeof window === "undefined") return;
   try {
+    if (sessionId) {
+      // Never downgrade an existing full-logout marker (from this or another tab)
+      // to a narrower single-session marker.
+      const existing = readPersistedIncompleteMarker();
+      if (existing?.scope === "full" || pendingFullSignOutReason !== null) {
+        return;
+      }
+      window.localStorage?.setItem(
+        CLERK_SIGN_OUT_PENDING_KEY,
+        `${SESSION_MARKER_PREFIX}${sessionId}:${reason}`,
+      );
+      return;
+    }
     window.localStorage?.setItem(CLERK_SIGN_OUT_PENDING_KEY, reason);
   } catch {
     // Best-effort persistence when storage is blocked.
   }
 }
 
-function clearPersistedIncompleteReason(): void {
+function clearPersistedIncompleteMarker(): void {
+  pendingFullSignOutReason = null;
   if (typeof window === "undefined") return;
   try {
     window.localStorage?.removeItem(CLERK_SIGN_OUT_PENDING_KEY);
   } catch {
     // Best-effort cleanup when storage is blocked.
   }
+}
+
+function outstandingFullSignOutReason(): ClerkSignOutFailureReason | null {
+  const persisted = readPersistedIncompleteMarker();
+  if (persisted?.scope === "full") return persisted.reason;
+  return pendingFullSignOutReason;
 }
 
 function setClerkSignOutState(next: ClerkSignOutState): void {
@@ -165,8 +211,10 @@ export function getClerkSignOutState(): ClerkSignOutState {
   if (clerkSignOutState.status !== "idle") {
     return clerkSignOutState;
   }
-  const persisted = readPersistedIncompleteReason();
-  return persisted ? PERSISTED_INCOMPLETE_STATES[persisted] : IDLE_CLERK_SIGN_OUT_STATE;
+  const persisted = readPersistedIncompleteMarker();
+  if (persisted) return PERSISTED_INCOMPLETE_STATES[persisted.reason];
+  if (pendingFullSignOutReason) return PERSISTED_INCOMPLETE_STATES[pendingFullSignOutReason];
+  return IDLE_CLERK_SIGN_OUT_STATE;
 }
 
 export function subscribeClerkSignOutState(listener: () => void): () => void {
@@ -203,34 +251,46 @@ function hasClerkSessionId(
 
 /**
  * Clears a prior incomplete-sign-out marker once Clerk has finished loading
- * and confirms no Clerk session exists (for example, a Privy-only user whose
- * Clerk script was slow to load during House logout, or after reload when the
- * earlier server sign-out had already taken effect).
+ * and confirms the pending sign-out scope has no remaining session (for
+ * example, a Privy-only user whose Clerk script was slow to load during House
+ * logout, or after reload when the earlier server sign-out had already taken
+ * effect).
  */
 export function clearIncompleteClerkSignOutIfNoSession(
   clerk: Pick<ClerkSignOutTarget, "loaded" | "session" | "client">,
 ): void {
   const current = getClerkSignOutState();
   if (
-    current.status === "incomplete"
-    && !current.inFlight
-    && activeSignOutOperation === null
-    && clerk.loaded === true
-    && !hasRemainingClerkSession(clerk)
+    current.status !== "incomplete"
+    || current.inFlight
+    || activeSignOutOperation !== null
+    || clerk.loaded !== true
   ) {
-    const hadPersisted = readPersistedIncompleteReason() !== null;
-    clearPersistedIncompleteReason();
-    if (clerkSignOutState.status !== "idle") {
-      setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
-    } else if (hadPersisted) {
-      notify();
-    }
+    return;
+  }
+
+  const persisted = readPersistedIncompleteMarker();
+  const fullPending = pendingFullSignOutReason !== null || persisted?.scope === "full";
+  const canClear = fullPending
+    ? !hasRemainingClerkSession(clerk)
+    : persisted?.scope === "session"
+      ? !hasClerkSessionId(clerk, persisted.sessionId)
+      : !hasRemainingClerkSession(clerk);
+
+  if (!canClear) return;
+
+  const hadPersisted = persisted !== null || pendingFullSignOutReason !== null;
+  clearPersistedIncompleteMarker();
+  if (clerkSignOutState.status !== "idle") {
+    setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+  } else if (hadPersisted) {
+    notify();
   }
 }
 
 export function resetClerkSignOutStateForTests(): void {
   activeSignOutOperation = null;
-  clearPersistedIncompleteReason();
+  clearPersistedIncompleteMarker();
   setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
 }
 
@@ -334,7 +394,7 @@ function finalizeResolvedOperation(
   if (activeSignOutOperation !== null) return;
 
   if (!operation.sessionId || !hasRemainingClerkSession(clerk)) {
-    clearPersistedIncompleteReason();
+    clearPersistedIncompleteMarker();
     setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
     return;
   }
@@ -345,27 +405,44 @@ function finalizeResolvedOperation(
     return;
   }
 
-  if (operation.fullSignOutRequested) {
-    // A full logout previously timed out waiting on this targeted operation;
-    // sessions still remain, so transition out of inFlight to actionable recovery.
-    writePersistedIncompleteReason("timeout");
+  const fullReason =
+    outstandingFullSignOutReason()
+    ?? (operation.fullSignOutRequested ? "timeout" : null);
+  if (fullReason !== null) {
+    // Preserve an outstanding full-logout marker (from an earlier timed-out
+    // full logout or another tab) while sessions still remain.
+    writePersistedIncompleteMarker(fullReason);
     setClerkSignOutState({
       status: "incomplete",
-      reason: "timeout",
+      reason: fullReason,
       inFlight: false,
     });
     return;
   }
 
   if (!hasClerkSessionId(clerk, operation.sessionId)) {
-    // Pure targeted sign-out removed its requested session and no full logout is pending.
-    clearPersistedIncompleteReason();
+    const persisted = readPersistedIncompleteMarker();
+    if (
+      persisted?.scope === "session"
+      && persisted.sessionId !== operation.sessionId
+      && hasClerkSessionId(clerk, persisted.sessionId)
+    ) {
+      // Another session's marker still applies; preserve it and leave inFlight false.
+      setClerkSignOutState({
+        status: "incomplete",
+        reason: persisted.reason,
+        inFlight: false,
+      });
+      return;
+    }
+    // Pure targeted sign-out removed its requested session and owns any marker.
+    clearPersistedIncompleteMarker();
     setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
     return;
   }
 
   if (operation.trackIncomplete || clerkSignOutState.status !== "idle") {
-    writePersistedIncompleteReason("sign_out_failed");
+    writePersistedIncompleteMarker("sign_out_failed", operation.sessionId);
     setClerkSignOutState({
       status: "incomplete",
       reason: "sign_out_failed",
@@ -385,7 +462,9 @@ function finalizeRejectedOperation(
   if (operation.trackIncomplete) {
     const reason: ClerkSignOutFailureReason =
       error instanceof ClerkSignOutPhaseError ? error.reason : "sign_out_failed";
-    writePersistedIncompleteReason(reason);
+    const markerSessionId =
+      operation.fullSignOutRequested ? undefined : operation.sessionId;
+    writePersistedIncompleteMarker(reason, markerSessionId);
     setClerkSignOutState({
       status: "incomplete",
       reason,
@@ -405,7 +484,9 @@ function handleOperationTimeout(operation: InFlightClerkSignOut): never {
   }
   if (operation.trackIncomplete && activeSignOutOperation === operation) {
     const reason: ClerkSignOutFailureReason = inFlight ? "timeout" : "load_timeout";
-    writePersistedIncompleteReason(reason);
+    const markerSessionId =
+      operation.fullSignOutRequested ? undefined : operation.sessionId;
+    writePersistedIncompleteMarker(reason, markerSessionId);
     setClerkSignOutState({
       status: "incomplete",
       reason,
@@ -447,7 +528,7 @@ export async function signOutClerkInPlace(
   if (trackIncomplete) {
     // Persist immediately so even a manual browser reload mid-logout returns
     // to the protected incomplete-sign-out state until cleanup is confirmed.
-    writePersistedIncompleteReason("timeout");
+    writePersistedIncompleteMarker("timeout", wantsFullSignOut ? undefined : options?.sessionId);
     setClerkSignOutState({ status: "signing_out" });
   }
 
@@ -482,17 +563,7 @@ export async function signOutClerkInPlace(
           || (!existing.sessionId && wantsFullSignOut);
         releaseFullWaiter();
         if (satisfied) {
-          if (
-            activeSignOutOperation === null
-            && (
-              !existing.sessionId
-              || !hasRemainingClerkSession(clerk)
-              || (Boolean(options?.sessionId) && !existing.fullSignOutRequested && !hasClerkSessionId(clerk, options!.sessionId!))
-            )
-          ) {
-            clearPersistedIncompleteReason();
-            setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
-          }
+          finalizeResolvedOperation(existing, clerk);
           return;
         }
         // Existing targeted operation finished, but our broader sign-out still
@@ -518,7 +589,7 @@ export async function signOutClerkInPlace(
     }
 
     if (trackIncomplete) {
-      writePersistedIncompleteReason("timeout");
+      writePersistedIncompleteMarker("timeout", wantsFullSignOut ? undefined : options?.sessionId);
       setClerkSignOutState({ status: "signing_out" });
     }
 

@@ -389,7 +389,7 @@ describe("rendered Clerk session recovery", () => {
       expect(view.getByRole("button", { name: "Reload page" })).toBeDefined();
       expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
       expect(view.queryByRole("button", { name: "Use another account" })).toBeNull();
-      expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+      expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("session:session-owner:timeout");
 
       // If the deferred sign-out eventually completes, both persisted marker and UI unlock cleanly.
       await act(async () => {
