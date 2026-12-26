@@ -285,20 +285,38 @@ export function createAuthRoutes(
     const now = new Date(nowMs());
     const authenticatedAtSeconds = options?.authenticatedAt ?? Math.floor(now.getTime() / 1000);
     const requestUserAgent = c.req.header("User-Agent") ?? null;
-    const { session, refresh } = await db.transaction(async (tx) => {
-      if (options?.revokeCookieToken) {
-        await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
+    let session: Awaited<ReturnType<typeof issueInfluenceSession>>;
+    let refresh: Awaited<ReturnType<typeof issueWebSessionRefreshToken>>;
+    try {
+      const issued = await db.transaction(async (tx) => {
+        if (options?.revokeCookieToken) {
+          await revokeWebSessionRefreshTokenInTx(tx, options.revokeCookieToken, { now });
+        }
+        const projected = await issueInfluenceSession(tx, user, {
+          authenticatedAt: authenticatedAtSeconds,
+          requestUserAgent,
+        });
+        const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
+          authenticatedAt: new Date(authenticatedAtSeconds * 1000),
+          now,
+        });
+        return { session: projected, refresh: issuedRefresh };
+      });
+      session = issued.session;
+      refresh = issued.refresh;
+    } catch (err) {
+      if (isCloudAuthStateActive()) {
+        try {
+          await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });
+        } catch (syncErr) {
+          console.error(
+            "[auth] Failed to synchronize user snapshot after SQL session issuance failure:",
+            syncErr instanceof Error ? syncErr.message : syncErr,
+          );
+        }
       }
-      const projected = await issueInfluenceSession(tx, user, {
-        authenticatedAt: authenticatedAtSeconds,
-        requestUserAgent,
-      });
-      const issuedRefresh = await issueWebSessionRefreshToken(tx, user.id, {
-        authenticatedAt: new Date(authenticatedAtSeconds * 1000),
-        now,
-      });
-      return { session: projected, refresh: issuedRefresh };
-    });
+      throw err;
+    }
     if (isCloudAuthStateActive()) {
       try {
         await syncUserAuthSnapshotToCloud(db, user.id, { nowMs: now.getTime() });

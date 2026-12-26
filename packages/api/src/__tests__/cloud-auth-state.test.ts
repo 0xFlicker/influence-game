@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { createHash, randomUUID } from "node:crypto";
 import { Hono } from "hono";
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { isTransientDatabaseWakeError, schema, type DrizzleDB } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -1609,6 +1609,151 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
     expect(await afterRefresh.json()).toMatchObject({
       user: {
         id: walletUserId,
+        loginMethods: { privy: true, emailPassword: true, farcaster: false },
+        walletOnlyConnection: false,
+        walletOnlyLoginAddress: null,
+      },
+    });
+
+    // 1c. F-006: Even if SQL refresh-token insertion fails inside issueBrowserSessionResponse AFTER
+    //     linkManagedAuthenticationCredential commits, the DynamoDB snapshot is still synchronized
+    //     so existing zero-wake /me and /refresh sessions immediately return false/null.
+    const sqlFailUserId = randomUUID();
+    const sqlFailEmbedded = "0x3333333333333333333333333333333333333333";
+    const sqlFailExternal = "0x4444444444444444444444444444444444444444";
+    await db.insert(schema.users).values({
+      id: sqlFailUserId,
+      walletAddress: sqlFailEmbedded,
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      id: randomUUID(),
+      userId: sqlFailUserId,
+      provider: "privy",
+      providerSubject: `privy-${sqlFailUserId}`,
+      loginWalletAddress: sqlFailExternal,
+    });
+    await recordCurrentLegalAcceptance(db, sqlFailUserId, "account_creation", TEST_DEPLOY_SHA);
+    await syncUserAuthSnapshotToCloud(db, sqlFailUserId);
+
+    const sqlFailJwt = await createSessionToken(sqlFailUserId, { roles: [], permissions: [] });
+    const sqlFailRefresh = await issueCloudWebSessionRefreshToken(sqlFailUserId, { now: new Date() });
+    const sqlFailBeforeMe = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${sqlFailJwt}` },
+    });
+    expect(sqlFailBeforeMe.status).toBe(200);
+    expect(await sqlFailBeforeMe.json()).toMatchObject({
+      id: sqlFailUserId,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: sqlFailExternal,
+    });
+
+    const sqlFailLinkApp = new Hono();
+    sqlFailLinkApp.route("/", createAuthRoutes(db, {
+      managedAuthMode: "full",
+      clerkVerifier: {
+        provider: "clerk",
+        verify: async () => ({
+          status: "verified",
+          evidence: {
+            provider: "clerk",
+            subject: `clerk-${sqlFailUserId}`,
+            owner: {
+              kind: "email",
+              normalizedEmail: "wallet-link-sql-fail@example.test",
+            },
+            productWalletAddress: null,
+          },
+        }),
+      },
+      verifyPrivyToken: async () => `privy-${sqlFailUserId}`,
+      getPrivyUser: async () => ({
+        id: `privy-${sqlFailUserId}`,
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [
+          {
+            type: "wallet",
+            address: sqlFailEmbedded,
+            chainType: "ethereum",
+            walletClientType: "privy",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+          {
+            type: "wallet",
+            address: sqlFailExternal,
+            chainType: "ethereum",
+            walletClientType: "metamask",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+        ],
+      }),
+    }));
+
+    await db.execute(sql`
+      CREATE OR REPLACE FUNCTION test_fail_web_refresh_insert()
+      RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        RAISE EXCEPTION 'Simulated SQL refresh token insert failure';
+      END;
+      $$;
+    `);
+    await db.execute(sql`DROP TRIGGER IF EXISTS test_fail_web_refresh_insert_trigger ON user_session_refresh_tokens`);
+    await db.execute(sql`
+      CREATE TRIGGER test_fail_web_refresh_insert_trigger
+      BEFORE INSERT ON user_session_refresh_tokens
+      FOR EACH ROW EXECUTE FUNCTION test_fail_web_refresh_insert();
+    `);
+    try {
+      const sqlFailedLinkRes = await sqlFailLinkApp.request(`${TEST_ORIGIN}/api/auth/managed/link`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Origin: TEST_ORIGIN,
+          Authorization: `Bearer ${sqlFailJwt}`,
+        },
+        body: JSON.stringify({
+          token: "valid-clerk-sql-fail",
+          privyToken: "valid-privy-sql-fail",
+          confirm: true,
+        }),
+      });
+      expect(sqlFailedLinkRes.status).toBe(500);
+      expect(extractRefreshCookie(sqlFailedLinkRes)).toBeNull();
+    } finally {
+      await db.execute(sql`DROP TRIGGER IF EXISTS test_fail_web_refresh_insert_trigger ON user_session_refresh_tokens`);
+      await db.execute(sql`DROP FUNCTION IF EXISTS test_fail_web_refresh_insert()`);
+    }
+
+    const sqlFailAfterMe = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${sqlFailJwt}` },
+    });
+    expect(sqlFailAfterMe.status).toBe(200);
+    expect(sqlFailAfterMe.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await sqlFailAfterMe.json()).toMatchObject({
+      id: sqlFailUserId,
+      loginMethods: { privy: true, emailPassword: true, farcaster: false },
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    });
+
+    const sqlFailAfterRefresh = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${sqlFailRefresh.refreshToken}`,
+      },
+    });
+    expect(sqlFailAfterRefresh.status).toBe(200);
+    expect(sqlFailAfterRefresh.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await sqlFailAfterRefresh.json()).toMatchObject({
+      user: {
+        id: sqlFailUserId,
         loginMethods: { privy: true, emailPassword: true, farcaster: false },
         walletOnlyConnection: false,
         walletOnlyLoginAddress: null,

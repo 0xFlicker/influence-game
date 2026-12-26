@@ -555,7 +555,7 @@ describe("authenticated public identity session projection", () => {
       displayName: null,
     });
 
-    // 4. Privy WITH verified email claim and an embedded wallet -> false
+    // 4. Privy WITH verified email claim and a verified loginWalletAddress -> active email claim independently suppresses wallet display
     await db.insert(schema.users).values({
       id: "privy-email-with-embedded",
       walletAddress: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
@@ -565,6 +565,7 @@ describe("authenticated public identity session projection", () => {
       userId: "privy-email-with-embedded",
       provider: "privy",
       providerSubject: "did:privy:privy-email-with-embedded",
+      loginWalletAddress: "0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
     });
     await db.insert(schema.verifiedEmailClaims).values({
       emailHash: hashAccountEmail("privy-email@example.test"),
@@ -572,7 +573,7 @@ describe("authenticated public identity session projection", () => {
       state: "active",
     });
 
-    // 5. Legacy Privy email user (legacyEmailHash) with wallet -> false
+    // 5. Legacy Privy email user (legacyEmailHash) with wallet -> legacyEmailHash independently suppresses wallet display
     await db.insert(schema.users).values({
       id: "legacy-email-with-wallet",
       walletAddress: "0xcccccccccccccccccccccccccccccccccccccccc",
@@ -586,17 +587,25 @@ describe("authenticated public identity session projection", () => {
       loginWalletAddress: "0xcccccccccccccccccccccccccccccccccccccccc",
     });
 
-    // 6. Farcaster user with attached primary EOA -> false
+    // 6. Privy wallet-only user who also has Farcaster linked -> Farcaster independently suppresses wallet display
     await db.insert(schema.users).values({
       id: "farcaster-with-eoa",
       walletAddress: "0xdddddddddddddddddddddddddddddddddddddddd",
       displayName: "Farcaster Player",
     });
-    await db.insert(schema.authenticationCredentials).values({
-      userId: "farcaster-with-eoa",
-      provider: "farcaster",
-      providerSubject: "424242",
-    });
+    await db.insert(schema.authenticationCredentials).values([
+      {
+        userId: "farcaster-with-eoa",
+        provider: "privy",
+        providerSubject: "did:privy:farcaster-with-eoa",
+        loginWalletAddress: "0xdddddddddddddddddddddddddddddddddddddddd",
+      },
+      {
+        userId: "farcaster-with-eoa",
+        provider: "farcaster",
+        providerSubject: "424242",
+      },
+    ]);
 
     const cases: Array<[string, boolean, string | null]> = [
       ["wallet-only-privy", true, external],
