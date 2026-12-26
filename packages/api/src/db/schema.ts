@@ -491,6 +491,7 @@ export const authenticationCredentials = pgTable("authentication_credentials", {
     .references(() => users.id, { onDelete: "restrict" }),
   provider: text("provider").notNull().$type<AuthenticationProvider>(),
   providerSubject: text("provider_subject").notNull(),
+  loginWalletAddress: text("login_wallet_address"),
   createdAt: text("created_at")
     .notNull()
     .default(sql`now()::text`),

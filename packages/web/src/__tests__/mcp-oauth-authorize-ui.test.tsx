@@ -1313,21 +1313,36 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       }
     });
 
-    test("shows only House profile details in OAuth connection panels and hides wallet for email, Privy-email, Farcaster, and named wallet-only accounts", async () => {
-      const embeddedWallet = "0x1234567890abcdef1234567890abcdef12345678";
-      const renderForAccount = (account: AuthMe) => render(
-        <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
-          <InfluenceAuthContext.Provider value={makeAuthState({ account })}>
-            <McpOAuthAuthorizeClient />
-          </InfluenceAuthContext.Provider>
-        </RuntimeConfigProvider>,
-      );
+    test("shows only House profile details in OAuth connection panels and hides wallet (including tooltips) for email, Privy-email, Farcaster, and named wallet-only accounts", async () => {
+      const embeddedWallet = "0x1111111111111111111111111111111111111111";
+      const externalLoginWallet = "0x2222222222222222222222222222222222222222";
+      const assertNoWalletTitles = (container: HTMLElement) => {
+        const titles = Array.from(container.querySelectorAll("[title]"))
+          .map((element) => element.getAttribute("title") ?? "");
+        for (const title of titles) {
+          expect(title).not.toMatch(/0x[0-9a-f]{4,}/i);
+          expect(title).not.toMatch(/wallet/i);
+        }
+      };
+      const renderForAccount = (account: AuthMe, miniApp?: MiniAppState) => {
+        const tree = (
+          <RuntimeConfigProvider initialConfig={makeRuntimeConfig()}>
+            <InfluenceAuthContext.Provider value={makeAuthState({ account })}>
+              <McpOAuthAuthorizeClient />
+            </InfluenceAuthContext.Provider>
+          </RuntimeConfigProvider>
+        );
+        return render(
+          miniApp ? <MiniAppContext.Provider value={miniApp}>{tree}</MiniAppContext.Provider> : tree,
+        );
+      };
 
-      // 1. Standard email/password account (no wallet): never shows "Wallet" or "No wallet".
+      // 1. Standard email/password account (no wallet): never shows "Wallet", "No wallet", or wallet tooltips.
       const emailView = renderForAccount({
         ...sampleUser1,
         walletAddress: null,
         walletOnlyConnection: false,
+        walletOnlyLoginAddress: null,
       });
       await waitFor(() => {
         expect(emailView.getByRole("button", { name: "Approve" })).toBeTruthy();
@@ -1335,8 +1350,9 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       expect(emailView.getAllByText("Flick").length).toBeGreaterThanOrEqual(1);
       expect(emailView.getAllByText("@flick").length).toBeGreaterThanOrEqual(1);
       expect(emailView.container.textContent).not.toMatch(/wallet/i);
+      assertNoWalletTitles(emailView.container);
 
-      // 2. Privy user WITH connected email and an embedded wallet: never shows wallet even when unnamed.
+      // 2. Privy user WITH connected email and an embedded wallet: never shows wallet or tooltip even when unnamed.
       cleanup();
       const privyEmailView = renderForAccount({
         ...sampleUser1,
@@ -1345,15 +1361,45 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
         walletAddress: embeddedWallet,
         loginMethods: { privy: true, emailPassword: false, farcaster: false },
         walletOnlyConnection: false,
+        walletOnlyLoginAddress: null,
       });
       await waitFor(() => {
         expect(privyEmailView.getByRole("button", { name: "Approve" })).toBeTruthy();
       });
       expect(privyEmailView.getAllByText("Your House account").length).toBeGreaterThanOrEqual(1);
       expect(privyEmailView.container.textContent).not.toMatch(/wallet/i);
-      expect(privyEmailView.container.textContent).not.toContain("0x1234");
+      expect(privyEmailView.container.textContent).not.toContain("0x1111");
+      assertNoWalletTitles(privyEmailView.container);
 
-      // 3. Privy wallet-only user who HAS set a House profile: shows only House profile name/handle, never wallet.
+      // 3. Farcaster Mini App user with attached primary EOA: never shows wallet or tooltip even when unnamed.
+      cleanup();
+      const farcasterMiniApp: MiniAppState = {
+        status: "miniapp",
+        isMiniApp: true,
+        modeHint: true,
+        suppressWebsiteAuthChrome: true,
+        contextUser: { fid: 99, username: "miniuser" },
+        error: null,
+        markReady: async () => undefined,
+      };
+      const farcasterView = renderForAccount({
+        ...sampleUser1,
+        displayName: "Anonymous",
+        handle: null,
+        walletAddress: embeddedWallet,
+        loginMethods: { privy: false, emailPassword: false, farcaster: true },
+        walletOnlyConnection: false,
+        walletOnlyLoginAddress: null,
+      }, farcasterMiniApp);
+      await waitFor(() => {
+        expect(farcasterView.getByRole("button", { name: "Approve" })).toBeTruthy();
+      });
+      expect(farcasterView.getAllByText("Your House account").length).toBeGreaterThanOrEqual(1);
+      expect(farcasterView.container.textContent).not.toMatch(/wallet/i);
+      expect(farcasterView.container.textContent).not.toContain("0x1111");
+      assertNoWalletTitles(farcasterView.container);
+
+      // 4. Privy wallet-only user who HAS set a House profile: shows only House profile name/handle, never wallet or tooltip.
       cleanup();
       const namedWalletOnlyView = renderForAccount({
         ...sampleUser1,
@@ -1362,6 +1408,7 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
         walletAddress: embeddedWallet,
         loginMethods: { privy: true, emailPassword: false, farcaster: false },
         walletOnlyConnection: true,
+        walletOnlyLoginAddress: externalLoginWallet,
       });
       await waitFor(() => {
         expect(namedWalletOnlyView.getByRole("button", { name: "Approve" })).toBeTruthy();
@@ -1369,10 +1416,12 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       expect(namedWalletOnlyView.getAllByText("Flick").length).toBeGreaterThanOrEqual(1);
       expect(namedWalletOnlyView.getAllByText("@flick").length).toBeGreaterThanOrEqual(1);
       expect(namedWalletOnlyView.container.textContent).not.toMatch(/wallet/i);
-      expect(namedWalletOnlyView.container.textContent).not.toContain("0x1234");
+      expect(namedWalletOnlyView.container.textContent).not.toContain("0x1111");
+      expect(namedWalletOnlyView.container.textContent).not.toContain("0x2222");
+      assertNoWalletTitles(namedWalletOnlyView.container);
 
-      // 4. Privy wallet-only user with NO connected email AND no custom House profile:
-      //    falls back to truncated wallet address (only case where a wallet is visible).
+      // 5. Privy wallet-only user with NO connected email AND no custom House profile:
+      //    falls back ONLY to the verified external login wallet (never the embedded wallet) with exact full-address tooltips.
       cleanup();
       const unnamedWalletOnlyView = renderForAccount({
         ...sampleUser1,
@@ -1382,12 +1431,21 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
         walletAddress: embeddedWallet,
         loginMethods: { privy: true, emailPassword: false, farcaster: false },
         walletOnlyConnection: true,
+        walletOnlyLoginAddress: externalLoginWallet,
       });
       await waitFor(() => {
         expect(unnamedWalletOnlyView.getByRole("button", { name: "Approve" })).toBeTruthy();
       });
-      expect(unnamedWalletOnlyView.getAllByText("0x1234…5678").length).toBeGreaterThanOrEqual(1);
+      expect(unnamedWalletOnlyView.getAllByText("0x2222…2222").length).toBe(3);
+      expect(unnamedWalletOnlyView.container.textContent).not.toContain("0x1111");
       expect(unnamedWalletOnlyView.container.textContent).not.toMatch(/\bwallet\b/i);
+      const walletTitles = Array.from(unnamedWalletOnlyView.container.querySelectorAll("[title]"))
+        .map((element) => element.getAttribute("title"));
+      expect(walletTitles).toEqual([
+        externalLoginWallet,
+        externalLoginWallet,
+        externalLoginWallet,
+      ]);
     });
   });
 }

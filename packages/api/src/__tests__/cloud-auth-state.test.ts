@@ -605,18 +605,28 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     });
     expect(meRes.status).toBe(200);
     expect(meRes.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
-    const meBody = await meRes.json() as { id: string; handle: string; loginMethods: { emailPassword: boolean }; walletOnlyConnection: boolean };
+    const meBody = await meRes.json() as {
+      id: string;
+      handle: string;
+      loginMethods: { emailPassword: boolean };
+      walletOnlyConnection: boolean;
+      walletOnlyLoginAddress: string | null;
+    };
     expect(meBody.id).toBe(userId);
     expect(meBody.handle).toBe("webuser");
     expect(meBody.loginMethods.emailPassword).toBe(true);
     expect(meBody.walletOnlyConnection).toBe(false);
+    expect(meBody.walletOnlyLoginAddress).toBeNull();
 
-    // Wallet-only Privy snapshot surfaces walletOnlyConnection: true at 0 DB queries
+    // Wallet-only Privy snapshot with verified external login wallet surfaces true at 0 DB queries,
+    // while a legacy snapshot missing walletOnlyLoginAddress fails closed to false/null.
     const walletOnlyId = "user-zero-wake-wallet-only";
+    const externalWallet = "0x2222222222222222222222222222222222222222";
     await transport.putUserSnapshot(makeSnapshot(walletOnlyId, nowMs, {
-      walletAddress: "0x1234567890abcdef1234567890abcdef12345678",
+      walletAddress: "0x1111111111111111111111111111111111111111",
       loginMethods: { privy: true, emailPassword: false, farcaster: false },
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: externalWallet,
     }));
     const walletOnlyJwt = await createSessionToken(walletOnlyId, { roles: ["player"], permissions: [] });
     const walletOnlyMeRes = await app.request(`${TEST_ORIGIN}/api/auth/me`, {
@@ -627,6 +637,24 @@ describe("zero-wake DynamoDB auth state (unit & HTTP routes)", () => {
     expect(await walletOnlyMeRes.json()).toMatchObject({
       id: walletOnlyId,
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: externalWallet,
+    });
+
+    const legacySnapshotId = "user-zero-wake-legacy-snapshot";
+    await transport.putUserSnapshot(makeSnapshot(legacySnapshotId, nowMs, {
+      walletAddress: "0x1111111111111111111111111111111111111111",
+      loginMethods: { privy: true, emailPassword: false, farcaster: false },
+      walletOnlyConnection: true,
+    }));
+    const legacyJwt = await createSessionToken(legacySnapshotId, { roles: ["player"], permissions: [] });
+    const legacyMeRes = await app.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${legacyJwt}` },
+    });
+    expect(legacyMeRes.status).toBe(200);
+    expect(await legacyMeRes.json()).toMatchObject({
+      id: legacySnapshotId,
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
     });
 
     // POST /api/auth/refresh -> rotates cookie, 0 DB
@@ -1433,6 +1461,159 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
       },
     });
     expect(firstRefreshRes.status).toBe(200);
+
+    // 1b. Real Postgres snapshot projection for walletOnlyConnection + walletOnlyLoginAddress:
+    //     syncUserAuthSnapshotToCloud projects the verified external login wallet (not the embedded wallet),
+    //     and linking email/password refreshes the DynamoDB snapshot to false/null BEFORE refresh-token mirroring
+    //     so even a refresh-mirror failure cannot leave wallet display enabled for existing zero-wake sessions.
+    const walletUserId = randomUUID();
+    const embeddedWallet = "0x1111111111111111111111111111111111111111";
+    const externalWallet = "0x2222222222222222222222222222222222222222";
+    await db.insert(schema.users).values({
+      id: walletUserId,
+      walletAddress: embeddedWallet,
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      id: randomUUID(),
+      userId: walletUserId,
+      provider: "privy",
+      providerSubject: `privy-${walletUserId}`,
+      loginWalletAddress: externalWallet,
+    });
+    await recordCurrentLegalAcceptance(db, walletUserId, "account_creation", TEST_DEPLOY_SHA);
+    await syncUserAuthSnapshotToCloud(db, walletUserId);
+
+    const existingJwt = await createSessionToken(walletUserId, { roles: [], permissions: [] });
+    const existingRefresh = await issueCloudWebSessionRefreshToken(walletUserId, { now: new Date() });
+    const { app: zeroWakeApp } = buildZeroDbApp();
+
+    const beforeMe = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${existingJwt}` },
+    });
+    expect(beforeMe.status).toBe(200);
+    expect(beforeMe.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await beforeMe.json()).toMatchObject({
+      id: walletUserId,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: externalWallet,
+    });
+
+    const beforeRefresh = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${existingRefresh.refreshToken}`,
+      },
+    });
+    expect(beforeRefresh.status).toBe(200);
+    expect(beforeRefresh.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await beforeRefresh.json()).toMatchObject({
+      user: {
+        id: walletUserId,
+        walletOnlyConnection: true,
+        walletOnlyLoginAddress: externalWallet,
+      },
+    });
+    const postFirstRefreshCookie = extractRefreshCookie(beforeRefresh)!;
+    expect(postFirstRefreshCookie).toBeTruthy();
+
+    const linkApp = new Hono();
+    linkApp.route("/", createAuthRoutes(db, {
+      managedAuthMode: "full",
+      clerkVerifier: {
+        provider: "clerk",
+        verify: async () => ({
+          status: "verified",
+          evidence: {
+            provider: "clerk",
+            subject: `clerk-${walletUserId}`,
+            owner: {
+              kind: "email",
+              normalizedEmail: "wallet-link-mirror-fail@example.test",
+            },
+            productWalletAddress: null,
+          },
+        }),
+      },
+      verifyPrivyToken: async () => `privy-${walletUserId}`,
+      getPrivyUser: async () => ({
+        id: `privy-${walletUserId}`,
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [
+          {
+            type: "wallet",
+            address: embeddedWallet,
+            chainType: "ethereum",
+            walletClientType: "privy",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+          {
+            type: "wallet",
+            address: externalWallet,
+            chainType: "ethereum",
+            walletClientType: "metamask",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+        ],
+      }),
+    }));
+
+    failWebRefreshWrite = true;
+    const failedLinkRes = await linkApp.request(`${TEST_ORIGIN}/api/auth/managed/link`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Origin: TEST_ORIGIN,
+        Authorization: `Bearer ${existingJwt}`,
+      },
+      body: JSON.stringify({
+        token: "valid-clerk-link",
+        privyToken: "valid-privy-proof",
+        confirm: true,
+      }),
+    });
+    expect(failedLinkRes.status).toBe(503);
+    expect(extractRefreshCookie(failedLinkRes)).toBeNull();
+    failWebRefreshWrite = false;
+
+    // Even though refresh-token mirroring failed, the user snapshot was synchronized first so existing
+    // zero-wake sessions immediately see walletOnlyConnection: false and walletOnlyLoginAddress: null.
+    const afterMe = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${existingJwt}` },
+    });
+    expect(afterMe.status).toBe(200);
+    expect(afterMe.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await afterMe.json()).toMatchObject({
+      id: walletUserId,
+      loginMethods: { privy: true, emailPassword: true, farcaster: false },
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    });
+
+    const afterRefresh = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/refresh`, {
+      method: "POST",
+      headers: {
+        Origin: TEST_ORIGIN,
+        Cookie: `${WEB_SESSION_REFRESH_COOKIE}=${postFirstRefreshCookie}`,
+      },
+    });
+    expect(afterRefresh.status).toBe(200);
+    expect(afterRefresh.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await afterRefresh.json()).toMatchObject({
+      user: {
+        id: walletUserId,
+        loginMethods: { privy: true, emailPassword: true, farcaster: false },
+        walletOnlyConnection: false,
+        walletOnlyLoginAddress: null,
+      },
+    });
 
     // 2. SEC-4a: PATCH /api/profile returns 503 (never 200!) and enqueues auth_state_snapshot_sync when DynamoDB write fails
     const profileApp = new Hono();

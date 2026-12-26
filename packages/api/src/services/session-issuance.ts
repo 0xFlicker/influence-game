@@ -9,8 +9,10 @@ import {
   computeWalletOnlyConnection,
   hasConnectedAccountEmail,
   hashWebUserAgent,
+  projectCredentialAuthState,
   projectSnapshotAnalyticsPreference,
   projectSnapshotLegalAcceptance,
+  projectSnapshotWalletOnlyConnection,
   type PublicAnalyticsPreference,
 } from "./auth-state-sync.js";
 import { projectAuthenticatedPublicIdentity } from "./authenticated-public-identity.js";
@@ -76,7 +78,7 @@ export async function issueInfluenceSessionFromSnapshot(
       roles: snapshot.roles,
       permissions: snapshot.permissions,
       loginMethods: snapshot.loginMethods,
-      walletOnlyConnection: snapshot.walletOnlyConnection === true,
+      ...projectSnapshotWalletOnlyConnection(snapshot),
       legal,
       analyticsPreference: projectSnapshotAnalyticsPreference(snapshot, options?.requestUserAgent),
     },
@@ -93,9 +95,9 @@ export async function issueInfluenceSession(
   options?: { authenticatedAt?: number; requestUserAgent?: string | null },
 ) {
   await bootstrapSysop(db);
-  const [resolved, loginMethods, hasConnectedEmail, legal, [analyticsPref]] = await Promise.all([
+  const [resolved, credentialState, hasConnectedEmail, legal, [analyticsPref]] = await Promise.all([
     getPermissionsForUser(db, user.id),
-    projectLoginMethods(db, user.id),
+    projectCredentialAuthState(db, user.id),
     hasConnectedAccountEmail(db, user.id),
     projectCurrentLegalAcceptance(db, user.id),
     db
@@ -148,11 +150,11 @@ export async function issueInfluenceSession(
       ...projectAuthenticatedPublicIdentity(user),
       roles: resolved.roles,
       permissions: resolved.permissions,
-      loginMethods,
-      walletOnlyConnection: computeWalletOnlyConnection({
-        walletAddress: user.walletAddress,
+      loginMethods: credentialState.loginMethods,
+      ...computeWalletOnlyConnection({
+        privyLoginWallets: credentialState.privyLoginWallets,
         hasConnectedEmail,
-        loginMethods,
+        loginMethods: credentialState.loginMethods,
       }),
       legal,
       analyticsPreference,

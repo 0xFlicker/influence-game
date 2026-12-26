@@ -4,7 +4,8 @@ import {
   resolveHouseAccountDisplay,
 } from "../lib/account-display";
 
-const SAMPLE_WALLET = "0x1234567890abcdef1234567890abcdef12345678";
+const EMBEDDED_WALLET = "0x1111111111111111111111111111111111111111";
+const EXTERNAL_LOGIN_WALLET = "0x2222222222222222222222222222222222222222";
 const SAMPLE_PUBLIC_ID = "a1b2c3d4-0000-4000-8000-000000000001";
 
 describe("resolveHouseAccountDisplay", () => {
@@ -13,8 +14,9 @@ describe("resolveHouseAccountDisplay", () => {
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "Flick",
       handle: "flick",
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
     })).toEqual({
       primaryName: "Flick",
       secondaryHandle: "@flick",
@@ -27,8 +29,9 @@ describe("resolveHouseAccountDisplay", () => {
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "Flick",
       handle: "flick",
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: EXTERNAL_LOGIN_WALLET,
     })).toEqual({
       primaryName: "Flick",
       secondaryHandle: "@flick",
@@ -42,8 +45,9 @@ describe("resolveHouseAccountDisplay", () => {
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "@Flick",
       handle: "flick",
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: EXTERNAL_LOGIN_WALLET,
     })).toEqual({
       primaryName: "@Flick",
       secondaryHandle: null,
@@ -57,8 +61,9 @@ describe("resolveHouseAccountDisplay", () => {
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "Anonymous",
       handle: "house-regular",
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: EXTERNAL_LOGIN_WALLET,
     })).toEqual({
       primaryName: "@house-regular",
       secondaryHandle: null,
@@ -67,13 +72,14 @@ describe("resolveHouseAccountDisplay", () => {
     });
   });
 
-  it("never falls back to wallet when the account has another connection (e.g. Privy email with embedded wallet)", () => {
+  it("never falls back to wallet when the account has another connection or lacks a verified login wallet", () => {
     expect(resolveHouseAccountDisplay({
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "Anonymous",
       handle: null,
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
     })).toEqual({
       primaryName: "Your House account",
       secondaryHandle: null,
@@ -86,8 +92,9 @@ describe("resolveHouseAccountDisplay", () => {
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "House Guest",
       handle: "guest-a1b2c3d4",
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
     })).toEqual({
       primaryName: "House Guest",
       secondaryHandle: "@guest-a1b2c3d4",
@@ -95,12 +102,27 @@ describe("resolveHouseAccountDisplay", () => {
       isWalletFallback: false,
     });
 
-    // Legacy snapshot without walletOnlyConnection fails closed and hides the wallet.
+    // Legacy snapshot without walletOnlyConnection/walletOnlyLoginAddress fails closed and hides the wallet.
     expect(resolveHouseAccountDisplay({
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "Anonymous",
       handle: null,
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
+    })).toEqual({
+      primaryName: "Your House account",
+      secondaryHandle: null,
+      walletTitle: null,
+      isWalletFallback: false,
+    });
+
+    // Even if walletOnlyConnection is true, missing walletOnlyLoginAddress fails closed instead of showing walletAddress.
+    expect(resolveHouseAccountDisplay({
+      publicId: SAMPLE_PUBLIC_ID,
+      displayName: "Anonymous",
+      handle: null,
+      walletAddress: EMBEDDED_WALLET,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: null,
     })).toEqual({
       primaryName: "Your House account",
       secondaryHandle: null,
@@ -109,45 +131,80 @@ describe("resolveHouseAccountDisplay", () => {
     });
   });
 
-  it("strips raw or truncated wallet placeholders accidentally present in displayName when not wallet-only", () => {
-    expect(resolveHouseAccountDisplay({
-      publicId: SAMPLE_PUBLIC_ID,
-      displayName: SAMPLE_WALLET,
-      handle: null,
-      walletAddress: SAMPLE_WALLET,
-      walletOnlyConnection: false,
-    })).toEqual({
-      primaryName: "Your House account",
-      secondaryHandle: null,
-      walletTitle: null,
-      isWalletFallback: false,
-    });
-
+  it("strips current and stale wallet placeholders from displayName regardless of current walletAddress", () => {
+    // Email-backed account with null walletAddress and stale truncated wallet placeholder prefers @handle.
     expect(resolveHouseAccountDisplay({
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "0x1234...5678",
-      handle: null,
-      walletAddress: SAMPLE_WALLET,
+      handle: "flick",
+      walletAddress: null,
       walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    })).toEqual({
+      primaryName: "@flick",
+      secondaryHandle: null,
+      walletTitle: null,
+      isWalletFallback: false,
+    });
+
+    // Full or ellipsis-truncated stale wallet placeholder with changed walletAddress falls back to generic label.
+    expect(resolveHouseAccountDisplay({
+      publicId: SAMPLE_PUBLIC_ID,
+      displayName: "0xabcdef1234567890abcdef1234567890abcdef12",
+      handle: null,
+      walletAddress: EMBEDDED_WALLET,
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
     })).toEqual({
       primaryName: "Your House account",
       secondaryHandle: null,
       walletTitle: null,
       isWalletFallback: false,
     });
+
+    expect(resolveHouseAccountDisplay({
+      publicId: SAMPLE_PUBLIC_ID,
+      displayName: "0x1234…5678",
+      handle: null,
+      walletAddress: null,
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    })).toEqual({
+      primaryName: "Your House account",
+      secondaryHandle: null,
+      walletTitle: null,
+      isWalletFallback: false,
+    });
+
+    // Ordinary player names beginning with 0x (like 0xFlicker) are preserved as House names.
+    expect(resolveHouseAccountDisplay({
+      publicId: SAMPLE_PUBLIC_ID,
+      displayName: "0xFlicker",
+      handle: "0xflicker",
+      walletAddress: null,
+      walletOnlyConnection: false,
+      walletOnlyLoginAddress: null,
+    })).toEqual({
+      primaryName: "0xFlicker",
+      secondaryHandle: "@0xflicker",
+      walletTitle: null,
+      isWalletFallback: false,
+    });
   });
 
-  it("falls back to truncated wallet ONLY when wallet is the sole connection and no custom House profile exists", () => {
+  it("falls back to the verified external login wallet ONLY when it is the sole connection and no custom House profile exists", () => {
+    // Distinct embedded wallet vs verified external login wallet: always displays the external login wallet.
     expect(resolveHouseAccountDisplay({
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "Anonymous",
       handle: null,
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: EXTERNAL_LOGIN_WALLET,
     })).toEqual({
-      primaryName: formatWalletFallback(SAMPLE_WALLET),
+      primaryName: formatWalletFallback(EXTERNAL_LOGIN_WALLET),
       secondaryHandle: null,
-      walletTitle: SAMPLE_WALLET,
+      walletTitle: EXTERNAL_LOGIN_WALLET,
       isWalletFallback: true,
     });
 
@@ -156,18 +213,19 @@ describe("resolveHouseAccountDisplay", () => {
       publicId: SAMPLE_PUBLIC_ID,
       displayName: "House Guest",
       handle: "guest-a1b2c3d4",
-      walletAddress: SAMPLE_WALLET,
+      walletAddress: EMBEDDED_WALLET,
       walletOnlyConnection: true,
+      walletOnlyLoginAddress: EXTERNAL_LOGIN_WALLET,
     })).toEqual({
-      primaryName: formatWalletFallback(SAMPLE_WALLET),
+      primaryName: formatWalletFallback(EXTERNAL_LOGIN_WALLET),
       secondaryHandle: null,
-      walletTitle: SAMPLE_WALLET,
+      walletTitle: EXTERNAL_LOGIN_WALLET,
       isWalletFallback: true,
     });
   });
 
   it("formats wallet fallback cleanly for full and short strings", () => {
-    expect(formatWalletFallback(SAMPLE_WALLET)).toBe("0x1234…5678");
+    expect(formatWalletFallback(EXTERNAL_LOGIN_WALLET)).toBe("0x2222…2222");
     expect(formatWalletFallback("0x123456")).toBe("0x123456");
   });
 });

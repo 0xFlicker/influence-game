@@ -408,6 +408,9 @@ async function inventoryIdentity(
         userId,
         provider: "privy",
         providerSubject: evidence.subject,
+        loginWalletAddress: evidence.owner.kind === "external_wallet"
+          ? evidence.owner.address.toLowerCase()
+          : null,
       }).onConflictDoNothing().returning({
         userId: schema.authenticationCredentials.userId,
       });

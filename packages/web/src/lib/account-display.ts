@@ -6,18 +6,22 @@ export interface AccountDisplayInput {
   handle?: string | null;
   walletAddress?: string | null;
   walletOnlyConnection?: boolean;
+  walletOnlyLoginAddress?: string | null;
 }
 
 export interface HouseAccountDisplay {
-  /** Primary House profile label; wallet is used ONLY when it is the sole connection and no custom House profile exists. */
+  /** Primary House profile label; wallet is used ONLY when a verified external wallet is the sole connection and no custom House profile exists. */
   primaryName: string;
   /** Optional `@handle` shown alongside `primaryName` when distinct. */
   secondaryHandle: string | null;
-  /** Full wallet address for title/tooltip ONLY when `isWalletFallback` is true. */
+  /** Full verified external login wallet address for title/tooltip ONLY when `isWalletFallback` is true. */
   walletTitle: string | null;
-  /** True only when wallet is the sole connection and no custom House profile exists. */
+  /** True only when a verified external wallet is the sole connection and no custom House profile exists. */
   isWalletFallback: boolean;
 }
+
+const FULL_ETH_ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
+const TRUNCATED_ETH_ADDRESS_RE = /^0x[0-9a-f]{4,8}(?:\.{3}|…)[0-9a-f]{4,8}$/i;
 
 export function formatWalletFallback(walletAddress: string): string {
   const trimmed = walletAddress.trim();
@@ -25,21 +29,32 @@ export function formatWalletFallback(walletAddress: string): string {
   return `${trimmed.slice(0, 6)}…${trimmed.slice(-4)}`;
 }
 
-function matchesWalletPlaceholder(
+function isWalletPlaceholder(
   displayName: string,
-  walletAddress: string | null,
+  candidateWallets: ReadonlyArray<string | null>,
 ): boolean {
-  if (!walletAddress) return false;
-  const normalizedName = displayName.toLowerCase();
-  const normalizedWallet = walletAddress.toLowerCase();
-  if (normalizedName === normalizedWallet) return true;
-  if (walletAddress.length <= 14) return false;
-  const prefix = walletAddress.slice(0, 6).toLowerCase();
-  const suffix = walletAddress.slice(-4).toLowerCase();
-  return (
-    normalizedName === `${prefix}...${suffix}`
-    || normalizedName === `${prefix}…${suffix}`
-  );
+  const normalizedName = displayName.trim().toLowerCase();
+  if (
+    FULL_ETH_ADDRESS_RE.test(normalizedName)
+    || TRUNCATED_ETH_ADDRESS_RE.test(normalizedName)
+  ) {
+    return true;
+  }
+  for (const walletAddress of candidateWallets) {
+    if (!walletAddress) continue;
+    const normalizedWallet = walletAddress.toLowerCase();
+    if (normalizedName === normalizedWallet) return true;
+    if (walletAddress.length <= 14) continue;
+    const prefix = walletAddress.slice(0, 6).toLowerCase();
+    const suffix = walletAddress.slice(-4).toLowerCase();
+    if (
+      normalizedName === `${prefix}...${suffix}`
+      || normalizedName === `${prefix}…${suffix}`
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function resolveHouseAccountDisplay(
@@ -59,10 +74,11 @@ export function resolveHouseAccountDisplay(
   const displayName = account.displayName?.trim() || null;
   const handle = account.handle?.trim() || null;
   const walletAddress = account.walletAddress?.trim() || null;
+  const loginWalletAddress = account.walletOnlyLoginAddress?.trim() || null;
   const isAnonymous =
     !displayName
     || displayName.toLowerCase() === "anonymous"
-    || matchesWalletPlaceholder(displayName, walletAddress);
+    || isWalletPlaceholder(displayName, [walletAddress, loginWalletAddress]);
   const isDefaultGuest = Boolean(
     account.publicId
     && isDefaultGuestIdentity({
@@ -89,18 +105,20 @@ export function resolveHouseAccountDisplay(
     };
   }
 
-  // 2. Only fall back to wallet when it is the sole connection (e.g., Privy without a connected email)
-  //    and the account has no custom House profile name/handle yet.
-  if (account.walletOnlyConnection === true && walletAddress) {
+  // 2. Only fall back to the verified external login wallet when it is the sole connection
+  //    (e.g., Privy without a connected email) and the account has no custom House profile yet.
+  //    Never fall back to `account.walletAddress`, which can be a distinct embedded product wallet.
+  if (account.walletOnlyConnection === true && loginWalletAddress) {
     return {
-      primaryName: formatWalletFallback(walletAddress),
+      primaryName: formatWalletFallback(loginWalletAddress),
       secondaryHandle: null,
-      walletTitle: walletAddress,
+      walletTitle: loginWalletAddress,
       isWalletFallback: true,
     };
   }
 
-  // 3. Non-wallet-only account without a custom profile: show House guest/handle placeholder or generic fallback, never a wallet.
+  // 3. Non-wallet-only account (or unverified wallet) without a custom profile:
+  //    show House guest/handle placeholder or generic fallback, never a wallet.
   if (!isAnonymous && displayName) {
     const secondaryHandle =
       handle && displayName.toLowerCase() !== `@${handle}`.toLowerCase()
