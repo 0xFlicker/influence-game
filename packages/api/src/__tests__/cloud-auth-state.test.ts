@@ -1760,6 +1760,117 @@ describe("cloud auth state Postgres sync, cutover, revocation, owner-learning, a
       },
     });
 
+    // 1d. F-008: Rejected duplicate Privy create_account (409) with a rotated external wallet leaves
+    //     both SQL and cloud wallet state unchanged; subsequent sign_in updates both SQL and cloud.
+    const dupUserId = randomUUID();
+    const dupEmbedded = "0x6666666666666666666666666666666666666666";
+    const dupExternalOld = "0x7777777777777777777777777777777777777777";
+    const dupExternalNew = "0x8888888888888888888888888888888888888888";
+    await db.insert(schema.users).values({
+      id: dupUserId,
+      walletAddress: dupEmbedded,
+      displayName: null,
+    });
+    await db.insert(schema.authenticationCredentials).values({
+      id: randomUUID(),
+      userId: dupUserId,
+      provider: "privy",
+      providerSubject: `privy-${dupUserId}`,
+      loginWalletAddress: dupExternalOld,
+    });
+    await recordCurrentLegalAcceptance(db, dupUserId, "account_creation", TEST_DEPLOY_SHA);
+    await syncUserAuthSnapshotToCloud(db, dupUserId);
+
+    const dupJwt = await createSessionToken(dupUserId, { roles: [], permissions: [] });
+    const dupApp = new Hono();
+    dupApp.route("/", createAuthRoutes(db, {
+      verifyPrivyToken: async () => `privy-${dupUserId}`,
+      isInviteRequired: async () => false,
+      verifySignupHuman: async (token) => createHash("sha256").update(token).digest("hex"),
+      checkModerationAvailable: async () => true,
+      getPrivyUser: async () => ({
+        id: `privy-${dupUserId}`,
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [
+          {
+            type: "wallet",
+            address: dupEmbedded,
+            chainType: "ethereum",
+            walletClientType: "privy",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+          {
+            type: "wallet",
+            address: dupExternalNew,
+            chainType: "ethereum",
+            walletClientType: "metamask",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+        ],
+      }),
+    }));
+
+    const dupRejected = await dupApp.request(`${TEST_ORIGIN}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({
+        token: "privy-dup-create",
+        intent: "create_account",
+        turnstileToken: randomUUID(),
+        acceptTerms: true,
+        termsVersion: CURRENT_TERMS_VERSION,
+        privacyVersion: CURRENT_PRIVACY_VERSION,
+        deploymentSha: TEST_DEPLOY_SHA,
+      }),
+    });
+    expect(dupRejected.status).toBe(409);
+
+    const [dupCredAfterReject] = await db
+      .select({ loginWalletAddress: schema.authenticationCredentials.loginWalletAddress })
+      .from(schema.authenticationCredentials)
+      .where(eq(schema.authenticationCredentials.userId, dupUserId));
+    expect(dupCredAfterReject?.loginWalletAddress).toBe(dupExternalOld);
+    const dupMeAfterReject = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${dupJwt}` },
+    });
+    expect(dupMeAfterReject.status).toBe(200);
+    expect(await dupMeAfterReject.json()).toMatchObject({
+      id: dupUserId,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: dupExternalOld,
+    });
+
+    const dupSignIn = await dupApp.request(`${TEST_ORIGIN}/api/auth/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Origin: TEST_ORIGIN },
+      body: JSON.stringify({
+        token: "privy-dup-signin",
+        intent: "sign_in",
+      }),
+    });
+    expect(dupSignIn.status).toBe(200);
+    const [dupCredAfterSignIn] = await db
+      .select({ loginWalletAddress: schema.authenticationCredentials.loginWalletAddress })
+      .from(schema.authenticationCredentials)
+      .where(eq(schema.authenticationCredentials.userId, dupUserId));
+    expect(dupCredAfterSignIn?.loginWalletAddress).toBe(dupExternalNew);
+    const dupMeAfterSignIn = await zeroWakeApp.request(`${TEST_ORIGIN}/api/auth/me`, {
+      headers: { Authorization: `Bearer ${dupJwt}` },
+    });
+    expect(dupMeAfterSignIn.status).toBe(200);
+    expect(dupMeAfterSignIn.headers.get(DATABASE_STATE_HEADER)).toBe("bypassed");
+    expect(await dupMeAfterSignIn.json()).toMatchObject({
+      id: dupUserId,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: dupExternalNew,
+    });
+
     // 2. SEC-4a: PATCH /api/profile returns 503 (never 200!) and enqueues auth_state_snapshot_sync when DynamoDB write fails
     const profileApp = new Hono();
     profileApp.route("/", createProfileRoutes(db, {

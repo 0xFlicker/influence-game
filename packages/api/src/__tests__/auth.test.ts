@@ -730,6 +730,83 @@ describe("authenticated public identity session projection", () => {
         walletOnlyLoginAddress: external,
       },
     });
+
+    // F-008: A rejected duplicate create_account presenting a changed external wallet with the same
+    // embedded wallet must not mutate loginWalletAddress in SQL; a subsequent sign_in updates it cleanly.
+    const nextExternal = "0x5555555555555555555555555555555555555555";
+    const rotatedApp = new Hono();
+    rotatedApp.route("/", createAuthRoutes(db, {
+      verifyPrivyToken: async () => "did:privy:distinct-external",
+      isInviteRequired: async () => false,
+      getPrivyUser: async () => ({
+        id: "did:privy:distinct-external",
+        createdAt: new Date(),
+        isGuest: false,
+        customMetadata: {},
+        linkedAccounts: [
+          {
+            type: "wallet",
+            address: embedded,
+            chainType: "ethereum",
+            walletClientType: "privy",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+          {
+            type: "wallet",
+            address: nextExternal,
+            chainType: "ethereum",
+            walletClientType: "metamask",
+            verifiedAt: new Date(),
+            firstVerifiedAt: new Date(),
+            latestVerifiedAt: new Date(),
+          },
+        ],
+      }),
+    }));
+
+    const duplicateCreateRes = await rotatedApp.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: "privy-token",
+        intent: "create_account",
+        turnstileToken: crypto.randomUUID(),
+        ...CURRENT_LEGAL_CONSENT,
+      }),
+    });
+    expect(duplicateCreateRes.status).toBe(409);
+    expect(await duplicateCreateRes.json()).toMatchObject({
+      code: "ACCOUNT_ALREADY_EXISTS",
+    });
+
+    const unchangedMeRes = await rotatedApp.request("/api/auth/me", {
+      headers: { Authorization: `Bearer ${loginBody.token}` },
+    });
+    expect(unchangedMeRes.status).toBe(200);
+    expect(await unchangedMeRes.json()).toMatchObject({
+      walletAddress: embedded,
+      walletOnlyConnection: true,
+      walletOnlyLoginAddress: external,
+    });
+
+    const rotatedSignInRes = await rotatedApp.request("/api/auth/login", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        token: "privy-token",
+        intent: "sign_in",
+      }),
+    });
+    expect(rotatedSignInRes.status).toBe(200);
+    expect(await rotatedSignInRes.json()).toMatchObject({
+      user: {
+        walletAddress: embedded,
+        walletOnlyConnection: true,
+        walletOnlyLoginAddress: nextExternal,
+      },
+    });
   });
 
   test("login returns the updated row and retains the resolved user projection", async () => {

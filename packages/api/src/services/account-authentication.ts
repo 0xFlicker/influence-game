@@ -379,7 +379,9 @@ async function resolveInTransaction(
     if (!await knownEvidenceIsConsistent(tx, user, input.evidence)) {
       return { status: "support_blocked" };
     }
-    await syncCredentialLoginWallet(tx, credential, input.evidence);
+    if (input.allowAccountCreation !== true) {
+      await syncCredentialLoginWallet(tx, credential, input.evidence);
+    }
     return { status: "authenticated", user, created: false };
   }
 
