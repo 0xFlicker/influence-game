@@ -477,9 +477,7 @@ export function ClerkPasswordFlow({
 
   useEffect(() => {
     if (!clerkSignOutIncomplete || !clerkSessionLoaded) return;
-    if (!clerkSession) {
-      clearIncompleteClerkSignOutIfNoSession(clerk);
-    }
+    clearIncompleteClerkSignOutIfNoSession(clerk);
   }, [clerk, clerkSession, clerkSessionLoaded, clerkSignOutIncomplete]);
 
   useEffect(() => {

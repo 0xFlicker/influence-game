@@ -9,6 +9,7 @@ import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth
 import { setApiBase } from "../lib/api";
 import {
   CLERK_SIGN_OUT_PENDING_KEY,
+  clerkSignOutSessionPendingKey,
   resetClerkSignOutStateForTests,
   signOutClerkInPlace,
 } from "../lib/clerk-sign-out";
@@ -58,7 +59,12 @@ afterEach(() => {
   setApiBase("");
 });
 
-function mountRecovery(newSignup = false, passwordErrorCode = "session_exists", showExistingSession = true) {
+function mountRecovery(
+  newSignup = false,
+  passwordErrorCode = "session_exists",
+  showExistingSession = true,
+  extraClientSessions: Array<{ id: string }> = [],
+) {
   const session = {
     id: "session-owner",
     status: "active",
@@ -91,10 +97,17 @@ function mountRecovery(newSignup = false, passwordErrorCode = "session_exists", 
     },
   };
   const signUpSnapshot = { signUp, errors: { fields: {} }, fetchStatus: "idle" };
+  const activeSession = newSignup || !showExistingSession ? null : session;
   const clerk = {
     loaded: true,
     isSignedIn: true,
-    session: newSignup || !showExistingSession ? null : session,
+    session: activeSession,
+    client: {
+      sessions: [
+        ...(activeSession ? [activeSession] : []),
+        ...extraClientSessions,
+      ],
+    },
     signOut: async (
       callbackOrOptions?: (() => void | Promise<unknown>) | { sessionId?: string; redirectUrl?: string },
       maybeOptions?: { sessionId?: string; redirectUrl?: string },
@@ -107,8 +120,15 @@ function mountRecovery(newSignup = false, passwordErrorCode = "session_exists", 
       providerCalls.push(`sign-out:${options?.sessionId ?? ""}`);
       if (signOutFails) throw new Error("Could not switch accounts. Try again.");
       await callbackOrOptions();
-      clerk.session = null;
-      clerk.__internal_lastEmittedResources.session = null;
+      if (options?.sessionId) {
+        clerk.client.sessions = clerk.client.sessions.filter((entry) => entry.id !== options.sessionId);
+      } else {
+        clerk.client.sessions = [];
+      }
+      clerk.session = clerk.client.sessions.find((entry) => entry.id === session.id)
+        ? session
+        : null;
+      clerk.__internal_lastEmittedResources.session = clerk.session;
     },
     addListener: () => () => {},
     __internal_lastEmittedResources: { session: newSignup || !showExistingSession ? null : session },
@@ -389,7 +409,8 @@ describe("rendered Clerk session recovery", () => {
       expect(view.getByRole("button", { name: "Reload page" })).toBeDefined();
       expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
       expect(view.queryByRole("button", { name: "Use another account" })).toBeNull();
-      expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("session:session-owner:timeout");
+      expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("session-owner"))).toBe("timeout");
+      expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
 
       // If the deferred sign-out eventually completes, both persisted marker and UI unlock cleanly.
       await act(async () => {
@@ -400,10 +421,38 @@ describe("rendered Clerk session recovery", () => {
         expect(view.getByLabelText("Email")).toBeDefined();
         expect(view.getByLabelText("Password")).toBeDefined();
       });
+      expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("session-owner"))).toBeNull();
       expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
     } finally {
       timer.mockRestore();
     }
+  });
+
+  test("reload clears a completed targeted marker when another session is active, while keeping active targeted or full-logout markers blocked", async () => {
+    // 1. Targeted marker for removed session-a clears on reload when only session-owner (B) remains.
+    window.localStorage.setItem(clerkSignOutSessionPendingKey("session-a"), "timeout");
+    const targetedView = mountRecovery();
+    await waitFor(() => {
+      expect(targetedView.getByRole("button", { name: "Continue as owner@example.test" })).toBeDefined();
+    });
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("session-a"))).toBeNull();
+    targetedView.unmount();
+
+    // 2. Targeted marker for still-present session-a stays blocked when session-owner (B) is active alongside session-a.
+    window.localStorage.setItem(clerkSignOutSessionPendingKey("session-a"), "timeout");
+    const stillPresentView = mountRecovery(false, "session_exists", true, [{ id: "session-a" }]);
+    expect(stillPresentView.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
+    expect(stillPresentView.getByRole("heading", { name: "Finish signing out" })).toBeDefined();
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("session-a"))).toBe("timeout");
+    stillPresentView.unmount();
+    resetClerkSignOutStateForTests();
+
+    // 3. Full-logout marker still blocks Continue as owner@example.test when session-owner (B) is active.
+    window.localStorage.setItem(CLERK_SIGN_OUT_PENDING_KEY, "timeout");
+    const fullView = mountRecovery();
+    expect(fullView.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
+    expect(fullView.getByRole("heading", { name: "Finish signing out" })).toBeDefined();
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
   });
 
   test("a verified provider identity still needs consent before creating a House account", async () => {

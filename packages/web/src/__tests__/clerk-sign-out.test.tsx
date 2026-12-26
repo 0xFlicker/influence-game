@@ -5,7 +5,9 @@ import { Window } from "happy-dom";
 import {
   buildSafeClerkRedirectUrl,
   CLERK_SIGN_OUT_PENDING_KEY,
+  clerkSignOutSessionPendingKey,
   clearIncompleteClerkSignOutIfNoSession,
+  createClerkSignOutController,
   getClerkSignOutState,
   resetClerkSignOutStateForTests,
   signOutClerkInPlace,
@@ -370,10 +372,9 @@ describe("signOutClerkInPlace", () => {
     await expect(erroredPromise).rejects.toThrow("Clerk failed to load before sign-out.");
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("load_error");
 
-    // Re-importing the module with a cache-busting query recreates module-level state as on reload.
-    const reloadedHref = new URL("../lib/clerk-sign-out.ts?reloaded-after-error", import.meta.url).href;
-    const reloadedModule = (await import(reloadedHref)) as typeof import("../lib/clerk-sign-out");
-    expect(reloadedModule.getClerkSignOutState()).toEqual({
+    // Fresh controller simulates a page reload with completely reset in-memory state sharing localStorage.
+    const reloadedController = createClerkSignOutController();
+    expect(reloadedController.getClerkSignOutState()).toEqual({
       status: "incomplete",
       reason: "load_error",
       inFlight: false,
@@ -381,16 +382,16 @@ describe("signOutClerkInPlace", () => {
 
     // If Clerk still has a session after reload, the marker remains protected until cleanup succeeds.
     const reloadedClerk = createRealisticClerkDouble({ loaded: true, sessionId: "sess_prev" });
-    reloadedModule.clearIncompleteClerkSignOutIfNoSession(reloadedClerk);
-    expect(reloadedModule.getClerkSignOutState()).toEqual({
+    reloadedController.clearIncompleteClerkSignOutIfNoSession(reloadedClerk);
+    expect(reloadedController.getClerkSignOutState()).toEqual({
       status: "incomplete",
       reason: "load_error",
       inFlight: false,
     });
 
     // Completing sign-out clears both in-memory and persisted state.
-    await reloadedModule.signOutClerkInPlace(reloadedClerk);
-    expect(reloadedModule.getClerkSignOutState()).toEqual({ status: "idle" });
+    await reloadedController.signOutClerkInPlace(reloadedClerk);
+    expect(reloadedController.getClerkSignOutState()).toEqual({ status: "idle" });
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
   });
 
@@ -565,7 +566,8 @@ describe("signOutClerkInPlace", () => {
       reason: "timeout",
       inFlight: true,
     });
-    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("session:sess-a:timeout");
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("sess-a"))).toBe("timeout");
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
 
     resolveTargeted();
     await targetedDone;
@@ -574,6 +576,7 @@ describe("signOutClerkInPlace", () => {
     // sess-a is removed and no full logout is pending, so state returns cleanly to idle even with sess-b remaining.
     expect(clerk.session?.id).toBe("sess-b");
     expect(getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("sess-a"))).toBeNull();
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
   });
 
@@ -725,9 +728,8 @@ describe("signOutClerkInPlace", () => {
     await expect(signOutClerkInPlace(tab1Clerk)).rejects.toThrow("tab-1 failure");
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("sign_out_failed");
 
-    // Tab 2 (independent module instance sharing localStorage) completes a targeted switch for sess-a while sess-b remains.
-    const tab2Href = new URL("../lib/clerk-sign-out.ts?tab2-targeted-switch", import.meta.url).href;
-    const tab2Module = (await import(tab2Href)) as typeof import("../lib/clerk-sign-out");
+    // Tab 2 (independent controller sharing localStorage) completes a targeted switch for sess-a while sess-b remains.
+    const tab2Controller = createClerkSignOutController();
     const tab2Clerk: ClerkSignOutTarget = {
       loaded: true,
       status: "ready",
@@ -741,7 +743,7 @@ describe("signOutClerkInPlace", () => {
       },
     };
 
-    await tab2Module.signOutClerkInPlace(tab2Clerk, {
+    await tab2Controller.signOutClerkInPlace(tab2Clerk, {
       sessionId: "sess-a",
       trackIncomplete: false,
       loadTimeoutMs: 500,
@@ -750,9 +752,148 @@ describe("signOutClerkInPlace", () => {
 
     expect(sessions.map((s) => s.id)).toEqual(["sess-b"]);
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("sign_out_failed");
-    expect(tab2Module.getClerkSignOutState()).toEqual({
+    expect(tab2Controller.getClerkSignOutState()).toEqual({
       status: "incomplete",
       reason: "sign_out_failed",
+      inFlight: false,
+    });
+  });
+
+  test("interleaving a cross-tab full-logout marker write during targeted cleanup never deletes the full marker", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    const sessions: Array<{ id: string }> = [{ id: "sess-a" }, { id: "sess-b" }];
+    const backing = new Map<string, string>([
+      [clerkSignOutSessionPendingKey("sess-a"), "timeout"],
+    ]);
+    const removedKeys: string[] = [];
+
+    // Simulate another tab writing the full-logout marker concurrently as targeted cleanup removes sess-a's key.
+    const interleavedStorage = {
+      get length() {
+        return backing.size;
+      },
+      key(index: number) {
+        return [...backing.keys()][index] ?? null;
+      },
+      getItem(key: string) {
+        return backing.get(key) ?? null;
+      },
+      setItem(key: string, value: string) {
+        backing.set(key, value);
+      },
+      removeItem(key: string) {
+        removedKeys.push(key);
+        backing.delete(key);
+        if (key === clerkSignOutSessionPendingKey("sess-a")) {
+          backing.set(CLERK_SIGN_OUT_PENDING_KEY, "sign_out_failed");
+        }
+      },
+      clear() {
+        backing.clear();
+      },
+    };
+    Object.defineProperty(window, "localStorage", {
+      configurable: true,
+      value: interleavedStorage,
+    });
+
+    const clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut(callback, options) {
+        expect(options?.sessionId).toBe("sess-a");
+        sessions.splice(0, 1);
+        clerk.session = sessions[0] ?? null;
+        await callback?.();
+      },
+    };
+
+    await signOutClerkInPlace(clerk, {
+      sessionId: "sess-a",
+      trackIncomplete: false,
+      loadTimeoutMs: 500,
+      totalTimeoutMs: 500,
+    });
+
+    expect(removedKeys).toEqual([clerkSignOutSessionPendingKey("sess-a")]);
+    expect(backing.get(CLERK_SIGN_OUT_PENDING_KEY)).toBe("sign_out_failed");
+    expect(backing.has(clerkSignOutSessionPendingKey("sess-a"))).toBe(false);
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "sign_out_failed",
+      inFlight: false,
+    });
+  });
+
+  test("independent tabs timing out on distinct targeted sessions keep disjoint markers when only one completes", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    const sessions: Array<{ id: string }> = [{ id: "sess-a" }, { id: "sess-b" }, { id: "sess-c" }];
+
+    const tab1 = createClerkSignOutController();
+    const tab2 = createClerkSignOutController();
+
+    const hangA = new Promise<void>(() => {});
+    let resolveB!: () => void;
+    const doneB = new Promise<void>((resolve) => { resolveB = resolve; });
+
+    const clerkA: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut() {
+        await hangA;
+      },
+    };
+    const clerkB: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[1],
+      client: { sessions },
+      async signOut(callback) {
+        await doneB;
+        const idx = sessions.findIndex((s) => s.id === "sess-b");
+        if (idx >= 0) sessions.splice(idx, 1);
+        clerkB.session = sessions[0] ?? null;
+        await callback?.();
+      },
+    };
+
+    await expect(
+      tab1.signOutClerkInPlace(clerkA, {
+        sessionId: "sess-a",
+        trackIncomplete: false,
+        loadTimeoutMs: 10,
+        totalTimeoutMs: 15,
+      }),
+    ).rejects.toThrow("Clerk sign-out timed out.");
+    await expect(
+      tab2.signOutClerkInPlace(clerkB, {
+        sessionId: "sess-b",
+        trackIncomplete: false,
+        loadTimeoutMs: 10,
+        totalTimeoutMs: 15,
+      }),
+    ).rejects.toThrow("Clerk sign-out timed out.");
+
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("sess-a"))).toBe("timeout");
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("sess-b"))).toBe("timeout");
+
+    // Tab 2 finishes signing out sess-b while sess-a and sess-c remain.
+    resolveB();
+    await doneB;
+    await new Promise((resolve) => setTimeout(resolve, 10));
+
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("sess-b"))).toBeNull();
+    expect(window.localStorage.getItem(clerkSignOutSessionPendingKey("sess-a"))).toBe("timeout");
+
+    // A fresh reloaded controller still sees protected incomplete state because sess-a remains pending.
+    const reloaded = createClerkSignOutController();
+    expect(reloaded.getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "timeout",
       inFlight: false,
     });
   });
