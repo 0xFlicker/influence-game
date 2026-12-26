@@ -40,6 +40,12 @@ export interface ClerkInPlaceSignOutOptions {
    * When true (default, used for House logout and explicit incomplete-sign-out
    * recovery), tracks incomplete cleanup so ClerkPasswordFlow will not offer
    * passwordless recovery of the signed-out account.
+   *
+   * Even when false (used for reload-recovery "Use another account" where a
+   * definitive rejection should keep recovery buttons intact), timing out while
+   * the provider signOut promise is still in flight still transitions into the
+   * protected timeout recovery state so the user cannot re-enter the previous
+   * session while its sign-out is still pending.
    */
   trackIncomplete?: boolean;
 }
@@ -79,6 +85,7 @@ interface InFlightClerkSignOut {
   promise: Promise<void>;
   providerSignOutStarted: boolean;
   trackIncomplete: boolean;
+  fullSignOutRequested: boolean;
   timedOut: boolean;
   sessionId?: string;
 }
@@ -299,6 +306,68 @@ async function raceWithTimeout<T>(
   }
 }
 
+function finalizeResolvedOperation(
+  operation: InFlightClerkSignOut,
+  clerk: Pick<ClerkSignOutTarget, "session" | "client">,
+): void {
+  if (activeSignOutOperation === operation) {
+    activeSignOutOperation = null;
+  }
+  if (activeSignOutOperation !== null) return;
+  if (operation.sessionId && operation.fullSignOutRequested && hasRemainingClerkSession(clerk)) {
+    return;
+  }
+  if (!operation.sessionId || !hasRemainingClerkSession(clerk)) {
+    clearPersistedIncompleteReason();
+    setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+  }
+}
+
+function finalizeRejectedOperation(
+  operation: InFlightClerkSignOut,
+  error: unknown,
+): void {
+  if (activeSignOutOperation === operation) {
+    activeSignOutOperation = null;
+  }
+  if (activeSignOutOperation !== null) return;
+  if (operation.trackIncomplete) {
+    const reason: ClerkSignOutFailureReason =
+      error instanceof ClerkSignOutPhaseError ? error.reason : "sign_out_failed";
+    writePersistedIncompleteReason(reason);
+    setClerkSignOutState({
+      status: "incomplete",
+      reason,
+      inFlight: false,
+    });
+  }
+}
+
+function handleOperationTimeout(operation: InFlightClerkSignOut): never {
+  operation.timedOut = true;
+  const inFlight = operation.providerSignOutStarted;
+  // If the provider signOut promise is already running, protect the session
+  // even for session-specific switches (trackIncomplete: false) so users can
+  // reload safely instead of re-entering a session whose logout is hung.
+  if (inFlight) {
+    operation.trackIncomplete = true;
+  }
+  if (operation.trackIncomplete && activeSignOutOperation === operation) {
+    const reason: ClerkSignOutFailureReason = inFlight ? "timeout" : "load_timeout";
+    writePersistedIncompleteReason(reason);
+    setClerkSignOutState({
+      status: "incomplete",
+      reason,
+      inFlight,
+    });
+  }
+  throw new Error(
+    inFlight
+      ? "Clerk sign-out timed out."
+      : "Clerk did not finish loading before sign-out.",
+  );
+}
+
 /**
  * Signs out of Clerk without letting Clerk navigate away to its default
  * afterSignOutUrl (`/`).
@@ -321,6 +390,8 @@ export async function signOutClerkInPlace(
     totalTimeoutMs,
   );
   const deadline = Date.now() + totalTimeoutMs;
+  const wantsFullSignOut = !options?.sessionId;
+  let retriedAfterTimedOutRejection = false;
 
   if (trackIncomplete) {
     // Persist immediately so even a manual browser reload mid-logout returns
@@ -329,175 +400,120 @@ export async function signOutClerkInPlace(
     setClerkSignOutState({ status: "signing_out" });
   }
 
-  // Synchronously join any already-reserved sign-out operation before awaiting
-  // anything so same-turn concurrent calls cannot bypass single-flight.
-  if (activeSignOutOperation) {
-    const existing = activeSignOutOperation;
-    if (trackIncomplete) existing.trackIncomplete = true;
-    const wasAlreadyTimedOut = existing.timedOut;
-    try {
-      const raced = await raceWithTimeout(existing.promise, deadline - Date.now());
-      if (raced.timedOut) {
-        existing.timedOut = true;
-        if (existing.trackIncomplete && activeSignOutOperation === existing) {
-          const reason: ClerkSignOutFailureReason = existing.providerSignOutStarted
-            ? "timeout"
-            : "load_timeout";
-          writePersistedIncompleteReason(reason);
-          setClerkSignOutState({
-            status: "incomplete",
-            reason,
-            inFlight: existing.providerSignOutStarted,
-          });
+  while (true) {
+    // Synchronously join any already-reserved sign-out operation before
+    // awaiting anything so same-turn concurrent calls and concurrent retries
+    // after unsatisfied joins / rejections always funnel through one operation.
+    if (activeSignOutOperation) {
+      const existing = activeSignOutOperation;
+      if (trackIncomplete) existing.trackIncomplete = true;
+      if (wantsFullSignOut) existing.fullSignOutRequested = true;
+      const wasAlreadyTimedOut = existing.timedOut;
+      try {
+        const raced = await raceWithTimeout(existing.promise, deadline - Date.now());
+        if (raced.timedOut) {
+          handleOperationTimeout(existing);
         }
-        throw new Error(
-          existing.providerSignOutStarted
-            ? "Clerk sign-out timed out."
+        const satisfied =
+          !hasRemainingClerkSession(clerk)
+          || (Boolean(options?.sessionId) && clerk.session?.id !== options?.sessionId)
+          || (!existing.sessionId && wantsFullSignOut);
+        if (satisfied) {
+          if (activeSignOutOperation === null && (!existing.sessionId || !hasRemainingClerkSession(clerk))) {
+            clearPersistedIncompleteReason();
+            setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+          }
+          return;
+        }
+        // Existing targeted operation finished, but our broader sign-out still
+        // has sessions remaining: loop back through the shared reservation gate.
+        continue;
+      } catch (error) {
+        if (
+          !wasAlreadyTimedOut
+          || retriedAfterTimedOutRejection
+          || (error instanceof Error && (
+            error.message === "Clerk sign-out timed out."
+            || error.message === "Clerk did not finish loading before sign-out."
+          ))
+        ) {
+          throw error;
+        }
+        // Prior timed-out operation rejected; loop back through the shared
+        // reservation gate so concurrent waiting retries share one replacement.
+        retriedAfterTimedOutRejection = true;
+        continue;
+      }
+    }
+
+    if (trackIncomplete) {
+      writePersistedIncompleteReason("timeout");
+      setClerkSignOutState({ status: "signing_out" });
+    }
+
+    // Reserve the shared operation synchronously BEFORE the first await.
+    const operation: InFlightClerkSignOut = {
+      promise: Promise.resolve(),
+      providerSignOutStarted: false,
+      trackIncomplete,
+      fullSignOutRequested: wantsFullSignOut,
+      timedOut: false,
+      sessionId: options?.sessionId,
+    };
+
+    const workPromise = (async () => {
+      const readyTimeoutMs = Math.min(loadTimeoutMs, Math.max(0, deadline - Date.now()));
+      const readyResult = await waitForClerkReady(clerk, readyTimeoutMs);
+      if (readyResult !== "ready" || clerk.loaded === false) {
+        const reason: ClerkSignOutFailureReason =
+          readyResult === "error" ? "load_error" : "load_timeout";
+        throw new ClerkSignOutPhaseError(
+          reason,
+          reason === "load_error"
+            ? "Clerk failed to load before sign-out."
             : "Clerk did not finish loading before sign-out.",
         );
       }
-      const satisfied =
-        !hasRemainingClerkSession(clerk)
-        || (Boolean(options?.sessionId) && clerk.session?.id !== options?.sessionId);
-      if (satisfied) {
-        if (activeSignOutOperation === null || activeSignOutOperation === existing) {
-          activeSignOutOperation = null;
-          clearPersistedIncompleteReason();
-          setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
-        }
-        return;
+      if (operation.timedOut) {
+        throw new ClerkSignOutPhaseError(
+          "load_timeout",
+          "Clerk did not finish loading before sign-out.",
+        );
       }
+
+      operation.providerSignOutStarted = true;
+      const redirectUrl = buildSafeClerkRedirectUrl();
+      const signOutOptions: { sessionId?: string; redirectUrl?: string } = {};
+      if (options?.sessionId) signOutOptions.sessionId = options.sessionId;
+      if (redirectUrl) signOutOptions.redirectUrl = redirectUrl;
+
+      await clerk.signOut(
+        () => {},
+        Object.keys(signOutOptions).length > 0 ? signOutOptions : undefined,
+      );
+    })();
+
+    operation.promise = workPromise;
+    activeSignOutOperation = operation;
+
+    void workPromise.then(
+      () => finalizeResolvedOperation(operation, clerk),
+      (error: unknown) => finalizeRejectedOperation(operation, error),
+    );
+
+    let raced: { timedOut: false; value: void } | { timedOut: true };
+    try {
+      raced = await raceWithTimeout(workPromise, deadline - Date.now());
     } catch (error) {
-      if (
-        !wasAlreadyTimedOut
-        || (error instanceof Error && (
-          error.message === "Clerk sign-out timed out."
-          || error.message === "Clerk did not finish loading before sign-out."
-        ))
-      ) {
-        throw error;
-      }
-      // Prior timed-out sign-out rejected; fall through to perform a fresh attempt.
-    }
-  }
-
-  // Reserve the shared operation synchronously BEFORE the first await so no
-  // concurrent same-turn call can start a second overlapping Clerk sign-out.
-  const operation: InFlightClerkSignOut = {
-    promise: Promise.resolve(),
-    providerSignOutStarted: false,
-    trackIncomplete,
-    timedOut: false,
-    sessionId: options?.sessionId,
-  };
-
-  const workPromise = (async () => {
-    const readyTimeoutMs = Math.min(loadTimeoutMs, Math.max(0, deadline - Date.now()));
-    const readyResult = await waitForClerkReady(clerk, readyTimeoutMs);
-    if (readyResult !== "ready" || clerk.loaded === false) {
-      const reason: ClerkSignOutFailureReason =
-        readyResult === "error" ? "load_error" : "load_timeout";
-      throw new ClerkSignOutPhaseError(
-        reason,
-        reason === "load_error"
-          ? "Clerk failed to load before sign-out."
-          : "Clerk did not finish loading before sign-out.",
-      );
-    }
-    if (operation.timedOut) {
-      throw new ClerkSignOutPhaseError(
-        "load_timeout",
-        "Clerk did not finish loading before sign-out.",
-      );
+      finalizeRejectedOperation(operation, error);
+      throw error;
     }
 
-    operation.providerSignOutStarted = true;
-    const redirectUrl = buildSafeClerkRedirectUrl();
-    const signOutOptions: { sessionId?: string; redirectUrl?: string } = {};
-    if (options?.sessionId) signOutOptions.sessionId = options.sessionId;
-    if (redirectUrl) signOutOptions.redirectUrl = redirectUrl;
-
-    await clerk.signOut(
-      () => {},
-      Object.keys(signOutOptions).length > 0 ? signOutOptions : undefined,
-    );
-  })();
-
-  operation.promise = workPromise;
-  activeSignOutOperation = operation;
-
-  void workPromise.then(
-    () => {
-      if (activeSignOutOperation === operation) {
-        activeSignOutOperation = null;
-        if (operation.trackIncomplete || !hasRemainingClerkSession(clerk)) {
-          clearPersistedIncompleteReason();
-          setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
-        }
-      }
-    },
-    (error: unknown) => {
-      if (activeSignOutOperation === operation) {
-        activeSignOutOperation = null;
-        if (operation.trackIncomplete) {
-          const reason: ClerkSignOutFailureReason =
-            error instanceof ClerkSignOutPhaseError ? error.reason : "sign_out_failed";
-          writePersistedIncompleteReason(reason);
-          setClerkSignOutState({
-            status: "incomplete",
-            reason,
-            inFlight: false,
-          });
-        }
-      }
-    },
-  );
-
-  let raced: { timedOut: false; value: void } | { timedOut: true };
-  try {
-    raced = await raceWithTimeout(workPromise, deadline - Date.now());
-  } catch (error) {
-    if (activeSignOutOperation === operation) {
-      activeSignOutOperation = null;
+    if (raced.timedOut) {
+      handleOperationTimeout(operation);
     }
-    if (operation.trackIncomplete && activeSignOutOperation === null) {
-      const reason: ClerkSignOutFailureReason =
-        error instanceof ClerkSignOutPhaseError ? error.reason : "sign_out_failed";
-      writePersistedIncompleteReason(reason);
-      setClerkSignOutState({
-        status: "incomplete",
-        reason,
-        inFlight: false,
-      });
-    }
-    throw error;
-  }
 
-  if (raced.timedOut) {
-    operation.timedOut = true;
-    if (operation.trackIncomplete && activeSignOutOperation === operation) {
-      const reason: ClerkSignOutFailureReason = operation.providerSignOutStarted
-        ? "timeout"
-        : "load_timeout";
-      writePersistedIncompleteReason(reason);
-      setClerkSignOutState({
-        status: "incomplete",
-        reason,
-        inFlight: operation.providerSignOutStarted,
-      });
-    }
-    throw new Error(
-      operation.providerSignOutStarted
-        ? "Clerk sign-out timed out."
-        : "Clerk did not finish loading before sign-out.",
-    );
-  }
-
-  if (activeSignOutOperation === operation) {
-    activeSignOutOperation = null;
-  }
-  if (activeSignOutOperation === null) {
-    clearPersistedIncompleteReason();
-    setClerkSignOutState(IDLE_CLERK_SIGN_OUT_STATE);
+    finalizeResolvedOperation(operation, clerk);
+    return;
   }
 }

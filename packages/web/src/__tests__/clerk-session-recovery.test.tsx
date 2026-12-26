@@ -292,6 +292,120 @@ describe("rendered Clerk session recovery", () => {
     expect(view.getByLabelText("Email")).toBeDefined();
   });
 
+  test("stalled Use another account switch blocks Continue as previous account, shows Reload page, and persists marker until settled", async () => {
+    let resolveDeferredSignOut!: () => void;
+    const deferredSignOut = new Promise<void>((resolve) => {
+      resolveDeferredSignOut = resolve;
+    });
+    let expireSignOutTimeout: (() => void) | undefined;
+    const originalSetTimeout = globalThis.setTimeout;
+    const timer = spyOn(globalThis, "setTimeout").mockImplementation(((callback: () => void, delay?: number) => {
+      if (typeof delay === "number" && delay >= 2_000 && delay <= 2_500) {
+        expireSignOutTimeout = callback;
+      }
+      return originalSetTimeout(callback, delay);
+    }) as typeof setTimeout);
+
+    try {
+      const session = {
+        id: "session-owner",
+        status: "active",
+        user: { primaryEmailAddress: { emailAddress: "owner@example.test", verification: { status: "verified" } } },
+        getToken: () => getToken(),
+      };
+      const signInSnapshot = {
+        signIn: { reset: async () => ({ error: null }) },
+        errors: { fields: {} },
+        fetchStatus: "idle",
+      };
+      const signUpSnapshot = {
+        signUp: { reset: async () => ({ error: null }) },
+        errors: { fields: {} },
+        fetchStatus: "idle",
+      };
+      const clerk = {
+        loaded: true,
+        isSignedIn: true,
+        session: session as typeof session | null,
+        signOut: async (callback?: () => void | Promise<unknown>) => {
+          await deferredSignOut;
+          await callback?.();
+          clerk.session = null;
+          clerk.__internal_lastEmittedResources.session = null;
+        },
+        addListener: () => () => {},
+        __internal_lastEmittedResources: { session: session as typeof session | null },
+        __internal_state: {
+          signInSignal: () => signInSnapshot,
+          signUpSignal: () => signUpSnapshot,
+          __internal_effect: () => () => {},
+        },
+      };
+      const auth: InfluenceAuthState = {
+        ready: true, authenticated: false, account: null, hydrationError: false,
+        openSignIn() {}, openCreateAccount() {}, openPrivySignIn() {},
+        resetPrivyIdentity: async () => {}, requestPrivyProof: async () => null,
+        beginAuthenticationAttempt: () => ({ generation: "test" }),
+        isAuthenticationAttemptCurrent: () => true,
+        cancelAuthenticationAttempt() {},
+        completeAuthenticationAttempt: async (_attempt, exchange) => { await exchange(); return true; },
+        runFarcasterMiniAppLogin: async () => "failed", logout: async () => {},
+        needsInvite: false, dismissInvite() {}, submitInvite: async () => {}, inviteError: null, submittingInvite: false,
+      };
+
+      const view = render(
+        <ClerkInstanceContext.Provider value={{ value: clerk } as unknown as ContextType<typeof ClerkInstanceContext>}>
+          <InitialStateProvider initialState={undefined}>
+            <InfluenceAuthContext.Provider value={auth}>
+              <ClerkPasswordFlow
+                intent="sign_in"
+                initialEmail="owner@example.test"
+                mode="full"
+                attempt={{ generation: "test" }}
+                onIntentChange={() => {}}
+                onComplete={() => {}}
+                onCancel={() => {}}
+                onContinueWithPrivy={() => {}}
+              />
+            </InfluenceAuthContext.Provider>
+          </InitialStateProvider>
+        </ClerkInstanceContext.Provider>,
+      );
+
+      await act(async () => {
+        fireEvent.click(view.getByRole("button", { name: "Use another account" }));
+        await Promise.resolve();
+      });
+      expect(expireSignOutTimeout).toBeDefined();
+
+      // Expire the coordinated sign-out deadline while Clerk's session-specific signOut is still hanging.
+      await act(async () => {
+        expireSignOutTimeout?.();
+        await Promise.resolve();
+      });
+      timer.mockRestore();
+
+      expect(view.getByRole("heading", { name: "Sign-out is taking longer than expected" })).toBeDefined();
+      expect(view.getByRole("button", { name: "Reload page" })).toBeDefined();
+      expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
+      expect(view.queryByRole("button", { name: "Use another account" })).toBeNull();
+      expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+
+      // If the deferred sign-out eventually completes, both persisted marker and UI unlock cleanly.
+      await act(async () => {
+        resolveDeferredSignOut();
+        await deferredSignOut;
+      });
+      await waitFor(() => {
+        expect(view.getByLabelText("Email")).toBeDefined();
+        expect(view.getByLabelText("Password")).toBeDefined();
+      });
+      expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+    } finally {
+      timer.mockRestore();
+    }
+  });
+
   test("a verified provider identity still needs consent before creating a House account", async () => {
     accountMissing = true;
     const view = mountRecovery();

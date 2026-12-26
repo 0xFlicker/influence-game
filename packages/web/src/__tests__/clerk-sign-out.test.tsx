@@ -426,6 +426,112 @@ describe("signOutClerkInPlace", () => {
     expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
   });
 
+  test("routes concurrent retries after an unsatisfied targeted signOut through one shared replacement operation", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    let resolveTargeted!: () => void;
+    let resolveFull!: () => void;
+    const targetedDone = new Promise<void>((resolve) => { resolveTargeted = resolve; });
+    const fullDone = new Promise<void>((resolve) => { resolveFull = resolve; });
+    const sessions: Array<{ id: string }> = [{ id: "sess-1" }, { id: "sess-2" }];
+    let providerCalls = 0;
+
+    const clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: sessions[0],
+      client: { sessions },
+      async signOut(callback, options) {
+        providerCalls += 1;
+        if (options?.sessionId === "sess-1") {
+          await targetedDone;
+          sessions.splice(0, 1);
+          clerk.session = sessions[0] ?? null;
+        } else {
+          await fullDone;
+          sessions.length = 0;
+          clerk.session = null;
+        }
+        await callback?.();
+      },
+    };
+
+    const targeted = signOutClerkInPlace(clerk, {
+      sessionId: "sess-1",
+      trackIncomplete: false,
+      loadTimeoutMs: 500,
+      totalTimeoutMs: 500,
+    });
+    const fullA = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+    const fullB = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+
+    resolveTargeted();
+    await targeted;
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Exactly ONE replacement full sign-out (total 2 calls, never 3) and state MUST NOT drop to idle yet.
+    expect(providerCalls).toBe(2);
+    expect(getClerkSignOutState()).toEqual({ status: "signing_out" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
+
+    resolveFull();
+    await Promise.all([fullA, fullB]);
+
+    expect(providerCalls).toBe(2);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
+  test("routes concurrent retries after a timed-out rejection through one shared replacement operation", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    let rejectFirst!: (reason: Error) => void;
+    let resolveReplacement!: () => void;
+    const firstPromise = new Promise<void>((_, reject) => { rejectFirst = reject; });
+    const replacementPromise = new Promise<void>((resolve) => { resolveReplacement = resolve; });
+    let providerCalls = 0;
+
+    const clerk: ClerkSignOutTarget = {
+      loaded: true,
+      status: "ready",
+      session: { id: "sess-1" },
+      async signOut(callback) {
+        providerCalls += 1;
+        if (providerCalls === 1) {
+          await firstPromise;
+        } else {
+          await replacementPromise;
+          clerk.session = null;
+        }
+        await callback?.();
+      },
+    };
+
+    await expect(
+      signOutClerkInPlace(clerk, { loadTimeoutMs: 10, totalTimeoutMs: 15 }),
+    ).rejects.toThrow("Clerk sign-out timed out.");
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "timeout",
+      inFlight: true,
+    });
+
+    const retryA = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+    const retryB = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+
+    rejectFirst(new Error("transient network error"));
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    // Both waiting retries must coalesce into a single replacement signOut (2 total calls, never 3).
+    expect(providerCalls).toBe(2);
+    expect(getClerkSignOutState()).toEqual({ status: "signing_out" });
+
+    resolveReplacement();
+    await Promise.all([retryA, retryB]);
+
+    expect(providerCalls).toBe(2);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
   test("omits redirectUrl on non-HTTP(S) URLs while still passing a no-redirect callback", async () => {
     setBrowserUrl("about:blank");
     const clerk = createRealisticClerkDouble();
