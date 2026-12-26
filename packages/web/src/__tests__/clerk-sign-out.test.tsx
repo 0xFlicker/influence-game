@@ -4,6 +4,7 @@ import { join, relative } from "node:path";
 import { Window } from "happy-dom";
 import {
   buildSafeClerkRedirectUrl,
+  CLERK_SIGN_OUT_PENDING_KEY,
   clearIncompleteClerkSignOutIfNoSession,
   getClerkSignOutState,
   resetClerkSignOutStateForTests,
@@ -211,6 +212,13 @@ describe("signOutClerkInPlace", () => {
     ).toBe(
       "https://thehouse.game/auth/cli?api=https%3A%2F%2Fapi.thehouse.game&callback=http%3A%2F%2F127.0.0.1%3A9000%2Fcb&state=st1",
     );
+
+    // Double-slash pathnames must stay strictly on the original origin (never scheme-relative redirect).
+    const doubleSlashSafe = buildSafeClerkRedirectUrl(
+      "https://house.example//other.example/path?foo=bar#secret",
+    );
+    expect(doubleSlashSafe).toBe("https://house.example//other.example/path");
+    expect(new URL(doubleSlashSafe!).origin).toBe("https://house.example");
   });
 
   test("waits for a loading Clerk instance to become ready and awaits its signOut settlement", async () => {
@@ -352,6 +360,70 @@ describe("signOutClerkInPlace", () => {
     } finally {
       unsubscribe();
     }
+  });
+
+  test("persists the incomplete cleanup marker across a fresh module load after reload", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    const errored = createRealisticClerkDouble({ loaded: false, status: "loading" });
+    const erroredPromise = signOutClerkInPlace(errored, { loadTimeoutMs: 500, totalTimeoutMs: 1_000 });
+    errored.emitStatus("error", false);
+    await expect(erroredPromise).rejects.toThrow("Clerk failed to load before sign-out.");
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("load_error");
+
+    // Re-importing the module with a cache-busting query recreates module-level state as on reload.
+    const reloadedHref = new URL("../lib/clerk-sign-out.ts?reloaded-after-error", import.meta.url).href;
+    const reloadedModule = (await import(reloadedHref)) as typeof import("../lib/clerk-sign-out");
+    expect(reloadedModule.getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "load_error",
+      inFlight: false,
+    });
+
+    // If Clerk still has a session after reload, the marker remains protected until cleanup succeeds.
+    const reloadedClerk = createRealisticClerkDouble({ loaded: true, sessionId: "sess_prev" });
+    reloadedModule.clearIncompleteClerkSignOutIfNoSession(reloadedClerk);
+    expect(reloadedModule.getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "load_error",
+      inFlight: false,
+    });
+
+    // Completing sign-out clears both in-memory and persisted state.
+    await reloadedModule.signOutClerkInPlace(reloadedClerk);
+    expect(reloadedModule.getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
+  test("single-flights simultaneous same-turn signOut calls without prematurely returning to idle", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+    let resolveProvider!: () => void;
+    const providerDone = new Promise<void>((resolve) => {
+      resolveProvider = resolve;
+    });
+    let providerInvocations = 0;
+    const clerk = createRealisticClerkDouble({
+      loaded: true,
+      sessionId: "sess_same_turn",
+      signOutPromise: () => {
+        providerInvocations += 1;
+        return providerDone;
+      },
+    });
+
+    const first = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+    const second = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+
+    await new Promise((resolve) => setTimeout(resolve, 15));
+    expect(providerInvocations).toBe(1);
+    expect(getClerkSignOutState()).toEqual({ status: "signing_out" });
+
+    resolveProvider();
+    await Promise.all([first, second]);
+
+    expect(providerInvocations).toBe(1);
+    expect(clerk.calls).toHaveLength(1);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
   });
 
   test("omits redirectUrl on non-HTTP(S) URLs while still passing a no-redirect callback", async () => {

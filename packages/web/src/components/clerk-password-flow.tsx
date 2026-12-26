@@ -421,9 +421,9 @@ export function ClerkPasswordFlow({
     signInFetchStatus === "fetching" || signUpFetchStatus === "fetching";
   const busy = localBusy || providerBusy;
   const challengePending = useSyncExternalStore(subscribeSignupProof, signupProofPending, () => false);
-  const clerkSignOutPending =
-    clerkSignOutState.status === "signing_out"
-    || (clerkSignOutState.status === "incomplete" && clerkSignOutState.inFlight);
+  const clerkSignOutPending = clerkSignOutState.status === "signing_out";
+  const clerkSignOutTimedOutInFlight =
+    clerkSignOutState.status === "incomplete" && clerkSignOutState.inFlight;
   const clerkSignOutIncomplete =
     clerkSignOutState.status === "incomplete" && !clerkSignOutState.inFlight;
   const clerkSignOutBlocksRecovery = clerkSignOutState.status !== "idle";
@@ -1534,8 +1534,29 @@ export function ClerkPasswordFlow({
     );
   }
 
+  if (clerkSignOutTimedOutInFlight) {
+    return (
+      <FlowPanel heading="Sign-out is taking longer than expected" headingRef={headingRef} captchaRef={setCaptchaElement} withStandaloneCaptcha>
+        <p role="status" className="influence-copy text-sm">
+          Still waiting for your previous email/password sign-out to finish. Wait
+          a moment or reload this page to keep your request and finish signing
+          out.
+        </p>
+        <button
+          type="button"
+          className="influence-button-primary min-h-11 w-full rounded-lg px-4 py-2 text-sm"
+          onClick={() => window.location.reload()}
+        >
+          Reload page
+        </button>
+      </FlowPanel>
+    );
+  }
+
   if (clerkSignOutIncomplete) {
-    const loadFailed = clerkSignOutState.reason === "load_error" || clerk.status === "error";
+    const loadFailed =
+      clerk.status === "error"
+      || (!clerk.loaded && clerkSignOutState.reason === "load_error");
     return (
       <FlowPanel heading="Finish signing out" headingRef={headingRef}>
         <p className="influence-copy text-sm">

@@ -8,6 +8,7 @@ import { ClerkPasswordFlow } from "../components/clerk-password-flow";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { setApiBase } from "../lib/api";
 import {
+  CLERK_SIGN_OUT_PENDING_KEY,
   resetClerkSignOutStateForTests,
   signOutClerkInPlace,
 } from "../lib/clerk-sign-out";
@@ -237,7 +238,7 @@ describe("rendered Clerk session recovery", () => {
     expect(requests).toEqual([]);
   });
 
-  test("in-flight timed-out Clerk sign-out holds Finishing sign-out and unlocks cleanly once settlement completes", async () => {
+  test("in-flight timed-out Clerk sign-out offers Reload page recovery, preserves persisted marker, and unlocks cleanly once settlement completes", async () => {
     let resolveSlowSignOut!: () => void;
     const slowDone = new Promise<void>((resolve) => {
       resolveSlowSignOut = resolve;
@@ -256,8 +257,11 @@ describe("rendered Clerk session recovery", () => {
       signOutClerkInPlace(slowClerk, { loadTimeoutMs: 10, totalTimeoutMs: 15 }),
     ).rejects.toThrow("Clerk sign-out timed out.");
 
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBe("timeout");
     const view = mountRecovery(false, "session_exists", false);
-    expect(view.getByRole("heading", { name: "Finishing sign-out…" })).toBeDefined();
+    expect(view.getByRole("heading", { name: "Sign-out is taking longer than expected" })).toBeDefined();
+    expect(view.getByRole("button", { name: "Reload page" })).toBeDefined();
+    expect(view.queryByRole("button", { name: "Finish signing out" })).toBeNull();
     expect(view.queryByLabelText("Email")).toBeNull();
     expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
 
@@ -269,6 +273,23 @@ describe("rendered Clerk session recovery", () => {
       expect(view.getByLabelText("Email")).toBeDefined();
       expect(view.getByLabelText("Password")).toBeDefined();
     });
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+  });
+
+  test("persisted incomplete sign-out marker after reload still blocks Continue as previous account", async () => {
+    // Simulate landing back on the page after Reload page with the persisted marker still in localStorage.
+    window.localStorage.setItem(CLERK_SIGN_OUT_PENDING_KEY, "load_error");
+
+    const view = mountRecovery();
+    expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
+    expect(view.getByRole("heading", { name: "Finish signing out" })).toBeDefined();
+
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Finish signing out" }));
+    });
+    expect(providerCalls).toEqual(["sign-out:", "reset-sign-in", "reset-sign-up"]);
+    expect(window.localStorage.getItem(CLERK_SIGN_OUT_PENDING_KEY)).toBeNull();
+    expect(view.getByLabelText("Email")).toBeDefined();
   });
 
   test("a verified provider identity still needs consent before creating a House account", async () => {
