@@ -352,4 +352,70 @@ if (process.env.HOUSE_CLI_SESSION_CLIENT_TEST !== "1") {
     expect(signIns).toBe(1);
     expect(view.getByRole("button", { name: "Open sign in" })).toBeTruthy();
   });
+
+  test("clicking Sign out in Nav while /api/auth/me is pending aborts and blocks callback delivery even before the token is cleared", async () => {
+    let resolveMe!: (response: Response) => void;
+    let resolveLogout!: () => void;
+    const logoutDone = new Promise<void>((resolve) => { resolveLogout = resolve; });
+    const reads: Read[] = [];
+    respond(async (url, options) => {
+      reads.push({ url, options });
+      if (url.endsWith("/auth/me")) {
+        return new Promise<Response>((resolve) => { resolveMe = resolve; });
+      }
+      return Response.json({ ok: true });
+    });
+
+    const view = render(
+      <>
+        <Nav />
+        <CliSessionClient request={request} />
+      </>,
+    );
+
+    logoutHook = async () => {
+      // Simulate useAuth().logout() setting loggingOut=true while browser push
+      // unsubscribe is still running and BEFORE coordinator.logout() clears token/generation.
+      loggingOut = true;
+      window.dispatchEvent(new CustomEvent("auth:logout-started"));
+      view.rerender(
+        <>
+          <Nav />
+          <CliSessionClient request={request} />
+        </>,
+      );
+      await logoutDone;
+      authenticated = false;
+      loggingOut = false;
+      localStorage.removeItem(AUTH_TOKEN_KEY);
+      view.rerender(
+        <>
+          <Nav />
+          <CliSessionClient request={request} />
+        </>,
+      );
+    };
+
+    fireEvent.click(view.getByRole("button", { name: "Authorize local CLI" }));
+    await waitFor(() => expect(reads).toHaveLength(1));
+
+    // Click Nav Sign out while /api/auth/me is still pending and token/generation remain intact.
+    fireEvent.click(view.getAllByRole("button", { name: "Sign out" })[0]!);
+    await waitFor(() => expect(logouts).toBe(1));
+    expect(reads[0]!.options?.signal?.aborted).toBe(true);
+    expect(localStorage.getItem(AUTH_TOKEN_KEY)).toBe("private-app-jwt");
+
+    // Even if /api/auth/me ignores abort and resolves with the previous user, no callback POST may occur.
+    await act(async () => {
+      resolveMe(Response.json({ id: "operator", roles: ["producer"] }));
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    });
+    expect(reads).toHaveLength(1);
+    expect(view.queryByText(/CLI authorized/)).toBeNull();
+
+    await act(async () => {
+      resolveLogout();
+      await logoutDone;
+    });
+  });
 }

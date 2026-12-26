@@ -67,7 +67,7 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
     code_challenge: "challenge-123",
     code_challenge_method: "S256",
   } as const;
-  const mockSearchParams = new URLSearchParams(originalOAuthParams);
+  let mockSearchParams = new URLSearchParams(originalOAuthParams);
 
   mock.module("next/navigation", () => ({
     useSearchParams: () => mockSearchParams,
@@ -222,6 +222,7 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
 
     beforeEach(() => {
       resetHouseWakeForTests();
+      mockSearchParams = new URLSearchParams(originalOAuthParams);
       dom = new Window({ url: "http://127.0.0.1:3000/oauth/mcp/authorize" });
       for (const key of domKeys) {
         Object.defineProperty(globalThis, key, {
@@ -734,6 +735,14 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
     });
 
     test("switches accounts from a 403 manage-images denial without losing the OAuth request, then approves as producer", async () => {
+      const assetRequestParams = {
+        ...originalOAuthParams,
+        scope: "assets:manage",
+        state: "asset-state-456",
+        code_challenge: "asset-challenge-789",
+      };
+      mockSearchParams = new URLSearchParams(assetRequestParams);
+
       const manageImagesPreview: McpOAuthAuthorizePreview = {
         ...multiScopePreview,
         scope: "assets:manage",
@@ -750,7 +759,17 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
         selectedScopes: [],
         hasProducerRole: true,
       };
-      const inspectTokens: string[] = [];
+      const recordedRequests: Array<{ authHeader: string; body: Record<string, unknown> }> = [];
+      const assignedRedirects: string[] = [];
+      Object.defineProperty(window, "location", {
+        configurable: true,
+        value: {
+          ...window.location,
+          assign: (url: string) => {
+            assignedRedirects.push(url);
+          },
+        },
+      });
       let resolveLogout!: () => void;
       const logoutPromise = new Promise<void>((resolve) => {
         resolveLogout = resolve;
@@ -766,8 +785,8 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
         }
         const authHeader = new Headers(init?.headers).get("Authorization") ?? "";
         const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+        recordedRequests.push({ authHeader, body });
         if (body.decision === "inspect") {
-          inspectTokens.push(authHeader);
           if (authHeader === "Bearer producer-token") {
             return new Response(JSON.stringify(manageImagesPreview), {
               status: 200,
@@ -783,7 +802,9 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
           );
         }
         return new Response(
-          JSON.stringify({ redirectTo: "http://127.0.0.1:34567/oauth/callback?code=ok&state=state-123" }),
+          JSON.stringify({
+            redirectTo: "http://127.0.0.1:34567/oauth/callback?code=asset-code-1&state=asset-state-456",
+          }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }) as unknown as typeof fetch;
@@ -850,11 +871,44 @@ if (process.env.MCP_OAUTH_AUTHORIZE_UI_TEST !== "1") {
       });
       await waitFor(() => {
         expect(view.getByText("Manage game images")).toBeTruthy();
-        expect(view.getByRole("button", { name: "Approve" })).toBeTruthy();
       });
-      expect(inspectTokens).toEqual([
-        "Bearer test-oauth-session-token",
-        "Bearer producer-token",
+
+      // Explicit opt-in: Approve starts disabled until Manage game images is checked.
+      const approveButton = view.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
+      expect(approveButton.disabled).toBe(true);
+      fireEvent.click(view.getByRole("checkbox"));
+      expect(approveButton.disabled).toBe(false);
+      fireEvent.click(approveButton);
+
+      await waitFor(() => {
+        expect(assignedRedirects).toEqual([
+          "http://127.0.0.1:34567/oauth/callback?code=asset-code-1&state=asset-state-456",
+        ]);
+      });
+
+      expect(recordedRequests).toEqual([
+        {
+          authHeader: "Bearer test-oauth-session-token",
+          body: {
+            ...assetRequestParams,
+            decision: "inspect",
+          },
+        },
+        {
+          authHeader: "Bearer producer-token",
+          body: {
+            ...assetRequestParams,
+            decision: "inspect",
+          },
+        },
+        {
+          authHeader: "Bearer producer-token",
+          body: {
+            ...assetRequestParams,
+            decision: "approve",
+            selected_scope: "assets:manage",
+          },
+        },
       ]);
     });
 

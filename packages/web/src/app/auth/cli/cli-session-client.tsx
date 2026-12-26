@@ -22,6 +22,8 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
   const [switchTransition, setSwitchTransition] = useState<SwitchTransition>(null);
   const [switchError, setSwitchError] = useState<string | null>(null);
   const active = useRef<AbortController | null>(null);
+  const loggingOutRef = useRef(loggingOut);
+  loggingOutRef.current = loggingOut;
   const openedSignIn = useRef(false);
   const switchActiveRef = useRef(false);
   const switchSawSignedOutRef = useRef(false);
@@ -68,17 +70,28 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
       if ([AUTH_GENERATION_KEY, AUTH_TOKEN_KEY, "influence_auth_broadcast"].includes(event.key ?? "")) invalidate();
     };
     window.addEventListener("auth:session-ready", invalidate);
+    window.addEventListener("auth:logout-started", invalidate);
     window.addEventListener("auth:session-cleared", invalidate);
     window.addEventListener("auth:expired", invalidate);
     window.addEventListener("storage", onStorage);
     return () => {
       active.current?.abort(); active.current = null;
       window.removeEventListener("auth:session-ready", invalidate);
+      window.removeEventListener("auth:logout-started", invalidate);
       window.removeEventListener("auth:session-cleared", invalidate);
       window.removeEventListener("auth:expired", invalidate);
       window.removeEventListener("storage", onStorage);
     };
   }, [scope]);
+
+  useEffect(() => {
+    if (!loggingOut) return;
+    active.current?.abort();
+    active.current = null;
+    setHandoff((currentHandoff) => (
+      currentHandoff.phase === "idle" ? currentHandoff : { scope, phase: "idle" }
+    ));
+  }, [loggingOut, scope]);
 
   useEffect(() => {
     if (switchTransition) {
@@ -155,7 +168,11 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     const generation = localStorage.getItem(AUTH_GENERATION_KEY);
     const controller = new AbortController();
     active.current?.abort(); active.current = controller;
-    const current = () => active.current === controller && getAuthToken() === token && localStorage.getItem(AUTH_GENERATION_KEY) === generation;
+    const current = () =>
+      !loggingOutRef.current
+      && active.current === controller
+      && getAuthToken() === token
+      && localStorage.getItem(AUTH_GENERATION_KEY) === generation;
     const timeout = setTimeout(() => controller.abort(), 10_000);
     let callbackStarted = false;
     setHandoff({ scope, phase: "checking" });

@@ -7,6 +7,10 @@ import type { ContextType } from "react";
 import { ClerkPasswordFlow } from "../components/clerk-password-flow";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { setApiBase } from "../lib/api";
+import {
+  resetClerkSignOutStateForTests,
+  signOutClerkInPlace,
+} from "../lib/clerk-sign-out";
 
 const originalWindow = globalThis.window;
 const originalDocument = globalThis.document;
@@ -44,6 +48,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  resetClerkSignOutStateForTests();
   dom.close();
   globalThis.fetch = originalFetch;
   Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
@@ -203,6 +208,67 @@ describe("rendered Clerk session recovery", () => {
     expect(view.queryByLabelText("Password")).toBeNull();
     expect(view.getByRole("button", { name: "Use another account" }).hasAttribute("disabled")).toBeFalse();
     expect(providerCalls).toEqual(["sign-out:session-owner"]);
+  });
+
+  test("incomplete House logout blocks Continue as previous account and requires explicit Finish signing out cleanup", async () => {
+    // Simulate Clerk load timing out during House logout before Clerk loads with the previous session.
+    const slowClerk = {
+      loaded: false,
+      status: "loading" as const,
+      on() {},
+      off() {},
+      signOut: async () => {},
+    };
+    await expect(
+      signOutClerkInPlace(slowClerk, { loadTimeoutMs: 10, totalTimeoutMs: 20 }),
+    ).rejects.toThrow("Clerk did not finish loading before sign-out.");
+
+    const view = mountRecovery();
+    // Previous account recovery MUST be blocked — no passwordless Continue as button!
+    expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
+    expect(view.getByRole("heading", { name: "Finish signing out" })).toBeDefined();
+
+    await act(async () => {
+      fireEvent.click(view.getByRole("button", { name: "Finish signing out" }));
+    });
+    expect(providerCalls).toEqual(["sign-out:", "reset-sign-in", "reset-sign-up"]);
+    expect(view.getByLabelText("Email")).toBeDefined();
+    expect(view.getByLabelText("Password")).toBeDefined();
+    expect(requests).toEqual([]);
+  });
+
+  test("in-flight timed-out Clerk sign-out holds Finishing sign-out and unlocks cleanly once settlement completes", async () => {
+    let resolveSlowSignOut!: () => void;
+    const slowDone = new Promise<void>((resolve) => {
+      resolveSlowSignOut = resolve;
+    });
+    const slowClerk = {
+      loaded: true,
+      status: "ready" as const,
+      session: { id: "session-owner" },
+      signOut: async (cb?: () => void | Promise<unknown>) => {
+        await slowDone;
+        await cb?.();
+        slowClerk.session = null as unknown as { id: string };
+      },
+    };
+    await expect(
+      signOutClerkInPlace(slowClerk, { loadTimeoutMs: 10, totalTimeoutMs: 15 }),
+    ).rejects.toThrow("Clerk sign-out timed out.");
+
+    const view = mountRecovery(false, "session_exists", false);
+    expect(view.getByRole("heading", { name: "Finishing sign-out…" })).toBeDefined();
+    expect(view.queryByLabelText("Email")).toBeNull();
+    expect(view.queryByRole("button", { name: "Continue as owner@example.test" })).toBeNull();
+
+    await act(async () => {
+      resolveSlowSignOut();
+      await slowDone;
+    });
+    await waitFor(() => {
+      expect(view.getByLabelText("Email")).toBeDefined();
+      expect(view.getByLabelText("Password")).toBeDefined();
+    });
   });
 
   test("a verified provider identity still needs consent before creating a House account", async () => {

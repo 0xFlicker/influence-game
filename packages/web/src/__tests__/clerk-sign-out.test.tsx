@@ -2,7 +2,15 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { readdirSync, readFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import { Window } from "happy-dom";
-import { signOutClerkInPlace, type ClerkSignOutTarget } from "../lib/clerk-sign-out";
+import {
+  buildSafeClerkRedirectUrl,
+  clearIncompleteClerkSignOutIfNoSession,
+  getClerkSignOutState,
+  resetClerkSignOutStateForTests,
+  signOutClerkInPlace,
+  subscribeClerkSignOutState,
+  type ClerkSignOutTarget,
+} from "../lib/clerk-sign-out";
 
 const originalWindow = globalThis.window;
 const originalDocument = globalThis.document;
@@ -16,6 +24,7 @@ function setBrowserUrl(url: string) {
 }
 
 afterEach(() => {
+  resetClerkSignOutStateForTests();
   dom?.close();
   dom = null;
   Object.defineProperty(globalThis, "window", { configurable: true, value: originalWindow });
@@ -36,7 +45,10 @@ type SignOutCall = {
 function createRealisticClerkDouble(initial?: {
   loaded?: boolean;
   status?: "degraded" | "error" | "loading" | "ready";
+  sessionId?: string | null;
   signOutDelayMs?: number;
+  signOutPromise?: () => Promise<void>;
+  failSignOut?: Error;
 }) {
   const calls: SignOutCall[] = [];
   const listeners = new Set<(status: "degraded" | "error" | "loading" | "ready") => void>();
@@ -49,6 +61,7 @@ function createRealisticClerkDouble(initial?: {
   } = {
     loaded: initial?.loaded ?? true,
     status: initial?.status ?? "ready",
+    session: initial?.sessionId === null ? null : { id: initial?.sessionId ?? "sess_1" },
     calls,
     listenerCount: () => listeners.size,
     emitStatus(status, loaded) {
@@ -78,8 +91,19 @@ function createRealisticClerkDouble(initial?: {
         ? (callbackOrOptions as { sessionId?: string; redirectUrl?: string })
         : maybeOptions;
 
-      if (initial?.signOutDelayMs) {
+      if (initial?.signOutPromise) {
+        await initial.signOutPromise();
+      } else if (initial?.signOutDelayMs) {
         await new Promise((resolve) => setTimeout(resolve, initial.signOutDelayMs));
+      }
+
+      if (initial?.failSignOut) {
+        calls.push({
+          callbackProvided: Boolean(callback),
+          options,
+          navigatedTo: null,
+        });
+        throw initial.failSignOut;
       }
 
       let navigatedTo: string | null = null;
@@ -89,6 +113,7 @@ function createRealisticClerkDouble(initial?: {
         navigatedTo = options?.redirectUrl || "/";
       }
 
+      clerk.session = null;
       calls.push({
         callbackProvided: Boolean(callback),
         options,
@@ -130,12 +155,13 @@ describe("signOutClerkInPlace", () => {
         navigatedTo: null,
       },
     ]);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
     expect(window.location.href).toBe(requestUrl);
   });
 
   test("keeps local CLI access requests in place and supports targeted sessionId sign-out", async () => {
     const cliUrl =
-      "https://thehouse.game/auth/cli?apiOrigin=https%3A%2F%2Fapi.thehouse.game&callbackUrl=http%3A%2F%2F127.0.0.1%3A42761%2Fcli-session&state=cli-state";
+      "https://thehouse.game/auth/cli?api=https%3A%2F%2Fapi.thehouse.game&callback=http%3A%2F%2F127.0.0.1%3A42761%2Fcli-session&state=cli-state";
     setBrowserUrl(cliUrl);
     const clerk = createRealisticClerkDouble();
 
@@ -148,6 +174,43 @@ describe("signOutClerkInPlace", () => {
         navigatedTo: null,
       },
     ]);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+  });
+
+  test("strips sensitive URL fragments and unrelated query params from the fallback redirectUrl", async () => {
+    const pairingSecret = "a".repeat(64);
+    const operatorFollowUrl =
+      `https://thehouse.game/admin/follow?debug=1&token=secret#housePort=4444&pair=${pairingSecret}`;
+    setBrowserUrl(operatorFollowUrl);
+    const clerk = createRealisticClerkDouble();
+
+    await signOutClerkInPlace(clerk);
+
+    expect(clerk.calls).toEqual([
+      {
+        callbackProvided: true,
+        options: { redirectUrl: "https://thehouse.game/admin/follow" },
+        navigatedTo: null,
+      },
+    ]);
+    expect(clerk.calls[0]!.options?.redirectUrl).not.toContain(pairingSecret);
+    expect(clerk.calls[0]!.options?.redirectUrl).not.toContain("secret");
+
+    // Access-request routes keep ONLY their allowlisted params and still strip fragments and extra params.
+    expect(
+      buildSafeClerkRedirectUrl(
+        "https://thehouse.game/oauth/mcp/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb&scope=assets%3Amanage&state=s1&code_challenge=ch1&code_challenge_method=S256&extra=dropme#frag=dropme",
+      ),
+    ).toBe(
+      "https://thehouse.game/oauth/mcp/authorize?response_type=code&client_id=c1&redirect_uri=http%3A%2F%2F127.0.0.1%2Fcb&scope=assets%3Amanage&state=s1&code_challenge=ch1&code_challenge_method=S256",
+    );
+    expect(
+      buildSafeClerkRedirectUrl(
+        "https://thehouse.game/auth/cli?api=https%3A%2F%2Fapi.thehouse.game&callback=http%3A%2F%2F127.0.0.1%3A9000%2Fcb&state=st1&unrelated=drop#pair=drop",
+      ),
+    ).toBe(
+      "https://thehouse.game/auth/cli?api=https%3A%2F%2Fapi.thehouse.game&callback=http%3A%2F%2F127.0.0.1%3A9000%2Fcb&state=st1",
+    );
   });
 
   test("waits for a loading Clerk instance to become ready and awaits its signOut settlement", async () => {
@@ -160,12 +223,13 @@ describe("signOutClerkInPlace", () => {
     });
 
     let settled = false;
-    const promise = signOutClerkInPlace(clerk, { loadTimeoutMs: 500 }).then(() => {
+    const promise = signOutClerkInPlace(clerk, { loadTimeoutMs: 500, totalTimeoutMs: 1_000 }).then(() => {
       settled = true;
     });
 
     await new Promise((resolve) => setTimeout(resolve, 10));
     expect(settled).toBe(false);
+    expect(getClerkSignOutState()).toEqual({ status: "signing_out" });
     expect(clerk.calls).toHaveLength(0);
     expect(clerk.listenerCount()).toBe(1);
 
@@ -173,6 +237,7 @@ describe("signOutClerkInPlace", () => {
     await promise;
 
     expect(settled).toBe(true);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
     expect(clerk.listenerCount()).toBe(0);
     expect(clerk.calls).toEqual([
       {
@@ -183,20 +248,110 @@ describe("signOutClerkInPlace", () => {
     ]);
   });
 
-  test("exits cleanly when Clerk fails to load or times out without queueing a stale signOut", async () => {
+  test("marks incomplete and rejects on Clerk load failure or load timeout without queueing a late signOut", async () => {
     setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
 
     const errored = createRealisticClerkDouble({ loaded: false, status: "loading" });
-    const erroredPromise = signOutClerkInPlace(errored, { loadTimeoutMs: 500 });
+    const erroredPromise = signOutClerkInPlace(errored, { loadTimeoutMs: 500, totalTimeoutMs: 1_000 });
     errored.emitStatus("error", false);
-    await erroredPromise;
+    await expect(erroredPromise).rejects.toThrow("Clerk failed to load before sign-out.");
     expect(errored.calls).toHaveLength(0);
     expect(errored.listenerCount()).toBe(0);
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "load_error",
+      inFlight: false,
+    });
 
     const timedOut = createRealisticClerkDouble({ loaded: false, status: "loading" });
-    await signOutClerkInPlace(timedOut, { loadTimeoutMs: 20 });
+    await expect(
+      signOutClerkInPlace(timedOut, { loadTimeoutMs: 20, totalTimeoutMs: 40 }),
+    ).rejects.toThrow("Clerk did not finish loading before sign-out.");
     expect(timedOut.calls).toHaveLength(0);
     expect(timedOut.listenerCount()).toBe(0);
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "load_timeout",
+      inFlight: false,
+    });
+
+    // Late Clerk load with an active session must NOT trigger an automatic sign-out or clear incomplete.
+    timedOut.emitStatus("ready", true);
+    expect(timedOut.calls).toHaveLength(0);
+    clearIncompleteClerkSignOutIfNoSession(timedOut);
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "load_timeout",
+      inFlight: false,
+    });
+
+    // Once Clerk confirms no session exists, incomplete state clears cleanly.
+    timedOut.session = null;
+    clearIncompleteClerkSignOutIfNoSession(timedOut);
+    expect(getClerkSignOutState()).toEqual({ status: "idle" });
+  });
+
+  test("marks incomplete when provider signOut rejects or exceeds the coordinated deadline, then auto-clears when in-flight signOut settles", async () => {
+    setBrowserUrl("https://thehouse.game/oauth/mcp/authorize?scope=assets%3Amanage");
+
+    // 1. Provider rejection marks incomplete and rethrows.
+    const failing = createRealisticClerkDouble({
+      failSignOut: new Error("Clerk unavailable"),
+    });
+    await expect(signOutClerkInPlace(failing)).rejects.toThrow("Clerk unavailable");
+    expect(getClerkSignOutState()).toEqual({
+      status: "incomplete",
+      reason: "sign_out_failed",
+      inFlight: false,
+    });
+
+    // 2. Slow sign-out exceeding totalTimeoutMs marks in-flight timeout and auto-clears when it resolves.
+    let resolveSlowSignOut!: () => void;
+    const slowSignOutDone = new Promise<void>((resolve) => {
+      resolveSlowSignOut = resolve;
+    });
+    const slow = createRealisticClerkDouble({
+      signOutPromise: () => slowSignOutDone,
+    });
+    const observedStates: string[] = [];
+    const unsubscribe = subscribeClerkSignOutState(() => {
+      const state = getClerkSignOutState();
+      observedStates.push(
+        state.status === "incomplete" ? `${state.status}:${state.reason}:${state.inFlight}` : state.status,
+      );
+    });
+    try {
+      await expect(
+        signOutClerkInPlace(slow, { loadTimeoutMs: 20, totalTimeoutMs: 25 }),
+      ).rejects.toThrow("Clerk sign-out timed out.");
+      expect(getClerkSignOutState()).toEqual({
+        status: "incomplete",
+        reason: "timeout",
+        inFlight: true,
+      });
+
+      // Even if a single-flight retry also times out while waiting, late completion still clears state cleanly.
+      await expect(
+        signOutClerkInPlace(slow, { loadTimeoutMs: 10, totalTimeoutMs: 15 }),
+      ).rejects.toThrow("Clerk sign-out timed out.");
+      expect(getClerkSignOutState()).toEqual({
+        status: "incomplete",
+        reason: "timeout",
+        inFlight: true,
+      });
+
+      // Single-flight retry while still in-flight awaits the existing call instead of issuing a second signOut.
+      const retryPromise = signOutClerkInPlace(slow, { loadTimeoutMs: 500, totalTimeoutMs: 500 });
+      resolveSlowSignOut();
+      await retryPromise;
+
+      expect(slow.calls).toHaveLength(1);
+      expect(getClerkSignOutState()).toEqual({ status: "idle" });
+      expect(observedStates).toContain("incomplete:timeout:true");
+      expect(observedStates.at(-1)).toBe("idle");
+    } finally {
+      unsubscribe();
+    }
   });
 
   test("omits redirectUrl on non-HTTP(S) URLs while still passing a no-redirect callback", async () => {
@@ -231,6 +386,6 @@ describe("signOutClerkInPlace", () => {
     const providersSource = readFileSync(join(srcRoot, "app/providers.tsx"), "utf8");
     const passwordFlowSource = readFileSync(join(srcRoot, "components/clerk-password-flow.tsx"), "utf8");
     expect(providersSource).toContain("signOutClerkInPlace(clerk)");
-    expect(passwordFlowSource).toContain("signOutClerkInPlace(clerk, { sessionId: session.id })");
+    expect(passwordFlowSource).toContain("signOutClerkInPlace(clerk, {");
   });
 });
