@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   WATCH_MAX_TAPS_PER_CUE,
@@ -533,7 +534,9 @@ export function useWatchProgressTracking<C extends WatchCue>({
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
-    window.addEventListener("auth:session-refreshed", onTokenRefresh);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:session-refreshed": onTokenRefresh,
+    });
     window.addEventListener("storage", onTokenRefresh);
 
     return () => {
@@ -543,7 +546,7 @@ export function useWatchProgressTracking<C extends WatchCue>({
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
-      window.removeEventListener("auth:session-refreshed", onTokenRefresh);
+      unsubscribeAuth();
       window.removeEventListener("storage", onTokenRefresh);
       if (dirty) {
         flush(true, true);
@@ -755,13 +758,15 @@ export function useMomentReactionBatcher<C extends WatchCue>({
     };
     document.addEventListener("visibilitychange", onVisibility);
     window.addEventListener("pagehide", onPageHide);
-    window.addEventListener("auth:session-refreshed", onTokenRefresh);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:session-refreshed": onTokenRefresh,
+    });
     window.addEventListener("storage", onTokenRefresh);
     return () => {
       unsubscribe();
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pagehide", onPageHide);
-      window.removeEventListener("auth:session-refreshed", onTokenRefresh);
+      unsubscribeAuth();
       window.removeEventListener("storage", onTokenRefresh);
       flushPending(true);
     };

@@ -42,10 +42,34 @@ Setting `credentials: "omit"` on `apiFetch` suppresses cookie refresh and still 
 2. Pass unencoded IDs to the helper. Use `gamePathSegment` for games, `encodeURIComponent` for other path segments and `URLSearchParams` for query values. Forward caller cancellation via `signal`.
 3. Choose a helper from [transport.ts](transport.ts). [http.ts](http.ts) centralizes wake tracking, retry delays and decoding. [errors.ts](errors.ts) preserves typed codes and masks server and proxy messages.
 4. The default wake policy covers GET, HEAD, profile PATCH and the paged Studio source POST. Provider assertions and session refresh also handle explicit database wakes. Other writes require an explicit `retryOnDatabaseWaking` decision, as in [OAuth inspection](oauth.ts). Only opt in when the server guarantees the action has not run. One-use Turnstile warm-ups use `postVerificationProof` exactly once.
-5. A wake retry requires HTTP 503 with `code: "database_waking"` and no explicit `retryable: false`. The request loop allows up to two wake retries with a maximum five-second delay per retry. A 401 can replay once after a session refresh for the same known user. A session change cancels a pending retry. Streams, failed decoding and network errors never replay automatically.
+5. A wake retry requires HTTP 503 with `code: "database_waking"` and no explicit `retryable: false`. The request loop allows up to two wake retries with a maximum five-second delay per retry. A 401 can replay once after a session refresh for the same known user. A session change cancels a pending retry. Streaming request bodies, failed decoding and network errors never replay automatically. A streaming GET can retry before the response stream opens.
 6. Register generation POSTs that need a request ID in [inference.ts](inference.ts). A tab retains each account's pending key across response loss and JWT rotation. A successful decode or an explicit terminal rejection code releases only the matching request ID. Coordinate new generation operations with [product analytics](../product-analytics.ts) and [endpoint redaction](../diagnostic-endpoint.ts).
 
-[Session storage and refresh](session.ts) bind concurrent requests to the active generation and subject. The [session coordinator](../auth-session-coordinator.ts) owns login, logout and cross-tab transitions. Subscribe through [auth-session-events](../auth-session-events.ts) and return its cleanup callback. Keep the coordinated expiry marker so the provider does not process its own expiry twice.
+## React to a session change
+
+[Session storage and refresh](session.ts) bind concurrent requests to the current
+generation and account. The [coordinator](../auth-session-coordinator.ts) owns
+login, logout and cross-tab transitions. A remote sign-in sends a generation
+and source ID. The receiver reads its local session once, even if both storage
+and BroadcastChannel deliver the message. Credentials stay out of these messages.
+
+For a read on mount and sign-in, pass a stable callback to
+[`useSessionReady`](../../hooks/use-session-ready.ts). Pass the expected account ID
+when the component already knows its owner. Check `isCurrent()` after awaiting a
+response, including in error and cleanup handlers. It becomes false on a new
+session, a superseding read or unmount. Same-account token renewal alone leaves it
+valid. [Profile settings](../../app/dashboard/profile/profile-content.tsx) and the
+[agent editor](../../app/dashboard/agents/agent-edit-content.tsx) show this pattern.
+
+Use `subscribeSessionReady` when the same effect owns more cleanup, such as
+[dashboard history](../../app/dashboard/use-dashboard-history.ts). Ready events in
+one turn coalesce. A later event can refresh again. Keep longer request-specific
+limits, including the CTA refresh interval, with the caller.
+
+For immediate cancellation, external stores or sign-in UI commands, use
+[`subscribeAuthSessionEvents`](../auth-session-events.ts) and return its cleanup
+callback. These notifications are synchronous. Keep the coordinated expiry marker
+so the provider does not process its own expiry twice.
 
 ## Verify locally
 
@@ -54,6 +78,9 @@ From `packages/web`, run the provider-free transport checks with mocked fetch an
 ```sh
 bun test --config=../../bunfig.toml --max-concurrency 1 \
   src/__tests__/api-transport.test.ts \
+  src/__tests__/auth-session-events.test.ts \
+  src/__tests__/auth-session-model.test.ts \
+  src/__tests__/zero-wake-shell-web.test.tsx \
   src/__tests__/web-session-refresh-and-optimistic-auth.test.tsx \
   src/__tests__/universal-cold-start.test.tsx \
   src/__tests__/campaign-consent-payload.test.ts \

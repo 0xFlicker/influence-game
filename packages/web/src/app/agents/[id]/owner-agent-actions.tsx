@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeSessionReady } from "@/hooks/use-session-ready";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -64,10 +65,10 @@ export function OwnerAgentActions({
     let cancel: (() => void) | undefined;
     const initial = window.setTimeout(() => { cancel = load(); }, 0);
     const onSession = () => { cancel?.(); cancel = load(); };
-    window.addEventListener("auth:session-ready", onSession);
+    const unsubscribeAuth = subscribeSessionReady(onSession, { ownerId: accountId });
     window.addEventListener("pageshow", onSession);
-    return () => { invalidate(); window.clearTimeout(initial); cancel?.(); window.removeEventListener("auth:session-ready", onSession); window.removeEventListener("pageshow", onSession); };
-  }, [invalidate, load]);
+    return () => { invalidate(); window.clearTimeout(initial); cancel?.(); unsubscribeAuth(); window.removeEventListener("pageshow", onSession); };
+  }, [accountId, invalidate, load]);
 
   function start(event: React.FormEvent<HTMLFormElement>) {
     event.preventDefault();

@@ -374,9 +374,9 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
   mock.module("@/lib/runtime-config", () => ({
     useRuntimeConfig: () => ({ VAPID_PUBLIC_KEY: "" }),
   }));
-  mock.module("@/lib/session-token", () => ({
-    readSessionTokenClaims: () => ({ userId: "user-cta" }),
-  }));
+  const { getAuthToken, storeAuthToken } = await import("../lib/api/session");
+  const claims = { sub: "user-cta", exp: Math.floor(Date.now() / 1000) + 3600 };
+  storeAuthToken(`header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`);
   mock.module("@/lib/product-analytics", () => ({
     captureProductEvent: () => undefined,
   }));
@@ -397,7 +397,7 @@ test("HouseNextActionProvider dedupes bursts, retries failed CTA fetches on next
     subscribeCurrentBrowserForPush: async () => ({ status: "unsupported" }),
   }));
   mock.module("@/lib/api", () => ({
-    getAuthToken: () => "jwt-user-cta",
+    getAuthToken,
     dismissOwnerLearningPrompt: async () => ({ ok: true }),
     getAccountNextActions: async () => {
       nextActionsCalls += 1;

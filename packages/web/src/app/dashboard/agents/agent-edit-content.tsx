@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useState } from "react";
+import { captureSession, useSessionReady } from "@/hooks/use-session-ready";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import {
@@ -54,17 +55,16 @@ export function AgentEditContent({
   const [fetchError, setFetchError] = useAgentIssue("load");
 
   const fetchEditor = useCallback(
-    (showLoading = true) => {
+    (isCurrent = captureSession().isCurrent) => {
       if (!getAuthToken()) return;
-      if (showLoading) {
-        setLoading(true);
-        setFetchError(null);
-      }
+      setLoading(true);
+      setFetchError(null);
       const reviewRequest = sourceReviewId
         ? getOwnerLearningReview(sourceReviewId, agentId)
         : Promise.resolve(null);
       Promise.all([getAgent(agentId), reviewRequest])
         .then(([nextAgent, nextReview]) => {
+          if (!isCurrent()) return;
           setAgent({
             ...nextAgent,
             voiceId: nextAgent.ownerContent?.voiceId ?? nextAgent.voiceId,
@@ -73,21 +73,16 @@ export function AgentEditContent({
           setReview(nextReview);
         })
         .catch((error) => {
+          if (!isCurrent()) return;
           console.warn("[AgentEditContent] Failed to load editor:", error);
           setFetchError(error);
         })
-        .finally(() => setLoading(false));
+        .finally(() => { if (isCurrent()) setLoading(false); });
     },
     [agentId, sourceReviewId, setFetchError],
   );
 
-  useEffect(() => {
-    const handleSessionReady = () => fetchEditor();
-    queueMicrotask(() => fetchEditor(false));
-    window.addEventListener("auth:session-ready", handleSessionReady);
-    return () =>
-      window.removeEventListener("auth:session-ready", handleSessionReady);
-  }, [fetchEditor]);
+  useSessionReady(fetchEditor);
 
   async function handleUpdate(params: AgentProfileWriteParams) {
     if (!agent) throw new Error("The Agent is no longer loaded.");

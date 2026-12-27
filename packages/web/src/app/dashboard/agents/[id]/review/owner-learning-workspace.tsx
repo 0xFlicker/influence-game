@@ -1,5 +1,6 @@
 "use client";
 
+import { captureSession, useSessionReady } from "@/hooks/use-session-ready";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import {
@@ -64,10 +65,11 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
   const preflightRequest = useRef(0);
   const startIdentity = useRef<{ selection: string; key: string } | null>(null);
 
-  const loadEligible = useCallback(async () => {
+  const loadEligible = useCallback(async (isCurrent = captureSession().isCurrent) => {
     if (!getAuthToken()) return;
     try {
       const next = await getOwnerLearningEligibleInputs();
+      if (!isCurrent()) return;
       const userSelection = userSelectionRef.current?.routeAgentId === agentId
         ? userSelectionRef.current
         : null;
@@ -103,18 +105,13 @@ export function OwnerLearningEntryWorkspace({ agentId }: { agentId: string }) {
       setPreflightFailed(false);
       setNotice(null);
     } catch (error) {
-      setNotice(apiMessage(error, "Could not load eligible review inputs."));
+      if (isCurrent()) setNotice(apiMessage(error, "Could not load eligible review inputs."));
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [agentId]);
 
-  useEffect(() => {
-    void loadEligible();
-    const onSession = () => void loadEligible();
-    window.addEventListener("auth:session-ready", onSession);
-    return () => window.removeEventListener("auth:session-ready", onSession);
-  }, [loadEligible]);
+  useSessionReady(loadEligible);
 
   useEffect(() => {
     if (!selectedProfileId) return;
@@ -415,10 +412,11 @@ export function OwnerLearningReviewWorkspace({
     }
   }, [onNavigate]);
 
-  const loadReview = useCallback(async (announceErrors = true) => {
+  const loadReview = useCallback(async (announceErrors = true, isCurrent = captureSession().isCurrent) => {
     if (!getAuthToken()) return null;
     try {
       const next = await getOwnerLearningReview(reviewId, agentId);
+      if (!isCurrent()) return null;
       setCheckFailed(false);
       setReview(next);
       previousStage.current = next.stage;
@@ -428,10 +426,10 @@ export function OwnerLearningReviewWorkspace({
       setError(null);
       return next;
     } catch (nextError) {
-      if (announceErrors) setError(apiMessage(nextError, "Review unavailable."));
+      if (announceErrors && isCurrent()) setError(apiMessage(nextError, "Review unavailable."));
       return null;
     } finally {
-      setLoading(false);
+      if (isCurrent()) setLoading(false);
     }
   }, [agentId, reviewId]);
 
@@ -511,17 +509,17 @@ export function OwnerLearningReviewWorkspace({
     });
   }, [agentId, navigateTo, reviewId]);
 
-  useEffect(() => {
+  const loadWorkspace = useCallback((isCurrent: () => boolean) => {
     if (!getAuthToken()) return;
-    void loadReview();
-    getAgent(agentId).then(setAgent).catch(() => setAgent(null));
+    void loadReview(true, isCurrent);
+    getAgent(agentId)
+      .then((next) => { if (isCurrent()) setAgent(next); })
+      .catch(() => { if (isCurrent()) setAgent(null); });
     getOwnerLearningEligibleInputs()
-      .then((eligible) => setMcpConnectionState(eligible.mcp.connectionState))
-      .catch(() => undefined);
-    const onSession = () => void loadReview();
-    window.addEventListener("auth:session-ready", onSession);
-    return () => window.removeEventListener("auth:session-ready", onSession);
+      .then((eligible) => { if (isCurrent()) setMcpConnectionState(eligible.mcp.connectionState); })
+      .catch(() => { if (isCurrent()) setMcpConnectionState("not_connected"); });
   }, [agentId, loadReview]);
+  useSessionReady(loadWorkspace);
 
   useEffect(() => {
     if (!polling) return;

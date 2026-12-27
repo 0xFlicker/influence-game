@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeSessionReady } from "@/hooks/use-session-ready";
 import { useState, useEffect, useCallback, useRef, type ReactNode } from "react";
 import { AgentProfileLink } from "@/components/agent-profile-link";
 import Link from "next/link";
@@ -747,11 +748,11 @@ export function FreeGameContent() {
       fetchAgents();
     };
     const onQueueChanged = () => { fetchQueueStatus(); };
-    window.addEventListener("auth:session-ready", onSessionReady);
+    const unsubscribeAuth = subscribeSessionReady(onSessionReady);
     window.addEventListener("free-queue:changed", onQueueChanged);
 
     return () => {
-      window.removeEventListener("auth:session-ready", onSessionReady);
+      unsubscribeAuth();
       window.removeEventListener("free-queue:changed", onQueueChanged);
     };
   }, [fetchQueueStatus, fetchLeaderboard, fetchSeason, fetchAgents]);

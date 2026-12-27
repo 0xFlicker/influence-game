@@ -2,6 +2,7 @@
 
 import { useContext, useEffect, useState } from "react";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
+import { subscribeSessionReady } from "@/hooks/use-session-ready";
 import { AUTH_TOKEN_KEY, getAuthToken } from "@/lib/api";
 import { getUserBillingWallet } from "@/lib/billing-api";
 import { HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT } from "@/lib/production-upgrade-api";
@@ -32,7 +33,7 @@ let inflightRequest: {
   promise: Promise<WalletLookupResult>;
 } | null = null;
 let requestGeneration = 0;
-let globalListenersAttached = false;
+let unsubscribeAuth: (() => void) | undefined;
 const subscribers = new Set<(entry: { ownerId: string; totalCredits: number } | null) => void>();
 let activeOwnerId: string | null = null;
 
@@ -127,17 +128,17 @@ function handleStorageEvent(event: StorageEvent): void {
 }
 
 function ensureGlobalListeners(): void {
-  if (globalListenersAttached || typeof window === "undefined") return;
-  globalListenersAttached = true;
-  window.addEventListener("auth:session-ready", handleGlobalRefresh);
+  if (unsubscribeAuth || typeof window === "undefined") return;
+  unsubscribeAuth = subscribeSessionReady(handleGlobalRefresh);
   window.addEventListener("storage", handleStorageEvent);
   window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, handleGlobalRefresh);
 }
 
 function detachGlobalListeners(): void {
-  if (!globalListenersAttached || typeof window === "undefined") return;
-  globalListenersAttached = false;
-  window.removeEventListener("auth:session-ready", handleGlobalRefresh);
+  if (!unsubscribeAuth) return;
+  unsubscribeAuth();
+  unsubscribeAuth = undefined;
+  if (typeof window === "undefined") return;
   window.removeEventListener("storage", handleStorageEvent);
   window.removeEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, handleGlobalRefresh);
 }

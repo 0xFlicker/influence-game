@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import Image from "next/image";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -60,14 +61,12 @@ export function AuthenticationRoute({
     const markSignedOut = () => {
       if (switchActiveRef.current) switchSawSignedOutRef.current = true;
     };
-    window.addEventListener("auth:open-sign-in", markSuperseded);
-    window.addEventListener("auth:open-create-account", markSuperseded);
-    window.addEventListener("auth:session-cleared", markSignedOut);
-    return () => {
-      window.removeEventListener("auth:open-sign-in", markSuperseded);
-      window.removeEventListener("auth:open-create-account", markSuperseded);
-      window.removeEventListener("auth:session-cleared", markSignedOut);
-    };
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:open-sign-in": markSuperseded,
+      "auth:open-create-account": markSuperseded,
+      "auth:session-cleared": markSignedOut,
+    });
+    return unsubscribeAuth;
   }, []);
 
   const openAuthentication = useCallback(() => {

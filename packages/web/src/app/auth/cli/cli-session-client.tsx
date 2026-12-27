@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import { useEffect, useRef, useState } from "react";
 import { parseCliSessionHandoff, type CliSessionRequest } from "@influence/engine/cli-session-contract";
 import { AUTH_GENERATION_KEY, useAuth } from "@/hooks/use-auth";
@@ -53,14 +54,12 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     const markSignedOut = () => {
       if (switchActiveRef.current) switchSawSignedOutRef.current = true;
     };
-    window.addEventListener("auth:open-sign-in", markSuperseded);
-    window.addEventListener("auth:open-create-account", markSuperseded);
-    window.addEventListener("auth:session-cleared", markSignedOut);
-    return () => {
-      window.removeEventListener("auth:open-sign-in", markSuperseded);
-      window.removeEventListener("auth:open-create-account", markSuperseded);
-      window.removeEventListener("auth:session-cleared", markSignedOut);
-    };
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:open-sign-in": markSuperseded,
+      "auth:open-create-account": markSuperseded,
+      "auth:session-cleared": markSignedOut,
+    });
+    return unsubscribeAuth;
   }, []);
 
   useEffect(() => {
@@ -71,17 +70,16 @@ export function CliSessionClient({ request }: { request: CliSessionRequest }) {
     const onStorage = (event: StorageEvent) => {
       if ([AUTH_GENERATION_KEY, AUTH_TOKEN_KEY, "influence_auth_broadcast"].includes(event.key ?? "")) invalidate();
     };
-    window.addEventListener("auth:session-ready", invalidate);
-    window.addEventListener("auth:logout-started", invalidate);
-    window.addEventListener("auth:session-cleared", invalidate);
-    window.addEventListener("auth:expired", invalidate);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:session-ready": invalidate,
+      "auth:logout-started": invalidate,
+      "auth:session-cleared": invalidate,
+      "auth:expired": invalidate,
+    });
     window.addEventListener("storage", onStorage);
     return () => {
       active.current?.abort(); active.current = null;
-      window.removeEventListener("auth:session-ready", invalidate);
-      window.removeEventListener("auth:logout-started", invalidate);
-      window.removeEventListener("auth:session-cleared", invalidate);
-      window.removeEventListener("auth:expired", invalidate);
+      unsubscribeAuth();
       window.removeEventListener("storage", onStorage);
     };
   }, [scope]);

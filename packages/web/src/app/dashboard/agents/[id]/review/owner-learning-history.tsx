@@ -1,6 +1,8 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore } from "react";
+import { expectedUserIdForToken, getAuthGeneration } from "@/lib/api/session";
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import Link from "next/link";
 import {
   getAgentLearningHistory,
@@ -17,20 +19,22 @@ type SettledHistoryState =
 
 function subscribeAuthPresence(onStoreChange: () => void): () => void {
   if (typeof window === "undefined") return () => {};
-  window.addEventListener("auth:session-ready", onStoreChange);
+  const unsubscribeAuth = subscribeAuthSessionEvents({
+    "auth:session-ready": onStoreChange,
+    "auth:session-refreshed": onStoreChange,
+    "auth:session-cleared": onStoreChange,
+  });
   window.addEventListener("storage", onStoreChange);
   return () => {
-    window.removeEventListener("auth:session-ready", onStoreChange);
+    unsubscribeAuth();
     window.removeEventListener("storage", onStoreChange);
   };
 }
 
-function getClientAuthPresence(): boolean {
-  return Boolean(getAuthToken());
-}
-
-function getServerAuthPresence(): boolean {
-  return false;
+function getHistorySession(): string | null {
+  const token = getAuthToken();
+  if (!token) return null;
+  return JSON.stringify([getAuthGeneration(), expectedUserIdForToken(token)]);
 }
 
 export function OwnerLearningHistory({
@@ -40,17 +44,17 @@ export function OwnerLearningHistory({
   agentId: string;
   agentName?: string;
 }) {
-  const hasAuthToken = useSyncExternalStore(
+  const session = useSyncExternalStore(
     subscribeAuthPresence,
-    getClientAuthPresence,
-    getServerAuthPresence,
+    getHistorySession,
+    () => null,
   );
   const [reloadNonce, setReloadNonce] = useState(0);
   const [settled, setSettled] = useState<SettledHistoryState | null>(null);
-  const requestKey = `${agentId}:${reloadNonce}`;
+  const requestKey = `${session}:${agentId}:${reloadNonce}`;
 
   useEffect(() => {
-    if (!hasAuthToken) return;
+    if (!session) return;
     let active = true;
     getAgentLearningHistory(agentId, 8)
       .then((res) => {
@@ -68,9 +72,9 @@ export function OwnerLearningHistory({
         }
       });
     return () => { active = false; };
-  }, [agentId, hasAuthToken, requestKey]);
+  }, [agentId, requestKey, session]);
 
-  if (!hasAuthToken) return null;
+  if (!session) return null;
 
   const state = settled?.key === requestKey
     ? settled

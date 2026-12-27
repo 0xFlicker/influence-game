@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import Image from "next/image";
 import Link from "next/link";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
@@ -592,11 +593,13 @@ export function HouseAccessDenied({
     const markSignedOut = () => {
       trackedSwitch.markSignedOut();
     };
-    window.addEventListener("auth:open-sign-in", markSuperseded);
-    window.addEventListener("auth:open-create-account", markSuperseded);
-    window.addEventListener("auth:session-ready", markSuperseded);
-    window.addEventListener("auth:session-refreshed", markSuperseded);
-    window.addEventListener("auth:session-cleared", markSignedOut);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:open-sign-in": markSuperseded,
+      "auth:open-create-account": markSuperseded,
+      "auth:session-ready": markSuperseded,
+      "auth:session-refreshed": markSuperseded,
+      "auth:session-cleared": markSignedOut,
+    });
     try {
       await logout();
       const restoredByCoordinator = isAuthenticatedNow?.() === true;
@@ -619,11 +622,7 @@ export function HouseAccessDenied({
       }
     } finally {
       trackedSwitch.release();
-      window.removeEventListener("auth:open-sign-in", markSuperseded);
-      window.removeEventListener("auth:open-create-account", markSuperseded);
-      window.removeEventListener("auth:session-ready", markSuperseded);
-      window.removeEventListener("auth:session-refreshed", markSuperseded);
-      window.removeEventListener("auth:session-cleared", markSignedOut);
+      unsubscribeAuth();
       if (mountedRef.current) setSwitching(false);
     }
   }

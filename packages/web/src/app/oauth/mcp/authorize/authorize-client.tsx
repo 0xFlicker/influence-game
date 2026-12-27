@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
@@ -112,10 +113,12 @@ export function McpOAuthAuthorizeClient() {
     const markSignedOut = () => {
       if (signOutActiveRef.current) signOutSawSignedOutRef.current = true;
     };
-    window.addEventListener("auth:session-cleared", markSignedOut);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:session-cleared": markSignedOut,
+    });
     return () => {
       signOutActiveRef.current = false;
-      window.removeEventListener("auth:session-cleared", markSignedOut);
+      unsubscribeAuth();
     };
   }, []);
   const [miniAppError, setMiniAppError] = useState<string | null>(null);

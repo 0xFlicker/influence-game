@@ -314,6 +314,76 @@ describe("Influence session coordinator", () => {
     expect(tabA.getSnapshot().authenticated).toBe(false);
   });
 
+  it("ignores delayed cross-tab logout and expiry messages after a newer sign-in", async () => {
+    const shared = createSharedState("first-account");
+    const events: string[] = [];
+    const { coordinator } = createCoordinator({ shared, events });
+    await coordinator.bootstrap();
+    const transport = createTransport(shared);
+    shared.generation = "signed-out";
+    const logout = { sourceId: "other-tab", generation: shared.generation, transition: "logout" } as const;
+    transport.publish(logout);
+    expect(coordinator.getSnapshot().authenticated).toBe(false);
+
+    const attempt = coordinator.beginProviderAttempt();
+    await coordinator.completeProviderAttempt(attempt, async () => ({
+      token: "new-account",
+      account: { id: "new-user", email: null },
+    }));
+    // A storage event and a BroadcastChannel message can arrive separately.
+    transport.publish(logout);
+    transport.publish({ ...logout, transition: "expired" });
+    expect(shared.token).toBe("new-account");
+    expect(shared.generation).toBe(attempt.generation);
+    expect(coordinator.getSnapshot().account?.id).toBe("new-user");
+    expect(events).toEqual(["auth:session-cleared", "auth:session-ready"]);
+  });
+
+  it("replaces the displayed account once when a second tab signs in", async () => {
+    const shared = createSharedState("first-account");
+    const events: string[] = [];
+    let reads = 0;
+    const viewer = createCoordinator({
+      shared, events, generations: ["viewer"],
+      hydrate: async () => {
+        reads++;
+        return { id: shared.token!, email: null };
+      },
+    }).coordinator;
+    const other = createCoordinator({ shared, generations: ["sign-in-tab", "attempt"] }).coordinator;
+    await viewer.bootstrap();
+    expect(viewer.getSnapshot().account?.id).toBe("first-account");
+    const attempt = other.beginProviderAttempt();
+    const delivered: AuthSessionRemoteMessage[] = [];
+    shared.listeners.add((message) => delivered.push(message));
+    await other.completeProviderAttempt(attempt, async () => ({
+      token: "second-account",
+      account: { id: "second-account", email: null },
+    }));
+    // Browser storage and BroadcastChannel both deliver the same transition.
+    for (const message of delivered.slice()) createTransport(shared).publish(message);
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(viewer.getSnapshot().account?.id).toBe("second-account");
+    expect(reads).toBe(2);
+    expect(events).toEqual(["auth:session-ready"]);
+  });
+
+  it("does not announce readiness if a remote login is superseded during hydration", async () => {
+    const shared = createSharedState();
+    const events: string[] = [];
+    const pending = deferred<TestAccount>();
+    const { coordinator } = createCoordinator({ shared, events, hydrate: () => pending.promise });
+    await coordinator.bootstrap();
+    shared.token = "second-account";
+    const transport = createTransport(shared);
+    transport.publish({ generation: shared.generation, sourceId: "other-tab", transition: "signed-in" });
+    await coordinator.logout();
+    pending.resolve({ id: "second-account", email: null });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(coordinator.getSnapshot().authenticated).toBe(false);
+    expect(events).toEqual(["auth:session-cleared"]);
+  });
+
   it("completes the existing explicit Privy path through the same coordinator", async () => {
     const shared = createSharedState();
     const events: string[] = [];

@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { usePathname } from "next/navigation";
@@ -257,26 +258,12 @@ export function AuthenticationWrapper({
       };
     }
 
-    const signIn = () => start({ intent: "sign_in" });
-    const createAccount = () => start({ intent: "create_account" });
-    const linkPassword = (event: Event) => {
-      const detail = (event as CustomEvent<AuthenticationRequestDetail>).detail;
-      start({ intent: "link_password", email: detail?.email });
-    };
-    const resetPassword = (event: Event) => {
-      const detail = (event as CustomEvent<AuthenticationRequestDetail>).detail;
-      start({ intent: "reset_password", email: detail?.email });
-    };
-    window.addEventListener("auth:open-sign-in", signIn);
-    window.addEventListener("auth:open-create-account", createAccount);
-    window.addEventListener("auth:open-link-password", linkPassword);
-    window.addEventListener("auth:open-reset-password", resetPassword);
-    return () => {
-      window.removeEventListener("auth:open-sign-in", signIn);
-      window.removeEventListener("auth:open-create-account", createAccount);
-      window.removeEventListener("auth:open-link-password", linkPassword);
-      window.removeEventListener("auth:open-reset-password", resetPassword);
-    };
+    return subscribeAuthSessionEvents({
+      "auth:open-sign-in": () => start({ intent: "sign_in" }),
+      "auth:open-create-account": () => start({ intent: "create_account" }),
+      "auth:open-link-password": ({ detail }) => start({ intent: "link_password", email: detail?.email }),
+      "auth:open-reset-password": ({ detail }) => start({ intent: "reset_password", email: detail?.email }),
+    });
   }, [
     beginAuthenticationAttempt,
     cancelAuthenticationAttempt,

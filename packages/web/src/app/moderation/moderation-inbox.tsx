@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeSessionReady } from "@/hooks/use-session-ready";
 import Link from "next/link";
 import { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
 import { QueryClientContext } from "@tanstack/react-query";
@@ -665,8 +666,9 @@ export function ModerationInbox() {
         }
       } catch (cause) { if (active && request === inboxRequest.current) { setQueue(null); setOverview(null); setError(cause instanceof Error ? cause.message : "Queue unavailable"); } }
     }
-    void load(); window.addEventListener("auth:session-ready", load);
-    return () => { active = false; window.removeEventListener("auth:session-ready", load); };
+    void load();
+    const unsubscribeAuth = subscribeSessionReady(load);
+    return () => { active = false; unsubscribeAuth(); };
   }, [fetchInbox]);
 
   useEffect(() => {

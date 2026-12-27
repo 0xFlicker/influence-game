@@ -1,5 +1,6 @@
 "use client";
 
+import { captureSession, useSessionReady } from "@/hooks/use-session-ready";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { AgentAvatar } from "@/components/agent-avatar";
@@ -168,24 +169,20 @@ export function OwnerLearningActivation({
   const [dismissedKeys, setDismissedKeys] = useState<Set<string>>(() => new Set());
   const impressedWatermark = useRef<string | null>(null);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (isCurrent = captureSession().isCurrent) => {
     if (!enabled || !getAuthToken()) {
       setEligible(null);
       return;
     }
     try {
-      setEligible(await getOwnerLearningEligibleInputs());
+      const next = await getOwnerLearningEligibleInputs();
+      if (isCurrent()) setEligible(next);
     } catch {
-      setEligible(null);
+      if (isCurrent()) setEligible(null);
     }
   }, [enabled]);
 
-  useEffect(() => {
-    void load();
-    const onSession = () => void load();
-    window.addEventListener("auth:session-ready", onSession);
-    return () => window.removeEventListener("auth:session-ready", onSession);
-  }, [load]);
+  useSessionReady(load);
 
   useEffect(() => {
     const threshold = eligible?.prompt.threshold;

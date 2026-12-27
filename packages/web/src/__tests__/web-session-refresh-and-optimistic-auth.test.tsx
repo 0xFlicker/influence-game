@@ -9,6 +9,7 @@ import {
   type ProviderAuthenticationResult,
 } from "../lib/auth-session-coordinator";
 import { inspectStoredSessionToken } from "../lib/session-token";
+import { subscribeAuthSessionEvents } from "../lib/auth-session-events";
 import {
   apiFetch,
   AUTH_REFRESH_HINT_KEY,
@@ -551,6 +552,7 @@ describe("optimistic-valid session coordinator and refresh lifecycle", () => {
 describe("apiFetch transparent single-flight refresh and cold-start wake retries", () => {
   function installBrowserStorage() {
     const store = new Map<string, string>();
+    const browser = new EventTarget();
     const events: Array<{ type: string; detail?: unknown }> = [];
     const storage = {
       getItem: (key: string) => store.get(key) ?? null,
@@ -567,14 +569,74 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
       value: {
         location: { hostname: "thehouse.game", origin: "https://thehouse.game" },
         localStorage: storage,
+        addEventListener: browser.addEventListener.bind(browser),
+        removeEventListener: browser.removeEventListener.bind(browser),
         dispatchEvent: (event: Event) => {
           events.push({ type: event.type, detail: (event as CustomEvent).detail });
-          return true;
+          return browser.dispatchEvent(event);
         },
       },
     });
     return { store, events };
   }
+
+  test("bootstrap applies and publishes each browser refresh once, including a later same-bearer refresh", async () => {
+    const { events } = installBrowserStorage();
+    const jwt = makeJwt({ sub: "user", exp: Math.floor(Date.now() / 1000) + 3600 });
+    storeAuthToken(jwt);
+    setAuthRefreshHint();
+    let calls = 0;
+    globalThis.fetch = Object.assign(async () => {
+      calls += 1;
+      return Response.json({ token: jwt, user: { id: "user", handle: `profile-${calls}` } });
+    }, { preconnect: originalFetch.preconnect });
+
+    const harness = createSharedHarness();
+    const publications: string[] = [];
+    harness.transport.subscribe(({ transition }) => publications.push(transition));
+    const coordinator = new InfluenceSessionCoordinator<{ handle: string | null }>({
+      persistence: {
+        ...harness.persistence,
+        getToken: getAuthToken,
+        setToken: storeAuthToken,
+        hasRefreshHint: hasAuthRefreshHint,
+        setRefreshHint: setAuthRefreshHint,
+      },
+      transport: harness.transport,
+      hydrate: async () => { throw new Error("Unexpected /me call"); },
+      refresh: async options => {
+        const result = await singleFlightRefreshSession(options);
+        return result && { token: result.token, account: { handle: result.user.handle } };
+      },
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => crypto.randomUUID(),
+    });
+    const settled: Array<string | null> = [];
+    coordinator.subscribe(() => {
+      const { ready, account } = coordinator.getSnapshot();
+      if (ready && account) settled.push(account.handle);
+    });
+    const unsubscribe = subscribeAuthSessionEvents({
+      "auth:session-refreshed": ({ detail }) => coordinator.applyRefreshedSession({
+        token: detail.token,
+        account: { handle: detail.user.handle },
+      }),
+    });
+    try {
+      await Promise.all([coordinator.bootstrap(), coordinator.bootstrap()]);
+      expect(calls).toBe(1);
+      expect(publications).toEqual(["refreshed"]);
+      expect(settled).toEqual(["profile-1"]);
+      await coordinator.bootstrap();
+      expect(events.map(event => event.type)).toEqual(["auth:session-refreshed", "auth:session-refreshed"]);
+      expect(publications).toEqual(["refreshed", "refreshed"]);
+      expect(settled).toEqual(["profile-1", "profile-2"]);
+    } finally {
+      unsubscribe();
+      coordinator.destroy();
+    }
+  });
 
   for (const mode of ["proactive", "401 recovery"] as const) {
     test(`a late ${mode} refresh cannot expire a login completed in the same generation`, async () => {

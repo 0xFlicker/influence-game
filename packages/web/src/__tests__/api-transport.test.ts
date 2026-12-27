@@ -1,5 +1,7 @@
 import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { Window } from "happy-dom";
+import { subscribeSessionReady } from "../hooks/use-session-ready";
+import { AUTH_GENERATION_KEY } from "../lib/api/session";
 import { observeCharacterReferenceJob } from "../app/dashboard/agents/character-reference-stream";
 import {
   ApiError,
@@ -75,6 +77,51 @@ function sessionToken(user: string, revision: number): string {
   const claims = { sub: user, exp: Math.floor(Date.now() / 1000) + 3600, revision };
   return `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
 }
+
+describe("session-bound reads", () => {
+  test("coalesces an initial read and a ready burst and permits later refreshes", async () => {
+    storeAuthToken(sessionToken("alice", 1));
+    const reads: Array<() => boolean> = [];
+    const unsubscribe = subscribeSessionReady((current) => reads.push(current), { initial: true, ownerId: "alice" });
+    emitAuthSessionEvent("auth:session-ready");
+    emitAuthSessionEvent("auth:session-ready");
+    await Promise.resolve();
+    expect(reads).toHaveLength(1);
+    storeAuthToken(sessionToken("alice", 2));
+    expect(reads[0]()).toBe(true);
+    emitAuthSessionEvent("auth:session-ready");
+    expect(reads[0]()).toBe(false);
+    await Promise.resolve();
+    expect(reads).toHaveLength(2);
+    expect(reads[1]()).toBe(true);
+    unsubscribe();
+    expect(reads[1]()).toBe(false);
+  });
+
+  test("drops queued reads on generation changes, account replacement, logout, expiry and cleanup", async () => {
+    let reads = 0;
+    storeAuthToken(sessionToken("alice", 1));
+    const unsubscribe = subscribeSessionReady(() => { reads++; }, { ownerId: "alice" });
+    emitAuthSessionEvent("auth:session-ready");
+    localStorage.setItem(AUTH_GENERATION_KEY, "replacement");
+    await Promise.resolve();
+    emitAuthSessionEvent("auth:session-ready");
+    storeAuthToken(sessionToken("bob", 1));
+    await Promise.resolve();
+    emitAuthSessionEvent("auth:session-ready");
+    await Promise.resolve();
+    storeAuthToken(sessionToken("alice", 2));
+    for (const event of ["auth:logout-started", "auth:session-cleared", "auth:expired"] as const) {
+      emitAuthSessionEvent("auth:session-ready");
+      emitAuthSessionEvent(event);
+      await Promise.resolve();
+    }
+    emitAuthSessionEvent("auth:session-ready");
+    unsubscribe();
+    await Promise.resolve();
+    expect(reads).toBe(0);
+  });
+});
 
 describe("character reference streams", () => {
   const path = "/api/agent-profiles/visual-references/draft%2Fone/events";
