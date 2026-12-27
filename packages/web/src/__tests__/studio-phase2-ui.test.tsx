@@ -231,7 +231,7 @@ describe("Phase 2 Studio UI — Session Spend Counter", () => {
     expect(getStudioSessionId()).toBe(initialSessionId);
 
     const requestedUrls: string[] = [];
-    const requestedHeaders: Record<string, string>[] = [];
+    const requestedHeaders: Headers[] = [];
 
     let serverSummary: StudioSessionSpendSummary = {
       sessionId: initialSessionId,
@@ -265,7 +265,7 @@ describe("Phase 2 Studio UI — Session Spend Counter", () => {
       async (input: string | URL | Request, init?: RequestInit) => {
         const url = String(input);
         requestedUrls.push(url);
-        requestedHeaders.push((init?.headers as Record<string, string>) ?? {});
+        requestedHeaders.push(new Headers(init?.headers));
         const parsed = new URL(url, "http://localhost");
         const querySessionId = parsed.searchParams.get("sessionId") ?? initialSessionId;
         if (querySessionId !== serverSummary.sessionId) {
@@ -298,7 +298,7 @@ describe("Phase 2 Studio UI — Session Spend Counter", () => {
     });
     expect(requestedUrls).toHaveLength(1);
     expect(requestedUrls[0]).toBe(`/api/admin/production/session-spend?sessionId=${initialSessionId}`);
-    expect(requestedHeaders[0]?.[STUDIO_SESSION_ID_HEADER]).toBe(initialSessionId);
+    expect(requestedHeaders[0]?.get(STUDIO_SESSION_ID_HEADER)).toBe(initialSessionId);
 
     // Held chip + Unpriced indicator
     const pill = view.getByRole("button", { name: /Session: 42\.4 cr/i });
@@ -383,7 +383,7 @@ describe("Phase 2 Studio UI — Session Spend Counter", () => {
     let seenHeader: string | undefined;
     globalThis.fetch = Object.assign(
       async (_input: string | URL | Request, init?: RequestInit) => {
-        seenHeader = (init?.headers as Record<string, string> | undefined)?.[STUDIO_SESSION_ID_HEADER];
+        seenHeader = new Headers(init?.headers).get(STUDIO_SESSION_ID_HEADER) ?? undefined;
         return Response.json({
           ok: true,
           sessionSpend: {
@@ -711,7 +711,7 @@ describe("Phase 2 Studio UI — Selection Media Planner Modal & Bulk Entry Point
         }
         if (url.endsWith("/media/enqueue")) {
           enqueuePayload = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
-          enqueueSessionHeader = (init?.headers as Record<string, string> | undefined)?.[STUDIO_SESSION_ID_HEADER];
+          enqueueSessionHeader = new Headers(init?.headers).get(STUDIO_SESSION_ID_HEADER) ?? undefined;
           const res: StudioMediaEnqueueResponse = {
             queuedVisualJobs: [
               { sceneKey: "scene-lobby-1", sceneId: null, jobId: "vj-1", status: "queued" },

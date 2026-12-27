@@ -38,13 +38,14 @@ import {
   type AuthSessionTransport,
   type ProviderAuthenticationAttempt,
 } from "@/lib/auth-session-coordinator";
+import { AUTH_GENERATION_KEY } from "@/lib/api/session";
+import { emitAuthSessionEvent, subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
 import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
 import type { DecodedSessionTokenClaims } from "@/lib/session-token";
 
-const AUTH_GENERATION_KEY = "influence_auth_generation";
 const AUTH_BROADCAST_KEY = "influence_auth_broadcast";
 const AUTH_CHANNEL = "influence_auth";
 
@@ -251,12 +252,8 @@ function createBrowserTransport(): AuthSessionTransport {
 }
 
 function emitAuthEvent(event: AuthSessionEvent): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(
-    new CustomEvent(event, {
-      detail: event === "auth:expired" ? { coordinated: true } : undefined,
-    }),
-  );
+  if (event === "auth:expired") emitAuthSessionEvent(event, { coordinated: true });
+  else emitAuthSessionEvent(event);
 }
 
 export function InfluenceAuthProvider({
@@ -539,13 +536,13 @@ export function InfluenceAuthProvider({
         account: normalizeSessionAccount(detail.user),
       });
     };
-    window.addEventListener("auth:expired", handleExpired);
-    window.addEventListener("auth:session-ready", handleSessionReady);
-    window.addEventListener("auth:session-refreshed", handleSessionRefreshed);
+    const unsubscribeEvents = subscribeAuthSessionEvents({
+      "auth:expired": handleExpired,
+      "auth:session-ready": handleSessionReady,
+      "auth:session-refreshed": handleSessionRefreshed,
+    });
     return () => {
-      window.removeEventListener("auth:expired", handleExpired);
-      window.removeEventListener("auth:session-ready", handleSessionReady);
-      window.removeEventListener("auth:session-refreshed", handleSessionRefreshed);
+      unsubscribeEvents();
       unsubscribe();
       coordinator.destroy();
     };
@@ -797,9 +794,7 @@ export function InfluenceAuthProvider({
 
   const logout = useCallback(async () => {
     setLoggingOutCount((count) => count + 1);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("auth:logout-started"));
-    }
+    emitAuthSessionEvent("auth:logout-started");
     try {
       pendingPrivyProofResolution.current?.(null);
       pendingPrivyProofResolution.current = null;

@@ -262,66 +262,45 @@ export class InfluenceSessionCoordinator<Account> {
       hydrationError: false,
     });
 
-    const hydrationTask = (async () => {
-      if (shouldRefreshDirectly && this.refreshSession) {
-        try {
-          const refreshed = await this.refreshSession();
-          if (this.persistence.getGeneration() !== generation) {
-            if (refreshed) {
-              await this.reconcileSupersededBrowserCookie(refreshed.token);
-            }
-            this.restartBootstrap();
-            return;
-          }
-          if (!refreshed) {
-            await this.expire();
-            return;
-          }
-          this.persistence.setToken(refreshed.token);
-          this.persistence.setRefreshHint?.();
-          this.tokenClaims = readSessionTokenClaims(refreshed.token, this.now());
-          this.updateSnapshot({
-            ready: true,
-            authenticated: true,
-            account: refreshed.account,
-            hydrationError: false,
-          });
-          this.transport.publish({
-            generation,
-            sourceId: this.sourceId,
-            transition: "refreshed",
-          });
-          return;
-        } catch (error) {
-          if (this.persistence.getGeneration() !== generation) {
-            this.restartBootstrap();
-            return;
-          }
-          if (isUnauthorized(error)) {
-            await this.expire();
-            return;
-          }
-          this.updateSnapshot({
-            ready: true,
-            authenticated: true,
-            account: null,
-            hydrationError: true,
-          });
-          return;
-        }
-      }
+    // A sign-in takes its generation when the provider attempt begins. A bootstrap
+    // started during that attempt can therefore lose ownership without a generation
+    // change. A refresh may have already stored its own replacement bearer.
+    const ownsSession = (replacement?: string) => {
+      const current = this.persistence.getToken();
+      return this.persistence.getGeneration() === generation
+        && (current === token || current === replacement);
+    };
+    const restartIfPending = () => {
+      // A completed login or logout already settled this tab's snapshot.
+      if (!this.snapshot.ready) this.restartBootstrap();
+    };
 
+    const refresh = hasRefreshHint ? this.refreshSession : undefined;
+    const refreshSession = refresh && (async () => {
+      if (!ownsSession()) return restartIfPending();
+      const refreshed = await refresh();
+      if (!ownsSession(refreshed?.token)) {
+        if (refreshed) await this.reconcileSupersededBrowserCookie(refreshed.token);
+        return restartIfPending();
+      }
+      if (!refreshed) return this.expire();
+      this.persistence.setToken(refreshed.token);
+      this.applyRefreshedSession(refreshed);
+    });
+
+    const hydrationTask = (async () => {
       try {
-        const account = await this.hydrateAccount();
-        const currentToken = this.persistence.getToken();
-        if (
-          this.persistence.getGeneration() !== generation
-          || (currentToken !== token && !(hasRefreshHint && currentToken !== null))
-        ) {
-          this.restartBootstrap();
-          return;
+        if (shouldRefreshDirectly && refreshSession) return await refreshSession();
+
+        let account: Account;
+        try {
+          account = await this.hydrateAccount();
+        } catch (error) {
+          if (isUnauthorized(error) && refreshSession) return await refreshSession();
+          throw error;
         }
-        this.tokenClaims = readSessionTokenClaims(currentToken, this.now());
+        if (!ownsSession()) return restartIfPending();
+        this.tokenClaims = readSessionTokenClaims(token, this.now());
         this.updateSnapshot({
           ready: true,
           authenticated: true,
@@ -331,70 +310,12 @@ export class InfluenceSessionCoordinator<Account> {
 
         // One-time silent upgrade for active pre-refresh sessions: DB is already
         // warm from /api/auth/me, so establish a refresh cookie in the background.
-        if (
-          !hasRefreshHint
-          && this.refreshSession
-          && inspection.kind === "valid"
-          && currentToken
-        ) {
-          void this.upgradePreRefreshSession(generation, currentToken);
+        if (!hasRefreshHint && this.refreshSession && inspection.kind === "valid" && token) {
+          void this.upgradePreRefreshSession(generation, token);
         }
       } catch (error) {
-        const currentToken = this.persistence.getToken();
-        if (
-          this.persistence.getGeneration() !== generation
-          || (currentToken !== token && !(hasRefreshHint && currentToken !== null))
-        ) {
-          this.restartBootstrap();
-          return;
-        }
-        if (isUnauthorized(error)) {
-          if (hasRefreshHint && this.refreshSession) {
-            try {
-              const refreshed = await this.refreshSession();
-              if (this.persistence.getGeneration() !== generation) {
-                if (refreshed) {
-                  await this.reconcileSupersededBrowserCookie(refreshed.token);
-                }
-                this.restartBootstrap();
-                return;
-              }
-              if (refreshed) {
-                this.persistence.setToken(refreshed.token);
-                this.persistence.setRefreshHint?.();
-                this.tokenClaims = readSessionTokenClaims(refreshed.token, this.now());
-                this.updateSnapshot({
-                  ready: true,
-                  authenticated: true,
-                  account: refreshed.account,
-                  hydrationError: false,
-                });
-                this.transport.publish({
-                  generation,
-                  sourceId: this.sourceId,
-                  transition: "refreshed",
-                });
-                return;
-              }
-            } catch (refreshError) {
-              if (this.persistence.getGeneration() !== generation) {
-                this.restartBootstrap();
-                return;
-              }
-              if (!isUnauthorized(refreshError)) {
-                this.updateSnapshot({
-                  ready: true,
-                  authenticated: true,
-                  account: null,
-                  hydrationError: true,
-                });
-                return;
-              }
-            }
-          }
-          await this.expire();
-          return;
-        }
+        if (!ownsSession()) return restartIfPending();
+        if (isUnauthorized(error)) return this.expire();
         this.updateSnapshot({
           ready: true,
           authenticated: true,
