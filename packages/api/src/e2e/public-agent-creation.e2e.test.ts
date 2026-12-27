@@ -344,9 +344,22 @@ test("creator sits below working desktop/mobile navigation with visible Advanced
         'textarea[aria-label="Message the character assistant"]:not([disabled])',
       );
       await Promise.all([
-        page.waitForFunction("window.location.pathname === '/games'"),
+        page.waitForFunction("window.location.pathname === '/rules'"),
         page.click("[data-agent-workspace] header > div > button"),
       ]);
+      // A new tab has no same-origin history, so Close falls back to Games.
+      const direct = await context.newPage();
+      await rejectOptionalAnalytics(direct);
+      await direct.setViewport(viewport);
+      await direct.goto(`${webUrl}/agents/create`, { waitUntil: "networkidle0" });
+      await direct.waitForSelector(
+        'textarea[aria-label="Message the character assistant"]:not([disabled])',
+      );
+      await Promise.all([
+        direct.waitForFunction("window.location.pathname === '/games'"),
+        direct.click("[data-agent-workspace] header > div > button"),
+      ]);
+      await direct.close();
     }
   } finally {
     await context.close();
@@ -427,22 +440,8 @@ test("public hall → one tracked preview → image signup → free account mess
       "!document.querySelector('[data-onboarding-signup-gate]')",
     );
     await page.waitForSelector("[data-contestant-reveal-stage]");
-    await page.waitForSelector('[aria-labelledby="public-identity-title"]');
-    await page.type(
-      '[aria-labelledby="public-identity-title"] input[placeholder="Player"]',
-      "Mira Player",
-    );
-    await page.type(
-      '[aria-labelledby="public-identity-title"] input[placeholder="flick"]',
-      "mira-player",
-    );
-    await page.click(
-      '[aria-labelledby="public-identity-title"] button[type="submit"]',
-    );
-    await page.waitForFunction(
-      "!document.querySelector('[aria-labelledby=\"public-identity-title\"]')",
-    );
-    // Stage reveal unpauses after public identity onboarding and completes the curtain reveal.
+    // New players receive a starter identity. Claiming a handle must not interrupt the reveal.
+    expect(await page.$('[aria-labelledby="public-identity-title"]')).toBeNull();
     await page.waitForSelector('[data-contestant-reveal-stage][data-reveal-phase="revealed"]', {
       timeout: 35_000,
     });
@@ -514,6 +513,8 @@ test("public hall → one tracked preview → image signup → free account mess
       .innerJoin(schema.verifiedEmailClaims, eq(schema.users.id, schema.verifiedEmailClaims.userId))
       .where(eq(schema.verifiedEmailClaims.emailHash, hashAccountEmail("ui-new+e2e@example.test")));
     expect(owner).toBeDefined();
+    expect(owner!.users.displayName).toBe("House Guest");
+    expect(owner!.users.handle).toStartWith("guest-");
     const [allowance] = await database.db
       .select()
       .from(schema.inferenceAccounts)
@@ -551,6 +552,20 @@ test("public hall → one tracked preview → image signup → free account mess
     expect(
       await page.$eval("nav", (element) => element.closest("[inert]")),
     ).toBeNull();
+    // Outside the editor, opt in to public identity setup and save the new profile.
+    await page.setViewport({ width: 1440, height: 1000 });
+    await page.click('nav a[href="/rules"]');
+    const claim = '[data-cta-kind="complete_public_profile"] button:first-child';
+    await page.waitForSelector(claim);
+    await page.click(claim);
+    const identity = '[aria-labelledby="public-identity-title"]';
+    await page.waitForSelector(identity);
+    await page.type(`${identity} input[autocapitalize="none"]`, "mira-player");
+    await page.type(`${identity} input[autocomplete="nickname"]`, "Mira Player");
+    await page.click(`${identity} button[type="submit"]`);
+    await page.waitForSelector(identity, { hidden: true });
+    const [claimed] = await database.db.select().from(schema.users).where(eq(schema.users.id, owner!.users.id));
+    expect(claimed).toMatchObject({ displayName: "Mira Player", handle: "mira-player" });
   } catch (error) {
     await page.screenshot({
       path: temporaryPath("public-creator-browser-failure.png"),

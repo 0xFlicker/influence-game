@@ -41,6 +41,10 @@ read the same profile.
 - `editorTiming` in [draft-model.ts](draft-model.ts) sets browser deadlines
   and the autosave delay. The service owns generation limits and retries.
   A dropped connection should resume observation of the same request ID.
+- The anonymous allowance lookup and the first human check both establish a
+  visitor cookie. Let the lookup finish before starting verification. On a
+  failed lookup the server still checks the submitted message. Abort the
+  lookup if the session changes. Keep the player's typed or queued idea.
 - Wait for the signed-in account ID before loading a private draft. A public
   preview keeps its creation ID when it moves to that first account. Store
   later edits and artwork pointers under the account key. Retire the original
@@ -50,7 +54,9 @@ read the same profile.
   and ignore stale acknowledgements in the UI.
 - A text edit and an image request may overlap. Each uses its own generation
   counter. Ignore completions after cancellation, unmount, or account change.
-  Preserve the request pointer on uncertain outcomes.
+  Preserve the request pointer on uncertain outcomes. When retrying a stopped
+  image, refresh Activity so the player can cancel it. Keep the observed job ID
+  next to its abort controller and result, even without a local draft pointer.
 - Every save flows through `submitDraft`. Persist the recovery snapshot before
   submitting. Reuse the submission ID for the same payload. Keep the creation
   ID across edits to that draft. Preserve unfinished artwork after saving text.
@@ -69,3 +75,22 @@ bun test --max-concurrency 1 \
   ./packages/web/src/__tests__/public-agent-creation.test.tsx \
   ./packages/web/src/__tests__/campaign-entry.test.tsx
 ```
+
+For browser coverage, start local PostgreSQL and run these files sequentially.
+Each suite uses a disposable database and local provider fixtures. The public
+creator supplies its own test server. The workspace and coaching tests use
+the compiled app when `INFLUENCE_E2E_WEB_MODE=production`.
+
+```sh
+cd packages/api
+DRIZZLE_MIGRATIONS_DIR=./drizzle INFLUENCE_E2E_WEB_MODE=production \
+  bun test --config=../../bunfig.browser.toml --max-concurrency 1 \
+  ./src/e2e/agent-workspace.e2e.test.ts \
+  ./src/e2e/public-agent-creation.e2e.test.ts \
+  ./src/e2e/owner-learning-werewolf.e2e.test.ts
+```
+
+Check the blank Guided composer before artwork exists. Model and voice controls
+appear in Advanced and in Guided once artwork is ready. Use the Appearance
+panel to keep editing during generation. Sending a blank prompt after creating
+a character starts the separate full-screen reveal.

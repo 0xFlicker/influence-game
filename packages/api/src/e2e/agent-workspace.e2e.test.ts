@@ -4,12 +4,12 @@ import {
   cancelAgentGeneration,
 } from "../services/agent-generations.js";
 import { characterGenerationInput } from "../__tests__/character-generation-fixture.js";
-import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from "bun:test";
 import sharp from "sharp";
 import { createHash } from "node:crypto";
-import { eq } from "drizzle-orm";
+import { and, eq, isNull, ne } from "drizzle-orm";
 import { mkdir } from "node:fs/promises";
-import type { Browser, HTTPRequest, Page } from "puppeteer";
+import type { Browser, BrowserContext, HTTPRequest, Page } from "puppeteer";
 import { schema } from "../db/index.js";
 import { processMockCharacterReference } from "../__tests__/character-generation-fixture.js";
 import {
@@ -43,7 +43,8 @@ import { cleanupE2eResources } from "./cleanup.js";
 
 let database: TestDB,
   servers: TestServerHandles,
-  browser: Browser,
+  chromium: Browser,
+  browser: BrowserContext,
   owner: PlayerUserResult,
   agentId: string;
 const proof = new URL("../../../../.renders/agent-workspace/", import.meta.url)
@@ -114,8 +115,8 @@ beforeAll(async () => {
     jwtSecret: process.env.JWT_SECRET,
     logDirectory: proof + "logs",
   });
-  browser = await launchBrowser();
-  browser.on("targetcreated", async (target) => {
+  chromium = await launchBrowser();
+  chromium.on("targetcreated", async (target) => {
     const page = await target.page();
     page?.on("console", (message) => {
       if (
@@ -134,7 +135,7 @@ afterAll(async () => {
     [
       "browser",
       async () => {
-        if (browser) await closeBrowser(browser);
+        if (chromium) await closeBrowser(chromium);
       },
     ],
     [
@@ -151,13 +152,23 @@ afterAll(async () => {
     ],
   ]);
 }, 60_000);
+// Isolate the local draft and image pointer, while keeping them across navigations within a journey.
+beforeEach(async () => {
+  browser = await chromium.createBrowserContext();
+});
 afterEach(async () => {
+  await browser.close();
   for (const row of await listAgentGenerations(database.db, owner.userId))
     await cancelAgentGeneration(database.db, owner.userId, row.id, row.source);
   // A failed journey must not leave an account draft for the next journey.
   await database.db
     .delete(schema.agentEditorDrafts)
     .where(eq(schema.agentEditorDrafts.userId, owner.userId));
+  // Retain the published character and release the player's other active slot.
+  const profiles = schema.agentProfiles;
+  await database.db.update(profiles)
+    .set({ archivedAt: new Date().toISOString() })
+    .where(and(eq(profiles.userId, owner.userId), ne(profiles.id, agentId), isNull(profiles.archivedAt)));
   expect(hydrationErrors.splice(0)).toEqual([]);
 });
 async function button(page: Page, label: string) {
@@ -533,6 +544,7 @@ test("Guided field readers and identity editors preserve draft intent and focus"
     await button(page, "Advanced");
     await fill(page, "#agent-backstory", longBackstory);
     await button(page, "Guided");
+    await page.waitForSelector('section[aria-label="Model and voice"]', { visible: true });
     await page.evaluate("document.fonts.ready");
     const before = await editorPositions(page);
     await page.hover('[aria-label="Revise Backstory"]');
@@ -666,9 +678,7 @@ test("management → Edit → Guided/Advanced → review → Reviewing preserves
     }
     await page.setViewport({ width: 1440, height: 900 });
     await button(page, "Advanced");
-    await page.evaluate(
-      'const input=document.querySelector("#agent-personality");Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value").set.call(input,"A skeptical magician who asks precise questions.");input.dispatchEvent(new Event("input",{bubbles:true}));',
-    );
+    await fill(page, "#agent-personality", "A skeptical magician who asks precise questions.");
     await button(page, "Refine Personality");
     await page.waitForFunction(
       'document.activeElement?.id === "agent-creation-message"',
@@ -699,6 +709,7 @@ test("management → Edit → Guided/Advanced → review → Reviewing preserves
     ).toBe(true);
     await page.click('input[type="radio"][value="female"]');
     await button(page, "Revise");
+    await page.waitForSelector('[aria-label="Remove change Appearance"]', { visible: true });
     await page.waitForFunction(
       'document.activeElement?.id === "agent-creation-message"',
     );
@@ -767,10 +778,32 @@ test("management → Edit → Guided/Advanced → review → Reviewing preserves
 }, 120_000);
 
 async function fill(page: Page, selector: string, value: string) {
-  await page.evaluate(
-    `{const field=document.querySelector(${JSON.stringify(selector)});const prototype=field.tagName==="TEXTAREA"?HTMLTextAreaElement.prototype:HTMLInputElement.prototype;Object.getOwnPropertyDescriptor(prototype,"value").set.call(field,${JSON.stringify(value)});field.dispatchEvent(new Event("input",{bubbles:true}));}`,
-  );
+  await page.waitForSelector(selector, { visible: true });
+  await page.$eval(selector, (field, next) => {
+    // Use the native setter so React sees the change, including long multiline drafts.
+    const setValue = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(field), "value")?.set;
+    if (!setValue) throw new Error("Expected an input or textarea");
+    setValue.call(field, next);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  }, value);
 }
+
+async function selectAraVoice(page: Page) {
+  const preferences = 'section[aria-label="Model and voice"]';
+  const trigger = `${preferences} button[aria-expanded]`;
+  await page.waitForSelector(trigger, { visible: true });
+  await page.$eval(trigger, button => button.click());
+  await page.waitForSelector('[aria-label="Find a voice"]', { visible: true });
+  await button(page, "All");
+  await page.$$eval(`${preferences} button[aria-pressed]`, choices => {
+    const ara = choices.find(choice => choice.firstElementChild?.textContent === "Ara");
+    if (!ara) throw new Error("Ara voice unavailable");
+    ara.click();
+  });
+  await page.waitForSelector(`${trigger}[aria-expanded="false"]`, { visible: true });
+  expect(await page.$eval(trigger, button => button.textContent)).toContain("Ara · Female");
+}
+
 test("Advanced creation saves voice and ready artwork directly from review", async () => {
   const page = await createAuthenticatedPage(
     browser,
@@ -806,10 +839,7 @@ test("Advanced creation saves voice and ready artwork directly from review", asy
         (element) => element.textContent,
       ),
     ).toContain("Strategist");
-    await page.evaluate(
-      'const label=[...document.querySelectorAll("label")].find(label=>label.textContent==="Voice");document.getElementById(label.htmlFor).click();',
-    );
-    await button(page, "Ara Female");
+    await selectAraVoice(page);
     await button(page, "Guided");
     await button(page, "Advanced");
     expect(
@@ -831,10 +861,12 @@ test("Advanced creation saves voice and ready artwork directly from review", asy
         import.meta.url,
       ),
     ).bytes();
-    await processMockCharacterReference(database.db, art);
+    // A detected head lets Review use the suggested crop without the manual portrait dialog.
+    expect(await processMockCharacterReference(database.db, art, false, true)).toBe(1);
     await page.goto(servers.webUrl + "/agents/create");
     await page.waitForFunction('document.body.innerText.includes("Artwork ready")');
     await button(page, "Review");
+    await page.waitForSelector('[role="dialog"][aria-label="Review changes"]', { visible: true });
     await page.screenshot({
       path: proof + "creation-review.png",
       fullPage: true,
@@ -898,9 +930,9 @@ test("creation layout at desktop and mobile sizes", async () => {
       'textarea[aria-label="Message the character assistant"]',
       { visible: true },
     );
-    await page.waitForSelector('section[aria-label="Model and voice"]', {
-      visible: true,
-    });
+    await page.waitForSelector('[data-agent-workspace][data-streamlined-create="true"]', { visible: true });
+    expect(await page.$('section[aria-label="Model and voice"]')).toBeNull();
+    expect(await page.$eval('[aria-label="Editor actions"]', element => element.hasAttribute("hidden"))).toBe(true);
     expect(await page.$('input[type="file"]')).toBeNull();
     expect(
       await page.$eval("body", (element) => element.textContent),
@@ -925,7 +957,7 @@ test("creation layout at desktop and mobile sizes", async () => {
       if (viewport.width >= 1280)
         expect(
           await page.evaluate(
-            '[...document.querySelectorAll("button")].find(b=>b.textContent.trim()==="Review").getBoundingClientRect().bottom <= innerHeight',
+            'document.querySelector("#agent-creation-message").getBoundingClientRect().bottom <= innerHeight',
           ),
         ).toBe(true);
     }
@@ -935,6 +967,8 @@ test("creation layout at desktop and mobile sizes", async () => {
       ),
     ).toBe(true);
     await button(page, "Advanced");
+    await page.waitForSelector('section[aria-label="Model and voice"]', { visible: true });
+    await page.waitForSelector('[aria-label="Editor actions"] button[type="submit"]', { visible: true });
     for (const viewport of [
       { width: 1440, height: 900 },
       { width: 1280, height: 800 },
@@ -966,64 +1000,49 @@ async function mockCharacterAssistant(
   page: Page,
   name: string,
   personality: string,
-  generationReady: Promise<void> = Promise.resolve(),
-  interceptOther?: (request: HTTPRequest) => boolean,
+  options: {
+    generationReady?: Promise<void>;
+    interceptOther?: (request: HTTPRequest) => boolean;
+    action?: "update_character" | "revise_image";
+  } = {},
 ) {
+  const { generationReady = Promise.resolve(), interceptOther, action = "update_character" } = options;
   await page.setRequestInterception(true);
   page.on("request", (request) => {
     const url = new URL(request.url());
-    if (
-      ["/api/agent-profiles/creation-assistant", "/api/agent-profiles/edit-assistant"].includes(url.pathname) &&
-      request.method() === "POST"
-    ) {
-      const body = JSON.parse(request.postData()!);
-      void request.respond({
-        status: 200,
-        contentType: "application/json",
-        headers: {
-          "Access-Control-Allow-Origin": new URL(servers.webUrl!).origin,
-          "Access-Control-Allow-Credentials": "true",
-        },
-        body: JSON.stringify(url.pathname.endsWith("/edit-assistant") ? {tool:"update_character",fields:["personality"],generateImages:false} : {
-          command:
-            body.stage === "appearance"
-              ? "generate_appearance"
-              : body.stage === "portrait"
-                ? "revise_appearance"
-                : "revise_character",
-          reply: "",
-        }),
-      });
-    } else if (
-      url.pathname === "/api/agent-profiles/generate" &&
-      request.method() === "POST"
-    ) {
-      const body = JSON.parse(request.postData()!);
-      void generationReady.then(() => request.respond({
-        status: 200,
-        contentType: "application/json",
-        headers: {
-          "Access-Control-Allow-Origin": new URL(servers.webUrl!).origin,
-          "Access-Control-Allow-Credentials": "true",
-        },
-        body: JSON.stringify({
-          introQuips: [],
-          visualDesign: "An adult investigator in a bronze coat",
-          name,
-          backstory: "A former stage magician.",
-          strategyStyle: "Build trust through commitments.",
-          personaKey: "strategic",
-          gender: "non-binary",
-          ...body.existingProfile,
-          performanceInstructions: body.existingProfile?.performanceInstructions || "Calm delivery",
-          werewolfStrategyStyle: body.existingProfile?.werewolfStrategyStyle || "Test claims before voting.",
-          ...(body.selectedFields?.includes("visualDesign")
-            ? { visualDesign: "An adult investigator in a green coat" }
-            : {}),
-          personality,
-        }),
-      }));
-    } else if (!interceptOther?.(request)) void request.continue();
+    if (url.pathname !== "/api/agent-profiles/creation-turn" || request.method() !== "POST") {
+      if (!interceptOther?.(request)) void request.continue();
+      return;
+    }
+    const { draft } = JSON.parse(request.postData()!);
+    const profile = {
+      introQuips: [],
+      visualDesign: "An adult investigator in a bronze coat",
+      name,
+      backstory: "A former stage magician.",
+      strategyStyle: "Build trust through commitments.",
+      gender: "non-binary",
+      ...draft,
+      personaKey: draft?.personaKey || "strategic",
+      performanceInstructions: draft?.performanceInstructions || "Calm delivery",
+      werewolfStrategyStyle: draft?.werewolfStrategyStyle || "Test claims before voting.",
+      ...(action === "revise_image" ? { visualDesign: "An adult investigator in a green coat" } : {}),
+      personality,
+    };
+    void generationReady.then(() => request.respond({
+      status: 200,
+      contentType: "application/json",
+      headers: {
+        "Access-Control-Allow-Origin": new URL(servers.webUrl!).origin,
+        "Access-Control-Allow-Credentials": "true",
+      },
+      body: JSON.stringify({
+        action,
+        reply: "Does that feel right?",
+        updatedFields: action === "revise_image" ? ["visualDesign"] : ["personality"],
+        profile,
+      }),
+    }));
   });
 }
 async function latestPendingJob(name: string) {
@@ -1040,12 +1059,27 @@ async function latestPendingJob(name: string) {
   }
   throw new Error("Expected a durable generated artwork job");
 }
+// The composer is present during server rendering, before session hydration and draft recovery.
+async function waitForGuidedComposer(page: Page) {
+  await page.waitForSelector('[data-mode="guided"] [aria-label="Editing mode"] button[aria-pressed="false"]:enabled');
+  await page.waitForSelector("#agent-creation-message:enabled", { visible: true });
+}
+
+// Generate from Appearance so the draft remains editable while artwork is pending.
+// The blank guided send takes the player into the full-screen reveal instead.
+async function generateInWorkspace(page: Page) {
+  await page.waitForSelector('[data-ready-reveal="true"]', { visible: true });
+  await button(page, "Advanced");
+  await button(page, "Appearance");
+  await button(page, "Generate");
+}
+
 test("first guided conversation stays readable while generation is pending", async () => {
   const generation = Promise.withResolvers<void>();
   const page = await createAuthenticatedPage(browser, owner.jwt, servers.webUrl + "/agents/create", { privateKey: owner.wallet.privateKey });
   try {
-    await mockCharacterAssistant(page, "Pending Character", "An observant player.", generation.promise);
-    await page.waitForSelector('section[aria-label="Model and voice"]', { visible: true });
+    await mockCharacterAssistant(page, "Pending Character", "An observant player.", { generationReady: generation.promise });
+    await waitForGuidedComposer(page);
     await fill(page, "#agent-creation-message", "A patient lighthouse keeper who charts storms and quietly brokers alliances, but distrusts easy promises.");
     await button(page, "Send");
     await page.waitForSelector('[role="status"][aria-label="Assistant typing"]');
@@ -1059,7 +1093,7 @@ test("first guided conversation stays readable while generation is pending", asy
         const log = document.querySelector('[role="log"][aria-label="Character creation conversation"]');
         const intro = document.querySelector('.agent-creation-visual-empty');
         const typing = document.querySelector('[role="status"][aria-label="Assistant typing"]');
-        const footer = document.querySelector('footer[aria-label="Editor actions"]');
+        const footer = document.querySelector('.agent-creation-dock');
         return { height: log.clientHeight, introVisible: intro.checkVisibility(), overflow: document.documentElement.scrollWidth > innerWidth,
           typingBottom: typing.getBoundingClientRect().bottom, footerTop: footer.getBoundingClientRect().top };
       })()`) as { height: number; introVisible: boolean; overflow: boolean; typingBottom: number; footerTop: number };
@@ -1084,28 +1118,31 @@ test("a dropped image connection reconnects to the durable request and keeps the
   let worker: Promise<number> | undefined;
   let imageRequestId: string | undefined;
   let imagePosts = 0;
-  let dropImageStatus = false;
+  let dropImageStatus = true;
+  let disconnectedStreams = 0;
   let disconnectedReads = 0;
   try {
-    await mockCharacterAssistant(page, name, "A quiet investigator.", Promise.resolve(), (request) => {
+    const interceptOther = (request: HTTPRequest) => {
       const path = new URL(request.url()).pathname;
       if (path === "/api/agent-profiles/visual-reference" && request.method() === "POST") {
         imageRequestId = JSON.parse(request.postData()!).requestId;
         imagePosts++;
       }
-      if (imageRequestId && path.endsWith("/visual-references/" + imageRequestId) && dropImageStatus) {
-        disconnectedReads++;
+      const status = "/api/agent-profiles/visual-references/" + imageRequestId;
+      if (imageRequestId && dropImageStatus && (path === status || path === status + "/events")) {
+        if (path === status) disconnectedReads++;
+        else disconnectedStreams++;
         void request.abort("internetdisconnected");
         return true;
       }
       return false;
-    });
-    await page.waitForSelector('section[aria-label="Model and voice"]', { visible: true });
+    };
+    await mockCharacterAssistant(page, name, "A quiet investigator.", { interceptOther });
+    await waitForGuidedComposer(page);
     await fill(page, "#agent-creation-message", "Create a quiet investigator.");
     await button(page, "Send");
-    await button(page, "Continue");
-    await fill(page, "#agent-creation-message", "A bronze coat and narrow boots.");
-    await button(page, "Send");
+    await generateInWorkspace(page);
+    await button(page, "Guided");
     const job = await latestPendingJob(name);
     const art = await Bun.file(new URL("../../../web/public/avatars/personas/full-body-v1/strategic.webp", import.meta.url)).bytes();
     worker = processMockCharacterReference(database.db, art, false, false, async () => {
@@ -1116,10 +1153,9 @@ test("a dropped image connection reconnects to the durable request and keeps the
       providerStarted.promise,
       worker.then(() => { throw new Error("The worker exited before dispatching an image."); }),
     ]);
-    dropImageStatus = true;
     await page.waitForFunction("document.body.innerText.includes('Checking your image request')");
     await fill(page, "#agent-creation-message", "Keep this next idea while the network reconnects.");
-    expect(disconnectedReads).toBeGreaterThan(0);
+    expect(disconnectedStreams).toBeGreaterThan(0);
     await page.setViewport({ width: 390, height: 844 });
     await page.$eval("#agent-creation-message", (input) => input.scrollIntoView({ block: "center" }));
     await page.screenshot({ path: proof + "image-reconnecting-mobile.png" });
@@ -1153,9 +1189,7 @@ test("Guided creation saves model, voice and ready artwork directly from review"
     { name: "prefers-reduced-motion", value: "reduce" },
   ]);
   try {
-    await page.waitForSelector('section[aria-label="Model and voice"]', {
-      visible: true,
-    });
+    await waitForGuidedComposer(page);
     await mockCharacterAssistant(
       page,
       "Rowan Guided",
@@ -1167,16 +1201,7 @@ test("Guided creation saves model, voice and ready artwork directly from review"
       "Create Rowan, a patient investigator.",
     );
     await button(page, "Send");
-    await page.waitForFunction(
-      'document.querySelector("h1")?.textContent==="Rowan Guided"',
-    );
-    await button(page, "Continue");
-    await fill(
-      page,
-      "#agent-creation-message",
-      "A bronze coat, full body, transparent background.",
-    );
-    await button(page, "Send");
+    await generateInWorkspace(page);
     const job = await latestPendingJob("Rowan Guided");
     await page.waitForSelector('[data-image-updating="true"]');
     for (const mode of ["Guided", "Advanced"]) {
@@ -1213,7 +1238,7 @@ test("Guided creation saves model, voice and ready artwork directly from review"
         import.meta.url,
       ),
     ).bytes();
-    await processMockCharacterReference(database.db, art);
+    await processMockCharacterReference(database.db, art, false, true);
     await page.waitForFunction(
       'document.body.innerText.includes("Artwork ready")',
     );
@@ -1222,11 +1247,13 @@ test("Guided creation saves model, voice and ready artwork directly from review"
     await page.waitForFunction('document.querySelector(\'dialog[open] [aria-label="Image requests"]\')?.textContent.includes("Image ready")');
     expect(await page.$eval('dialog[open] [aria-label="Image requests"]', element => element.textContent)).toContain("Image ready");
     await button(page, "Close");
-    await page.focus('input[role="combobox"][aria-label="Preferred model"], input[role="combobox"]');
+    await waitForModelPolicy(page);
+    await page.focus('section[aria-label="Model and voice"] input[role="combobox"]');
     await page.waitForSelector('[role="option"]');
-    await page.evaluate('[...document.querySelectorAll("[role=option]")].find(option=>option.textContent.includes("openai:gpt-6-luna")).click()');
-    await page.evaluate('const label=[...document.querySelectorAll("label")].find(label=>label.textContent==="Voice");document.getElementById(label.htmlFor).click()');
-    await button(page, "Ara Female");
+    await page.keyboard.type("gpt-6-luna");
+    await page.waitForFunction('document.querySelectorAll("[role=option]").length === 1 && document.querySelector("[role=option]").textContent.includes("gpt-6-luna")');
+    await page.click('[role="option"]:not([aria-disabled="true"])');
+    await selectAraVoice(page);
     await button(page, "Review");
     await page.waitForSelector('[role="dialog"][aria-label="Review changes"]');
     await button(page, "Create");
@@ -1244,8 +1271,8 @@ test("Guided creation saves model, voice and ready artwork directly from review"
     await publishScreenedAgent(database.db, created!.latestContentRevisionId!);
     const [published] = await database.db.select().from(schema.agentProfiles).where(eq(schema.agentProfiles.id, created!.id));
     expect(published!.fullBodyReferenceUrl).toBeTruthy();
-    expect(published!.avatarUrl).toBe(published!.fullBodyReferenceUrl);
-    expect(published!.headPosition).toBeNull();
+    expect(published!.portraitCrop?.sourceUrl).toBe(published!.fullBodyReferenceUrl!);
+    expect(published!.headPosition?.confirmation?.userId).toBe(owner.userId);
     expect((await database.db.select().from(schema.agentVoices).where(eq(schema.agentVoices.agentProfileId, created!.id)))[0]!.assignment.voiceId).toBe("ara");
     expect(
       (
@@ -1277,11 +1304,14 @@ test("Guided update changes text without generating artwork and keeps accepted c
       page,
       "Mira Voss",
       "A warm investigator who invites precise answers.",
-      generation.promise,
+      { generationReady: generation.promise },
     );
     const jobsBefore = await database.db
       .select()
       .from(schema.characterReferenceJobs);
+    await page.click('[aria-label="Revise Character prompt"]');
+    await button(page, "Refine");
+    await page.waitForSelector('[aria-label="Selected sections"]');
     await fill(
       page,
       "#agent-creation-message",
@@ -1558,7 +1588,7 @@ test("exhausted generations retain the contact dialog and the unsent revision", 
     await page.setRequestInterception(true);
     page.on("request", (request) => {
       if (
-        request.url().includes("/api/agent-profiles/creation-assistant") &&
+        new URL(request.url()).pathname === "/api/agent-profiles/creation-turn" &&
         request.method() === "POST"
       ) {
         void request.respond({
@@ -1662,10 +1692,14 @@ test("pending requests are visible, inline retry and cancel keep edits, and mana
       fullPage: true,
     });
     await page.click('dialog[open] [aria-label="Image requests"] a');
+    await button(page, "Advanced");
     await page.waitForSelector("#agent-name", { visible: true });
     expect(
       await page.evaluate(
-        `[...document.querySelectorAll('button')].filter(button=>button.textContent.trim()==='Generate'&&button.checkVisibility()).every(button=>button.disabled)`,
+        `(() => {
+          const controls = [...document.querySelectorAll('button')].filter(button => button.textContent.trim() === 'Generate' && button.checkVisibility());
+          return controls.length > 0 && controls.every(button => button.disabled);
+        })()`,
       ),
     ).toBe(true);
     await fill(
@@ -1721,6 +1755,10 @@ test("pending requests are visible, inline retry and cancel keep edits, and mana
     await database.db.update(schema.characterReferenceJobs)
       .set({ queuedAt: new Date(Date.now() - 11 * 60_000).toISOString() })
       .where(eq(schema.characterReferenceJobs.id, nextId));
+    // An idle tab stops polling after cancellation. Reopen the new stopped request.
+    await page.goto(servers.webUrl + `/dashboard/agents/${agentId}/edit?imageRequest=${nextId}`, {
+      waitUntil: "domcontentloaded",
+    });
     await button(page, "Retry image");
     await page.waitForFunction(
       `document.querySelector('[aria-label="Image generation"]')?.textContent.includes("Cancel image")`,
@@ -1782,11 +1820,12 @@ test("generates and saves replacement artwork with touch on an iPhone viewport",
     await page.screenshot({ path: proof + "iphone-management-before-artwork.png" });
     await button(page, "Edit Mobile Artwork");
     await page.waitForFunction(`location.pathname === "/dashboard/agents/${profile.id}/edit"`);
-    async function visibleAction(label: string) {
+    async function visibleAction(label: string, scrollIntoView = false) {
       const selector = `Array.from((document.querySelector('dialog[open]') ?? document).querySelectorAll('button')).find(button => button.textContent.trim() === ${JSON.stringify(label)} && !button.disabled && button.checkVisibility())`;
       const handle = await page.waitForFunction(`(() => {
         const action = ${selector};
         if (!action) return false;
+        if (${scrollIntoView}) action.scrollIntoView({ block: "center", behavior: "instant" });
         const { x, y, width, height } = action.getBoundingClientRect();
         const center = document.elementFromPoint(x + width / 2, y + height / 2);
         const footer = action.closest("dialog") ? null : document.querySelector('[aria-label="Editor actions"]');
@@ -1816,7 +1855,8 @@ test("generates and saves replacement artwork with touch on an iPhone viewport",
     ).bytes();
     expect(await processMockCharacterReference(database.db, art)).toBe(1);
     await page.waitForFunction('document.body.innerText.includes("Artwork ready")');
-    await visibleAction("Select");
+    // The comparison can extend below the fold on a short phone.
+    await visibleAction("Select", true);
     await page.screenshot({ path: proof + "iphone-artwork-ready.png" });
     await tap("Select");
     await page.waitForSelector('dialog[open] img[alt="Mobile Artwork portrait preview"]', { visible: true });
@@ -1991,7 +2031,7 @@ test("clearing old artwork then revising appearance also completes missing game 
     const requests: Record<string, unknown>[] = [];
     page.on("request", (request) => {
       if (
-        new URL(request.url()).pathname === "/api/agent-profiles/generate" &&
+        new URL(request.url()).pathname === "/api/agent-profiles/creation-turn" &&
         request.method() === "POST"
       )
         requests.push(JSON.parse(request.postData()!));
@@ -2000,6 +2040,7 @@ test("clearing old artwork then revising appearance also completes missing game 
       page,
       "Appearance Regression",
       "A patient investigator.",
+      { action: "revise_image" },
     );
     await button(page, "Revise");
     await page.waitForFunction(
@@ -2010,8 +2051,8 @@ test("clearing old artwork then revising appearance also completes missing game 
     const job = await latestPendingJob("Appearance Regression");
     expect(requests).toHaveLength(1);
     expect(requests[0]).toMatchObject({
-      selectedFields: ["visualDesign"],
-      existingProfile: { werewolfStrategyStyle: "" },
+      sections: ["visualDesign"],
+      draft: { werewolfStrategyStyle: "" },
     });
     const { readJson } = await import("../services/payload-storage.js");
     expect(await readJson(job.input)).toMatchObject({
@@ -2043,14 +2084,24 @@ test("clearing old artwork then revising appearance also completes missing game 
   }
 }, 120000);
 
+async function waitForModelPolicy(page: Page) {
+  const section = 'section[aria-label="Model and voice"]';
+  if (!await page.evaluate(`document.querySelector('${section}')?.checkVisibility()`)) return;
+  await page.waitForSelector(`${section} [role="status"]`, { hidden: true });
+  expect(await page.$(`${section} [role="alert"]`)).toBeNull();
+}
+
 async function editorPositions(page: Page) {
+  await waitForModelPolicy(page);
   return page.$eval("[data-agent-workspace]", (workspace) =>
     Object.fromEntries(
       [
         ["heading", "header"],
         ["tabs", '[role="tablist"]'],
         ["composer", "#agent-creation-message"],
-        ["preferences", '[aria-label="Model and voice"]'],
+        ...(workspace.hasAttribute("data-streamlined-create")
+          ? []
+          : [["preferences", '[aria-label="Model and voice"]']]),
         ["footer", '[aria-label="Editor actions"]'],
       ].map(([name, selector]) => {
         const rect = workspace
@@ -2146,14 +2197,17 @@ test("delayed image status keeps the editor usable in each layout", async () => 
           await requested.promise;
           await page.waitForSelector('[aria-label="Editor actions"]');
           await button(page, guided ? "Guided" : "Advanced");
+          await page.waitForSelector(`[data-agent-workspace][data-mode="${guided ? "guided" : "advanced"}"]`);
           await page.evaluate("document.fonts.ready");
           if (guided) await page.evaluate('document.querySelector("#agent-creation-message").focus({preventScroll:true})');
           const before = await editorPositions(page);
+          if (guided && !editing) expect(await page.$('[aria-label="Model and voice"]')).toBeNull();
           release.resolve();
           await page.waitForFunction(
             'document.querySelector("[aria-label=\\"Editor actions\\"]")?.textContent.includes("Queued")',
           );
           await page.waitForSelector('[aria-label="Image generation"] button', { visible: true });
+          expect(await page.$eval('[aria-label="Image generation"]', element => element.textContent)).toContain("Cancel image");
           expectSamePositions(before, await editorPositions(page), true);
           if (guided) expect(await page.evaluate("document.activeElement?.id")).toBe("agent-creation-message");
           if (editing) expect(await page.$('[data-image-updating="true"]')).not.toBeNull();
@@ -2164,6 +2218,7 @@ test("delayed image status keeps the editor usable in each layout", async () => 
           expectSamePositions(before, await editorPositions(page), true);
           if (guided) expect(await page.evaluate("document.activeElement?.id")).toBe("agent-creation-message");
           expect(await page.$('[data-image-updating="true"]')).toBeNull();
+          expect(await page.$eval('[aria-label="Image generation"]', element => element.textContent)).toContain("Retry image");
           expect(
             await page.$eval(
               '[aria-label="Editor actions"]',
@@ -2262,7 +2317,8 @@ test("review acceptance keeps gallery order and card positions unchanged", async
   ].entries()) {
     const created = await createOwnedAgentProfile(
       database.db,
-      { userId: owner.userId },
+      // Seed a full gallery for the sorting assertion without changing creation limits.
+      { userId: owner.userId, bypassRosterLimit: true },
       {
         name,
         gender: "female",
