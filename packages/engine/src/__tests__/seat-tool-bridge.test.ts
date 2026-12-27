@@ -1164,7 +1164,6 @@ describe("SeatToolBridge, simulate_tally, and intra-turn reasoning passback", ()
       openai,
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         privateTraceSink: (trace) => {
           traces.push(trace);

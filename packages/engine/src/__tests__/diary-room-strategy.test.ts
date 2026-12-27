@@ -1,6 +1,6 @@
 import { describe, expect, it, mock } from "bun:test";
-import OpenAI from "openai";
-import { InfluenceAgent } from "../agent";
+import { messagePolicy } from "../agent/policy";
+import { cognitionSchemaFragment } from "../agent/schemas/strategy";
 import { ContextBuilder } from "../context-builder";
 import { DiaryRoom } from "../diary-room";
 import { GameState, createUUID } from "../game-state";
@@ -367,34 +367,18 @@ describe("diary V2 belief ledger and tactical notes", () => {
   });
 
   it("uses V2 cognition schema for living player diary calls and omits it for jurors", () => {
-    const agent = new InfluenceAgent(createUUID(), "Sage", "strategic", {} as OpenAI);
-    const schemaProbe = agent as unknown as {
-      cognitionSchemaFragment(options: {
-        privateTrace: {
-          action: string;
-          actor: { id: UUID; name: string; role: "player" | "juror" };
-        };
-      }): { properties: Record<string, unknown>; required: readonly string[] } | null;
-    };
-    const playerTrace = {
-      privateTrace: {
-        action: "diary",
-        actor: { id: agent.id, name: agent.name, role: "player" as const },
-      },
-    };
+    const diarySchema = (role: "player" | "juror") => cognitionSchemaFragment({
+      policy: messagePolicy("diary"),
+      privateTrace: { action: "diary", actor: { id: "p1", name: "Sage", role } },
+    });
 
-    const livingFragment = schemaProbe.cognitionSchemaFragment(playerTrace);
+    const livingFragment = diarySchema("player");
     expect(livingFragment?.properties).toHaveProperty("posture");
     expect(livingFragment?.properties).toHaveProperty("tacticalNote");
     expect(livingFragment?.properties).toHaveProperty("beliefUpdates");
     expect(livingFragment?.required).toEqual(["posture", "tacticalNote", "beliefUpdates"]);
 
-    expect(schemaProbe.cognitionSchemaFragment({
-      privateTrace: {
-        action: "diary",
-        actor: { id: agent.id, name: agent.name, role: "juror" },
-      },
-    })).toBeNull();
+    expect(diarySchema("juror")).toBeNull();
   });
 
   it("commits a diary cognition update only after the accepted-commit guard", async () => {

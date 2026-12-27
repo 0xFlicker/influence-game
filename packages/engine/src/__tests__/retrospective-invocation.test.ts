@@ -79,7 +79,7 @@ function provider(options: { overflow?: boolean; arguments?: string | ((index: n
 }
 function influence(context: RetrospectiveSpeakerContext, runtimes: LlmProviderRuntime[], hooks?: ProviderExecutionHooks, maxAttempts = 1) {
   const agent = new InfluenceAgent(context.self.id, context.self.name, "strategic", runtimes[0]!.adapter, runtimes[0]!.modelId,
-    "CURRENT_BACKSTORY_MUST_NOT_ENTER", undefined, { providerManifest: runtimes, providerExecutionHooks: hooks, structuredCallMaxAttempts: maxAttempts,
+    "CURRENT_BACKSTORY_MUST_NOT_ENTER", { providerManifest: runtimes, providerExecutionHooks: hooks, structuredCallMaxAttempts: maxAttempts,
       personalityPrompt: "CURRENT_PERSONA_MUST_NOT_ENTER", strategyInstructions: "CURRENT_STRATEGY_MUST_NOT_ENTER" });
   agent.onGameStart(context.request.gameId, []);
   return agent;

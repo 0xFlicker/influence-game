@@ -527,7 +527,6 @@ describe("sealed-elim agent decision surface", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         privateTraceSink: (trace) => {
           traces.push(trace);
@@ -606,7 +605,6 @@ describe("sealed-elim agent decision surface", () => {
         beliefUpdates: [],
       }),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         privateTraceSink: (trace) => {
@@ -743,7 +741,6 @@ describe("sealed-elim agent decision surface", () => {
       ]),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         structuredCallMaxAttempts: 1,
         privateTraceSink: (trace) => {
@@ -844,7 +841,6 @@ describe("Two Names agent decision surface", () => {
       ]),
       "gpt-5-nano",
       undefined,
-      undefined,
       { privateTraceSink: (trace) => { traces.push(trace); } },
     );
     agent.onGameStart("game-1", context.alivePlayers);
@@ -905,7 +901,6 @@ describe("Two Names agent decision surface", () => {
         },
       ]),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         structuredCallMaxAttempts: 1,
@@ -1057,7 +1052,6 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -1136,7 +1130,6 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -1156,7 +1149,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeRejectingOpenAIStub(requests),
       "gpt-5-nano",
-      undefined,
       undefined,
       { structuredCallMaxAttempts: 1 },
     );
@@ -1191,7 +1183,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeRejectingOpenAIStub(requests, error, requestOptions),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         structuredCallMaxAttempts: 2,
@@ -1241,7 +1232,6 @@ describe("InfluenceAgent structured output mode", () => {
         makeOpenAIStub([]),
         "gpt-5-nano",
         undefined,
-        undefined,
         {
           providerExecutionHooks: {
             onTerminal: (record) => { attempts.push(record); },
@@ -1279,7 +1269,6 @@ describe("InfluenceAgent structured output mode", () => {
       makeOpenAIStub(liveRequests),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         providerExecutionHooks: {
           onTerminal: (record) => {
@@ -1302,7 +1291,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeOpenAIStub(replayRequests),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         providerExecutionHooks: {
@@ -1344,7 +1332,6 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         providerExecutionHooks: {
           onTerminal: (record) => {
@@ -1378,7 +1365,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeOpenAIStub(replayRequests),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         providerExecutionHooks: {
@@ -1420,7 +1406,6 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         providerExecutionHooks: {
           onTerminal: (record) => {
@@ -1448,7 +1433,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeOpenAIStub(replayRequests),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         providerExecutionHooks: {
@@ -1505,7 +1489,6 @@ describe("InfluenceAgent structured output mode", () => {
         makeOpenAIStub(requests),
         "gpt-5-nano",
         undefined,
-        undefined,
         {
           providerExecutionHooks: {
             onReadAccepted: () => ({
@@ -1561,7 +1544,6 @@ describe("InfluenceAgent structured output mode", () => {
         "strategic",
         makeOpenAIStub([]),
         "gpt-5-nano",
-        undefined,
         undefined,
         {
           providerExecutionHooks: {
@@ -1629,7 +1611,6 @@ describe("InfluenceAgent structured output mode", () => {
         },
       ]),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         providerExecutionHooks: {
@@ -1699,7 +1680,6 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         providerExecutionHooks: {
           onTerminal: (record) => {
@@ -1722,7 +1702,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeOpenAIStub(replayRequests),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         providerExecutionHooks: {
@@ -1762,7 +1741,6 @@ describe("InfluenceAgent structured output mode", () => {
         makeOpenAIStub([]),
         "gpt-5-nano",
         undefined,
-        undefined,
         {
           providerExecutionHooks: {
             onReadAccepted: () => ({ attemptOrdinal: 1, value }),
@@ -1782,7 +1760,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeOpenAIStub([]),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         providerExecutionHooks: {
@@ -2136,7 +2113,6 @@ describe("InfluenceAgent structured output mode", () => {
       ]),
       "gpt-5-nano",
       undefined,
-      undefined,
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -2216,7 +2192,6 @@ describe("InfluenceAgent structured output mode", () => {
         empower: "Atlas",
       }),
       "gpt-5-nano",
-      undefined,
       undefined,
       { structuredCallMaxAttempts: 1 },
     );
@@ -2598,7 +2573,6 @@ describe("InfluenceAgent structured output mode", () => {
       makeOpenAIStub(requests),
       "gpt-4o-mini",
       "A retired negotiator who remembers every promise.",
-      undefined,
       {
         personalityPrompt: "Quietly funny, patient, and exact.",
         strategyInstructions: "Build trust, then compare private commitments with public votes.",
@@ -2695,7 +2669,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         privateTraceSink: (trace) => {
           traces.push(trace);
@@ -2766,7 +2739,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       grok.modelId,
       undefined,
-      undefined,
       {
         providerProfileId: "katana",
         catalogId: grok.id,
@@ -2815,7 +2787,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       primaryClient,
       luna.modelId,
-      undefined,
       undefined,
       {
         providerProfileId: "openai",
@@ -2889,7 +2860,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "gpt-5.6-luna",
       undefined,
-      undefined,
       {
         openAIReasoningSummary: "auto",
         privateTraceSink: (trace) => {
@@ -2961,11 +2931,9 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5.4-nano-2026-03-17",
       undefined,
-      undefined,
       {
         promptCacheLineage: "opaque-run-arm-repetition",
         structuredCallMaxAttempts: 1,
-        evaluationFailFast: true,
       },
     );
     agent.onGameStart("source-game-id-must-not-leak", makeContext().alivePlayers);
@@ -3017,7 +2985,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeResponsesOpenAIStub(requests, outputText, "OpenAI summary: Atlas chose a friendly but observant introduction."),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         openAIReasoningSummary: "concise",
@@ -3088,7 +3055,6 @@ describe("InfluenceAgent structured output mode", () => {
       makeOpenAIStub(requests),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       { providerProfileId: "lm-studio",  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -3130,7 +3096,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeJsonFallbackRetryStub(requests),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -3181,7 +3146,6 @@ describe("InfluenceAgent structured output mode", () => {
       ]),
       "gpt-5-nano",
       undefined,
-      undefined,
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -3214,7 +3178,6 @@ describe("InfluenceAgent structured output mode", () => {
         "Hidden local reasoning for the empower revote.",
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -3278,7 +3241,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -3318,7 +3280,6 @@ describe("InfluenceAgent structured output mode", () => {
         posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
-      undefined,
       undefined,
       { structuredCallMaxAttempts: 1 },
     );
@@ -3362,7 +3323,6 @@ describe("InfluenceAgent structured output mode", () => {
       ]),
       "gpt-5-nano",
       undefined,
-      undefined,
       { privateTraceSink: (trace) => { traces.push(trace); } },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -3396,7 +3356,6 @@ describe("InfluenceAgent structured output mode", () => {
         posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "gpt-5-nano",
-      undefined,
       undefined,
       {
         structuredCallMaxAttempts: 1,
@@ -3443,7 +3402,6 @@ describe("InfluenceAgent structured output mode", () => {
         "Hidden local reasoning for bundled power action.",
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -3498,7 +3456,6 @@ describe("InfluenceAgent structured output mode", () => {
         "Hidden local reasoning for the Mingle intent.",
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -3561,7 +3518,6 @@ describe("InfluenceAgent structured output mode", () => {
         "Hidden local reasoning for the alliance action.",
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -3810,7 +3766,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "gpt-5.6-luna",
       undefined,
-      undefined,
       { structuredCallMaxAttempts: 1 },
     );
     const context = makeContext(Phase.FORMAT_MINGLE);
@@ -3850,7 +3805,6 @@ describe("InfluenceAgent structured output mode", () => {
         },
       ),
       "gpt-5.6-luna",
-      undefined,
       undefined,
       { structuredCallMaxAttempts: 1 },
     );
@@ -3984,7 +3938,6 @@ describe("InfluenceAgent structured output mode", () => {
         makeToolOpenAIStub([], "take_alliance_action", fixture.args),
         "gpt-5.6-luna",
         undefined,
-        undefined,
         { structuredCallMaxAttempts: 1 },
       );
       agent.onGameStart("game-1", fixture.context.alivePlayers);
@@ -4086,7 +4039,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -4129,7 +4081,6 @@ describe("InfluenceAgent structured output mode", () => {
         "Hidden local reasoning for the Mingle turn.",
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -4203,7 +4154,6 @@ describe("InfluenceAgent structured output mode", () => {
       } }),
       "gpt-5-nano",
       undefined,
-      undefined,
       {
         structuredCallMaxAttempts: 1,
         privateTraceSink: (trace) => { traces.push(trace); },
@@ -4240,7 +4190,6 @@ describe("InfluenceAgent structured output mode", () => {
         posture: null, tacticalNote: null, beliefUpdates: [],
       } }),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -4297,7 +4246,6 @@ describe("InfluenceAgent structured output mode", () => {
         } },
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -4474,7 +4422,6 @@ describe("InfluenceAgent structured output mode", () => {
       }),
       "gpt-5-nano",
       undefined,
-      undefined,
       { structuredCallMaxAttempts: 1 },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -4540,7 +4487,6 @@ describe("InfluenceAgent structured output mode", () => {
         } },
       ),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -5049,7 +4995,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {},
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -5089,7 +5034,6 @@ describe("InfluenceAgent structured output mode", () => {
         posture: null, tacticalNote: null, beliefUpdates: [],
       }),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -5165,7 +5109,6 @@ describe("InfluenceAgent structured output mode", () => {
       makeTextOpenAIStub(answerRequests, "I already answered for Rex, so I will address Sage directly."),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     finalist.onGameStart("game-1", makeContext().alivePlayers);
@@ -5214,7 +5157,6 @@ describe("InfluenceAgent structured output mode", () => {
         question: "Vera, which vote do you take responsibility for?",
       }),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -5336,7 +5278,6 @@ describe("InfluenceAgent structured output mode", () => {
       ),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -5369,7 +5310,6 @@ describe("InfluenceAgent structured output mode", () => {
       makeRejectingOpenAIStub(requests),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -5395,7 +5335,6 @@ describe("InfluenceAgent structured output mode", () => {
         extraAuthority: "Mira committed to me.",
       })),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {
 
@@ -5484,7 +5423,6 @@ describe("InfluenceAgent structured output mode", () => {
       makeOpenAIStub(requests),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {
 
         providerExecutionHooks: {
@@ -5530,7 +5468,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       makeOpenAIStub([]),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {
 
@@ -5588,7 +5525,6 @@ describe("InfluenceAgent structured output mode", () => {
         makeOpenAIStub(requests),
         "gpt-5.6-luna",
         undefined,
-        undefined,
         {
 
           providerExecutionHooks: {
@@ -5615,7 +5551,6 @@ describe("InfluenceAgent structured output mode", () => {
         posture: null, tacticalNote: null, beliefUpdates: [],
       })),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -5656,7 +5591,6 @@ describe("InfluenceAgent structured output mode", () => {
       ]),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -5691,7 +5625,6 @@ describe("InfluenceAgent structured output mode", () => {
       })]),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -5722,7 +5655,6 @@ describe("InfluenceAgent structured output mode", () => {
         },
       ]),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -5758,7 +5690,6 @@ describe("InfluenceAgent structured output mode", () => {
       "strategic",
       primaryClient,
       primary.modelId,
-      undefined,
       undefined,
       {
         providerProfileId: "openai",
@@ -6223,7 +6154,6 @@ describe("U4 selective context recall rendering", () => {
       }),
       "google/gemma-4-26b-a4b-qat",
       undefined,
-      undefined,
       {  },
     );
     agent.onGameStart("game-1", [
@@ -6294,7 +6224,6 @@ describe("U4 selective context recall rendering", () => {
         beliefUpdates: [],
       }),
       "google/gemma-4-26b-a4b-qat",
-      undefined,
       undefined,
       {  },
     );
@@ -6716,7 +6645,7 @@ describe("final conversational dialogue driver", () => {
             ...speech, ...cue, noReply: false, recipientId: null, replyToContributionId: null,
             ...(phase !== Phase.LOBBY && phase !== Phase.PRE_VOTE_HUDDLE ? { gotoRoomId: null, gotoPlayerName: null } : {}),
           });
-          const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", client, model, undefined, undefined, {
+          const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", client, model, undefined, {
             privateTraceSink: (trace) => { traces.push(trace); },
           });
           agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -6917,7 +6846,7 @@ describe("Influence decision delivery boundary", () => {
     it(`replays an exact historical accepted shape without dispatch: ${JSON.stringify(value)}`, async () => {
       const requests: Array<Record<string, unknown>> = [];
       const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeOpenAIStub(requests),
-        "gpt-5-nano", undefined, undefined, { decisionContractVersion: 1,
+        "gpt-5-nano", undefined, { decisionContractVersion: 1,
           providerExecutionHooks: { onReadAccepted: () => ({ attemptId: "historical-vote", attemptOrdinal: 1,
             catalogId: "openai:gpt-5-nano", value }) },
         });
@@ -6939,7 +6868,7 @@ describe("Influence decision delivery boundary", () => {
     it(`rejects corrupted accepted v${version} without regenerating: ${JSON.stringify(value)}`, async () => {
       const requests: Array<Record<string, unknown>> = [];
       const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", makeOpenAIStub(requests),
-        "gpt-5-nano", undefined, undefined, { decisionContractVersion: version,
+        "gpt-5-nano", undefined, { decisionContractVersion: version,
           providerExecutionHooks: { onReadAccepted: () => ({ attemptId: "historical-vote", attemptOrdinal: 1,
             catalogId: "openai:gpt-5-nano", value }) },
         });
@@ -6951,7 +6880,7 @@ describe("Influence decision delivery boundary", () => {
   it("still requires current exact speech on fresh dispatch for historical games", async () => {
     const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic",
       makeToolOpenAIStub([], "cast_votes", { ...historicalThinkingVote, empower: "Mira" }),
-      "gpt-5-nano", undefined, undefined, { decisionContractVersion: 1, structuredCallMaxAttempts: 1 });
+      "gpt-5-nano", undefined, { decisionContractVersion: 1, structuredCallMaxAttempts: 1 });
     agent.onGameStart("game-1", makeContext().alivePlayers);
     await expect(agent.getVotes(makeContext())).rejects.toBeInstanceOf(ProviderAttemptError);
   });
@@ -6963,7 +6892,7 @@ describe("Influence decision delivery boundary", () => {
       makeToolSequenceOpenAIStub(requests, [
         { toolName: "cast_votes", args: { empower: "Mira", message: `<soft>${draft}</soft>`, posture: null, tacticalNote: null, beliefUpdates: [] } },
         { toolName: "cast_votes", args: { empower: "Mira", message: "Mira.", posture: null, tacticalNote: null, beliefUpdates: [] } },
-      ]), "gpt-5-nano", undefined, undefined, {
+      ]), "gpt-5-nano", undefined, {
         providerExecutionHooks: { onTerminal: record => { attempts.push(record); } },
       });
     agent.onGameStart("game-1", makeContext().alivePlayers);
@@ -6982,7 +6911,7 @@ describe("Influence decision delivery boundary", () => {
     it(`rejects invalid ballot speech before acceptance: ${JSON.stringify(extra)}`, async () => {
       const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic",
         makeToolOpenAIStub([], "cast_votes", { empower: "Mira", posture: null, tacticalNote: null, beliefUpdates: [], ...extra }),
-        "gpt-5-nano", undefined, undefined, { structuredCallMaxAttempts: 1 });
+        "gpt-5-nano", undefined, { structuredCallMaxAttempts: 1 });
       agent.onGameStart("game-1", makeContext().alivePlayers);
       await expect(agent.getVotes(makeContext())).rejects.toBeInstanceOf(ProviderAttemptError);
     });
@@ -6997,7 +6926,7 @@ it("keeps annotated jury speech private while accepting clean dialogue and think
     makeToolOpenAIStub(requests, "ask_jury_question", {
       target: "Mira", question: "<emphasis>Why</emphasis> should I trust you?",
       thinking: "<higher-pitch><higher-pitch>Check her promise.</higher-pitch></higher-pitch>",
-    }), "gpt-5-nano", undefined, undefined,
+    }), "gpt-5-nano", undefined,
     { structuredCallMaxAttempts: 1, providerExecutionHooks: { onTerminal: record => { records.push(record); } } });
   const ctx = makeContext(Phase.JURY_QUESTIONS);
   agent.onGameStart(ctx.gameId, ctx.alivePlayers);

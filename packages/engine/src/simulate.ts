@@ -431,6 +431,10 @@ import { HOUSE_CAST } from "./house-personas";
  * local CLI simulations remain uninterrupted-run artifacts unless an API path
  * is used.
  *
+ * To trace an Influence decision, start with agent/decisions/<phase> and
+ * agent/turn.ts. Compare the request, accepted attempt and private evidence
+ * in agent/provider.ts and agent/private-trace.ts. See agent/README.md.
+ *
  * Prompt-continuity validation should check the current-board contract in
  * player prompts, phase-specific format/endgame rules, typed recent decisions,
  * questions-only Judgment prompts for jurors, and legacy Council role-aware
@@ -930,7 +934,7 @@ function selectCast(
 
   return selected.map(({ name, personality, gender }) => {
     const id: UUID = randomUUID();
-    return new InfluenceAgent(id, name, personality, openai, modelRuntime.modelId, undefined, undefined, {
+    return new InfluenceAgent(id, name, personality, openai, modelRuntime.modelId, undefined, {
       gender,
       ...(openAIReasoningSummary && { openAIReasoningSummary }),
       providerProfileId: modelRuntime.providerProfileId,

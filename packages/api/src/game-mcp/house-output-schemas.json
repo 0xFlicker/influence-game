@@ -877,7 +877,7 @@
                   "viewerDecisionEvent": {
                     "anyOf": [
                       {
-                        "$ref": "#/definitions/ViewerDecisionEventBase<\"endgame.elimination_resolved\",{stage:\"reckoning\"|\"tribunal\"|\"judgment\"|null;votes:Record<string,string>;juryTiebreakerVotes:Record<string,string>;eliminatedId:string;}>"
+                        "$ref": "#/definitions/ViewerDecisionEventBase<\"endgame.elimination_resolved\",{stage:\"tribunal\"|\"reckoning\"|\"judgment\"|null;votes:Record<string,string>;juryTiebreakerVotes:Record<string,string>;eliminatedId:string;}>"
                       },
                       {
                         "$ref": "#/definitions/ViewerDecisionEventBase<\"jury.winner_determined\",{votes:Record<string,string>;winnerId:string;}>"
@@ -928,7 +928,7 @@
                         "$ref": "#/definitions/ViewerDecisionEventBase<\"format.two_names_plea_recorded\",{speakerId:string;ordinal:0|1;status:\"accepted\"|\"absent\";text:string|null;absenceReason:\"provider_unavailable\"|null;}>"
                       },
                       {
-                        "$ref": "#/definitions/ViewerDecisionEventBase<\"format.ballot_cast\",{formatId:\"save_or_eliminate\"|\"vote_bomb\"|\"safety_bounce\"|\"majority_elimination\"|\"even_votes\"|\"restricted_history\"|\"two_names\";voterId:string;targetId:string;polarity:\"eliminate\"|\"save\"|null;}>"
+                        "$ref": "#/definitions/ViewerDecisionEventBase<\"format.ballot_cast\",{formatId:\"save_or_eliminate\"|\"vote_bomb\"|\"safety_bounce\"|\"majority_elimination\"|\"even_votes\"|\"restricted_history\"|\"two_names\";voterId:string;targetId:string;polarity:\"save\"|\"eliminate\"|null;}>"
                       },
                       {
                         "$ref": "#/definitions/ViewerDecisionEventBase<\"format.ballot_forfeited\",{formatId:\"restricted_history\";voterId:string;reason:\"history_exhausted\";}>"
@@ -1077,7 +1077,7 @@
                 "viewerDecisionEvent": {
                   "anyOf": [
                     {
-                      "$ref": "#/definitions/ViewerDecisionEventBase<\"endgame.elimination_resolved\",{stage:\"reckoning\"|\"tribunal\"|\"judgment\"|null;votes:Record<string,string>;juryTiebreakerVotes:Record<string,string>;eliminatedId:string;}>"
+                      "$ref": "#/definitions/ViewerDecisionEventBase<\"endgame.elimination_resolved\",{stage:\"tribunal\"|\"reckoning\"|\"judgment\"|null;votes:Record<string,string>;juryTiebreakerVotes:Record<string,string>;eliminatedId:string;}>"
                     },
                     {
                       "$ref": "#/definitions/ViewerDecisionEventBase<\"jury.winner_determined\",{votes:Record<string,string>;winnerId:string;}>"
@@ -1128,7 +1128,7 @@
                       "$ref": "#/definitions/ViewerDecisionEventBase<\"format.two_names_plea_recorded\",{speakerId:string;ordinal:0|1;status:\"accepted\"|\"absent\";text:string|null;absenceReason:\"provider_unavailable\"|null;}>"
                     },
                     {
-                      "$ref": "#/definitions/ViewerDecisionEventBase<\"format.ballot_cast\",{formatId:\"save_or_eliminate\"|\"vote_bomb\"|\"safety_bounce\"|\"majority_elimination\"|\"even_votes\"|\"restricted_history\"|\"two_names\";voterId:string;targetId:string;polarity:\"eliminate\"|\"save\"|null;}>"
+                      "$ref": "#/definitions/ViewerDecisionEventBase<\"format.ballot_cast\",{formatId:\"save_or_eliminate\"|\"vote_bomb\"|\"safety_bounce\"|\"majority_elimination\"|\"even_votes\"|\"restricted_history\"|\"two_names\";voterId:string;targetId:string;polarity:\"save\"|\"eliminate\"|null;}>"
                     },
                     {
                       "$ref": "#/definitions/ViewerDecisionEventBase<\"format.ballot_forfeited\",{formatId:\"restricted_history\";voterId:string;reason:\"history_exhausted\";}>"
@@ -3137,7 +3137,7 @@
           "title"
         ]
       },
-      "ViewerDecisionEventBase<\"endgame.elimination_resolved\",{stage:\"reckoning\"|\"tribunal\"|\"judgment\"|null;votes:Record<string,string>;juryTiebreakerVotes:Record<string,string>;eliminatedId:string;}>": {
+      "ViewerDecisionEventBase<\"endgame.elimination_resolved\",{stage:\"tribunal\"|\"reckoning\"|\"judgment\"|null;votes:Record<string,string>;juryTiebreakerVotes:Record<string,string>;eliminatedId:string;}>": {
         "description": "Viewer-safe accepted decisions. This is deliberately narrower than a\ncanonical envelope: raw source pointers, visibility, producer evidence, and\ndecision/cognition metadata stay on the canonical event only.",
         "type": "object",
         "properties": {
@@ -5121,7 +5121,7 @@
           "type"
         ]
       },
-      "ViewerDecisionEventBase<\"format.ballot_cast\",{formatId:\"save_or_eliminate\"|\"vote_bomb\"|\"safety_bounce\"|\"majority_elimination\"|\"even_votes\"|\"restricted_history\"|\"two_names\";voterId:string;targetId:string;polarity:\"eliminate\"|\"save\"|null;}>": {
+      "ViewerDecisionEventBase<\"format.ballot_cast\",{formatId:\"save_or_eliminate\"|\"vote_bomb\"|\"safety_bounce\"|\"majority_elimination\"|\"even_votes\"|\"restricted_history\"|\"two_names\";voterId:string;targetId:string;polarity:\"save\"|\"eliminate\"|null;}>": {
         "description": "Viewer-safe accepted decisions. This is deliberately narrower than a\ncanonical envelope: raw source pointers, visibility, producer evidence, and\ndecision/cognition metadata stay on the canonical event only.",
         "type": "object",
         "properties": {

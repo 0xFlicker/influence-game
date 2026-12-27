@@ -19,6 +19,7 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { JsonValue } from "@influence/prompt-lab-protocol";
 import { InfluenceAgent } from "../agent";
+import { listInfluenceAgentSources } from "./engine-sources";
 import type { CanonicalGameEvent } from "../canonical-events";
 import { replayCanonicalEvents } from "../game-projection";
 import type {
@@ -60,7 +61,6 @@ import { estimateCost, OPENAI_FLEX_MODEL_PRICING } from "../token-tracker";
 
 const DEFAULT_CATALOG_ID = "openai:gpt-5.6-luna";
 const TARGET_FILES = [
-  "packages/engine/src/agent.ts",
   "packages/engine/src/house-interviewer.ts",
   "packages/engine/src/diary-room.ts",
   "packages/engine/src/phases/endgame.ts",
@@ -1032,11 +1032,9 @@ async function runScenarioSample(input: {
         input.clientConfig.client,
         input.config.modelId,
         undefined,
-        undefined,
         {
           ...commonOptions,
           promptCacheLineage: cacheIsolationNonce,
-          evaluationFailFast: true,
         },
       );
       agent.onGameStart(gameId, [
@@ -1127,7 +1125,10 @@ async function main(): Promise<void> {
   await mkdir(outputDir, { recursive: true, mode: 0o700 });
   await chmod(outputDir, 0o700);
   const runId = `${options.stage}-${new Date().toISOString().replaceAll(":", "-")}-${randomUUID()}`;
-  const targetFileHashes = await hashFiles(repoRoot, TARGET_FILES);
+  const targetFileHashes = await hashFiles(repoRoot, [
+    ...await listInfluenceAgentSources(repoRoot),
+    ...TARGET_FILES,
+  ]);
   const harnessFileHashes = await hashFiles(repoRoot, HARNESS_FILES);
   const run: ProviderScenarioPrivateRun = {
     version: 1,

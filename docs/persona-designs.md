@@ -166,30 +166,11 @@ Legend: 🔥 high drama, ⚡ natural conflict, 🤝 natural alliance, 👀 wary 
 
 ## Implementation Notes
 
-The prompts above are drop-in ready for `PERSONALITY_PROMPTS` and `ENDGAME_PERSONALITY_HINTS` in `src/agent.ts`. The `Personality` type union also needs four new entries:
-
-```typescript
-export type Personality =
-  | "honest"
-  | "strategic"
-  | "deceptive"
-  | "paranoid"
-  | "social"
-  | "aggressive"
-  | "loyalist"   // NEW
-  | "observer"   // NEW
-  | "diplomat"   // NEW
-  | "wildcard";  // NEW
-```
-
-And the cast factory can be expanded with suggested names:
-
-```typescript
-{ name: "Kael", personality: "loyalist" },
-{ name: "Echo", personality: "observer" },
-{ name: "Sage", personality: "diplomat" },
-{ name: "Jace", personality: "wildcard" },
-```
+The [personality module](../packages/engine/src/agent/prompts/personalities.ts)
+defines the `Personality` union, `PERSONALITY_PROMPTS` and
+`ENDGAME_PERSONALITY_HINTS`. The [House cast](../packages/engine/src/house-personas.ts)
+owns the named characters. Check both the opening and endgame prompts when
+changing a personality.
 
 ---
 

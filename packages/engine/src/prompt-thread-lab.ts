@@ -31,7 +31,7 @@ import {
   type CollectedMingleTurn,
   type MingleTurnExecutionRecord,
 } from "./mingle-turn-execution";
-import { providerProfileById } from "./model-catalog";
+import { MODEL_REASONING_POLICIES, PROVIDER_PROFILES } from "./model-catalog";
 import { parsePlayerContinuityCapsule } from "./player-continuity";
 import {
   prepareAgentPhaseContext,
@@ -300,8 +300,11 @@ export async function capturePromptThreadReplay(
 
   for (const actorId of validated.actorIds) {
     const roster = validated.roster.find((entry) => entry.id === actorId)!;
-    const profileId = providerProfileId(roster.providerProfileId);
-    const providerProfile = providerProfileById(profileId);
+    const providerProfile = Object.values(PROVIDER_PROFILES).find((profile) => profile.id === roster.providerProfileId);
+    const reasoningPolicy = MODEL_REASONING_POLICIES.find((policy) => policy === roster.reasoningPolicy);
+    if (!providerProfile || !reasoningPolicy) {
+      throw new Error(`Invalid prompt-thread provider profile or reasoning policy for actor ${actorId}`);
+    }
     const agent = new InfluenceAgent(
       roster.id,
       roster.name,
@@ -310,10 +313,9 @@ export async function capturePromptThreadReplay(
         ?? deterministicOpenAIStub(scriptsByActor.get(actorId) ?? []),
       generatedCell?.model ?? roster.model,
       roster.backstory,
-      undefined,
       {
-        providerProfileId: profileId,
-        reasoningPolicy: reasoningPolicy(roster.reasoningPolicy),
+        providerProfileId: providerProfile.id,
+        reasoningPolicy,
         ...(providerProfile.openAIReasoningSummary
           ? { openAIReasoningSummary: providerProfile.openAIReasoningSummary }
           : {}),
@@ -331,7 +333,6 @@ export async function capturePromptThreadReplay(
         ...(generatedCell
           ? {
               promptCacheLineage: generatedCell.promptCacheKey,
-              evaluationFailFast: true,
               structuredCallMaxAttempts: 1,
             }
           : {}),
@@ -1133,18 +1134,6 @@ function summarizeIntent(intent: MingleIntentAction) {
     seekPlayers: [...summary.seekPlayers],
     avoidPlayers: [...summary.avoidPlayers],
   };
-}
-
-function providerProfileId(value: string) {
-  return value as ConstructorParameters<typeof InfluenceAgent>[7] extends {
-    providerProfileId?: infer T;
-  } ? T : never;
-}
-
-function reasoningPolicy(value: string) {
-  return value as ConstructorParameters<typeof InfluenceAgent>[7] extends {
-    reasoningPolicy?: infer T;
-  } ? T : never;
 }
 
 function stringPair(value: unknown, label: string): [string, string] {
