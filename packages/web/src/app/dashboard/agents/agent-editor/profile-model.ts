@@ -17,6 +17,12 @@ export interface StrategyComparison {
   requireChange?: boolean;
 }
 
+export interface AgentSubmissionContext {
+  creationRequestId: string;
+  /** Recheck the editor owner after an awaited lookup, before dispatching the next mutation. */
+  assertAccount: () => void;
+}
+
 export interface AgentFormProps {
   publicPreview?: boolean;
   guided?: boolean;
@@ -29,7 +35,7 @@ export interface AgentFormProps {
   draftScope: string;
   onSubmit: (
     params: AgentProfileWriteParams,
-    context: { creationRequestId: string },
+    context: AgentSubmissionContext,
   ) => Promise<SavedAgent | void>;
   imageRequest?: string;
   ideaRequest?: string;

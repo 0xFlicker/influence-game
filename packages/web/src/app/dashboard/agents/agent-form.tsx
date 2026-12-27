@@ -1,6 +1,8 @@
 "use client";
 
 import type { AgentFormProps } from "./agent-editor/profile-model";
+import { AgentIssueNotice, agentIssue } from "./agent-issue";
+import { useEditorAccount, type EditorAccount } from "./agent-editor/use-editor-session";
 import { useEditorWorkspace } from "./agent-editor/use-editor-workspace";
 import { useEditorDraft } from "./agent-editor/use-editor-draft";
 import { useArtwork } from "./agent-editor/use-artwork";
@@ -22,7 +24,20 @@ export { mergeAgentDraft } from "./agent-editor/draft-model";
 
 /** Shared editor for public creation, signed-in edits, strategy reviews and entry artwork. */
 export function AgentForm(props: AgentFormProps) {
-  const workspace = useEditorWorkspace(props);
+  const account = useEditorAccount(props);
+  if (account.switchedAccount) {
+    return (
+      <AgentIssueNotice
+        issue={agentIssue("account_changed", "draft")}
+        onAction={() => window.location.reload()}
+      />
+    );
+  }
+  return <AgentEditor props={props} account={account} />;
+}
+
+function AgentEditor({ props, account }: { props: AgentFormProps; account: EditorAccount }) {
+  const workspace = useEditorWorkspace(props, account);
   const { profile, session, mode, jobs } = workspace;
   const draft = useEditorDraft(workspace);
   const artwork = useArtwork(workspace, draft);

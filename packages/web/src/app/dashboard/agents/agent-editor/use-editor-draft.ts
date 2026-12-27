@@ -24,6 +24,7 @@ export function useEditorDraft(workspace: EditorWorkspace) {
   // Retire only this tab's active draft pointers. Server receipts remain durable,
   // and the epoch prevents any outstanding request from applying a late result.
   function retireDraft() {
+    session.assertAccount();
     if (session.draftStorageKey) {
       // Keep the interruption fence if removing either recoverable pointer fails.
       for (const suffix of ["", ":visual-reference", ":interrupted"]) {

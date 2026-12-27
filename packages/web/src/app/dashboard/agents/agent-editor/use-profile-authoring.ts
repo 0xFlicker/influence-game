@@ -94,6 +94,7 @@ export function useProfileAuthoring(
     jobs.setProfileGenerating(true);
     setAiError(null);
     try {
+      session.assertAccount();
       const command = await apiFetch<CharacterEditCommand>("/api/agent-profiles/edit-assistant", {
         method: "POST",
         body: JSON.stringify({ context, message, history }),

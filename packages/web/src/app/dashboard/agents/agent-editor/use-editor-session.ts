@@ -1,6 +1,8 @@
 import { useCallback, useLayoutEffect, useRef, useState } from "react";
 import type { AgentCreationTraitId } from "@influence/engine/agent-creation-traits";
 import { useAuth } from "@/hooks/use-auth";
+import { captureSession } from "@/hooks/use-session-ready";
+import { expectedUserIdForToken, getAuthToken } from "@/lib/api/session";
 import { ApiError } from "@/lib/api";
 import { clearCampaignIdea } from "@/components/campaigns/season-one-entry";
 import type { VisualPrepassStatus } from "@/components/onboarding-signup-gate";
@@ -16,30 +18,63 @@ import { createRequestId } from "./draft-model";
 import type { AgentFormProps } from "./profile-model";
 
 export type EditorSession = ReturnType<typeof useEditorSession>;
+export type EditorAccount = ReturnType<typeof useEditorAccount>;
 
 /** A public creation may acquire its first account. It must never move to a second account. */
-export function useEditorSession({ publicPreview = false, initial, draftScope }: AgentFormProps) {
-  const { account, ready: authReady, authenticated, openCreateAccount } = useAuth();
+export function useEditorAccount({ publicPreview = false }: AgentFormProps) {
+  const { account, tokenClaims, ready: authReady, authenticated, openCreateAccount } = useAuth();
   const anonymous = publicPreview && !authenticated;
   const [firstAccount, setFirstAccount] = useState(account?.id ?? null);
   if (!firstAccount && account?.id) setFirstAccount(account.id);
+  // A refresh can temporarily clear the account while keeping the same bearer subject.
+  const currentOwner =
+    account?.id ??
+    (authenticated ? tokenClaims?.userId : null) ??
+    (firstAccount && !authReady ? expectedUserIdForToken(getAuthToken()) : null);
+  const switchedAccount = Boolean(firstAccount && currentOwner !== firstAccount);
   // A signed-in session with hydration still pending has no writable draft key.
   const draftOwner = firstAccount ?? (authReady && publicPreview && !authenticated ? "anonymous" : null);
   const activeOwner = useRef(draftOwner);
-  const switchedAccount = useRef(false);
+  const isCurrent = useRef<() => boolean>(() => false);
   useLayoutEffect(() => {
     activeOwner.current = draftOwner;
-    switchedAccount.current = Boolean(firstAccount && account?.id !== firstAccount);
-  }, [account?.id, draftOwner, firstAccount]);
-  const accountChanged = useCallback(() => switchedAccount.current, []);
+    // Shared credentials change before the browser delivers the cross-tab notification.
+    // Check the live bearer again at dispatch, including for an already queued write.
+    const session = firstAccount ? captureSession() : null;
+    isCurrent.current = () => {
+      if (switchedAccount) return false;
+      if (!session) return true;
+      return (!session.ownerId || session.ownerId === firstAccount) && session.isCurrent();
+    };
+  }, [draftOwner, firstAccount, switchedAccount]);
+  const accountChanged = useCallback(() => !isCurrent.current(), []);
   // An in-flight public prepass can finish after sign-in. Its callback still holds the public key.
   const canWriteDraft = useCallback(
-    () => activeOwner.current === draftOwner && !switchedAccount.current,
+    () => activeOwner.current === draftOwner && isCurrent.current(),
     [draftOwner],
   );
   const assertAccount = useCallback(() => {
     if (accountChanged()) throw new ApiError(409, "Your account changed.", "account_changed");
   }, [accountChanged]);
+  return {
+    accountId: account?.id,
+    authReady,
+    authenticated,
+    anonymous,
+    openCreateAccount,
+    switchedAccount,
+    accountChanged,
+    canWriteDraft,
+    assertAccount,
+    draftOwner,
+  };
+}
+
+export function useEditorSession(
+  { publicPreview = false, initial, draftScope }: AgentFormProps,
+  account: EditorAccount,
+) {
+  const { draftOwner, authenticated } = account;
   const anonymousDraftKey = agentEditorDraftKey("anonymous", draftScope);
   const draftStorageKey = draftOwner ? agentEditorDraftKey(draftOwner, draftScope) : null;
   const [initialPendingPostAuth] = useState(() =>
@@ -162,15 +197,7 @@ export function useEditorSession({ publicPreview = false, initial, draftScope }:
   }, []);
 
   return {
-    accountId: account?.id,
-    authReady,
-    authenticated,
-    anonymous,
-    openCreateAccount,
-    accountChanged,
-    canWriteDraft,
-    assertAccount,
-    draftOwner,
+    ...account,
     draftStorageKey,
     anonymousDraftKey,
     clearContinuation,

@@ -4,6 +4,7 @@ import { Window as HappyDOMWindow } from "happy-dom";
 import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
 import { AgentVoicePicker } from "../app/dashboard/agents/voice-audition-picker";
 import { AgentForm, mergeAgentDraft, type EditorSnapshot } from "../app/dashboard/agents/agent-form";
+import { editorTiming } from "../app/dashboard/agents/agent-editor/draft-model";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { ApiError, type SavedAgent, type AgentProfileWriteParams } from "../lib/api";
 
@@ -951,9 +952,14 @@ test("editing a legacy agent with a distinct cropped avatarUrl does not require 
   expect(view.queryByRole("button", { name: "Confirm headshot" })).toBeNull();
 });
 
+function sessionToken(subject: string, signature: string) {
+  const payload = Buffer.from(JSON.stringify({ sub: subject, exp: Math.floor(Date.now() / 1000) + 3600 }));
+  return `header.${payload.toString("base64url")}.${signature}`;
+}
+
 test("switching accounts while a recovery write is pending never submits or deletes the earlier owner's draft", async () => {
   domWindow.sessionStorage.removeItem(draftKey);
-  domWindow.localStorage.setItem("influence_session", "owner-session");
+  domWindow.localStorage.setItem("influence_session", sessionToken("user-1", "initial"));
   const pending = Promise.withResolvers<Response>();
   const methods: string[] = [];
   const submitted: AgentProfileWriteParams[] = [];
@@ -973,10 +979,10 @@ test("switching accounts while a recovery write is pending never submits or dele
 
   installEditorFixtures();
   const initial = agent();
-  const editor = (owner: string) => (
+  const editor = (owner: string | null) => (
     <InfluenceAuthContext.Provider
       value={
-        { ...auth, account: { id: owner }, authenticated: true, ready: true } as InfluenceAuthState
+        { ...auth, account: owner ? { id: owner } : null, authenticated: true, ready: Boolean(owner) } as InfluenceAuthState
       }
     >
       <AgentForm
@@ -1002,12 +1008,47 @@ test("switching accounts while a recovery write is pending never submits or dele
   const review = await view.findByRole("dialog", { name: "Review changes" });
   fireEvent.click(within(review).getByRole("button", { name: "Save" }));
   await waitFor(() => expect(methods).toContain("PUT"));
+  domWindow.localStorage.setItem("influence_session", sessionToken("user-1", "rotated"));
+  view.rerender(editor(null));
+  expect(view.getByRole("dialog", { name: "Review changes" })).toBe(review);
+  view.rerender(editor("user-1"));
+  expect(view.getByRole("dialog", { name: "Review changes" })).toBe(review);
   view.rerender(editor("user-2"));
+  expect(view.queryByLabelText("Agent name")).toBeNull();
+  expect(view.queryByRole("dialog", { name: "Review changes" })).toBeNull();
+  expect(view.container.textContent).not.toContain("Arden Vale");
   await act(async () => pending.resolve(Response.json({ version: "owner-one:2" })));
   await waitFor(() => expect(view.getByText("Your account changed.")).toBeTruthy());
   expect(submitted).toHaveLength(0);
   expect(methods).toEqual(["GET", "PUT"]);
   expect(JSON.parse(domWindow.sessionStorage.getItem(draftKey)!).current.name).toBe("Arden Vale");
+});
+
+test.each(["user-1", "user-2", null])("autosave checks the live credential before React sees a change (%s)", async (owner) => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", sessionToken("user-1", "initial"));
+  const writes: string[] = [];
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/drafts/")) {
+      if (init?.method === "PUT") {
+        writes.push(new Headers(init.headers).get("Authorization") ?? "");
+        return Response.json({ version: "saved:1" });
+      }
+      return Response.json(null);
+    }
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, async () => {}, false, {}, draftScope, true);
+  const input = view.getByLabelText("Agent name");
+  input.focus();
+  fireEvent.input(input, { target: { value: "Private edit" } });
+  fireEvent.keyUp(input, { key: "t" });
+  const replacement = owner ? sessionToken(owner, "rotated") : null;
+  if (replacement) domWindow.localStorage.setItem("influence_session", replacement);
+  else domWindow.localStorage.removeItem("influence_session");
+  await act(async () => new Promise((resolve) => setTimeout(resolve, editorTiming.autosaveMs + 50)));
+  expect(writes).toEqual(owner === "user-1" ? [`Bearer ${replacement}`] : []);
 });
 
 test("a late autosave acknowledgement cannot mark a newer edit as saved", async () => {

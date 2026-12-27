@@ -103,7 +103,7 @@ export function useVisualReveal(
     visualNote: string;
     precomputedVisualDesign?: string;
   }): Promise<boolean> {
-    if (!jobs.formMountedRef.current || jobs.discardInFlight.current) return false;
+    if (!jobs.isCurrentTurn(generationEpochRef.current)) return false;
     const epoch = ++generationEpochRef.current;
     const savedInput = {
       creationTraitIds: [...input.creationTraitIds],
@@ -180,6 +180,7 @@ export function useVisualReveal(
   }
 
   const resumeAfterAuth = useEffectEvent(() => {
+    if (session.accountChanged()) return;
     if (session.pendingRevealAfterAuth) {
       session.setPendingRevealAfterAuth(false);
       clearPendingPostAuthAction(draftScope);

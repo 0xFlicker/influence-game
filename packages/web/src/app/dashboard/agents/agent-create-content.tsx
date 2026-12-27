@@ -24,6 +24,7 @@ import { gameHref } from "@/lib/game-links";
 import { agentPreparationHref } from "@/lib/agent-entry";
 import { AgentIssueNotice, agentIssue } from "./agent-issue";
 import { AgentForm } from "./agent-form";
+import type { AgentSubmissionContext } from "./agent-editor/profile-model";
 import { AgentRosterLimitStage } from "./agent-roster-limit-stage";
 import { pinSeasonCreationTarget } from "./season-creation-target";
 import {
@@ -175,13 +176,14 @@ export function AgentCreateContent({
 
   async function handleCreate(
     params: AgentProfileWriteParams,
-    { creationRequestId }: { creationRequestId: string },
+    { creationRequestId, assertAccount }: AgentSubmissionContext,
   ) {
     if (flow === "join_game" && !gameId) throw new Error("Choose the game you want to join.");
     const targetSeasonId =
       flow === "daily_free"
         ? (seasonId ?? (await getFreeQueueStatus()).acceptingSeasonId)
         : undefined;
+    assertAccount();
     if (flow === "daily_free" && !targetSeasonId)
       throw new Error(
         "There is no accepting season. Your agent draft is retained.",
@@ -221,11 +223,13 @@ export function AgentCreateContent({
         agent = await getAgent(continuationAgentId);
       } catch (error) {
         if (!(error instanceof ApiError) || error.status !== 404) throw error;
+        assertAccount();
         createdAgentId.current = null;
         removeEditorStorage(continuationKey);
       }
     }
     agent ??= await getAgentByCreationRequestId(creationRequestId);
+    assertAccount();
 
     let createdNewAgent = false;
     if (agent) {
@@ -258,6 +262,7 @@ export function AgentCreateContent({
       agent = await createAgent(createParams);
       createdNewAgent = true;
     }
+    assertAccount();
     createBaseline.current = params;
     writeEditorStorage(baselineKey, JSON.stringify(params));
     createdAgentId.current = agent.id;

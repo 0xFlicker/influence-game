@@ -199,7 +199,7 @@ export function useSubmission(
       session.assertAccount();
       const saved = await onSubmit(
         { ...params, submissionId: draft.submission.current.id },
-        { creationRequestId: draft.creationRequestId },
+        { creationRequestId: draft.creationRequestId, assertAccount: session.assertAccount },
       );
       if (jobs.referenceRequest.current || (jobs.candidateImage && !suggested)) {
         const base = { ...snapshot };

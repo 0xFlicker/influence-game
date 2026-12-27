@@ -15,7 +15,7 @@ let dom: Window;
 let signupCalls: number;
 let paths: string[];
 let postBodies: Record<string, unknown>[];
-let signIn: () => void;
+let signIn: (accountId?: string | null) => void;
 const draftKey = "influence:agent-editor:4:anonymous:create:manage:none";
 const character = { name: "Mira Vale", personaKey: "diplomat", gender: "female", personality: "A warm diplomat who keeps receipts.",
   backstory: "An exiled ambassador.", strategyStyle: "Build trust.", performanceInstructions: "Quiet gestures.", visualDesign: "Blue coat.", werewolfStrategyStyle: "Test claims as village; bluff consistently as wolf.", introQuips: ["One", "Two", "Three"] };
@@ -62,10 +62,11 @@ function mount(ideaRequest?: string, options?: {
   function Harness() {
     const [authenticated, setAuthenticated] = useState(options?.initialAuthenticated ?? false);
     const [accountId, setAccountId] = useState(options?.initialAccountId === undefined ? "new-account" : options.initialAccountId);
-    signIn = () => {
-      dom.localStorage.setItem("influence_session", "test-session");
-      setAccountId("new-account");
-      setAuthenticated(true);
+    signIn = (nextAccount = "new-account") => {
+      if (nextAccount) dom.localStorage.setItem("influence_session", "test-session");
+      else dom.localStorage.removeItem("influence_session");
+      setAccountId(nextAccount);
+      setAuthenticated(Boolean(nextAccount));
     };
     const auth = {
       ready: true,
@@ -154,7 +155,7 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
   expect(dom.sessionStorage.getItem(`${draftKey}:visual-reference`)).toBeNull();
 });
 
-test("sign-in moves the live preview into the first account before saving private edits", async () => {
+test.each(["other-account", null])("sign-in moves the live preview into the first account and hides it on an account change (%s)", async (nextOwner) => {
   const baseFetch = globalThis.fetch;
   globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
     if (String(input).endsWith("/creation-turn")) {
@@ -182,6 +183,12 @@ test("sign-in moves the live preview into the first account before saving privat
   const key = agentEditorDraftKey("new-account", "create:manage:none");
   await waitFor(() => expect(dom.sessionStorage.getItem(key)).toContain("Private Name"), { timeout: 3000 });
   expect(JSON.parse(dom.sessionStorage.getItem(key)!).creationRequestId).toBe(original.creationRequestId);
+  expect(dom.sessionStorage.getItem(draftKey)).toBeNull();
+  await act(async () => signIn(nextOwner));
+  expect(view.getByText("Your account changed.")).toBeTruthy();
+  expect(view.queryByLabelText("Message the character assistant")).toBeNull();
+  expect(view.container.textContent).not.toContain("Private Name");
+  expect(dom.sessionStorage.getItem(key)).toContain("Private Name");
   expect(dom.sessionStorage.getItem(draftKey)).toBeNull();
   view.unmount();
 

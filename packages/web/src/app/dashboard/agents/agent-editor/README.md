@@ -49,7 +49,11 @@ read the same profile.
   preview keeps its creation ID when it moves to that first account. Store
   later edits and artwork pointers under the account key. Retire the original
   public copy after the local save succeeds, provided it is still unchanged.
-  Reject stale public writes and writes after an account switch.
+  Signing out or switching accounts unmounts the editor, including on the
+  public creation page. Keep the first owner's recovery copy under its key.
+  Call `assertAccount()` before a delayed mutation, including after any
+  awaited lookup. It checks live browser credentials before a cross-tab
+  notification reaches React and allows token rotation for the same owner.
 - Wait for recovery before issuing account mutations. Queue versioned writes
   and ignore stale acknowledgements in the UI.
 - A text edit and an image request may overlap. Each uses its own generation
