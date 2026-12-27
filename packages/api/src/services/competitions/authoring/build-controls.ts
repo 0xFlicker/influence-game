@@ -18,7 +18,7 @@ import {
 import {
   builds, DEFAULT_WORKSPACE_MINUTES, loadBuild, MAX_WORKSPACE_MINUTES, normalizePendingCriticRepairDigests, summarizeBuildRow,
 } from "./build-store";
-import { closeWorkspace, codexSessions, updateWorkspaceSpendLimit } from "./codex-client";
+import { closeWorkspace, codexSessions, requireCodexApiKey, updateWorkspaceSpendLimit } from "./codex-client";
 
 const activeStages = new Set(["designing", "specifying_tests", "authoring", "compiling", "checking", "interrupted"]);
 
@@ -139,14 +139,16 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
       throw new PuzzlerError("Invalid build budget.", 400);
     }
     const microusd = control.maxBuildCostUsd === null ? -1 : Math.round(control.maxBuildCostUsd * 1_000_000);
-    await upsertBuildRuntime(db, id, { maxBuildCostMicrousd: microusd });
     const workspaceId = runtime?.workspaceId ?? progress.codex?.id;
-    if (workspaceId && runtime?.workspaceStatus !== "closed" && runtime?.workspaceStatus !== "expired") {
+    const sessions = workspaceId && runtime?.workspaceStatus !== "closed" && runtime?.workspaceStatus !== "expired"
+      ? codexSessions() : null;
+    await upsertBuildRuntime(db, id, { maxBuildCostMicrousd: microusd });
+    if (workspaceId && sessions) {
       const remaining = control.maxBuildCostUsd === null
         ? null
         : Math.max(0.01, control.maxBuildCostUsd - Math.max(0, progress.estimatedCostUsd - (progress.codex?.accounted ?? 0)));
       try {
-        await updateWorkspaceSpendLimit(codexSessions(), workspaceId, remaining, AbortSignal.timeout(15_000));
+        await updateWorkspaceSpendLimit(sessions, workspaceId, remaining, AbortSignal.timeout(15_000));
       } catch {
         // Best-effort sync; worker will also enforce the updated budget on next turn.
       }
@@ -251,6 +253,7 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     }
     const workspaceId = runtime?.workspaceId ?? progress.codex?.id;
     if (workspaceId) {
+      requireCodexApiKey();
       await closeWorkspace(workspaceId);
     }
     if (progress.codex) {
@@ -310,6 +313,7 @@ export async function applyBuildControl(db: DrizzleDB, ownerId: string, id: stri
     );
   }
 
+  requireCodexApiKey();
   // Update budget on warm session if applicable
   if (progress.codex && control.maxBuildCostUsd !== undefined) {
     const remainingForSession = control.maxBuildCostUsd === null

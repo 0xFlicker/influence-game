@@ -21,7 +21,7 @@ import { eligibleBuilderModels, inferBuildSessionTitle, pickSessionNamingModel }
 import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upsertBuildRuntime } from "./build-runtime";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, normalizePendingCriticRepairDigests, owned, revisionChanges, type AuthoringPhase, type BuildCheckpoint, type BuildRow, type CriticGateStatus } from "./build-store";
-import { closeWorkspace } from "./codex-client";
+import { closeWorkspace, isCodexConfigured, MISSING_CODEX_KEY } from "./codex-client";
 import { editPresentationInSandbox, implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
 import { renderMomentSnapshotPng } from "../../puzzler/author-presentation";
 import { PresenterValidationError, registerPresentationEditRevision } from "../../puzzler/revisions";
@@ -704,6 +704,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
         signal.throwIfAborted();
         const { stage } = session.current();
         if (stage === "authoring") {
+          if (!isCodexConfigured()) return await session.stop(MISSING_CODEX_KEY);
           const resumeLater = await editPresentationInSandbox(db, session, state, signal);
           if (resumeLater) return;
         } else if (stage === "compiling" || stage === "checking") {
@@ -850,6 +851,10 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
       signal.throwIfAborted();
       const { stage } = session.current();
       const { diagnostic } = progress;
+      if ((stage === "designing" || stage === "specifying_tests" || stage === "authoring") && !isCodexConfigured()) {
+        await session.stop(MISSING_CODEX_KEY);
+        return;
+      }
       if (stage === "designing") {
         const proposal = progress.design && await readJson(progress.design);
         const task = designTask(input, base, diagnostic, proposal, reviewFindings);

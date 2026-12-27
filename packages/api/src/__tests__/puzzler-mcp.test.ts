@@ -24,6 +24,7 @@ import { setupTestDB } from "./test-utils";
 
 const env = {
   OPENAI_API_KEY: "fixture", WEB_BASE_URL: "http://localhost:3001",
+  OPENAI_PUZZLER_API_KEY: "puzzler-codex-fixture",
   HOUSE_GAME_LAUNCH_QUEUE_URL: "https://sqs.example.test/game-launch",
 };
 const prior = Object.fromEntries(Object.keys(env).map(key => [key,process.env[key]]));

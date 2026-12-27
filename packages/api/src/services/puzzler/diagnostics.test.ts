@@ -13,15 +13,18 @@ import { deferProviderGame } from "../provider-game-retry";
 import { storeJson, storeText } from "../payload-storage";
 import { setupTestDB } from "../../__tests__/test-utils";
 import { grantTestAuthority } from "../../__tests__/rbac-fixtures";
-import { interruptPuzzlerMatch } from "./failure";
+import { interruptPuzzlerMatch, sanitizedPuzzlerDiagnostic } from "./failure";
 import { claimPuzzler, persistNewPuzzlerMatch } from "./journal";
 import { startOperatorPuzzlerMatch } from "./operations";
 import { listPresentationRecordings } from "./recordings";
 import type { PuzzlerMatchDiagnostics } from "./diagnostics";
 
 const originalJwt = process.env.JWT_SECRET;
+const originalCodexKey = process.env.OPENAI_PUZZLER_API_KEY;
 afterEach(() => {
   setCloudJobTransportForTests(null);
+  if (originalCodexKey === undefined) delete process.env.OPENAI_PUZZLER_API_KEY;
+  else process.env.OPENAI_PUZZLER_API_KEY = originalCodexKey;
   if (originalJwt === undefined) delete process.env.JWT_SECRET;
   else process.env.JWT_SECRET = originalJwt;
 });
@@ -107,6 +110,10 @@ test("Puzzler diagnostics endpoint requires manage_competitions and exposes save
     estimatedCostMicrousd: 0,
   });
 
+  process.env.OPENAI_PUZZLER_API_KEY = "  test-codex-credential  ";
+  const diagnostic = sanitizedPuzzlerDiagnostic(new Error("Session failed with test-codex-credential"));
+  expect(diagnostic).toMatchObject({ message: "Session failed with [REDACTED]" });
+  expect(JSON.stringify(diagnostic)).not.toContain("test-codex-credential");
   const error = new SandboxPackageError("Competition package failed its runtime contract", {
     cause: new Error("Missing initial state field"),
     privateDiagnostics: { operation: "initialize", role: "rules", guestErrorMessage: "TypeError: seed is undefined" },
@@ -125,7 +132,7 @@ test("Puzzler diagnostics endpoint requires manage_competitions and exposes save
         gameId,
         ownerEpoch: "legacy-epoch",
         reason: "failure",
-        error: { name: "Error", message: "Legacy failure without context" },
+        error: { name: "Error", message: "Legacy failure without context test-codex-credential" },
       }),
       createdAt: new Date("2026-12-12T23:00:00.000Z"),
     },
@@ -192,7 +199,7 @@ test("Puzzler diagnostics endpoint requires manage_competitions and exposes save
     ownerEpoch: "legacy-epoch",
     context: null,
     evidenceUnavailable: false,
-    error: { name: "Error", message: "Legacy failure without context" },
+    error: { name: "Error", message: "Legacy failure without context [REDACTED]" },
   });
   expect(payload.failures[2]).toMatchObject({
     ownerEpoch: "corrupt-epoch",

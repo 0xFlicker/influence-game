@@ -2157,8 +2157,10 @@ describe("MCP OAuth routes", () => {
     expect(await db.select().from(schema.competitionBuilds)).toHaveLength(0);
     const originalFetch = globalThis.fetch;
     const previousKey = process.env.OPENAI_API_KEY;
+    const previousCodexKey = process.env.OPENAI_PUZZLER_API_KEY;
     try {
       process.env.OPENAI_API_KEY = "fixture";
+      process.env.OPENAI_PUZZLER_API_KEY = "puzzler-codex-fixture";
       const hosted = hostedTransport([updatedDraft(draft, "Token count")]);
       globalThis.fetch = Object.assign(async (url: Request | URL | string, options?: RequestInit) =>
         hosted.respond(url instanceof Request ? url : new Request(String(url), options)),
@@ -2170,6 +2172,7 @@ describe("MCP OAuth routes", () => {
     } finally {
       globalThis.fetch = originalFetch;
       restoreOptionalEnv("OPENAI_API_KEY", previousKey);
+      restoreOptionalEnv("OPENAI_PUZZLER_API_KEY", previousCodexKey);
     }
     expect((await call(reader, "list_puzzler_feedback", { versionRef })).result?.structuredContent).toMatchObject({ jobs: [{revisionId: "r1"}] });
     const preview = async (revisionId: string) => {

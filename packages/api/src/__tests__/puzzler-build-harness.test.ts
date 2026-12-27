@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { randomUUID } from "node:crypto";
 import { eq, sql } from "drizzle-orm";
 import { Hono } from "hono";
+import { getOpenAIAuthSource } from "@influence/engine/aws-oidc-auth";
 import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { createSessionToken, type AuthEnv } from "../middleware/auth.js";
@@ -28,13 +29,20 @@ import { setupTestDB } from "./test-utils.js";
 
 let db: DrizzleDB;
 let app: Hono<AuthEnv>;
-const prevKey = process.env.OPENAI_API_KEY;
-const prevJwt = process.env.JWT_SECRET;
+const testEnv = {
+  OPENAI_API_KEY: "test-openai-key",
+  OPENAI_PUZZLER_API_KEY: "puzzler-codex-fixture",
+  OPENAI_IDENTITY_PROVIDER_ID: "idp_fixture",
+  OPENAI_SERVICE_ACCOUNT_ID: "sa_fixture",
+  OPENAI_BASE_URL: "https://other-provider.invalid/v1",
+  JWT_SECRET: "puzzler-harness-test-secret",
+};
+const prior = Object.fromEntries(Object.keys(testEnv).map(key => [key, process.env[key]]));
+const originalFetch = globalThis.fetch;
 
 beforeEach(async () => {
   db = await setupTestDB();
-  process.env.OPENAI_API_KEY = "test-openai-key";
-  process.env.JWT_SECRET = "puzzler-harness-test-secret";
+  Object.assign(process.env, testEnv);
   setPayloadObjectStoreForTests(new MemoryPayloadStore());
   app = new Hono<AuthEnv>();
   app.route("/", createPuzzlerLibraryRoutes(db));
@@ -43,10 +51,11 @@ beforeEach(async () => {
 
 afterEach(() => {
   setPayloadObjectStoreForTests(testPayloadStore);
-  if (prevKey === undefined) delete process.env.OPENAI_API_KEY;
-  else process.env.OPENAI_API_KEY = prevKey;
-  if (prevJwt === undefined) delete process.env.JWT_SECRET;
-  else process.env.JWT_SECRET = prevJwt;
+  globalThis.fetch = originalFetch;
+  for (const [key, value] of Object.entries(prior)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
 });
 
 async function createOperatorHeaders(grant = true) {
@@ -156,6 +165,17 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
     });
 
     // 4. Live extend_time + update_budget + pause controls
+    expect(getOpenAIAuthSource()).toBe("aws-oidc-wif");
+    const sessionCalls: { method: string; url: string; usesPuzzlerKey: boolean }[] = [];
+    globalThis.fetch = Object.assign(async (input: Request | URL | string, init?: RequestInit) => {
+      const req = input instanceof Request ? input : new Request(String(input), init);
+      sessionCalls.push({
+        method: req.method,
+        url: req.url,
+        usesPuzzlerKey: req.headers.get("authorization") === `Bearer ${testEnv.OPENAI_PUZZLER_API_KEY}`,
+      });
+      return Response.json({ id: "sess_live_1", status: "idle" });
+    }, { preconnect: originalFetch.preconnect });
     const extRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
       method: "POST",
       headers: op.headers,
@@ -239,12 +259,35 @@ describe("Puzzler agentic build harness controls, telemetry, WIP resume, and rea
         diagnostic: "Presentation scene schema validation failed on presentation.ts",
       }),
     }).where(eq(builds.id, created.id));
+    // A gateway without the dedicated key must preserve the paused session and budget.
+    delete process.env.OPENAI_PUZZLER_API_KEY;
+    for (const control of [
+      { action: "update_budget", maxBuildCostUsd: 20 },
+      { action: "discard_workspace" },
+      { action: "continue" },
+    ]) {
+      const rejected = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
+        method: "POST", headers: op.headers, body: JSON.stringify(control),
+      });
+      expect(rejected.status).toBe(503);
+      expect(await rejected.text()).toContain("OPENAI_PUZZLER_API_KEY");
+    }
+    expect(await readBuildRuntime(db, created.id)).toMatchObject({
+      workspaceId: "sess_live_1", workspaceStatus: "warm_paused", maxBuildCostMicrousd: 12_500_000,
+    });
+    process.env.OPENAI_PUZZLER_API_KEY = testEnv.OPENAI_PUZZLER_API_KEY;
     const discardRes = await app.request(`/api/admin/puzzler/builds/${created.id}/controls`, {
       method: "POST",
       headers: op.headers,
       body: JSON.stringify({ action: "discard_workspace" }),
     });
     expect(discardRes.status).toBe(200);
+    expect(sessionCalls).toEqual(["POST", "GET", "DELETE"].map(method => ({
+      method,
+      url: "https://api.openai.com/v1/agents/sessions/sess_live_1",
+      usesPuzzlerKey: true,
+    })));
+    expect(getOpenAIAuthSource()).toBe("aws-oidc-wif");
     const [afterDiscardRow] = await db.select().from(builds).where(eq(builds.id, created.id));
     const afterDiscard = await loadBuild(afterDiscardRow!);
     expect(afterDiscard.progress.codex).toBeUndefined();

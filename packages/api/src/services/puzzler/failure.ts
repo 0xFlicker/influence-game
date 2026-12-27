@@ -70,10 +70,15 @@ function interruptionMessage(error: unknown): string {
   return "Execution interrupted. Accepted play and the unfinished opportunity are retained; review the saved diagnostics before resuming.";
 }
 
+export function puzzlerDiagnosticCredentials(): string[] {
+  return [
+    "OPENAI_API_KEY", "OPENAI_PUZZLER_API_KEY", "ANTHROPIC_API_KEY", "API_KAT_IMGNAI_KEY", "API_KAT_IMGNAI_SECRET",
+    "XAI_API_KEY", "META_MUSE_API_KEY", "GEMINI_API_KEY", "JWT_SECRET", "DATABASE_URL",
+  ].map(key => process.env[key]?.trim()).filter((value): value is string => Boolean(value));
+}
+
 export function sanitizedPuzzlerDiagnostic(error: unknown) {
-  const credentials = ["OPENAI_API_KEY", "ANTHROPIC_API_KEY", "API_KAT_IMGNAI_KEY", "API_KAT_IMGNAI_SECRET", "XAI_API_KEY", "META_MUSE_API_KEY", "GEMINI_API_KEY", "JWT_SECRET", "DATABASE_URL"]
-    .flatMap(key => process.env[key] ? [process.env[key]!] : []);
-  return sanitizeProviderEvidence(diagnostic(error), credentials);
+  return sanitizeProviderEvidence(diagnostic(error), puzzlerDiagnosticCredentials());
 }
 
 /** Retain private operational evidence before closing this owner; never manufacture a gameplay pass. */

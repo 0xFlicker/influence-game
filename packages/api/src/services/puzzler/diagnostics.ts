@@ -2,6 +2,7 @@ import { and, desc, eq } from "drizzle-orm";
 import { sanitizeProviderEvidence } from "@influence/engine";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson } from "../payload-storage";
+import { puzzlerDiagnosticCredentials } from "./failure";
 import { PuzzlerError, seatProviderRoutes } from "./journal";
 import { resolvePuzzlerGame } from "./operations";
 import type { PackageMatchInput, PuzzlerReasoningEffort } from "./package-runtime";
@@ -164,13 +165,6 @@ function normalizeContext(value: unknown): { stage?: string; slot?: string; acto
   return Object.keys(context).length > 0 ? context : null;
 }
 
-function envCredentials(): string[] {
-  return [
-    "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "API_KAT_IMGNAI_KEY", "API_KAT_IMGNAI_SECRET",
-    "XAI_API_KEY", "META_MUSE_API_KEY", "GEMINI_API_KEY", "JWT_SECRET", "DATABASE_URL",
-  ].flatMap(key => process.env[key] ? [process.env[key]!] : []);
-}
-
 /** Operator-only private diagnostics for a Puzzler match, tolerant of broken admission or storage payloads. */
 export async function readPuzzlerMatchDiagnostics(db: DrizzleDB, key: string): Promise<PuzzlerMatchDiagnostics> {
   const game = await resolvePuzzlerGame(db, key);
@@ -282,7 +276,7 @@ export async function readPuzzlerMatchDiagnostics(db: DrizzleDB, key: string): P
       .limit(1),
   ]);
 
-  const credentials = envCredentials();
+  const credentials = puzzlerDiagnosticCredentials();
   const failures: PuzzlerFailureDiagnostic[] = await Promise.all(failureRows.map(async row => {
     const createdAt = row.createdAt instanceof Date ? row.createdAt.toISOString() : String(row.createdAt);
     try {

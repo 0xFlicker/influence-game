@@ -22,6 +22,7 @@ import { setupTestDB } from "./test-utils";
 
 const testEnv = {
   JWT_SECRET: "puzzler-build-test", OPENAI_API_KEY: "fixture",
+  OPENAI_PUZZLER_API_KEY: "puzzler-codex-fixture",
   HOUSE_GAME_LAUNCH_QUEUE_URL: "https://sqs.example.test/game-launch",
 };
 const prior = Object.fromEntries(Object.keys(testEnv).map(key => [key, process.env[key]]));
@@ -141,10 +142,14 @@ async function setup(
   const criticCalls: ModelRequest[] = [];
   const sessionUpdates: { session: string; body: Record<string, unknown> }[] = [];
   const imageEdits: { url: string; prompt: string | null }[] = [];
+  const providerRequests: { path: string; hasExpectedAuth: boolean }[] = [];
   const criticQueue = [...(options.criticAnswers ?? [])];
   const pngB64 = await roomPngBase64();
   globalThis.fetch = Object.assign(async (input: Request | URL | string, init?: RequestInit) => {
     const req = input instanceof Request ? input : new Request(String(input), init);
+    const path = new URL(req.url).pathname;
+    const expectedKey = path.includes("/agents/sessions") ? testEnv.OPENAI_PUZZLER_API_KEY : testEnv.OPENAI_API_KEY;
+    providerRequests.push({ path, hasExpectedAuth: req.headers.get("authorization") === `Bearer ${expectedKey}` });
     if (req.url.includes("/v1/images/edits") || req.url.includes("/v1/images/generations")) {
       const form = req.headers.get("content-type")?.includes("multipart") ? await req.formData() : null;
       imageEdits.push({ url: req.url, prompt: form ? String(form.get("prompt") ?? "") : null });
@@ -240,8 +245,32 @@ async function setup(
   };
   const run = (id: string) => executeAsyncJob(db, { schema: "house.async-job.v1", kind: "puzzler_build", targetId: id }, { runtime: "fargate" });
   const read = async (id: string) => (await request("/builds/" + id)).json() as Promise<Build>;
-  return { db, owner, other, guest, request, create, run, read, calls, criticCalls, sessionUpdates, imageEdits, sent, hosted };
+  return { db, owner, other, guest, request, create, run, read, calls, criticCalls, sessionUpdates, imageEdits, sent, hosted, providerRequests };
 }
+
+test("the general provider credential alone cannot admit a new Codex build", async () => {
+  const { db, request, sent, providerRequests } = await setup();
+  expect(await (await request("/builds")).json()).toMatchObject({ available: true });
+  process.env.OPENAI_PUZZLER_API_KEY = "   ";
+  expect(await (await request("/builds")).json()).toMatchObject({ available: false });
+  const rejected = await request("/builds", idea);
+  expect(rejected.status).toBe(503);
+  expect(await rejected.text()).toContain("OPENAI_PUZZLER_API_KEY");
+  expect(await db.select().from(schema.competitionBuilds)).toHaveLength(0);
+  expect(sent).toHaveLength(0);
+  expect(providerRequests).toHaveLength(0);
+});
+
+test("a worker missing the Codex credential stops before spending on planning", async () => {
+  const { create, run, read, providerRequests } = await setup();
+  const { id } = await create(idea);
+  delete process.env.OPENAI_PUZZLER_API_KEY;
+  await run(id);
+  const stopped = await read(id);
+  expect(stopped).toMatchObject({ stage: "failed", attempt: 0, estimatedCostUsd: 0 });
+  expect(stopped.diagnostic).toContain("OPENAI_PUZZLER_API_KEY");
+  expect(providerRequests).toHaveLength(0);
+});
 
 test("Puzzler operators own their builds and can cancel them before a queued delivery", async () => {
   const { db, other, guest, request, create, run, calls, sent } = await setup();
@@ -618,7 +647,7 @@ test("4-role OpenAI 6+ builder routes via Option B sessions.update, runs critics
         : file,
     ),
   };
-  const { create, run, request, read, calls, criticCalls, sessionUpdates, imageEdits } = await setup(
+  const { create, run, request, read, calls, criticCalls, sessionUpdates, imageEdits, providerRequests } = await setup(
     [fixtureDesign, fixtureAudit],
     [engineDraft, polishedDraft, polishedDraftV2],
     {
@@ -683,6 +712,7 @@ test("4-role OpenAI 6+ builder routes via Option B sessions.update, runs critics
   expect(regen.versionDigest).toBe(finished.versionDigest!);
   expect(regen.rooms[0]?.id).toBe("main_arena");
   expect(regen.rooms[0]?.provenance.kind).toBe("generated");
+  expect(providerRequests.filter(req => !req.hasExpectedAuth)).toEqual([]);
 }, 90_000);
 
 test("rendering phase enforces bounded MAX_RENDER_ATTEMPTS and stops on repeated empty submissions", async () => {
