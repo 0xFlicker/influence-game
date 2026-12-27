@@ -651,93 +651,71 @@ describe("fetchAndFreezeProductionSelection & saveProductionSelectionFile", () =
     ).rejects.toThrow(/belongs to another game/);
   });
 
-  test("CLI entrypoint --help documents --fetch-selection and rejects invalid args", async () => {
-    const scriptPath = resolve(import.meta.dir, "../../scripts/export-house-replay.ts");
-    const helpProc = Bun.spawn(["bun", "run", scriptPath, "--help"], {
-      stdout: "pipe",
-      stderr: "pipe",
-    });
-    const helpOut = await new Response(helpProc.stdout).text();
-    expect(await helpProc.exited).toBe(0);
-    expect(helpOut).toContain("--fetch-selection");
-    expect(helpOut).toContain("--thinking off|on|smart");
-    expect(helpOut).toContain("--thinking-labels");
+  async function runExportCli(...args: string[]) {
+    const script = resolve(import.meta.dir, "../../scripts/export-house-replay.ts");
+    const proc = Bun.spawn([process.execPath, "run", script, ...args], { stdout: "pipe", stderr: "pipe" });
+    const [code, stdout, stderr] = await Promise.all([
+      proc.exited, new Response(proc.stdout).text(), new Response(proc.stderr).text(),
+    ]);
+    return { code, stdout, stderr };
+  }
 
-    const badProc = Bun.spawn(
-      ["bun", "run", scriptPath, "my-slug", "--output", join(tempDir, "out.mp4"), "--thinking", "smart"],
-      { stdout: "pipe", stderr: "pipe" },
+  test("CLI entrypoint --help documents --fetch-selection", async () => {
+    const { code, stdout } = await runExportCli("--help");
+    expect(code).toBe(0);
+    expect(stdout).toContain("--fetch-selection");
+    expect(stdout).toContain("--thinking off|on|smart");
+    expect(stdout).toContain("--thinking-labels");
+  });
+
+  test("CLI rejects smart thinking without --fetch-selection", async () => {
+    const { code, stderr } = await runExportCli("my-slug", "--output", join(tempDir, "out.mp4"), "--thinking", "smart");
+    expect(code).toBe(1);
+    expect(stderr).toContain("--thinking smart requires --fetch-selection");
+  });
+
+  test("CLI preserves an existing selection without --overwrite", async () => {
+    const existing = join(tempDir, "already-exists.json");
+    await writeFile(existing, "{}", "utf8");
+    const { code, stderr } = await runExportCli("my-slug", "--fetch-selection", existing);
+    expect(code).toBe(1);
+    expect(stderr).toContain("Selection output exists");
+    expect(await readFile(existing, "utf8")).toBe("{}");
+  });
+
+  // F-006. Give each real CLI invocation its own fixture and failure report.
+  test.each([
+    "nested-export.bundle/selection.json",
+    "nested-export.bundle/..cut.json",
+    "nested-export.bundle/..archive/selection.json",
+    "bundle-link/selection.json",
+    "nested-export.bundle/outward-link.json",
+    "bundle-link/outward-link.json",
+  ])("CLI rejects --overwrite inside the replay bundle at %s", async relativePath => {
+    const bundle = join(tempDir, "nested-export.bundle");
+    await mkdir(bundle);
+    await symlink(bundle, join(tempDir, "bundle-link"), "dir");
+    const external = join(tempDir, "external-selection.json");
+    await writeFile(external, "{}", "utf8");
+    await symlink(external, join(bundle, "outward-link.json"), "file");
+    const { code, stderr } = await runExportCli(
+      "my-slug", "--fetch-selection", join(tempDir, relativePath), "--output", join(tempDir, "nested-export.mp4"), "--overwrite",
     );
-    const badErr = await new Response(badProc.stderr).text();
-    expect(await badProc.exited).toBe(1);
-    expect(badErr).toContain("--thinking smart requires --fetch-selection");
+    expect(code).toBe(1);
+    expect(stderr).toContain("cannot be inside the replay .bundle directory");
+    expect(await readFile(external, "utf8")).toBe("{}");
+  });
 
-    const existingSelection = join(tempDir, "already-exists.json");
-    await writeFile(existingSelection, "{}", "utf8");
-    const existsProc = Bun.spawn(
-      ["bun", "run", scriptPath, "my-slug", "--fetch-selection", existingSelection],
-      { stdout: "pipe", stderr: "pipe" },
+  test("CLI rejects a dangling selection symlink into the replay bundle", async () => {
+    const bundle = join(tempDir, "nested-export.bundle");
+    await mkdir(bundle);
+    const dangling = join(tempDir, "dangling-inward.json");
+    await symlink(join(bundle, "new.json"), dangling, "file");
+    const { code, stderr } = await runExportCli(
+      "my-slug", "--fetch-selection", dangling, "--output", join(tempDir, "nested-export.mp4"), "--overwrite",
     );
-    const existsErr = await new Response(existsProc.stderr).text();
-    expect(await existsProc.exited).toBe(1);
-    expect(existsErr).toContain("Selection output exists");
-
-    // F-006: reject selection path inside the sibling .bundle directory even with --overwrite,
-    // including two-dot filenames (..cut.json, ..archive/selection.json) and symlinked parents
-    const outMp4 = join(tempDir, "nested-export.mp4");
-    const existingBundleDir = join(tempDir, "nested-export.bundle");
-    await mkdir(existingBundleDir, { recursive: true });
-    const symlinkParent = join(tempDir, "bundle-link");
-    await symlink(existingBundleDir, symlinkParent, "dir");
-    const externalTarget = join(tempDir, "external-selection.json");
-    await writeFile(externalTarget, "{}", "utf8");
-    const outwardLinkInBundle = join(existingBundleDir, "outward-link.json");
-    await symlink(externalTarget, outwardLinkInBundle, "file");
-    for (const nestedSelection of [
-      join(existingBundleDir, "selection.json"),
-      join(existingBundleDir, "..cut.json"),
-      join(existingBundleDir, "..archive", "selection.json"),
-      join(symlinkParent, "selection.json"),
-      outwardLinkInBundle,
-      join(symlinkParent, "outward-link.json"),
-    ]) {
-      const nestedProc = Bun.spawn(
-        [
-          "bun",
-          "run",
-          scriptPath,
-          "my-slug",
-          "--fetch-selection",
-          nestedSelection,
-          "--output",
-          outMp4,
-          "--overwrite",
-        ],
-        { stdout: "pipe", stderr: "pipe" },
-      );
-      const nestedErr = await new Response(nestedProc.stderr).text();
-      expect(await nestedProc.exited).toBe(1);
-      expect(nestedErr).toContain("cannot be inside the replay .bundle directory");
-    }
-
-    const danglingInwardLink = join(tempDir, "dangling-inward.json");
-    await symlink(join(existingBundleDir, "new.json"), danglingInwardLink, "file");
-    const danglingProc = Bun.spawn(
-      [
-        "bun",
-        "run",
-        scriptPath,
-        "my-slug",
-        "--fetch-selection",
-        danglingInwardLink,
-        "--output",
-        outMp4,
-        "--overwrite",
-      ],
-      { stdout: "pipe", stderr: "pipe" },
-    );
-    const danglingErr = await new Response(danglingProc.stderr).text();
-    expect(await danglingProc.exited).toBe(1);
-    expect(danglingErr).toContain("cannot be a dangling symlink");
+    expect(code).toBe(1);
+    expect(stderr).toContain("cannot be a dangling symlink");
   });
 
   test("F-002: bindPublishedRecordingsForSelection rejects ambiguous cues, speaker mismatch, text hash mismatch, and invalid duration", async () => {
