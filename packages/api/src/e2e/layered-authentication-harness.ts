@@ -105,6 +105,11 @@ async function main(): Promise<void> {
   const clerkVerifier = createInjectedClerkVerifier();
   const authDependencies = {
     managedAuthMode: "full" as const,
+    managedRateLimits: {
+      preVerification: 500,
+      postVerification: 500,
+      windowMs: 60_000,
+    },
     clerkVerifier,
     verifySignupHuman: async (token: string) => createHash("sha256").update(token).digest("hex"),
     checkModerationAvailable: async () => true,
