@@ -1,5 +1,7 @@
 # Production Batch rendering release
 
+> **Status (2026-12-27):** Production Batch rendering is live on AWS (`HouseRenderBatch-prod`), and W13 retirement of the legacy single-job direct-ECS renderer is complete: application and CDK teardown PRs merged, all six retired direct-ECS CloudFormation stacks (`HouseRender-{prod,staging}`, `HouseRender{Prod,Staging}IamBootstrap`, `HouseRender{Prod,Staging}WakeBinding`) are `DELETE_COMPLETE` (2026-12-21) with zero direct-ECS clusters remaining, and `HouseImageRetention` was pruned and deployed on 2026-12-27 (`falsefloor/infra#74`). The release sequence below is retained as historical rollout reference.
+
 Prepared 2026-11-03. This change selects AWS Batch for both production trailers
 and Studio exports. The activation follows the existing human-approved production
 release; preparing or merging infrastructure source does not run production jobs.

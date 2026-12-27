@@ -1,555 +1,155 @@
 # Influence Refactor Queue
 
-Use [The House to-do list](../TODO.md) for current work across the product. This file keeps the detailed evidence and stable R/W identifiers referenced by older plans. Dates below describe the original investigations.
+Use [The House to-do list](../TODO.md) for current work across the product. This file tracks concrete seams, promotion triggers, and validation paths for open refactors and watchlist items.
 
-## Completed — operator-mandated storage migration — 2026-10-16
-
-- Status: `closed` (rollout verified 2026-10-18). Local development, staging and production cutovers are complete. Staging converted all 33 columns and accounted for 105,651 references; production [workflow 39075295753](https://github.com/0xFlicker/linode-iac/actions/runs/39075295753) accepted release `9d50818a108465f0f76bf1333345c58464631be8` and passed canonical smoke. Historical pending-rollout wording in the runbooks is superseded by this deployment evidence.
-- The retrospective input ceiling was removed. Existing payloads now use the coordinated object-storage design; the temporary inline-storage exception is closed.
-- Operator correction: migrate the **whole storage surface in one coordinated cutover per environment**. Do not split retrospectives and images across separate deploys. The implementation covers all four binary columns and 29 document/evidence columns, including existing rows, accepted provider values, checkpoints, character revisions and pending evidence outboxes. See [inventory, commands, rollback and retention](deployment/private-payload-storage-cutover.md).
-- PostgreSQL retains relational authority, small operational state, object keys, hashes, byte lengths, versions, access controls and migration receipts. Reuse existing private/public bucket infrastructure. Upload and verify before reference commit; handle orphan objects and deletion/retention without exposing private content.
-- Required migration proof: inventory counts and bytes in every environment; resumable and idempotent copy; verified hashes/lengths; interrupted-upload and interrupted-cutover recovery; authenticated read parity; retrospective resume and replay/export parity; no dangling references; zero remaining binary bodies in PostgreSQL after cutover. Reclaim database space through an explicitly planned operational step. Closure includes existing-data migration, not just schemas/writers.
-- Evidence: `packages/api/src/db/schema.ts`, `services/visual-scene-store.ts`, `services/visual-render-journal.ts`, `services/visual-game-assets.ts`, `services/owner-learning-worker.ts`, `services/house-cut-worker.ts`, and `services/game-retrospective-inputs.ts`. The initial audit is source evidence, not measured production table/TOAST sizes.
-
-## HIGHEST PRIORITY — eliminate context-size game failures — 2026-10-16
-
-- Plan: [context-overflow adaptation](plans/2026-10-18-001-context-overflow-adaptation.md) (2026-10-18). Start with measured context contracts and durable retrospective adaptation, then cover live player and House calls. Keep mechanical action fields exact; evaluate lossy compaction of contextual history without claiming to identify every strategically required fact. Integrate adaptation with existing durable retry budgets and engine exhaustion/recovery handling; do not add a separate terminal policy.
-- Status: `closed` (2026-12-20 — operator confirmed steady context sizes with limits and vector search; PRs #528 and #530 also landed cache-preserving length-repair and in-place resume). Historical rollout note (2026-10-18): shared adaptation, actor/task-aware compaction, game/House builders and durable summary replay implemented. See [runtime contract and invocation inventory](context-adaptation.md). The [initial synthetic hosted evaluation](evaluations/2026-10-18-context-compaction.md) passed explicit probes on Luna/Muse; a Katana fallback evaluation and minimal GLM diagnostics are recorded in the report. Summary recommendations are not themselves a quality defect. [PR #201](https://github.com/0xFlicker/influence-game/pull/201) is included in the revision [verified active in staging and production](https://github.com/0xFlicker/influence-game/pull/374). **A game must NEVER fail or suspend solely because its context input is too large.**
-- Focused source audit (2026-10-18): no additional active gameplay input-size gate was found. Before implementation, `provider-execution.ts` classified context overflow as generic `request_error`; `retrospective-invocation.ts` submits the full frozen account. The implementation adds dedicated overflow classification and lossy compaction/adaptation with unchanged mechanical action contracts; summary quality requires evaluation. Larger-model fallback alone is not a guarantee. Owner Learning, House Cuts and cognitive-artifact capture limits are separate; the cognitive-artifact 256 KiB cap degrades evidence rather than suspending gameplay.
-- Preserve the rule against ALL application-side context input byte/token checks that directly fail, suspend, cancel or require repair of Influence or Werewolf games. Audit initialization, every decision phase, retrospectives, provider adapters/coordinator, fallback traversal and recovery. Include genuine provider context-overflow handling: adapt/summarize context and retry a valid request rather than exhausting identical oversized calls into suspension.
-- Replace every test asserting size-only failure with coverage proving continuation for large valid context, including Unicode, JSON escaping, long games, full rosters, growing prior statements and restart/resume. Preserve canonical outcome, accepted decisions, identity/privacy, required strategic information and stable accepted provider replay. Summaries are model context, never canonical state.
-- Completed retrospective slice removed the engine/writer/database 256 KiB guards and size-only preflight rejection. Shared provider adaptation now handles recognized overflow. No claim of universal provider success or lossless semantic compression is made.
-- Do not weaken exact output contracts, corruption checks, permissions, upload limits or bounded inspection pages under this requirement. Those are not context-input game-size gates.
-
-
-## Shared presentation-time scrubber — 2026-10-07
-
-- Status: `closed` for implementation and release. [PR #200](https://github.com/0xFlicker/influence-game/pull/200) is included in the [verified deployed revision](https://github.com/0xFlicker/influence-game/pull/374). Both watch players now seek a 30 fps elapsed-time timeline compiled with Studio’s shared timing compiler; Previous/Next retain cue semantics. Werewolf supplies full-history per-step durations and keys while fetching only the selected replay window. See [watch timeline contract](watch-timeline.md).
-- Use the replay exporter's shared presentation timing compiler for the Influence and Werewolf browser scrubber. Represent elapsed presentation time instead of equally spaced cue ordinals, including precise positions inside speech, thinking, camera moves, transformations and vote holds.
-- Preserve Previous/Next as meaningful cue stops on the same timeline, including every ballot and the completed tally. Canonical events remain game authority; shared links retain stable source/cue anchors rather than depending on mutable elapsed time.
-- When thinking preferences or timing change, rebuild timing while preserving the active cue and local position. For windowed Werewolf playback, supply a lightweight complete timing index without loading all scene assets; live games append available history without moving a paused viewer.
-- Current limits: dragging commits on release; optional thinking expands the duration when fetched. Explicit seeks retain immediate camera cuts. Six deterministic browser cases passed; full audio/export sampling parity remains outside this change.
-- Pictures and future recorded speech should seek from the same sampled position. Keep the current ambient-music seek policy explicit until browser audio transport is integrated; do not imply that replacing the slider alone synchronizes audio.
-- Validate both games with Visual Mode on and off, Mystery/Omniscient privacy, thinking on/off, paused/playing seeks, cross-window jumps, final tallies, live-tail growth, and frame/audio agreement with export sampling.
-- Seams: shared `watch-transport.tsx` and `watch-director.ts`, `use-werewolf-watch.ts`, `dramatic-replay-viewer.tsx`, and the local replay export timing compiler.
-
-Generated: 2026-06-21
-
-The September 7 audit covered R20, R23, R31 and R34. The [November 25 to-do list](../TODO.md) records the later review of open work and closures.
-
-Last format-kernel review follow-ups added: 2026-07-25
-
-Last continuity audit added: 2026-07-26
-
-Last watch-shell accessibility audit added: 2026-07-26
-
-Last live recovery regression added: 2026-08-04
-
-Last startup-listener recovery hardening added: 2026-08-19
-
-Last simulator variant cleanup added: 2026-08-14
-
-Last House summary cost architecture added: 2026-08-15
-
-Last CI test-discovery gap added: 2026-08-14
-
-Last production compact-strategy and producer-tooling audit added: 2026-08-19
-
-Last failed-provider evidence storage gap added: 2026-08-21
-
-Last synthetic no-response output gap added: 2026-08-21
-
-Last game provider-waterfall gap added: 2026-08-22
-
-Last producer narrative response-contract gap added: 2026-08-25
-
-Last model-output structure audit added: 2026-08-26
-
-Last Agent editor recovery and status work completed: 2026-08-28
-
-Inputs:
-
-- `docs/plans/**/*.md`
-- `docs/brainstorms/**/*.md`
-- `docs/ideation/**/*.html`
-- `docs/statefulness-plan.md`
-- `docs/solutions/**/*.md`
-
-Method: merge duplicate candidates across plans, brainstorms, ideation, statefulness notes, and solution docs; preserve concrete source evidence; remove already-landed/product-feature/process-only items; rank the remaining work by current product value.
-
-R35 and R36 track replay-sharing product follow-ups at the user’s request.
-
-Five-question gate:
-
-1. Is this still true?
-2. Is there a concrete code seam?
-3. Is there a validation path?
-4. Is it product-relevant now?
-5. Is it smaller than "rewrite the system"?
+> **History note (2026-12-27):** Closed historical entries—including `R1`–`R38`, `W2`, `W5`, `W11`, `W13` (retired single-job ECS renderer stacks deleted 2026-12-21; `HouseImageRetention` pruned and deployed via `falsefloor/infra#74` on 2026-12-27), `W18`, the October PostgreSQL-to-S3 storage migration, context-overflow adaptation, shared presentation-time scrubber, account RBAC `address_roles` removal, and PR 163 follow-ups—were pruned from this active queue on December 27, 2026. Their complete closure receipts remain preserved in Git history.
 
 Status legend:
 
-- `ready`: good candidate for near-term planning.
-- `implementation_complete/runtime_proof_pending`: implementation and automated proof landed; one explicit live validation gate remains before `closed`.
-- `implementation_complete/operator_rollout_pending`: implementation and automated proof landed; one explicit repository or operational configuration step remains before `closed`.
-- `future`: coherent, but should not be in the active queue unless the pain becomes visible.
-- `closed`: already implemented, superseded, or not a coherent current ask.
+- `ready`: good candidate for near-term execution.
+- `implementation_complete/operator_rollout_pending`: code and automated proof landed; an explicit operator rollout or teardown step remains.
+- `future`: coherent watchlist item; keep parked until its promotion trigger fires.
 
-## Ready Backlog
+---
 
-The [current list](../TODO.md) distinguishes implementation from remaining verification.
+## Active & Ready Backlog
 
-### R37. Render export preparation and worker startup performance
+### Weekly free-game EventBridge Scheduler cutover
 
-- Status: `closed` (2026-12-20).
-- Implemented:
-  1. **Zero repeated `row.input` S3 reads & batch direct S3 presigning:** added `BoundedLruCache`-backed `resolveProductionRenderMediaIndex`, `presignProductionRenderMedia`, and `readProductionRenderMediaByIndex` in [production-render-order.ts](../packages/api/src/services/production-render-order.ts); updated `claimRenderJob` in [render-jobs.ts](../packages/api/src/services/render-jobs.ts) to warm the media index and return batch-signed `mediaDownloads` directly on claim; updated `GET /api/internal/renders/:id/media` and added `POST /api/internal/renders/:id/media-urls` in [routes/render-jobs.ts](../packages/api/src/routes/render-jobs.ts) with strict out-of-cut `404` isolation; updated [worker-media-fetch.ts](../packages/web/src/lib/replay-export/worker-media-fetch.ts) to fetch presigned S3 URLs directly without forwarding `Authorization` and transparently fall back to `/api/internal/renders/:id/media` on `403`/non-media responses.
-  2. **Concurrent preparation reads & selective audio pruning:** `prepareRenderOrderJob` runs `validateProductionSelection` and `readAudioPublication` concurrently via `Promise.all` and prunes `audio.clips` strictly to `descriptor.momentIds` and pinned `versionId`s before persisting `row.input`.
-  3. **Lease fencing, Aurora-safe stale recovery, and non-blocking local handoff for `preparing`:** `prepareRenderOrderJob` atomically lease-fences `preparing` using existing `workerId`/`leaseHash`/`leaseExpiresAt`/`attempt` columns (resetting `attempt = 0` on transition to `uploading_inputs`/`queued`, releasing lease on abort, and failing closed after 3 attempts); `sweepStalePreparingRenderJobs` runs inside `dispatchRenderJobs` with bounded event-driven follow-ups in `async-job-runner.ts` (`render_dispatch`) and a single delayed safety-net wakeup on SQS admission (zero idle Aurora wakeups); local `dev:api` registers `startLocalRenderPrepareDispatcher` in [index.ts](../packages/api/src/index.ts) so `POST /render-orders` returns `202 preparing` immediately while preparing in the background.
-  4. **Bounded-concurrency worker caching & zero redundant `ffprobe` / double SHA-256:** added pure-TS `parseStaticImageDimensions` (PNG/JPEG/WebP, falling back to `ffprobe` for APNG/animated WebP/video) and `hasValidAudioContainerHeader` + `TrustedAudioMetadata` in [assets.ts](../packages/web/src/lib/replay-export/assets.ts), bounded-concurrency `ReplayAssets.prefetch(urls, 10)` across Influence/Werewolf/Puzzler in [prepare-selection.ts](../packages/web/src/lib/replay-export/prepare-selection.ts), `DEFAULT_AUDIO_CONCURRENCY = 10` in [generated-audio.ts](../packages/web/src/lib/replay-export/generated-audio.ts), cached hardlinking in `snapshotStageArt`, and skipped redundant disk self-rehash in [render-batch-job.ts](../packages/web/src/scripts/render-batch-job.ts) when `prepareSelectedReplay` built the manifest in-process (retaining full `ffprobe` for local uploads and full disk verification for pre-uploaded bundles).
-  5. **Pre-bundled / digest-cached Remotion `HouseReplay` & zero-copy hardlinked `serveUrl`:** added `computeHouseReplayBundleDigest`, `ensureHouseReplayBaseBundle`, and single-pass hardlink `linkTree` into `<serveUrl>` + `<serveUrl>/public` in [render.ts](../packages/web/src/lib/replay-export/render.ts), plus build-time [prebundle-house-replay.ts](../packages/web/src/scripts/prebundle-house-replay.ts) wired into [Dockerfile.render-worker](../Dockerfile.render-worker). Measured local bundle startup dropped from `4,326 ms` (cold webpack+Tailwind build) to `60 ms` (warm cache reuse, `72×` faster) with end-to-end 24-frame smoke render completing in `2.6s` (`114 ms` prepare).
-- Verification: `packages/api/src/__tests__/production-render-order.test.ts` (zero `row.input` S3 reads across batch `/media-urls` + `/media`, `404` out-of-cut isolation, duplicate SQS lease fence with zero orphan writes, `SIGKILL` stale-`preparing` requeue + fail-closed hold release, non-blocking local handoff, selective audio clip pruning), `packages/web/src/lib/replay-export/assets.test.ts`, `worker-media-fetch.test.ts`, `prepare-selection.test.ts`, `range-plumbing.test.ts`, and rendered Remotion MP4 smoke proof verified via `ffprobe` + extracted frame inspection.
+- Status: `implementation_complete/operator_rollout_pending` (cut over 2026-12-27; awaiting first Friday verification and legacy retirement).
+- Completed:
+  - Native `us-west-1` EventBridge Scheduler rules (`FreeGameDrawRule` / `FreeGameStartRule` invoking `house-job-worker-prod` via `/api/internal/lambda-sqs-events` with zero JWT or SSM secret) landed in `influence-game` and `falsefloor/infra`.
+  - On 2026-12-27, `falsefloor/infra#74` disabled both legacy `us-east-1` Terraform schedules (`house-free-game-draw`, `house-free-game-start`) via reviewed apply run `52151228141`, and `HouseCompute-prod` switched to `FreeGameScheduleState=ENABLED` (run `52151400272`).
+- Remaining operator steps (see `falsefloor/infra/docs/free-game-scheduler-cutover.md`):
+  1. Confirm the next Friday 17:00 / 18:00 `America/Denver` draw/start executes cleanly in `/house/compute/prod/job-worker` CloudWatch Logs.
+  2. Flip the `FreeGameScheduleState` CDK parameter default in `falsefloor/infra` to `ENABLED`.
+  3. Execute separately authorized operator Terraform retirement of `terraform-house-crons` (including `/house/crons/PROD_GAME_TOKEN` and `/house/crons/PROD_API_URL`) and revoke the legacy `schedule_free_game` service principal JWT.
 
-### R38. Unified single Tribunal visual scene, neutral no-table staging, and MCP scene-boundary metadata
+### W4. Shared auth-session event adapter
 
-- Status: `closed` (2026-12-20).
-- Implemented:
-  1. **Single Tribunal visual substrate per round:** removed post-accusation `"addressing"` role churn in [visual-game-runtime.ts](../packages/api/src/services/visual-game-runtime.ts), [visual-replay-production.ts](../packages/api/src/services/visual-replay-production.ts), and [visual-scene-plan.ts](../packages/engine/src/visual-scene-plan.ts) so new Tribunal rounds emit one unified `tribunal-arc` scene covering Lobby, Accusation, and Defense uniformly, while `orderedPlacementsByRoomSections` in `visual-scene-plan.ts` and persisted scene seeding in `visual-replay-production.ts` preserve historical `roomVersion: 1` two-scene Tribunal (`"address"` / `"listeners"`) rows and bindings identically.
-  2. **Neutral Tribunal art direction with no table:** bumped `VISUAL_ROOMS.tribunal` to `version: 2` in [visual-mode.ts](../packages/engine/src/visual-mode.ts) with calm matte charcoal plaster walls, subtle dark wood trim, single open 3-chair arc, and explicit no-table/no-doorway/no-window staging reinforced in [visual-game-assets.ts](../packages/api/src/services/visual-game-assets.ts) and [visual-scene-renderer.ts](../packages/api/src/services/visual-scene-renderer.ts).
-  3. **Disambiguated scene metadata in MCP:** added `boundarySequence` (signed integer to support negative Diary Room boundaries), `afterDialogueSequence`, `phase`, and `stage` to [production-scenes.ts](../packages/api/src/services/production-scenes.ts), [werewolf-production.ts](../packages/api/src/services/werewolf-production.ts), [production-media-contracts.ts](../packages/api/src/game-mcp/production-media-contracts.ts), and regenerated [house-output-schemas.json](../packages/api/src/game-mcp/house-output-schemas.json) without altering existing `previewHash` contracts.
-- Verification: `packages/engine/src/__tests__/visual-mode.test.ts`, `packages/engine/src/__tests__/visual-scene-plan.test.ts`, `packages/api/src/__tests__/visual-replay-production.test.ts` (new unified single-scene Tribunal + historical v1 two-scene Tribunal regression + MCP `list_production_scenes` / `read_production_scene` boundary/phase assertions), `packages/api/src/__tests__/diary-highlights.test.ts`, and `bun run mcp:schemas:check`.
+- Status: `ready` (promoted 2026-12-27).
+- Sources: [auth-session-coordinator.ts](../packages/web/src/lib/auth-session-coordinator.ts), [use-auth.ts](../packages/web/src/hooks/use-auth.ts), [api.ts](../packages/web/src/lib/api.ts).
+- Signal: W4 hit its promotion trigger during the December feature wave. Nineteen production web files now manually attach `window.addEventListener("auth:session-ready" | "auth:expired")`—including recent monetization, upgrade, watch-progress, CTA-rail, and Agent Brain surfaces (`production-upgrade-modal.tsx`, `use-can-upgrade-media.ts`, `house-next-action-provider.tsx`, `watch-progress.ts`, `watch-progress-context.tsx`, `agent-memory-notebook.tsx`, `house-access-landing.tsx`)—while `packages/web/src/lib/api.ts` (5,276 lines) still dispatches raw `CustomEvent`s independently of `auth-session-coordinator.ts`. Recent regression fixes (`zero-wake-shell-web.test.tsx` F-017 burst guard, `monetization-review-fixes.test.tsx` owner-drift/stale-balance checks) confirm this duplication causes real stale-state and redundant Aurora-wake bugs.
+- Concrete seam: route `api.ts` token/expiry transitions through `auth-session-coordinator.ts`, expose a single typed subscription/generation hook from `use-auth.ts` (with built-in owner-drift and burst-safe handling), migrate the 19 ad-hoc listeners, and split core auth/wake HTTP transport out of `packages/web/src/lib/api.ts` from domain REST clients.
+- Validation path: existing auth/session, zero-wake shell, watch-tracking, and monetization UI suites pass with zero direct `window.addEventListener("auth:...")` callers left outside the coordinator/adapter boundary.
 
-### R35. Share the current replay moment across House game players
+### Puzzler legacy renderer and exporter retirement
 
-- Status: `closed` (2026-12-20 — operator confirmed closure of remaining historical validation follow-ups).
-- Priority: **high** — explicit product request, 2026-10-02; retained after the W0 planning simplification.
-- Placement: focused follow-up immediately after common House routing (W0). Can be pulled into W0 if implementation proves small; do not wait for full Results, MCP, House Cuts or Production studio work.
-- Current evidence: shared **Share this moment** action, canonical Influence sequence links and audience-bound Werewolf cursor links are implemented with direct initial-window loading. See [implementation evidence](reviews/2026-10-02-house-game-entry-implementation.md).
-- Follow-up: Influence retains its existing past-end/nearest-cue sequence clamping. Review stricter unavailable-location behavior separately. Expand exact live-frontier/native-device-share and private authenticated UI roundtrip coverage; live and completed canonical Influence roundtrips pass. API access and deterministic clipboard/cancellation paths are covered. Historical Influence cues without canonical sequence anchors intentionally do not emit a guessed link.
-- Product outcome: from either player, choose **Share this moment** and send a House replay URL that opens at that contribution/action rather than the beginning. Copy-link and supported native sharing use one shared action; private links confer no access. Reuse the existing share/copy behavior in `postgame-media-player.tsx` where appropriate.
-- Implementation boundary: each game module supplies a typed stable source position for the active presented moment. Influence event sequence and Werewolf audience-local cursor must never be interchanged or derived from the transient cue-array index. The common player owns the action and feedback. Resolve the initial target before displaying/autoplaying the scene; preserve device preferences and avoid an initial flash of the beginning.
-- Audience and persistence: Werewolf links bind Mystery/Omniscient explicitly. Never default an ambiguous link into Omniscient or expose pack/thinking data to Mystery. Changing audience must not reuse the other audience's cursor. Links survive refresh and append-only live updates. Start with the selected contribution/action, not character-by-character speech progress or wall-clock timestamps. Opening a link uses permitted published media; exact historical image/version reproduction is a separate requirement, not a prerequisite.
-- Validation path: share/open round trips for both games from paused and playing states, later fetch windows, resolved votes and the live frontier; reject invalid/cross-audience locations; no future-fact flash on load; public links work signed out, private/hidden games remain protected. Browser tests must assert the actual opened moment and access boundary, not only the generated URL. Test clipboard/native-share failure feedback without modifying playback intent.
-- Relationship: W1 Results and W2 MCP consume this same moment-link contract once implemented. W4 cards can link to it; do not build independent URL schemes in those slices.
+- Status: `ready` (added 2026-12-27 from [Puzzler House presentation plan](plans/2026-12-15-001-feat-puzzler-house-presentation-and-reasoning-plan.md#44-retire-legacy-puzzler-renderer--clean-up-single-staging-game)).
+- Signal: `HouseReplay` ([index.tsx](../packages/web/src/remotion/house-replay/index.tsx), [frame.tsx](../packages/web/src/remotion/house-replay/frame.tsx)), `PuzzlerStage`, `audio-source.ts`, and `production-render-order.ts` already own Puzzler playback and Cloud Batch rendering, but the legacy standalone renderer/exporter files slated for deletion in Milestone 4.4 remain in the tree.
+- Concrete seam: remove [puzzler.ts](../packages/web/src/lib/replay-export/puzzler.ts), [export-puzzler.ts](../packages/web/src/scripts/export-puzzler.ts), [renderer-build.ts](../packages/api/src/services/puzzler/renderer-build.ts), [load-renderer.ts](../packages/web/src/components/games/puzzler/load-renderer.ts), [trusted-scene-renderer-entry.ts](../packages/web/src/components/games/puzzler/trusted-scene-renderer-entry.ts), and [puzzler-movie.tsx](../packages/web/src/components/games/puzzler/puzzler-movie.tsx), updating any remaining test/preview imports (e.g., `preview.ts`, `puzzler-access.test.tsx`).
+- Validation path: `bun run check`, `bun run test`, and `bun run test:postgres` pass with Puzzler playback, Studio preview, and Batch export routing exclusively through `HouseReplay`.
 
-### R5. Producer-visible decision fallback and repair ledger
+### Monetization Phase 3: scene-level upgrades and MP4 downloads
 
-- Status: `closed` (2026-12-11).
-- Implemented: added bounded `DecisionRepairRecord` / `recordDecisionRepair` in `packages/engine/src/engine-fallback.ts`, wired across `vote`, `council`, `power`, `endgame`, and `format-kernel` fallback paths via `GameRunnerOptions.onDecisionRepair`; persisted in `game_decision_repairs` (`0196_game_decision_repairs.sql`) with `(game_id, seed)` deduplication and 200-entry cap; surfaced through `readProducerDecisionRepairLedger`, `read_producer_game_analysis` (`developerEvidence.decisionRepairs`), and `GET /api/admin/games/:idOrSlug/decision-repairs` (merging historical canonical fallbacks as `canonical_fallback_only` without polluting player-facing canonical events). Verified in `packages/engine/src/__tests__/decision-repair-ledger.test.ts` and `packages/api/src/__tests__/decision-repair-ledger.test.ts`.
+- Status: `ready` (added 2026-12-27 from [monetization plan](plans/2026-12-11-001-feat-monetization-stripe-credits-plan.md#phase-3--scene-level-visual--audio-production--mp4-download-high-margin-viral-sink)).
+- Signal: The December 23 Game Master Pass & House Credits launch shipped whole-game Voice Audio and Illustrated Visuals upgrades in [production-upgrade.ts](../packages/api/src/services/production-upgrade.ts) and [production-upgrade-modal.tsx](../packages/web/src/components/billing/production-upgrade-modal.tsx), while scene/beat-range clip upgrades and user-facing downloadable MP4 exports remain unbuilt. R37's fast AWS Batch render startup makes affordable, shareable single-scene MP4 clips practical.
+- Concrete seam: extend `production-upgrade.ts`, `production-render-order.ts`, and `ProductionUpgradeModal` to select a scene or beat range on a completed Influence/Werewolf game, compute an exact upfront credit quote, reuse Studio's `Selected cut` + Batch H.264/audio render pipeline, and serve user-authorized presigned MP4 downloads with automatic credit refunds on exhausted failure.
+- Validation path: Postgres credit reservation/refund/isolation tests, Viewer ↔ Studio ↔ Export parity on scoped cuts, and authenticated MP4 download boundary tests.
 
-### R17. Watch-shell accessibility baseline
+### W16. Stateful application-intention URLs
 
-- Status: `closed` (2026-12-11).
-- Implemented: added `ArrowLeft`/`ArrowRight`/`Home`/`End` navigation, roving `tabIndex`, unique per-instance IDs, and `aria-controls`/`aria-labelledby`/`role="tabpanel"` linkage in `packages/web/src/components/watch/watch-inspector.tsx`, verified in `packages/web/src/__tests__/watch-inspector-a11y.test.tsx`.
+- Status: `ready` (narrow promotion 2026-12-27).
+- Sources: [billing.ts](../packages/api/src/routes/billing.ts), [agent-management-navigation.ts](../packages/web/src/app/dashboard/agents/agent-management-navigation.ts), [get-mcp/page.tsx](../packages/web/src/app/(site)/get-mcp/page.tsx).
+- Signal: Paid funnels are now live, yet only `/dashboard/agents/[id]/edit` and `/get-mcp` handle `returnTo`, while `/api/billing/checkout/*` redirects statically to `/billing?checkout=success|canceled`. Signed-out clicks on "Upgrade Replay", "Host Custom Game", or "Buy Credits" drop the user's in-progress game or lobby context.
+- Concrete seam: define a small allowlisted return-path + safe-intent contract (strictly same-origin allowlisted paths and typed intent IDs—never arbitrary serialized payloads, tokens, or secrets) shared across sign-in and Stripe Checkout `successUrl`/`cancelUrl`.
+- Validation path: reject open redirects and tampered return parameters; prove signed-out replay upgrade and custom-game checkout flows return to the originating page/dialog cleanly after auth and Stripe Checkout.
 
-### R30. Remove stale simulator variant aliases
+---
 
-- Status: `closed` (2026-12-20).
-- Implemented: removed `--variant` / `INFLUENCE_SIM_VARIANT`, `MINGLE_VARIANTS`, and `POWER_LOBBY_VARIANTS` from `packages/engine/src/simulate.ts` and `packages/engine/src/simulation-instrumentation.ts`, keeping standard format-kernel Lobby + Mingle gameplay as the default and explicitly rejecting both legacy `--variant` flags and the retired classic `--power-lobby-after-vote` / `INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE` option before provider work (since new simulations transition directly from `vote` to `format_menu`). Updated `packages/engine/package.json`, `DEVELOPMENT.md`, `docs/development-and-operations.md`, `docs/local-model-evaluation.md`, and `docs/reasoning-transcript-observability.md`.
-- Verification: `packages/engine/src/__tests__/simulate-config.test.ts` proves byte-for-byte default gameplay config equivalence and clear errors when legacy `--variant` / `INFLUENCE_SIM_VARIANT` or retired `--power-lobby-after-vote` / `INFLUENCE_SIM_POWER_LOBBY_AFTER_VOTE` options are passed.
-- Priority: **low**
-- Sources: `packages/engine/src/simulate.ts`, `packages/engine/src/__tests__/simulate-config.test.ts`, `docs/local-model-evaluation.md`, and the compact-decision-envelope one-game validation review on 2026-08-14.
-- Signal: simulator variants still describe Mingle as an experiment even though both `baseline` and `mingle` now resolve to the same current configuration: one Lobby message per player, three Mingle beats, and no post-vote Power Lobby. Selecting `mingle` changes the recorded label but not gameplay, while the remaining string matrix mixes that obsolete alias with still-distinct Power Lobby experiments. This makes production-like run recipes look more experimental and less reviewable than they are.
-- Concrete seam: `SimArgs.variant`, `INFLUENCE_SIM_VARIANT`, CLI parsing, `MINGLE_VARIANTS`, `POWER_LOBBY_VARIANTS`, `buildSimulationConfig()`, run metadata, simulator examples, and focused configuration tests.
-- Validation path: prove the normal simulator configuration remains byte-for-byte equivalent after cleanup; prove any retained Power Lobby experiment is selected through an explicit option; verify current runbooks no longer require `--variant mingle`; preserve historical batch metadata as historical evidence rather than a compatibility input.
-- Suggested slice: remove the semantically duplicate `mingle` alias and replace the combined variant-name matrix with explicit simulator options for any experiment that still has an owner. Keep the default path equal to current normal gameplay and do not introduce a feature flag into production game configuration.
-
-### R4. Private trace purge execution
-
-- Status: `closed` (2026-12-11).
-- Implemented: added 30-day default retention (`DEFAULT_PRIVATE_TRACE_RETENTION_DAYS = 30`, overridable via `PRIVATE_TRACE_RETENTION_DAYS`) for `debug` private traces and provider attempt evidence in `private-trace-writer.ts` and `provider-call-journal.ts`; added `deleteObject` to `private-trace-storage.ts`, fixed `expired` status reporting in `evidence-access.ts`, implemented audited fail-closed purge and explicit redaction (`purgeEligiblePrivateTraces`, `redactPrivateTraceManifest`) in `packages/api/src/services/private-trace-purge.ts` plus CLI `packages/api/src/scripts/purge-private-traces.ts` (`traces:purge`). Verified in `packages/api/src/__tests__/private-trace-purge.test.ts`.
 ## Future / Watchlist
 
 ### R19. Extract a lightweight simulation package above the engine
 
-- Status: `future` (audited November 25). The engine exposes explicit subpaths, but its package still owns the simulation CLI, artifact writing and local simulation MCP. The workspace has no separate simulation package.
-- Revisit when a consumer needs a browser-safe import it cannot use today, or when a concrete simulator change requires the split. [Engine exports and commands](../packages/engine/package.json) · [Simulator](../packages/engine/src/simulate.ts) · [Engine entry point](../packages/engine/src/index.ts)
+- Status: `future` (audited 2026-11-25). The engine exposes explicit subpaths, but still owns the simulation CLI, artifact writing, and local simulation MCP.
+- Promotion trigger: a consumer needs a browser-safe import it cannot use today, or a concrete simulator change requires the split.
+- Sources: [package.json](../packages/engine/package.json), [simulate.ts](../packages/engine/src/simulate.ts), [index.ts](../packages/engine/src/index.ts).
 
-### Dramatic thinking presentation (2026-10-08)
+### Dramatic thinking presentation
 
-- Implemented in the shared player and exporter: thinking-only close-up, soft face isolation, thought fade, and return before speech. Removed simultaneous bubbles and the order preference.
-- Timing and framing live in `thinking-timing.ts` and `thinking-focus.tsx`; full bodies, headshots, portrait rooms and verified visual scenes use them. Mystery remains excluded.
-- Future polish: richer lighting can build on the same sampled focus progress when a WebGL renderer is available. It is not required for the current vignette and subtle halo.
+- Status: `future` (polish only). Thinking-only close-up, soft face isolation, thought fade, and return before speech are shipped across the shared player and exporter (`thinking-timing.ts`, `thinking-focus.tsx`; Mystery remains excluded).
+- Promotion trigger: a product decision to add WebGL-backed lighting on top of the existing sampled focus progress.
 
-### D1. Additional multi-instance execution and observer scaling
+### D1. Serverless scaling, concurrency, and cold-start resilience
 
-- Status: `future`
-- Current resolution (2026-09-07): the original single-process premise is obsolete. Production now runs a dedicated game worker separately from the non-claiming gateway. Postgres game ownership, lease/fence enforcement, durable publications, gateway publication polling, and fenced release handoff are implemented. The first production conversion succeeded in run [34148346124](https://github.com/0xFlicker/linode-iac/actions/runs/34148346124).
-- Sources: `packages/api/src/services/game-execution-worker.ts`, `packages/api/src/services/game-publications.ts`, `docs/deployment/game-worker-operations.md`.
-- Remaining scope: capacity and failure proof for additional simultaneously serving gateways/workers; the successful initial deployment is not a multi-instance load or failure rehearsal.
-- Promotion trigger: measured capacity pressure or an actual requirement to add instances.
-- Validation path if promoted: concurrent worker contention, owner expiry, observer delivery through independent gateways, reconnect catch-up, and rollout behavior under load. Reuse existing Postgres ownership and durable publication authority; add another transport only for demonstrated need.
+- Status: `future` (updated 2026-12-27 to reflect shipped AWS scale-to-zero architecture).
+- Current state: Production runs fully scale-to-zero on AWS (`HouseApiGateway` / `HouseJobWorker` / `HouseWeb` Lambdas, single-game ARM64 Fargate `HouseGameWorker` tasks, `HouseWsApi` + `HouseWsConnections` / `HouseRateLimits` DynamoDB, Aurora PostgreSQL 17.4 Serverless v2 `MinCapacity=0`, and S3 public read projections; see [aws-serverless-compute-migration.md](deployment/aws-serverless-compute-migration.md)). The retired Linode single-worker topology is gone.
+- Remaining scope: high-concurrency load/failover rehearsal across simultaneous Fargate game workers, Lambda cold-start/Aurora wake thundering herds, and WebSocket fan-out under traffic spikes.
+- Promotion trigger: measured capacity pressure, wake-latency regressions, or concurrency ceiling hits in production.
 
 ### W1. GameWatchState summary repair scheduling
 
-- Status: `future`
-- Consolidates: plans C5, brainstorms B4, updated after code inspection.
-- Sources: `docs/plans/2026-06-20-003-feat-game-watch-state-summaries-plan.md:292-327`, `docs/brainstorms/2026-06-20-game-watch-state-summary-read-model-requirements.md:10-26`, `packages/api/src/services/game-watch-state-summary.ts:50-115`, `packages/api/src/services/game-watch-state-summary.ts:155-220`, `packages/api/src/routes/games.ts:202-232`
-- Signal: the durable summary table, refresh service, route batch read, lifecycle refresh, and backfill command already exist. The original list-performance problem is not a ready backlog item anymore.
-- Remaining possible gap: if lifecycle refresh fails, list reads detect missing/schema-stale rows but not current-schema rows behind the durable event head. The explicit operator-run backfill detects and repairs that drift; no background scheduler runs it automatically.
-- Promotion trigger: stale game-list rows become visible in real use, or production operations need automatic summary repair beyond the explicit backfill command.
-- Suggested slice if promoted: scheduled or deploy-time repair for summaries behind event head, plus tests that preserve "list route is not a replay worker."
+- Status: `future` (annotated 2026-12-27).
+- Sources: [game-watch-state-summary.ts](../packages/api/src/services/game-watch-state-summary.ts), [lambda-sqs-events.ts](../packages/api/src/routes/lambda-sqs-events.ts).
+- Signal: the durable summary table, refresh service, route batch read, lifecycle refresh, and explicit backfill CLI (`backfillGameWatchStateSummaries`) exist. List reads detect missing/schema-stale rows, but not current-schema rows behind the durable event head if a lifecycle refresh failed.
+- Promotion trigger: stale game-list rows become visible in production.
+- Suggested slice if promoted: piggyback a bounded drift check onto the existing single daily `09:05 UTC` Aurora maintenance sweep (`house.watch-state-flush` in `lambda-sqs-events.ts`) so repair adds zero extra Aurora wakeups while preserving "list route is not a replay worker."
 
 ### W3. Interrupted-game public replay materialization
 
 - Status: `future`
-- Consolidates: `docs/statefulness-plan.md` Phase 1.4.
-- Sources: `docs/statefulness-plan.md:159-171`, `docs/statefulness-plan.md:246-252`
-- Signal: supported checkpoints now persist a sanitized transcript replay and durable watermark, and resume seeds the in-memory transcript from that replay. Public transcript rows still materialize only at terminal completion or on the legacy non-owner failure path, so an unrecoverable interrupted game can lack a public partial replay.
-- Concrete seam: checkpoint transcript replay, transcript insertion, supported-resume completion, and suspended/unrecoverable game reads.
-- Promotion trigger: users need public replay access for suspended or unrecoverable games rather than only for resumed-to-completion games.
-- Suggested slice if promoted: materialize checkpoint-backed public transcript rows for explicitly terminal interrupted states. Do not duplicate rows during successful resume or market partial replay as game recovery.
-
-### W4. Shared auth-session event adapter
-
-- Status: `future`
-- Consolidates: ideation comment/TODO scan.
-- Sources: `docs/ideation/2026-06-21-refactoring-session-comments-todos-research-ideation.html:452-458`, `packages/web/src/lib/api.ts:38-84`, `packages/web/src/hooks/use-permissions.ts:118-119`
-- Signal: the old ESLint TODO is gone, but dashboard, profile, agent, queue, avatar, permissions, and game-viewer surfaces still duplicate `auth:session-ready` / `auth:expired` listener setup.
-- Concrete seam: shared auth/session hook or derived state helper, plus dashboard/profile/agent/game watcher listeners.
-- Promotion trigger: auth-state flashes, duplicated listener bugs, or active work in those web surfaces.
-- Suggested slice if promoted: centralize readiness/expiry subscription and derived session state behind one hook or adapter. Keep it UX-driven, not lint-churn-driven.
+- Sources: [statefulness-plan.md](statefulness-plan.md#L159-L171).
+- Signal: supported checkpoints persist sanitized transcript replay and resume seeds in-memory transcript from them, but public transcript rows materialize only at terminal completion (or legacy non-owner failure). An unrecoverable interrupted game can lack a public partial replay.
+- Promotion trigger: users need public replay access for suspended or unrecoverable games rather than only resumed-to-completion games.
 
 ### W6. Alliance huddle short-mode compression
 
 - Status: `future`
-- Consolidates: named-alliance brainstorm deferred short-mode rule.
-- Sources: `docs/ideation/2026-07-02-named-alliances-ideation.html:406-413`
-- Decision (2026-08-19): preserve House-scheduled huddles as the floor that lets an alliance coordinate. Reduce alliance formation/action volume through R22 before cutting huddle turns.
-- Signal: the current named-alliance rules keep the full-drama route and rely on existing token-maxing rules. The reviewed production game made `alliance-action`, not `alliance-huddle-turn`, the largest alliance-related cost family. A dedicated short-mode huddle design should wait until proposer gating lands and later games show which remaining huddles are expensive without adding strategy.
-- Concrete seam: alliance round cadence, House huddle scheduling, simulation token accounting, local model evaluation summaries.
-- Promotion trigger: after R22, named-alliance simulations show huddle windows themselves dominate token spend or make large-cast games drag.
-- Suggested slice if promoted: design a compressed alliance-huddle mode that preserves post-vote fallout and cuts optional private coordination first.
+- Signal: preserve House-scheduled huddles as the floor that lets an alliance coordinate (proposer gating via R22 already cut alliance-opportunity spend ~62%).
+- Promotion trigger: post-R22 games show huddle windows themselves dominate token spend or make large-cast games drag.
 
 ### W7. Cross-alliance membership and appearance guardrails
 
 - Status: `future`
-- Consolidates: named-alliance brainstorm deferred membership-cap rule.
-- Sources: `docs/ideation/2026-07-02-named-alliances-ideation.html:406`, `docs/ideation/2026-07-02-named-alliances-ideation.html:447-459`
-- Decision (2026-08-19): do not add House deletion, alliance-compliance rules, or hard membership caps. First use R22 to make proposer access scarce and continue using House huddle selection as the soft attention filter.
-- Signal: each alliance is already limited to two huddle sessions and each live member receives one turn per session. Overlapping alliances remain intentionally uncapped across the whole window, so repeated appearances could still crowd out other alliances after proposer gating reduces formation volume.
-- Concrete seam: alliance roster context, House huddle scheduling, huddle-seat budgets, prompt context budgeting, simulation diagnostics for multi-alliance agents.
-- Promotion trigger: after R22, agents still join too many alliances to reason coherently, repeat huddle appearances crowd out other scheduled alliances, or large overlapping alliances multiply speaking turns beyond the intended token budget.
-- Suggested slice if promoted: evaluate soft caps first, such as House fatigue penalties, per-window speaking appearance limits, huddle-seat budgets, or warning-only diagnostics before hard membership caps.
+- Signal: each alliance is capped at two huddle sessions and House huddle selection acts as a soft attention filter, while overlapping alliances remain uncapped.
+- Promotion trigger: agents join too many overlapping alliances to reason coherently or repeated huddle appearances crowd out other scheduled alliances. Evaluate soft caps/fatigue penalties before hard membership caps.
 
 ### W8. Universal-alliance resolution phase
 
 - Status: `future`
-- Consolidates: named-alliance brainstorm universal-alliance alternative.
-- Sources: `docs/ideation/2026-07-02-named-alliances-ideation.html:501-513`
-- Signal: v1 closes any alliance containing all alive players before huddle eligibility and lets agents handle the fallout inside Mingle I. A special resolution phase is heavier ceremony and should earn its keep.
-- Concrete seam: alliance lifecycle rules, Mingle I setup, House huddle scheduling, closed-alliance context.
-- Promotion trigger: automatic closure feels too abrupt in simulation transcripts, or agents repeatedly fail to convert universal alliances into smaller playable coalitions.
-- Suggested slice if promoted: add a bounded universal-alliance resolution moment with a max round count, then force close, fracture, or disband before the vote-facing Mingle I starts.
+- Signal: v1 automatically closes any alliance containing all alive players before huddle eligibility and lets agents handle fallout in Mingle I.
+- Promotion trigger: automatic closure feels too abrupt in transcripts or agents fail to convert universal alliances into playable coalitions.
 
 ### W9. Alliance-aware private vote reveal
 
 - Status: `future`
-- Consolidates: named-alliance vote-visibility question.
-- Sources: `docs/ideation/2026-07-02-named-alliances-ideation.html:406`, `docs/ideation/2026-07-02-named-alliances-ideation.html:537-545`
-- Signal: current rules keep votes public. Private votes or specialized alliance vote reveal phases could add deception, but they also risk hiding the post-vote social pressure that currently powers Mingle fallout.
-- Concrete seam: vote visibility rules, post-vote Mingle context, alliance receipts, public watch/replay surfaces.
-- Promotion trigger: public vote visibility makes alliances too deterministic or makes betrayal/fallout less dramatic than expected.
-- Suggested slice if promoted: design an alliance-aware vote reveal phase that preserves public spectacle while controlling when hidden coordination becomes known.
+- Signal: current rules keep votes public to drive post-vote Mingle pressure.
+- Promotion trigger: public vote visibility makes alliances too deterministic or reduces betrayal/fallout drama.
 
 ### W10. Post-vote alliance fracture and reaffirmation window
 
 - Status: `future`
-- Consolidates: named-alliance document-review finding about stale alliance status before Council.
-- Sources: `docs/plans/2026-07-02-002-feat-named-alliances-rules-plan.md`
-- Signal: v1 keeps alliance mutation inside Mingle I. Post-vote Mingle and pre-Council huddles can surface betrayal, repair, and dissent as social evidence, but they do not formally change alliance status before Council.
-- Concrete seam: post-vote Mingle, pre-Council huddle outcomes, alliance lifecycle states, huddle eligibility.
-- Promotion trigger: simulations show Council huddles repeatedly operating on stale active alliances after obvious public betrayals, making coordination less legible or less strategic.
-- Suggested slice if promoted: add a narrow existing-alliance-only consequence window where members may formally renounce, reaffirm, fracture, close, or dissolve without allowing new alliance formation.
+- Signal: v1 keeps alliance mutation inside Mingle I; post-vote Mingle and pre-Council huddles surface betrayal socially without formally mutating alliance status before Council.
+- Promotion trigger: Council huddles repeatedly operate on stale active alliances after obvious public betrayals.
 
 ### W12. Structured trial-alliance expiry
 
 - Status: `future`
-- Consolidates: named-alliance implementation review finding about trial timebox enforcement.
-- Sources: `docs/rules-page-content.md`, `docs/plans/2026-07-03-001-feat-named-alliances-implementation-plan.md`
-- Signal: v1 can activate a trial alliance when all required members consent, but the timebox is still social/textual. The engine should not guess expiry from arbitrary prose.
-- Concrete seam: alliance action schema, alliance proposal version terms, phase-boundary lifecycle refresh, huddle eligibility, rules copy.
-- Promotion trigger: simulations show trial alliances persisting past their stated boundary or agents using vague timeboxes that make active status misleading.
-- Suggested slice if promoted: replace free-form trial expiry with a structured boundary enum and archive trial alliances automatically at the named phase or round boundary.
-
-### W13. Postgame media scale-out and runtime portability
-
-- Status: `application and infra teardown PRs complete; operator AWS stack deletion pending` (2026-12-20). Application-side retirement landed in `influence-game` (removed `"existing"` targets, `"tailnet"` networking, `POSTGAME_MEDIA_WAKE_URL` wake loops, remote direct-ECS claim/control admission, and the legacy staging ECS proof harness while preserving local development rendering, AWS Batch dispatch, and read-only historical receipts), and the `falsefloor/infra` teardown PR removing the retired `HouseRender-{prod,staging}`, `HouseRenderIam-{prod,staging}`, and `HouseRenderWakeBinding-{prod,staging}` stacks, workflows, handlers, and IAM proposals (while retaining `HouseRenderPrerequisites-*`, ECR repositories, and Batch stacks) is implemented and verified credential-free. Remaining step: operator-authorized `aws cloudformation delete-stack` execution for the retired stacks. Earlier [local Docker](solutions/infrastructure/2026-11-02-batch-render-local-proof.md) and [browser/MCP](solutions/infrastructure/2026-11-02-studio-browser-mcp-orders.md) evidence remains useful; older rollout notes below are historical.
-- The [Batch rendering plan](plans/2026-11-01-001-feat-studio-cloud-exports.md) uses separate trailer and export queues with reserved trailer capacity. The single-concurrency renderer stays available through the rollback window.
-- Migration is included in that plan: persist target ownership, drain old claims and reconcile uncertain tasks, transfer queued work without regenerating inputs or changing artifact versions, and prevent old wakes from reclaiming migrated jobs. Preserve trailer public publication and Studio private outputs. No automatic target fallback or duplicate submission authority.
-- **Explicit follow-up PR: Remove the single-concurrency Fargate production renderer after Batch migration.** Open after both workloads pass Batch acceptance in staging and production and the agreed rollback window closes. Remove the old direct-ECS singleton controller, obsolete wake/release/handoff paths, dedicated credentials/IAM/cloud resources, configuration and associated production-only code/tests/docs. Coordinate infrastructure and host companion PRs as needed; do not leave cleanup indefinitely deferred.
-- Cleanup entry/exit gates: zero old queued assignments, leases, active/uncertain tasks, upload or tailnet-cleanup obligations; verified inventory of shared versus obsolete resources; Batch protected-capacity, render/publication/download and deploy/rollback proofs pass after removal. **Keep local development rendering and the local replay exporter**, shared render functions/assets/storage and Batch-required networking. Retain history, receipts, published media and routing/epoch evidence. Prove local rendering without AWS, and no enabled wake paths or orphan tasks for the retired controller. See the plan's explicit follow-up PR section for the full checklist.
-- Consolidates: former W13 queue infrastructure and W16 render-worker portability.
-- Existing execution seams: PostgreSQL-authoritative jobs with atomic wake outbox, authenticated wake retries and expired-lease repair, exact generation/digest claim admission, drain fencing and retired-epoch tombstones, finite remote batches/quiet exit. Active leases heartbeat, upload and finalize during drain. Preserve these guarantees across target handoff.
-- Repository ownership: [falsefloor/infra](https://github.com/falsefloor/infra) owns renderer AWS resources and deployment IAM; `influence-game` owns the worker/API contract; `linode-iac` owns host release handoff and rollback. The renderer keeps its immutable image in the existing three-image release family.
-- Production follow-up: check existing trailer and Studio export receipts against the release runbook. Verify any gaps in canary renders, reserved capacity under load, cancellation, retry, and release overlap or rollback before retiring the old controller.
-- Deferred: image generation/visual repair offload and gateway polling optimization. Rendering stays outside API/web request containers.
+- Signal: v1 trial alliance timeboxes are textual/social rather than machine-enforced.
+- Promotion trigger: trial alliances routinely persist past their stated boundary or agents use vague timeboxes that make active status misleading.
 
 ### W14. Postgame media version retention
 
 - Status: `future`
-- Signal: public trailer objects are immutable and do not expire; failed-attempt scratch files are deleted immediately, but old successfully published versions remain stored.
-- Promotion trigger: storage cost or producer confusion from retained prior versions becomes measurable.
-- Suggested slice if promoted: add an audited retention policy that preserves the current version and a bounded diagnostic history before deleting old immutable objects.
+- Signal: S3 lifecycle rules in `falsefloor/infra/infra/house-storage-stack.ts` already expire `game-assets-staging/` (7d) and `public-read-projections/v1/agents/art-cache/` (30d), while immutable published trailer versions are retained indefinitely.
+- Promotion trigger: S3 storage cost or producer confusion from retained prior trailer versions becomes measurable.
 
 ### W15. Trailer chapters and transcript panels
 
 - Status: `future`
-- Signal: cue metadata and VTT captions exist, while the public player intentionally uses native playback and captions only.
-- Promotion trigger: viewers need chapter navigation or a visible transcript to understand longer trailers.
-- Suggested slice if promoted: derive viewer-safe chapters from the existing cue contract without exposing internal cue IDs, worker diagnostics, or music filenames.
-
-### W16. Stateful application-intention URLs
-
-- Status: `future`
-- Consolidates: layered identity authentication scope boundary.
-- Sources: `docs/plans/2026-07-18-001-feat-layered-identity-authentication-plan.md`
-- Signal: ordinary authentication entry uses the application's existing redirect behavior. The MCP OAuth authorization page preserves its already-parsed request by keeping the page mounted and rendering authentication inline, but other interrupted application actions are not encoded into durable URLs and are not replayed after sign-in.
-- Concrete seam: route-owned return destinations, validated intention identifiers, authentication cancellation, and post-auth navigation.
-- Promotion trigger: users measurably abandon important actions because signing in returns them to a page without enough state to resume, or a new flow cannot preserve its request safely by remaining mounted.
-- Suggested slice if promoted: define a small allowlisted return/intention contract with expiry and tamper protection. Do not serialize arbitrary application state, OAuth secrets, provider tokens, or mutation payloads into URLs.
+- Signal: cue metadata and VTT captions exist while the public player uses native playback and captions only.
+- Promotion trigger: viewers need chapter navigation or a visible transcript for longer trailers.
 
 ### W17. Extract format decision surfaces from InfluenceAgent
 
-- Status: `future` (audited November 25). Vote Bomb, Majority Elimination, Even Votes and Restricted History all delegate sealed ballots to the same runner. Two Names shares tool builders and one target-decision path for replacement, ballot and tiebreak.
-- Format selection, Save or Eliminate and Safety Bounce still have distinct validation and fallback code in `InfluenceAgent`. Revisit extraction when a new format repeats one of those decisions. [Agent call sites](../packages/engine/src/agent.ts) · [Shared format surface](../packages/engine/src/formats/agent-surface.ts) · [Format integration tests](../packages/engine/src/__tests__/format-kernel-integration.test.ts)
+- Status: `future` (updated 2026-12-27).
+- Signal: Vote Bomb, Majority Elimination, Even Votes, and Restricted History share a sealed-ballot runner, and Two Names shares target-decision helpers, while Format selection, Save or Eliminate, and Safety Bounce still keep distinct code in [agent.ts](../packages/engine/src/agent.ts). More broadly, `agent.ts` has grown to 6,656 lines (`InfluenceAgent` alone is ~4,912 lines), alongside large single files in [agent-form.tsx](../packages/web/src/app/dashboard/agents/agent-form.tsx) (5,320 lines) and [public-read-projections.ts](../packages/api/src/services/public-read-projections.ts) (4,040 lines).
+- Promotion trigger: adding a new Influence format, modifying Agent Brain/continuity hooks in `agent.ts`, or doing feature work inside `agent-form.tsx` / public projections—extract cohesive domain modules opportunistically rather than via a big-bang rewrite.
 
 ### W19. Werewolf open vs. closed / semi-closed role setup visibility
 
 - Status: `future` (added 2026-12-03).
-- Sources: [agent.ts](../packages/engine/src/werewolf/agent.ts) (`resolveWerewolfRoleManifest`, `renderWerewolfRoleSetupSection`), [observation.ts](../packages/engine/src/werewolf/observation.ts) (`observeWerewolf`), [types.ts](../packages/engine/src/werewolf/types.ts) (`WerewolfConfig`), and [docs/werewolf.md](werewolf.md).
-- Signal: Werewolf matches currently run as an **Open Setup** where Block A (`## Frozen Match Role Setup (Public Rules Fact)`) tells every seat the exact frozen role counts and explicitly disabled roles (`0 — NOT IN THIS MATCH`) so agents neither assume disabled roles exist nor struggle to reason about claim space. In Mafia and Blood on the Clocktower, **Closed / Semi-Closed Setups**—where players know the candidate role pool (and optionally starting wolf count / parity rules) without knowing which exact village power roles rolled—create substantial bluffing headroom for wolves and enlarge the village's deduction space, especially once additional roles join the catalog.
-- Concrete seam: add a frozen `roleSetupVisibility: "open" | "closed"` (or `"semi_closed"`) setting on `WerewolfConfig`, surfaced at `/games/new` and `werewolf-lobbies.ts` / `werewolf-games.ts`, gated inside `observeWerewolf` so closed setups redact exact village role counts from contestant observations, `resolveWerewolfRoleManifest` / `renderWerewolfRoleSetupSection`, `WerewolfSeatToolBridge`, and Mystery spectator setup headers (while Omniscient spectator views and postgame retrospectives retain the true rolled roles).
-- Promotion trigger: new village/outcast roles expand the Werewolf role pool beyond Seer/Doctor/Hunter, or open-setup games make wolf fake-claims too mechanically constrained by instant counterclaim arithmetic.
-- Suggested slice if promoted: bump or version-gate observation serialization so existing durable `werewolf_turns.observationHash` rows stay unchanged; render candidate role pool rules instead of exact rolled counts in Block A and `Current Board Contract` when `closed`; and prove zero leakage of rolled/disabled village role counts across prompts, seat tools, and Mystery watch projections before `werewolf.completed`.
-
-## Closed / Removed
-
-### R8. Durable draft-avatar recovery ownership
-
-- Status: `closed` (retired; verified 2026-12-11).
-- Resolution: legacy Katana square avatar generation and `packages/api/src/services/avatar-generation.ts` were removed; `/api/agent-profiles/avatar-generations` returns `404` ([agent-profiles.test.ts](../packages/api/src/__tests__/agent-profiles.test.ts)), and [async-job-runner.ts](../packages/api/src/services/async-job-runner.ts) drains residual `avatar_generation` SQS envelopes as `avatar_generation_retired`. Current character creation uses durable artwork jobs ([agent-content-submissions.md](agent-content-submissions.md)).
-
-### R36. Open a shared Influence House Cut at the quoted exchange
-
-- Status: `closed` (2026-12-02).
-- Root cause: `influenceCutSource` only linked public dialogue when a canonical event carried a `transcript_entry` source pointer (endgame/judgment/retrospective formal speeches), leaving open-room Lobby/Introduction/farewell dialogue and format-kernel `decisionSpeech` (e.g., Round 5 Lobby entries 367–373 in `championship-c137cc10-ca78-4895-ab19-0d8b52132a96-7c70fef6-9b65-4f74-930f-13097dd88635`, Round 1 Lobby cuts in `neat-black-orb` and `keen-ochre-wolf`, and `format-tiebreak` decision speech in `neat-black-orb`) with `replayHref: null`. In addition, multiple Lobby speeches share the same `firstDurableEventSequence` and format-kernel `decisionSpeech` attaches to its canonical format cue rather than a standalone `classic:` cue.
-- Implemented:
-  - Engine: added `gameReplayMomentHref` in [game-links.ts](../packages/engine/src/game-links.ts) reusing R35's shared `/games/:slug/replay/:sequence?cue=...` contract; updated [influence-source.ts](../packages/engine/src/house-cuts/influence-source.ts) to resolve verified anchors from persisted canonical events and durable transcript rows (`transcript_entry` pointers, `formalSpeechCorrelationKey`, unique format-kernel attached `decisionSpeech` cues such as `:tiebreak`/`:bounce-pointer`/Two Names decisions, unique `format.two_names_plea_recorded` cues, and durable social/farewell `classic:<entrySequence>:done` cues backed by a verified `firstDurableEventSequence` in the canonical event log), returning `null` whenever no exact anchor can be verified. Added `hydrateInfluencePublicationReplayHrefs` in [publication.ts](../packages/engine/src/house-cuts/publication.ts) and `hasReplaySharePreferences` in [replay-share-state.ts](../packages/engine/src/replay-share-state.ts).
-  - API: passed `firstDurableEventSequence`, `safeContext`, `dialogueKind`, and `gameKernel` through [house-cut-source.ts](../packages/api/src/services/house-cut-source.ts); hydrated existing published public Influence cuts with `replayHref: null` on read in [house-cut-publication.ts](../packages/api/src/services/house-cut-publication.ts) (covering HTTP `/api/games/:id/cuts` and MCP `read_game_cuts`) without modifying stored publications, quotes, sourceRefs, historical unanchored fallbacks, visibility boundaries, or Werewolf cuts.
-  - Web: updated [use-replay-share.ts](../packages/web/src/components/watch/use-replay-share.ts), [dramatic-replay-viewer.tsx](../packages/web/src/app/games/[slug]/components/dramatic-replay-viewer.tsx), and [werewolf-viewer.tsx](../packages/web/src/components/games/werewolf/werewolf-viewer.tsx) so cue-only R35 moment links preserve saved device preferences while full **Share this moment** links retain frozen playback settings.
-- Verification: added regressions covering newly prepared cuts, existing published cuts resolved on read without storage mutation, historical unanchored cuts retaining full-replay fallback, visibility/audience boundaries, R35 share target validation, and actual `DramaticReplayViewer` landing on mid-Lobby and `format-tiebreak` exchanges in [house-cuts-editorial.test.ts](../packages/engine/src/__tests__/house-cuts-editorial.test.ts), [house-cuts-publication.test.ts](../packages/engine/src/__tests__/house-cuts-publication.test.ts), [house-share-target.test.ts](../packages/engine/src/__tests__/house-share-target.test.ts), [house-cut-source.test.ts](../packages/api/src/__tests__/house-cut-source.test.ts), [house-cut-worker.test.ts](../packages/api/src/__tests__/house-cut-worker.test.ts), [replay-sequence-deep-link.test.ts](../packages/web/src/__tests__/replay-sequence-deep-link.test.ts), and [house-highlights-page.test.tsx](../packages/web/src/__tests__/house-highlights-page.test.tsx). Verified `bun run check`, `bun run mcp:schemas:check`, `bun run test`, and `bun run test:postgres`.
-
-### W18. Reuse validated projections for compact and detailed game results
-
-- Status: `closed` (2026-12-01).
-- Implemented:
-  - Influence: added single-pass `replayCanonicalEventsWithRounds` / `replayPersistedGameProjection`, extended `buildRevealedRoundFacts` to reuse validated `latestProjection`, per-round snapshots (`roundProjection`), and pre-grouped `roundEvents` (with automatic fallback for non-monotonic round logs), and added `buildCompletedGameResultsSummary` and `buildCompletedGameResultsRound` so compact summary, selected-round, and link-availability reads never construct unneeded round facts, format recaps, or vote patterns. Updated `completed-game-results.ts`, `house-game-results.ts`, `discord-reads.ts`, `discord-announcement-context.ts`, `postgame-analysis.ts`, `public-watch-intelligence.ts`, and `game-mcp/read-model.ts` (also removing the duplicate `games` table lookup on Influence results).
-  - Werewolf: added single-pass `replayWerewolfForResults`, `buildWerewolfResultsSummary`, and `buildWerewolfResultsDay` preserving v7–v14 reducers and omniscient cursor progression while eliminating the double replay in `house-game-results.ts`, avoiding `projectWerewolfEntry` cloning during results walks, and skipping full night/vote payload clones on compact summary, unrelated-day, and availability reads.
-- Measured before/after (50 iterations, median, provider-free local Bun benchmark):
-  - 12-player Influence format (214 events, 11 rounds): full results `1.049ms -> 0.228ms` (4.6x), Discord summary `0.949ms -> 0.061ms` (15.6x), Discord round-5 `0.878ms -> 0.062ms` (14.2x), link availability `1.049ms -> 0.043ms` (24.4x).
-  - 12-player Influence classic (198 events, 11 rounds): full results `0.930ms -> 0.142ms` (6.5x), Discord summary `0.846ms -> 0.054ms` (15.7x), Discord round-5 `0.789ms -> 0.051ms` (15.5x).
-  - 8-player Werewolf v14 (92 events): full/summary/day `9.452ms -> 4.593ms` (~2.06x).
-  - 8-player Werewolf v8 (48 events): full/summary/day `2.352ms -> 1.162ms` (~2.02x).
-- Verification: added 12-player format/classic and 8-player v8/v13–v14 parity tests, degraded/corrupt/denied-access assertions, and paginated multi-entry Werewolf Discord detail tests in [completed-game-results.test.ts](../packages/engine/src/__tests__/completed-game-results.test.ts), [werewolf-results.test.ts](../packages/engine/src/__tests__/werewolf-results.test.ts), and [house-game-results.test.ts](../packages/api/src/__tests__/house-game-results.test.ts). Verified `bun run check`, `bun run mcp:schemas:check`, `bun run test`, and `bun run test:postgres`.
-
-### R34. Normalize literal null only for nullable structured response fields
-
-- Status: `closed` (November 25). [PR #137](https://github.com/0xFlicker/influence-game/pull/137) shipped schema-aware normalization. The original Mingle case with `gotoPlayerName: "null"` passed through the current decision path and returned JSON null. Owner Learning accepted nullable values from both decoded objects and text while preserving the raw response.
-- Local regressions also cover nested nullable fields, required prose, case and whitespace variants, semantic validation, strict replay, and reserved profile names. The September name audit found zero conflicting profiles or historical seats on staging and production. The November review retired the request to find another naturally occurring example in deployed traffic. [Schema tests](../packages/engine/src/__tests__/structured-output.test.ts) · [Transport tests](../packages/engine/src/__tests__/provider-adapters.test.ts) · [Owner Learning tests](../packages/api/src/__tests__/owner-learning-worker.test.ts)
-
-### R27. Complete failed-provider request evidence for producer debugging
-
-- Status: `closed` (verified November 25). The transport captures the submitted request, response body and status, safe headers and available provider request ID. Local simulations save attempts in the per-game artifact. API games retain them in private evidence storage. Producers can page through the evidence for a game with producer scope and role. Credentials are scrubbed before persistence.
-- Verification covered a rejected HTTP request, recovered and exhausted rate limits, local artifact persistence, durable evidence reconciliation and the producer read path. [Transport tests](../packages/engine/src/__tests__/provider-execution.test.ts) · [Simulator journal](../packages/engine/src/__tests__/simulate-provider-journal.test.ts) · [API journal](../packages/api/src/services/provider-call-journal.test.ts) · [Producer access and reads](../packages/api/src/__tests__/production-game-mcp-server.test.ts)
-
-### R28. Eliminate synthetic `[No response]` gameplay outputs
-
-- Status: `closed` (verified November 25). No package TypeScript source contains the old placeholder. On output exhaustion the owning phase can omit optional speech or choose a legal fallback with engine provenance. When all routes are unavailable the coordinator defers the call. Owner cancellation propagates. Failed calls do not become contestant dialogue.
-- Verification covered missing optional dialogue, a required vote with fallback provenance, malformed House output, cancellation versus timeout, and safe replay of an unavailable API turn. [Engine behavior](../packages/engine/src/__tests__/game-engine.test.ts) · [House output](../packages/engine/src/__tests__/house-interviewer-structured-output.test.ts) · [Durable API turn](../packages/api/src/__tests__/game-turn-commit.test.ts) · [Current routing policy](model-routing.md)
-
-### R29. Game-sealed provider fallback manifest
-
-- Status: `closed` (verified November 25). Games freeze the configured model routes. A refusal can advance to the next entry, the next logical call starts at primary, and the journal reuses accepted results after restart. Fallback budgets are enforced at dispatch. The original August model list was superseded by the current routing policy.
-- Verification covered primary success without fallback, ordered failover, concurrent reservations for the last fallback call, replay without redispatch, and API preservation of explicit and historical routes. [Original rollout](https://github.com/0xFlicker/influence-game/pull/120) · [Coordinator tests](../packages/engine/src/__tests__/provider-execution.test.ts) · [API routing tests](../packages/api/src/services/game-model-routing.test.ts) · [Current route contract](model-routing.md)
-
-### R31. Make producer match narrative satisfy its declared response schema
-
-- Status: `closed` (PR #135 merged; staging runtime proof completed 2026-09-07)
-- Priority: **high**
-- Sources: authenticated production evaluation of completed current-meta game `dead-fawn-ice` on 2026-08-25; `packages/api/src/services/match-narrative-compact-v2.ts`, `packages/api/src/services/match-narrative-read-model.ts`, `packages/api/src/game-mcp/contracts.ts`, and the production Game MCP read-model/server tests.
-- Signal: `read_producer_match_narrative` failed before returning the completed game's all-seat narrative with `match narrative result.limitations is required`. The read model computed an empty limitations collection, but the compact v2 encoder omitted the field while the exposed result contract required it. Lower-level producer traces and cognitive artifacts remained readable, but that workaround defeats the intended one-shot grouped narrative surface and blocks its accepted/rejected strategy review.
-- Pre-fix source confirmation (2026-09-07): `encodeCompactV2Page` omits empty `limitations`; the published v2 schema permits omission, while `assertMatchNarrativePageResult` requires `limitations`, `access`, and `filters` without distinguishing versions. `matchNarrativeContent` invokes that assertion before returning MCP content. Reconcile encoder, published schema, and runtime validator together; audit all compact optional fields, not just the first reported error. This audit did not repeat the authenticated production read.
-- Required direction: make the compact v2 encoder and the declared MCP result contract agree. Successful narrative pages must return an explicit `limitations: []` when there are no limitations and preserve the typed non-empty array when limitations exist. Do not weaken producer authorization, private-lane policy, cursor binding, content-trust labels, or board-authority disclaimers, and do not substitute a client-side merge of lower-level evidence.
-- Validation path: add encoder coverage for empty and non-empty limitations; validate the encoded result against the actual MCP output schema; and exercise `read_producer_match_narrative` through the production MCP server for a completed current-meta producer game across terminal and paginated pages. Retain owner/producer isolation, schema v1 behavior, stable cursors, and existing strategy/thinking privacy coverage.
-- Implemented fix: compact v2 always emits `limitations`, including an empty array. Its published schema reflects omitted nullable metadata in game/access/filter objects; runtime validation permits optional v2 access/filters while retaining v1 requirements. Regression coverage exercises real encoded pages through MCP and validates the advertised output schema; DB-backed narrative pages retain privacy and cursor coverage.
-- Runtime proof (2026-09-07): authenticated staging `zero-teal-cove` read with schema v2, `full_cognition`, and full detail completed all 11 pages / 506 groups through the terminal page, each with `ok: true` and explicit `limitations: []`. No new provider-backed game was started.
-
-### R20. Complete CI test discovery without paid or external side effects
-
-- Status: `closed` (PR #117 implementation; required-check ruleset updated 2026-09-07)
-- Priority: **high**
-- Sources: `docs/brainstorms/2026-08-16-ci-test-discovery-requirements.md`, `docs/plans/2026-08-16-001-test-complete-ci-discovery-plan.md`, root and workspace `package.json` test scripts, `.github/workflows/ci.yml`, and the missed `format-presentation-metadata.test.ts` assertion found after PR #88 merged.
-- Historical signal: required CI ran hand-maintained `test:mock` file lists rather than all provider-free tests. PR #88 passed required checks even though a deterministic engine test was already red because that file was absent from the list. Adding individual files repaired known gaps but did not prove the lists were complete.
-- Concrete seam: workspace test layout, provider/DB/browser dependency classification, `test:mock` scripts, and CI test jobs.
-- Implemented shape: PR #117 made ordinary provider-free and API/PostgreSQL tests use Bun discovery; exceptional suites use structural suffixes; `scripts/check-test-classification.ts` fails closed for unowned tests; deterministic browser coverage is isolated and visible but non-required; live-provider, external, real-Clerk, and staging execution remain opt-in. The exact implementation head passed `check`, `Provider-free tests`, `API / PostgreSQL tests`, and all four Browser Coverage jobs.
-- Operator proof (2026-09-07): all three checks passed on exact `main` commit `bc087190a04b89dba5d999d68602af295de5cbc2`. Active ruleset `20924439` now requires `check`, `Provider-free tests`, and `API / PostgreSQL tests`, each bound to GitHub Actions app `15368`. All other ruleset settings were preserved; Browser Coverage remains visible and non-required.
-
-### R23. Exceptional, actionable compact strategy diffs
-
-- Status: `closed` (PR #113 implemented; user accepted observed repetition on 2026-09-07)
-- Priority: **high**
-- Sources: production game `used-lilac-ash`, `packages/engine/src/strategy-state.ts`, `packages/engine/src/agent.ts`, `docs/reasoning-transcript-observability.md`, and `docs/plans/2026-08-14-001-perf-compact-decision-envelope-plan.md`.
-- Signal: the compact strategy lifecycle and mechanical validation behaved correctly in the reviewed game, but agents emitted strategy candidates across many ordinary Mingle, alliance-action, and huddle turns even when the text mostly restated the current posture. Frequent low-information deltas consume output tokens and make material changes harder for producers and future prompts to distinguish.
-- Product decision: keep `strategyDelta` optional and make omission the expected result when the current strategy still applies. A delta should record a material, actionable change to targets, alliance posture, commitments, threat assessment, priorities, or contingencies; it should not summarize the action, repeat the baseline, narrate unchanged intent, or prove that the agent considered strategy.
-- Authority boundary: strategy remains private, fallible cognition. Deltas never become canonical game facts, alliance obligations, or evidence that an agent must vote a particular way. Malformed or rejected strategy metadata must remain independent from acceptance of an otherwise legal gameplay action.
-- Concrete seam: shared strategic-decision guidance, tool-field descriptions, compact-strategy application diagnostics, prompt scenario fixtures, and producer strategy-result reads.
-- Closure basis: implementation and live evidence demonstrate useful pivots and null no-change behavior. Some redundant updates are tolerated; eliminating repetition or proving a subjective reduction is not a release requirement.
-- Implemented shape: PR #113 tightened shared strategy-delta guidance and schemas, added explicit private `no_change` diagnostics for omitted and exact literal-null deltas, preserved legal gameplay acceptance independently from rejected strategy metadata, and retained the existing state machine and character limits.
-- Runtime audit (2026-09-07): completed staging `zero-teal-cove` yielded 286 proposals: 137 substantive deltas, 27 required replacement baselines, 121 JSON nulls, and one exact literal `"null"`. Luna round-5 decision `a53659b6-24d9-5ed3-8a4b-1ecc68639372` links to canonical event 245; next-request prior-epoch revision 28 preserves the same baseline/refinement, proving the literal-null no-change boundary.
-- Accepted limitation: Echo round-4 traces `87610632-c1ec-438b-a4a2-4feeac6bcdd4` and `fedac58c-6dfe-4784-82ea-d48c5c9c8936` show a rephrased Override contingency retained alongside the existing one. Useful target pivots also exist. The user accepted occasional repetition rather than adding another quality gate.
-- Evidence limits (not closure blockers): producer strategy artifacts expose proposals without application outcomes, so exact accepted/rejected/no-change totals are unavailable. All 21 exposed failure traces were timeouts, while accounting reports 59 failed calls; comprehensive retry attribution is unproven. Producer-authorized access does not prove cross-owner isolation.
-- Revisit only if repetition demonstrably crowds out useful context, increases costs materially, or harms gameplay. No application-receipt expansion, additional LLM gate, or prompt experiment is required for closure. No paid run was started for this audit.
-
-### R32. Remove prose-parsing escape hatches from structured model turns
-
-- Status: `closed`
-- Priority: **high**
-- Sources: production `malformed_output: malformed_house_followup` investigation and the 2026-08-26 audit of `packages/engine/src/agent.ts`, `packages/engine/src/house-interviewer.ts`, `packages/engine/src/context-builder.ts`, `packages/engine/src/accepted-formal-speech.ts`, and `packages/engine/src/simulate.ts`.
-- Signal: the House follow-up fix exposed the same architectural leak in several nearby paths: provider-native structure is requested at the turn boundary, but permissive validation or downstream prose parsing can still accept malformed content, manufacture default-filled success, or reconstruct typed facts from display strings. This makes provider failures look like valid agent output and lets presentation conventions quietly become data contracts.
-- Implemented direction: player and House control-flow turns use exact provider-native tools or strict JSON schemas with semantic decoding inside the provider-attempt boundary. Malformed structured output cannot downgrade into accepted dialogue, update continuity, or mutate strategy. Judgment history and simulation result classification derive from canonical events rather than display wrappers or House text.
-- House narrative decision: House creative prose is allowed to describe, interpret, and connect game facts. One material cadence call returns nullable `publicSummary` and `privateNarrativeNotebook`; accepted public bytes are displayed unchanged, and a non-null notebook atomically replaces one bounded private showrunner snapshot. The creative lane contains no model-authored claims, aliases, receipts, fact-read action, semantic grading, or deterministic renderer. Long-form copy uses the same notebook and omniscient context; Strategy Bible and producer-brief calls are removed.
-- Information firewall: the omniscient House may see and narratively reveal diary answers, sealed decisions, and private conversations to human viewers. AI contestant diary and Judgment prompts use only actor-scoped public/participated/owned context plus that player's prior diary Q&A. They never receive House summaries, the House notebook, operator traces, or other players' private material.
-- Durability and recovery: `HouseNarrativeContinuityV2` commits recent public beats and the private notebook in the same durable logical turn as their dialogue and viewer-publication references. Provider refusal or exhaustion emits no fabricated summary and preserves the previous notebook under the bounded pending-delta policy. Normal process reload adopts the committed turn frontier; it does not require a deployment drain or a phase-coordinate allowlist.
-- Validation: `bun run test`, `bun run test:postgres`, and `bun run check` pass. The authorized current-provider comparison accepted all six authored summary samples in one call each and showed materially stronger promise/consequence continuity. The bounded full game carried a coherent multi-round House arc; refusals and timeouts emitted no fabricated prose. The local report at `.local-uploads/r32-provider-surfaces/house-narrative-comparison.md` records visible examples, calls, tokens, known cost, latency, failures, and the two narrow follow-up fixes without semantic hashes, source attestations, or automatic factual grades.
-
-### R21. Agentic, selective-fact House summaries at phase cadence
-
-- Status: `closed` (superseded by R32's House-authored narrative contract)
-- Priority: **high**
-- Sources: `packages/engine/src/house-summary-frontier.ts`, `packages/engine/src/house-interviewer.ts`, `packages/engine/src/game-runner.ts`, `packages/engine/src/scripts/evaluate-house-summary-cadence.ts`, and `docs/plans/2026-08-19-001-refactor-agentic-house-summary-cadence-plan.md`.
-- Superseding decision: the selective-fact design prevented the House from authoring the connective narration the product needs while spending calls/tokens on model-generated attestations with no authoritative game consumer. R32 removed its aliases, fact store/read loop, claims, receipts, renderers, and separate producer memories. The cadence scheduler, bounded direct context, nonfatal failure policy, engine-owned provider telemetry, and canonical/projection authority remain.
-
-### R15. Format-kernel phase-boundary startup recovery
-
-- Status: `closed`
-- Priority: **high** (reopened 2026-08-04 after a live local failure; resolved 2026-08-19)
-- Sources: local game `free-blue-wire`; historical checkpoint selector `packages/api/src/services/game-recovery-support.ts`; current `packages/engine/src/game-runner.ts`, `packages/engine/src/durable-game-runner.ts`, `packages/api/src/services/game-turn-commit.ts`, and `packages/api/src/__tests__/game-durable-run.test.ts`; plan `docs/plans/2026-07-26-001-fix-format-phase-boundary-recovery-plan.md`.
-- Finding: durable inspection showed that one healthy owner appended events 63-78 after the event-62 `FORMAT_RESOLVE` checkpoint and sealed the event-78 `LOBBY` checkpoint. A competing API launch then ran startup orphan classification before its `Bun.serve` call discovered `EADDRINUSE`, so it fenced that still-live owner as `startup_orphaned`. The event-78 post-round lobby is intentionally not a supported resume boundary, and the older event-62 checkpoint was no longer at the event head, leaving the game correctly fail-closed after the erroneous suspension.
-- Superseding resolution: current games no longer recover from selected format phase checkpoints. Every format phase runs as one or more atomic logical turns with a committed XState snapshot, typed cursor, deterministic seed, canonical/dialogue effects, continuity, provider-call bindings, and viewer publications. Startup adopts that frontier directly, so interruption before a turn commit repeats the same planned work and interruption after commit advances from the committed result. Listener-first activation still prevents a private validation candidate from claiming live game ownership.
-- Automated proof: engine tests stop before and after Format Mingle/Resolve commits and reproduce the exact Safety Bounce draft from the persisted seed. The DB-backed lifecycle test interrupts a current game, adopts the same ID under a new owner, preserves one roster initialization and contiguous committed turns, and reaches normal completion. Listener-first startup still prevents a losing process from mutating live ownership.
-- Runtime proof boundary: the historical `free-blue-wire` rows establish the causal durable shape; the closure proof is deterministic DB/API lifecycle automation, not a new provider-backed live game or an operating-system two-process rehearsal.
-
-### R12. Player Strategy Thread durable continuity
-
-- Status: `closed`
-- Priority: **high** (resolved 2026-07-26)
-- Consolidates: plans C4, brainstorms B5, continuity audit on 2026-07-26, and the superseding logical-turn runtime.
-- Sources: `packages/engine/src/agent.ts`, `packages/engine/src/player-continuity.ts`, `packages/engine/src/game-runner.ts`, `packages/engine/src/durable-game-runner.ts`, and `packages/api/src/services/game-turn-commit.ts`.
-- Resolution: every logical turn executes against staged player continuity and atomically commits the next versioned capsule with canonical/dialogue effects and the typed cursor. Reload restores the committed capsules into fresh agents and scrubs eliminated players; `PgMemoryStore` remains non-authoritative operational storage and is never merged into execution authority. Transcript prose and public/MCP reads remain outside continuity authority.
-
-### R16. Atomic House narrative continuity
-
-- Status: `closed`
-- Priority: **high** (resolved 2026-07-26)
-- Sources: `packages/engine/src/game-runner.ts`, `packages/engine/src/house-summary-frontier.ts`, `packages/api/src/services/game-turn-commit.ts`, and `packages/api/src/services/game-publications.ts`.
-- Resolution: House cadence now runs inside phase scratch execution. Accepted public copy, its transcript row, recent beat history, and the opaque private notebook commit in one logical turn before viewer release. `null` notebook output preserves the prior snapshot; failed output mutates neither. Startup loads the committed `HouseNarrativeContinuityV2` directly, while player prompts remain behind the information firewall.
-
-### R13. Accepted-action trace-to-event correlation
-
-- Status: `closed`
-- Consolidates: match-narrative token-efficiency plan U5 and live local-game evidence from `jade-black-mist`.
-- Sources: `docs/plans/2026-07-25-001-fix-accepted-action-trace-correlation-plan.md`, the accepted-action registry, API reconciliation/read models, and DB-backed privacy/correlation tests.
-- Implemented: fresh per-call receipts cover the direct accepted-action inventory without consulting `getLastPrivateDecisionId()`; post-append reconciliation stamps manifest, cognition, and prompt-reuse rows; producer manifests/narrative expose exact navigation; non-producer event/transcript/watch/results lanes remove private pointers. Reconciliation is forward-only, idempotent, retryable, conflict-aware, and non-fatal. Historical backfill remains deliberately absent.
-- Automated proof: exhaustive registry coverage plus DB-backed exact-sequence, retry/degradation, prompt-reuse watermark, producer navigation, owner citation, sealed-ballot, actor-filter, API, results, transcript, and WebSocket privacy tests.
-- Resolution: deployed API game `mad-slate-apple` (completed 2026-07-29) provides the live format-kernel proof: its trusted 562-event prefix has 249 eligible accepted decisions, all 249 linked, with zero unresolved/missing/conflicting captures. Trace manifests carry both `decisionId` and final `eventSequence` (through 559); prompt-reuse coverage remains honestly `partial` for 1,405 intentionally unlinked non-action traces, while its accepted-action watermark advances to 559. The game does not exercise classic Power/Council actions, but those remain covered by the engine and DB-backed integration suite; no further R13 work is warranted.
-- Deferred: historical inference/backfill and a dedicated cache/linkage dashboard remain separate product decisions, not R13 exit work.
-
-### R10. Honest avatar-generation status degradation
-
-- Status: `closed`
-- Consolidates: Standing Daily Agent implementation review finding #9.
-- Sources: `packages/web/src/app/dashboard/agents/agent-form.tsx`, `packages/web/src/app/dashboard/agents/avatar-completion.ts`. The former `avatar-generation-activity.tsx` global completion UI was removed by atomic character drafts; its implementation remains in Git history.
-- Resolution: repeated status-read failures preserve the last provider status and surface a distinct `Portrait status unavailable` state with manual refresh. They no longer manufacture a terminal generation failure.
-- Concrete seam: avatar completion UI state, activity polling, retry affordances, and provider-versus-status error copy.
-- Validation path: force three consecutive status API failures while the provider request remains pending, then recover the API; verify the UI reports status as temporarily unavailable, never claims generation failed, and eventually displays the completed portrait.
-- Suggested slice: introduce a separate status-unavailable/degraded state with bounded backoff and manual refresh. Preserve the last known provider status instead of manufacturing a terminal failure.
-
-### R11. Bounded draft-avatar polling and create recovery
-
-- Status: `closed`
-- Consolidates: Standing Daily Agent implementation review finding #10.
-- Sources: `packages/web/src/app/dashboard/agents/agent-form.tsx`, `packages/web/src/app/dashboard/agents/avatar-completion.ts`, `packages/api/src/routes/agent-profiles.ts`
-- Resolution: draft polling uses bounded backoff and manual status refresh. Atomic character drafts supersede background attachment: pending generation blocks final submission, Save draft remains available, and cancellation or timeout fences late results.
-- Concrete seam: AgentForm draft polling, submit eligibility, retry controls, stale-draft handling, and post-create default portrait generation.
-- Validation path: use fake timers and sustained 401/5xx responses; verify retry count and backoff are bounded, polling stops, the user receives a legible retry or create-without-waiting action, and no failed draft is accidentally consumed or attributed to the created agent. Final submission waits for a terminal outcome or explicit cancellation; saving a local draft never updates the Agent.
-- Implemented slice: the editor persists its request ID with the local draft, submits only selected completed assets, and creation retries reuse a per-owner idempotency key. See `docs/agent-content-submissions.md`.
-
-
-
-### R33. Replace packed provider-call ordinals with structured coordinates
-
-- Status: `closed`
-- Priority: **high**
-- Sources: staging game `punk-blue-silver`; `packages/engine/src/provider-execution.ts`, `packages/engine/src/diary-room.ts`, `packages/engine/src/house-interviewer.ts`, `packages/api/src/services/provider-call-journal.ts`, and `packages/api/src/db/schema.ts`.
-- Signal: diary-room House calls currently encode `(canonical event boundary, player ordinal, exchange ordinal)` by applying Cantor pairing twice. That deterministic packing preserves replay identity, but it grows roughly with the fourth power of the event sequence: staging game `punk-blue-silver` produced logical-call ordinal `3619941329` during Round 5 and exceeded the journal's original PostgreSQL `integer` column. Widening the column to `bigint` repairs that immediate storage failure, but numeric magnitude remains an accidental property of coordinate encoding rather than a domain requirement.
-- Required direction: make the logical call's typed, structured coordinate authoritative. Give each call site a stable discriminant and explicit bounded components, serialize the coordinate canonically, and derive the existing deterministic logical-call ID from that serialized value. Persist enough structured identity to verify hash matches and diagnose replay conflicts. Do not combine coordinate dimensions into one numeric ordinal, allocate identity from process-local call order, parse an ID back into gameplay facts, or maintain parallel numeric and structured authorities.
-- Durability boundary: the same semantic coordinate must derive the same logical-call ID before and after restart, while different players, exchanges, phases, rounds, and durable-turn subcall slots remain distinct. Accepted-result replay, immutable reservation identity, provider attempt ordering, game-turn bindings, producer evidence, and canonical commit behavior must remain unchanged.
-- Validation path: deterministic unit cases prove canonical serialization and ID stability across key order and restart; adjacent coordinate components never collide; large event sequences do not create packed-number growth or lose identity; and malformed, unknown-version, or hash-mismatched coordinates fail clearly. DB-backed recovery tests interrupt before reservation, after reservation, after accepted provider output, and after canonical commit, then prove exactly one semantic call and one accepted result survive adoption without redispatch.
-- Implemented direction: provider execution now validates a closed V1 coordinate union and canonically serializes/hashes it before deriving logical-call IDs. Diary calls use session boundary + player + exchange, huddles use schedule IDs, phase calls use event boundary + slot, durable subcalls use planned turn + slot, and the journal persists semantic coordinate/hash as immutable identity. The retired numeric column is nullable legacy storage only; no active writer, reader, or replay path uses it. Rollout completed: candidate `ee1c8534` deployed through staging run [34147396416](https://github.com/0xFlicker/linode-iac/actions/runs/34147396416) and production run [34148346124](https://github.com/0xFlicker/linode-iac/actions/runs/34148346124), including migration `0075_provider_semantic_coordinates`; production accepted the candidate migration set and reported the exact active commit on 2026-09-07.
-
-
-- R22 House-selected alliance proposer opportunities: implemented by PR #116. One compact House selection now grants exact `ceil(alive / 4)` proposer access with deterministic repair, selected-only proposer calls, private producer rationale, and an unchanged agent-authored alliance transaction. Its current-meta comparison reduced normalized alliance-opportunity calls by 52.9%, tokens by 62.9%, and estimated spend by about 62% while retaining canonical alliance and huddle usefulness evidence.
-- R24 producer cognition/trace cursor pagination: implemented by PR #114 with opaque snapshot-bound cursors, honest producer-analysis page metadata, tamper/game/subject isolation, equal-timestamp and concurrent-append stability, and terminal count proof. Ranged trace-content reads and raw storage remain unchanged.
-- R25 producer MCP Admin Cost Detail read: implemented by PR #110 through the shared Admin Cost Detail composition service, with route/MCP parity across prompt reuse and every cost state plus subject-scope denial. It added no new metrics, persistence, accounting logic, mutation, backfill controls, or UI.
-- R26 participation-aware postgame strategic alignment: implemented by PR #111. Canonical evidence now gates scored participation, non-participation is nullable and excluded from rates/grades, genuine minority participation remains `false`, and API/MCP schemas preserve the scored-round contract.
-- R14 House format resolution from events only: the canonical-event authority remains, while R32 removed the obsolete House-specific deterministic fact renderer. `format.ballot_cast`, `format.ballot_forfeited`, `format.safety_bounce_pointer`, and `format.resolved` preserve sealed mechanics and replay identically without a parallel House facts object.
-- W19 Domain projection cache during format resolve ballots: implemented on the format-kernel branch. `GameState.getDomainProjection()` memoizes by last canonical sequence and clears on append / event hydration; unit coverage in `canonical-event-replay.test.ts`. Sealed-ballot parallelization remains a separate product follow-up.
-
-- R1 API-backed local run harness: implemented by `b4dcee91`. `bun run simulate:api` now authenticates, creates, fills, and starts real API games, waits for durable advancement, and prints the game URL. Evidence includes launcher argument/config tests, API lifecycle integration and component coverage, and local-model documentation; there is not a standalone end-to-end launcher test.
-- R2 phase-boundary resume coverage: superseded by atomic logical turns. Normal, format, Reckoning, Tribunal, and Judgment execution persist the native XState snapshot plus a typed cursor and are adopted without a coordinate allowlist.
-- R3 Games MCP revealed-facts expansion: superseded by the existing `read_round_facts` plus dedicated `read_game_brief`, `read_jury_breakdown`, `read_player_game_summary`, and `read_game_turning_points` surfaces with subject/producer isolation tests.
-- R6 server-side web data loading boundary: implemented by `packages/web/src/lib/server-api.ts` and the server-loaded Highlights/metadata routes, with auth-free public fetch, timeout, initial-render, and social metadata tests.
-- R7 retryable terminal game settlement: implemented and later absorbed into durable terminal adoption. The final logical turn seals canonical completion authority plus a held viewer publication; one atomic, idempotent settlement writes results, competition awards, ratings, profile/account counters, transcript, postgame initialization, owner closure, and publication release. A normal reload adopts terminal execution under a fresh owner and automatically completes a transiently interrupted settlement without replaying gameplay. Deterministic evidence conflicts become `repair_required`; authenticated audited admin redrive remains an exceptional operator path rather than the normal reload mechanism. DB-backed tests cover failure capture, exact-once concurrency, rollback/repair, authorization, audit outcomes, safe producer reads, crash-after-capture adoption, and zero-event startup.
-- R9 atomic draft-avatar adoption: implemented by `652934ae` with DB-backed invalid-profile, cross-owner, concurrent-adoption, and rollback coverage across profile, revision, and avatar-lineage writes.
-- W2 viewer-safe watch stream split: implemented. Websocket connect resolves slug/UUID, sends persisted `GameWatchState`, uses an explicit viewer-safe payload, filters private huddles, and leaves fill/admin mutation on HTTP routes.
-- W11 delayed huddle outcome reveal: superseded by the later decision to use immediate public alliance inspection plus completed-game Alliance Arcs; a separate delayed-reveal system was deliberately not adopted.
-- W17 legacy Agent Profile and House-name cleanup: implemented by `528d2858`. The repair migration resolves normalized/House-name conflicts, preserves frozen historical seats, updates only unfrozen waiting-seat snapshots, and installs database uniqueness/reserved-name authority.
-- W5 horizontal scaling locks/pub-sub: consolidated into D1 multi-process execution ownership and observer delivery.
-- W16 render-worker portability: consolidated into W13 postgame media scale-out and runtime portability.
-- Transcript and token recovery: current transcript rows and provider accounting commit independently of historical checkpoint cursors; startup loads the logical-turn transcript frontier and terminal settlement reconstructs usage from durable provider attempts.
-- Cognitive artifact policy module: already implemented as `packages/api/src/services/cognitive-artifact-policy.ts` with writer/read-model/API/MCP tests.
-- Production Game MCP raw trace ranged reads: already implemented with ranged private-storage reads, `maxBytes` response caps, truncation metadata, tests, and docs.
-- Historical Whisper compatibility/backfill cleanup: not a coherent current ask.
-- Local simulation import into deployed durable data: superseded by R1. The right direction is API-backed local execution, not import.
-- Broad projection cache infrastructure: too broad without performance evidence or another concrete consumer.
-- MCP OAuth platform hardening: future platform work, not current refactor debt.
-- Global local bridge OAuth V0: superseded by production HTTP MCP/OAuth and current `/mcp` plus `/mcp/producer` boundaries.
-- Dashboard mission control, MCP setup cards, and post-game improvement loop: product/UI work, not refactor backlog.
-- Relationship edges, promises, deals, receipt graphs, and rich selected-agent dossiers: needs product requirements and game-design decisions first.
-- Indexed/search dashboards over strategy artifacts: needs repeated search or review pain first.
-- Historical/old-game cognitive artifact backfill: old games should return clear no-capture results instead of reconstructing artifacts from producer traces.
-- Accusation Capsule V1 / full accumulator resume slice: implemented in the current branch. `tribunal_defense` now recovers from a structured `currentAccusations` accumulator payload sealed to the checkpoint boundary, with DB-backed recovery coverage.
-- Public upload presigner type cleanup: implemented in the current branch. `@influence/api` owns aligned AWS S3 SDK dependencies, and `packages/api/src/lib/storage.ts` calls `getSignedUrl` without `as any` or lint suppression.
-- Broad public DTO package: unnecessary right now; use targeted public-surface builders and sentinel tests.
-- Dashboard redesign, MCP install pages, MatchWatchShell chrome, post-vote Mingle drama, exposed-candidate rule changes, and purely presentational House narration upgrades: product/UX/gameplay work, not refactor backlog unless a fresh implementation bug appears. The selective-fact/cost architecture required for phase-cadence House summaries is tracked separately as R21.
-
-`Crash-Honesty Extraction` does not survive as a standalone backlog item. Its completed coverage is recorded under R2; its remaining public-replay and multi-process concerns are W3 and D1.
-
-## Account RBAC rollout follow-up (2026-09-30)
-
-- **Closed (2026-12-11): removed `address_roles` and `reject_legacy_role_mutation()`.** Added migration `0195_drop_address_roles.sql`, removed `addressRoles` from `packages/api/src/db/schema.ts`, and verified account-based RBAC and scheduler tests in `packages/api/src/__tests__/account-rbac.test.ts`.
-- `implementation_complete/operator_rollout_pending` (2026-12-20): AWS-native EventBridge Scheduler rules (`FreeGameDrawRule` / `FreeGameStartRule` invoking `/api/internal/lambda-sqs-events` with zero JWT/SSM secret) are implemented across `influence-game` (`packages/api/src/services/free-queue-scheduler.ts`, `packages/api/src/routes/lambda-sqs-events.ts`, `packages/api/src/__tests__/free-game-scheduler-events.test.ts`) and `falsefloor/infra` (`docs/free-game-scheduler-cutover.md`). Awaiting operator cutover (`FreeGameScheduleState=ENABLED`) and retirement of `terraform-house-crons` and `/house/crons/PROD_GAME_TOKEN`. Current code continues to restrict existing registered principals to draw/start and supports immediate principal disable until cutover completes.
-
-
-## PR 163 follow-ups — 2026-10-06
-
-### Align the visual repair mode schema with deployed SQL
-
-- Status: `closed` (2026-12-11); updated `visual_repair_jobs_mode_check` in `packages/api/src/db/schema.ts` to include `'harmonize'`, matching deployed SQL migration `0112_werewolf_visual_recovery.sql`.
-
-### Audit shared replay transport and cache consistency
-
-- Status: `closed` (2026-12-20 — operator confirmed closure of this legacy follow-up).
-
-Review Influence WebSocket delivery and Werewolf watch-window polling together: bounded reads, frozen cast metadata, cache invalidation, audience and publication fences, contiguous timeline coverage, and equivalent seek/Previous/timed advancement. PR 163 removes cast-wide binary reads from Werewolf polls and excludes disconnected cached windows from sequential playback. Those fixes are not a complete transport audit. Preserve canonical source coordinates and accepted history; do not infer missing playback from prose or introduce a speculative replacement protocol.
+- Sources: [agent.ts](../packages/engine/src/werewolf/agent.ts), [observation.ts](../packages/engine/src/werewolf/observation.ts), [types.ts](../packages/engine/src/werewolf/types.ts), [docs/werewolf.md](werewolf.md).
+- Signal: Werewolf matches currently run as an **Open Setup** across five roles (`werewolf`, `villager`, `seer`, `doctor`, `hunter`) where Block A tells every seat exact rolled counts and disabled roles. **Closed / Semi-Closed Setups**—revealing the candidate pool (and optionally starting wolf count / parity rules) without exact village power-role counts—give wolves meaningful bluffing headroom and enlarge village deduction space.
+- Concrete seam: add a frozen `roleSetupVisibility: "open" | "closed"` (or `"semi_closed"`) field on `WerewolfConfig`, surfaced at `/games/new` and `werewolf-lobbies.ts` / `werewolf-games.ts`, version-gating `observeWerewolf` so existing durable `werewolf_turns.observationHash` rows remain unchanged while redacting exact rolled/disabled village counts from prompts, `WerewolfSeatToolBridge`, and Mystery views before `werewolf.completed`.
+- Promotion trigger: expanding the Werewolf role pool beyond Seer/Doctor/Hunter, or open-setup games making wolf fake-claims too mechanically constrained by counterclaim arithmetic.
