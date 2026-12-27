@@ -23,9 +23,7 @@ import { tryStoreGetJson, tryStorePutJson } from "../store/json.js";
 import { isPublicGamesCatalogStaleForActiveInfluence } from "./freshness.js";
 import { isPublicSummary } from "./page-validation.js";
 
-// ---------------------------------------------------------------------------
-// 1b. Public Games Catalog Projection (`games/catalog.json`)
-// ---------------------------------------------------------------------------
+// Public games catalog (`games/catalog.json`)
 
 export type PublicInfluenceListSummary = Awaited<ReturnType<typeof readPublicInfluenceSummaries>>[number];
 
@@ -102,7 +100,7 @@ export function stripEpisodeNumber<T extends { episode?: { episodeNumber?: numbe
 }
 
 export async function buildPublicGamesCatalogSnapshot(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "transaction">,
   now = new Date(),
 ): Promise<PublicGamesCatalogSnapshot> {
   const g = schema.games;
@@ -232,7 +230,7 @@ export async function readPublicGamesCatalogSnapshot(
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const built = store.backend !== "disabled"
     ? await withSnapshotProjectionLock(db, "games-catalog", async (tx) => {
-        const snapshot = await buildPublicGamesCatalogSnapshot(tx as unknown as DrizzleDB, now);
+        const snapshot = await buildPublicGamesCatalogSnapshot(tx, now);
         await tryStorePutJson(store, GAME_PROJECTION_KEYS.gamesCatalog, snapshot);
         return snapshot;
       })
@@ -247,7 +245,7 @@ export async function refreshPublicGamesCatalogSnapshot(
 ): Promise<string[]> {
   if (store.backend === "disabled") return [];
   await withSnapshotProjectionLock(db, "games-catalog", async (tx) => {
-    const snapshot = await buildPublicGamesCatalogSnapshot(tx as unknown as DrizzleDB, now);
+    const snapshot = await buildPublicGamesCatalogSnapshot(tx, now);
     await store.put(GAME_PROJECTION_KEYS.gamesCatalog, JSON.stringify(snapshot));
   });
   return [GAME_PROJECTION_KEYS.gamesCatalog];

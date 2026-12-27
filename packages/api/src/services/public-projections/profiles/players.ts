@@ -133,7 +133,7 @@ export async function readPublicPlayerProfileSnapshot(
   const now = options.now?.() ?? new Date();
 
   if (store.backend === "disabled") {
-    const built = await buildPublicPlayerProfileSnapshotInternal(db, identifier, now, false);
+    const built = await buildPublicPlayerProfileSnapshotInternal({ db }, identifier, now);
     if (!built) {
       return jsonProjection(PUBLIC_PLAYER_NOT_FOUND, { source: "miss", dbState, cacheablePublic: false });
     }
@@ -168,7 +168,7 @@ export async function readPublicPlayerProfileSnapshot(
       "player",
       targetPublicId,
       async (tx) => {
-        const built = await buildPublicPlayerProfileSnapshotInternal(tx, targetPublicId, now, true);
+        const built = await buildPublicPlayerProfileSnapshotInternal({ db: tx, inTransaction: true }, targetPublicId, now);
         if (!built) {
           await deleteStoreKeyBestEffort(
             store,

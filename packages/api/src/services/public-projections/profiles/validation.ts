@@ -16,9 +16,7 @@ import type {
 } from "./contracts.js";
 import { normalizePublicPlayerHandleKey } from "./identity.js";
 
-// ---------------------------------------------------------------------------
 // Closed-object allowlist validators (defense-in-depth against private leakage)
-// ---------------------------------------------------------------------------
 
 const PUBLIC_ROLE_KEYS = new Set([
   "honest",

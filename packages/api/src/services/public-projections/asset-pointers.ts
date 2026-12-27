@@ -3,9 +3,7 @@ import { GAME_PROJECTION_KEYS } from "./keys.js";
 import type { PublicProjectionStore } from "./store/contract.js";
 import { tryStoreGetJson, tryStorePutJson } from "./store/json.js";
 
-// ---------------------------------------------------------------------------
 // Immutable / Public Media Source Pointers (Agent Images, Voice Samples)
-// ---------------------------------------------------------------------------
 
 export interface StoredPayloadPointerDoc {
   schemaVersion: 1;

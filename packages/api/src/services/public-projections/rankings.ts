@@ -7,9 +7,7 @@ import { GAME_PROJECTION_KEYS } from "./keys.js";
 import { withSnapshotProjectionLock } from "./locks.js";
 import { tryStoreGetJson, tryStorePutJson } from "./store/json.js";
 
-// ---------------------------------------------------------------------------
 // Global Leaderboard & Award Definitions
-// ---------------------------------------------------------------------------
 
 export interface PublicLeaderboardEntry {
   rank: number;

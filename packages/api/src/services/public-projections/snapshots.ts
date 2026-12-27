@@ -10,9 +10,7 @@ import {
   readSeasonEnrollment,
 } from "../season-read-model.js";
 
-// ---------------------------------------------------------------------------
 // Projection document shapes
-// ---------------------------------------------------------------------------
 
 export interface PublicSeasonsIndexSnapshot {
   schemaVersion: 1;

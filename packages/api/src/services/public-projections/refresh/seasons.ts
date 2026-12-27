@@ -1,5 +1,5 @@
 import { and, eq, inArray } from "drizzle-orm";
-import { type DrizzleDB, schema } from "../../../db/index.js";
+import { schema } from "../../../db/index.js";
 import { type PublicSeasonIdentity, listPublicSeasons } from "../../season-read-model.js";
 import { refreshPublicChampionshipSnapshots } from "../championships.js";
 import { refreshPublicGamesCatalogSnapshot } from "../games/catalog.js";
@@ -38,9 +38,8 @@ export async function refreshSeasonBundles(
 ): Promise<PublicSeasonIdentity[]> {
   const { db, store, now, put } = ctx;
   return withSnapshotProjectionLock(db, "season-bundle", async (tx) => {
-    const txDb = tx as unknown as DrizzleDB;
-    const seasons = await listPublicSeasons(txDb);
-    const publicQueue = await buildPublicQueueSnapshot(txDb, now);
+    const seasons = await listPublicSeasons(tx);
+    const publicQueue = await buildPublicQueueSnapshot(tx, now);
     const inputs = { now, preloadedSeasons: seasons, preloadedPublicQueue: publicQueue };
     const hadSeasonsIndex = (await tryReadPublicSeasonsIndexFromStore({ store })) !== null;
     const defaultTarget = pickDefaultSeason(seasons, null);
@@ -56,14 +55,14 @@ export async function refreshSeasonBundles(
           }
           continue;
         }
-        const built = await buildPublicSeasonBundleSnapshot(txDb, slug, inputs);
+        const built = await buildPublicSeasonBundleSnapshot(tx, slug, inputs);
         await put(PROJECTION_KEYS.seasonBundleBySlug(slug), built.snapshot);
         if (built.isDefaultSeason) {
           await put(PROJECTION_KEYS.seasonsDefaultBundle, built.snapshot);
         }
         if (built.snapshot.dashboard?.season.id) {
           const totals = await buildSeasonReceiptTotalsSnapshot(
-            txDb,
+            tx,
             built.snapshot.dashboard.season.id,
             slug,
             now,
@@ -72,7 +71,7 @@ export async function refreshSeasonBundles(
         }
       }
     } else {
-      const empty = await buildPublicSeasonBundleSnapshot(txDb, null, inputs);
+      const empty = await buildPublicSeasonBundleSnapshot(tx, null, inputs);
       await put(PROJECTION_KEYS.seasonsDefaultBundle, empty.snapshot);
     }
     await put(PROJECTION_KEYS.seasonsIndex, {

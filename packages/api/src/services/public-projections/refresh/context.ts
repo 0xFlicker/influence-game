@@ -4,9 +4,7 @@ import { type DrizzleDB, schema } from "../../../db/index.js";
 import type { CompletedGameViewName } from "../games/views.js";
 import type { PublicProjectionStore } from "../store/contract.js";
 
-// ---------------------------------------------------------------------------
 // Event-driven transition invalidation / rebuild hooks
-// ---------------------------------------------------------------------------
 
 export type PublicProjectionTransition =
   | { kind: "queue_changed" }

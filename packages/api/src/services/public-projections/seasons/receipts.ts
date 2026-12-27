@@ -109,7 +109,7 @@ export async function refreshSeasonReceiptTotalsProjection(
   const now = options.now?.() ?? new Date();
   await withSnapshotProjectionLock(db, "season-bundle", async (tx) => {
     const totals = await buildSeasonReceiptTotalsSnapshot(
-      tx as unknown as DrizzleDB,
+      tx,
       seasonId,
       seasonSlug,
       now,

@@ -7,9 +7,7 @@ import { withSnapshotProjectionLock } from "./locks.js";
 import { type PublicProjectionStore } from "./store/contract.js";
 import { tryStoreGetJson, tryStorePutJson } from "./store/json.js";
 
-// ---------------------------------------------------------------------------
 // Public Billing Catalog Projection (`billing/catalog-<mode>.json`)
-// ---------------------------------------------------------------------------
 
 export type PublicBillingCatalogItem = typeof schema.billingCatalogItems.$inferSelect;
 

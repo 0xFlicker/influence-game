@@ -20,9 +20,7 @@ import type {
   PublicChampionshipSnapshot,
 } from "../snapshots.js";
 
-// ---------------------------------------------------------------------------
 // Builders (PostgreSQL -> canonical public snapshot JSON)
-// ---------------------------------------------------------------------------
 
 export function pickDefaultSeason(
   seasons: PublicSeasonIdentity[],
@@ -57,7 +55,7 @@ function nextAdmissionBoundary(
 }
 
 export async function buildPublicQueueSnapshot(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   now: Date,
 ): Promise<PublicQueueSnapshot> {
   const nowIso = now.toISOString();
@@ -106,7 +104,7 @@ export async function buildPublicQueueSnapshot(
 }
 
 export async function buildPublicSeasonsIndexSnapshot(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   now = new Date(),
 ): Promise<PublicSeasonsIndexSnapshot> {
   const seasons = await listPublicSeasons(db);
@@ -118,7 +116,7 @@ export async function buildPublicSeasonsIndexSnapshot(
 }
 
 export async function buildPublicSeasonBundleSnapshot(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select" | "transaction">,
   requestedSlug?: string | null,
   options: {
     now?: Date;
@@ -197,10 +195,6 @@ export async function buildPublicSeasonBundleSnapshot(
     isDefaultSeason,
   };
 }
-
-// ---------------------------------------------------------------------------
-// Read-through helpers (S3 first -> 0 DB queries on hit -> DB wake + backfill on miss)
-// ---------------------------------------------------------------------------
 
 export function applyFreshSeasonBundleClock(
   snapshot: PublicSeasonBundleSnapshot,

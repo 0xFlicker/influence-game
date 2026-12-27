@@ -11,9 +11,7 @@ import { normalizePublicPlayerUuid, normalizePublicPlayerHandleKey } from "./pro
 import { type PublicProjectionStore, isValidProjectionSlug } from "./store/contract.js";
 import { tryStoreGetJson, tryStorePutJson } from "./store/json.js";
 
-// ---------------------------------------------------------------------------
 // Public Share Link Resolution Projection (`share-links/by-code/<code>.json`)
-// ---------------------------------------------------------------------------
 
 interface StoredShareLinkProjection {
   schemaVersion: 1;

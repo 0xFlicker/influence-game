@@ -52,7 +52,7 @@ export function defaultOverviewShelfQueries(seasons: PublicSeasonIdentity[]): st
 }
 
 export async function buildPublicGamesOverviewSnapshot(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select" | "transaction">,
   options: { now?: Date; preloadedSeasons?: PublicSeasonIdentity[] } = {},
 ): Promise<PublicGamesOverviewSnapshot> {
   const now = options.now ?? new Date();
@@ -147,7 +147,7 @@ export async function readPublicGamesOverviewSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const buildAndPersist = async (readDb: DrizzleDB) => {
+  const buildAndPersist = async (readDb: Pick<DrizzleDB, "select" | "transaction">) => {
     const snapshot = await buildPublicGamesOverviewSnapshot(readDb, {
       now,
     });
@@ -159,9 +159,7 @@ export async function readPublicGamesOverviewSnapshot(
     return { snapshot, body, etag };
   };
   const { snapshot, body, etag } = store.backend !== "disabled"
-    ? await withSnapshotProjectionLock(db, "games-overview", (tx) =>
-        buildAndPersist(tx as unknown as DrizzleDB),
-      )
+    ? await withSnapshotProjectionLock(db, "games-overview", buildAndPersist)
     : await buildAndPersist(db);
   return {
     data: snapshot,
@@ -225,7 +223,7 @@ export async function readPublicHomepageScenesSnapshot(
   }
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
-  const buildAndPersist = async (readDb: DrizzleDB): Promise<{
+  const buildAndPersist = async (readDb: Pick<DrizzleDB, "select" | "selectDistinctOn" | "transaction">): Promise<{
     snapshot: PublicHomepageScenesSnapshot;
     body: string;
     etag: string;
@@ -254,9 +252,7 @@ export async function readPublicHomepageScenesSnapshot(
     return { snapshot, body, etag, source: "miss" };
   };
   const { snapshot, body, etag, source } = store.backend !== "disabled"
-    ? await withSnapshotProjectionLock(db, "homepage-scenes", (tx) =>
-        buildAndPersist(tx as unknown as DrizzleDB),
-      )
+    ? await withSnapshotProjectionLock(db, "homepage-scenes", buildAndPersist)
     : await buildAndPersist(db);
   return {
     data: snapshot,

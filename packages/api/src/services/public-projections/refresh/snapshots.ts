@@ -1,4 +1,3 @@
-import type { DrizzleDB } from "../../../db/index.js";
 import { buildPublicHomepageScenesSnapshot } from "../../homepage-scenes.js";
 import { isValidPublicAgentId } from "../../public-agent-profile.js";
 import { buildPublicGamesOverviewSnapshot, buildPublicRecentlyFinishedSnapshot } from "../discovery.js";
@@ -28,7 +27,7 @@ export async function refreshProfileSet(
 export async function refreshGamesOverview(ctx: RefreshContext): Promise<void> {
   const { db, now, put } = ctx;
   await withSnapshotProjectionLock(db, "games-overview", async (tx) => {
-    const overview = await buildPublicGamesOverviewSnapshot(tx as unknown as DrizzleDB, { now });
+    const overview = await buildPublicGamesOverviewSnapshot(tx, { now });
     await put(PROJECTION_KEYS.gamesOverviewDefault, overview);
   });
 }
@@ -44,7 +43,7 @@ export async function refreshRecentlyFinished(ctx: RefreshContext): Promise<void
 export async function refreshHomepageScenes(ctx: RefreshContext): Promise<void> {
   const { db, now, put } = ctx;
   await withSnapshotProjectionLock(db, "homepage-scenes", async (tx) => {
-    const scenes = await buildPublicHomepageScenesSnapshot(tx as unknown as DrizzleDB, now);
+    const scenes = await buildPublicHomepageScenesSnapshot(tx, now);
     await put(PROJECTION_KEYS.homepageScenes, scenes);
   });
 }

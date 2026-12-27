@@ -3,7 +3,7 @@ import { type DrizzleDB, schema } from "../../../db/index.js";
 import { isValidPublicAgentId } from "../../public-agent-profile.js";
 import { isImportedSyntheticPlayer } from "../../public-player-identity.js";
 import { PROFILE_PROJECTION_KEYS } from "../keys.js";
-import { withProfileProjectionLock, type ProjectionReadDB } from "../locks.js";
+import { withProfileProjectionLock, type ProfileRead } from "../locks.js";
 import { type PublicProjectionStore, waitForProjectionWrites } from "../store/contract.js";
 import { storeGetJsonStrict } from "../store/json.js";
 import {
@@ -44,7 +44,7 @@ export async function refreshAgentProfileProjection(
     if (options.purgeFirst) await purgeProfile();
 
     const [snapshot, artworkBuilt] = await Promise.all([
-      buildPublicAgentProfileSnapshotInternal(tx, agentId, now, true),
+      buildPublicAgentProfileSnapshotInternal({ db: tx, inTransaction: true }, agentId, now),
       buildPublicAgentArtworkSourceWithPointers(tx, agentId, now),
     ]);
     if (!snapshot) {
@@ -129,7 +129,7 @@ export async function refreshPlayerProfileProjection(
     lockPublicId = lookup ? lookup.publicId.toLowerCase() : null;
   }
 
-  const executeLocked = async (tx: ProjectionReadDB, inTransaction: boolean) => {
+  const refresh = async (source: ProfileRead) => {
     const resolvedPublicId = lockPublicId;
     if (options.purgeFirst) {
       if (resolvedPublicId) {
@@ -156,7 +156,7 @@ export async function refreshPlayerProfileProjection(
         : target.userId
           ? eq(schema.users.id, target.userId)
           : eq(schema.users.publicId, resolvedPublicId!);
-      [user] = await tx
+      [user] = await source.db
         .select({
           id: schema.users.id,
           publicId: schema.users.publicId,
@@ -181,20 +181,10 @@ export async function refreshPlayerProfileProjection(
     }
 
     if (isVisible && finalPublicId) {
-      const snapshot = await buildPublicPlayerProfileSnapshotInternal(
-        tx,
-        finalPublicId,
-        now,
-        inTransaction,
-      );
+      const snapshot = await buildPublicPlayerProfileSnapshotInternal(source, finalPublicId, now);
       if (snapshot) {
         const profileKey = PROFILE_PROJECTION_KEYS.playerProfileByPublicId(finalPublicId);
-        const historySnapshot = await buildPublicPlayerHistorySnapshotInternal(
-          tx,
-          finalPublicId,
-          now,
-          inTransaction,
-        );
+        const historySnapshot = await buildPublicPlayerHistorySnapshotInternal(source, finalPublicId, now);
         await store.put(profileKey, JSON.stringify(snapshot));
         updatedKeys.push(profileKey);
         if (historySnapshot) {
@@ -243,7 +233,7 @@ export async function refreshPlayerProfileProjection(
   };
 
   if (lockPublicId) {
-    return withProfileProjectionLock(db, "player", lockPublicId, (tx) => executeLocked(tx, true));
+    return withProfileProjectionLock(db, "player", lockPublicId, (tx) => refresh({ db: tx, inTransaction: true }));
   }
-  return executeLocked(db, false);
+  return refresh({ db });
 }

@@ -3,9 +3,7 @@ import { type DrizzleDB, schema } from "../../../db/index.js";
 
 const MAX_SEASON_PARTICIPANT_REFRESH = 200;
 
-// ---------------------------------------------------------------------------
 // Participant discovery & targeted refresh / purge helpers
-// ---------------------------------------------------------------------------
 
 export async function resolveGameProfileParticipants(
   db: DrizzleDB,

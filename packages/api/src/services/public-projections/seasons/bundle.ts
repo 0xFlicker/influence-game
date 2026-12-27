@@ -158,7 +158,7 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
   store: PublicProjectionStore,
   now: Date,
 ) {
-  const buildAndPersist = async (readDb: DrizzleDB) => {
+  const buildAndPersist = async (readDb: Pick<DrizzleDB, "select" | "transaction">) => {
     const built = await buildPublicSeasonBundleSnapshot(readDb, trimmedSlug, { now });
     const selectedSlug = built.snapshot.selectedSlug;
     const shouldWriteSelectedSlug = Boolean(
@@ -290,9 +290,7 @@ async function buildAndPersistPublicSeasonBundleSnapshot(
     return built;
   };
   return store.backend !== "disabled"
-    ? withSnapshotProjectionLock(db, "season-bundle", (tx) =>
-        buildAndPersist(tx as unknown as DrizzleDB),
-      )
+    ? withSnapshotProjectionLock(db, "season-bundle", buildAndPersist)
     : buildAndPersist(db);
 }
 

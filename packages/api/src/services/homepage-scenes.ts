@@ -364,7 +364,7 @@ interface ReadyCutGameRow {
 }
 
 async function queryReadyCutGames(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   gameKind: "influence" | "werewolf",
 ): Promise<ReadyCutGameRow[]> {
   const audience = gameKind === "werewolf" ? "mystery" : "public";
@@ -409,7 +409,7 @@ async function queryReadyCutGames(
 }
 
 async function hydrateInfluenceGameScenes(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select" | "transaction">,
   row: ReadyCutGameRow,
   gameTitle: string,
   episodeCast: readonly EpisodeCast[],
@@ -612,7 +612,7 @@ async function hydrateInfluenceGameScenes(
 }
 
 async function hydrateWerewolfGameScenes(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   row: ReadyCutGameRow,
   gameTitle: string,
   episodeCast: readonly EpisodeCast[],
@@ -798,7 +798,7 @@ async function hydrateWerewolfGameScenes(
 }
 
 export async function buildPublicHomepageScenesSnapshot(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select" | "selectDistinctOn" | "transaction">,
   now = new Date(),
 ): Promise<PublicHomepageScenesSnapshot> {
   const kinds = new Set(enabledGameKinds());

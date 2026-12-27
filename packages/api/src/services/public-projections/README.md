@@ -57,7 +57,10 @@ until all parallel uploads or deletions finish.
    dependencies, then wire the [warmer](../completed-game-projection-warmer.ts).
    Completed and waiting/cancelled entries have separate eligibility and keys.
 3. Serialize cache-miss writes with the corresponding refresh lock. Recheck
-   visibility under that lock. Publish game documents through
+   visibility using the transaction supplied by the lock. Give builders only
+   the database methods they use. Pass `{ db: tx, inTransaction: true }` for
+   locked profile reads so history queries stay on the same connection.
+   Publish game documents through
    [`publishGameProjection`](games/id-index.ts), which verifies the UUID lookup
    before writing by slug and waits for all aliases. Use `strictWrite` for
    workers that must retry. Use strict reads for merge or purge decisions

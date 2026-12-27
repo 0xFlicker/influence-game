@@ -61,7 +61,10 @@ export async function withSnapshotProjectionLock<T>(
   });
 }
 
-export type ProjectionReadDB = DrizzleDB | ProjectionTx;
+// A locked build must reuse the transaction for history queries and SET LOCAL.
+export type ProfileRead =
+  | { db: DrizzleDB; inTransaction?: false }
+  | { db: ProjectionTx; inTransaction: true };
 
 /**
  * Serializes all PostgreSQL-backed profile snapshot builds, backfills, refreshes,

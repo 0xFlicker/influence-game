@@ -52,7 +52,7 @@ export class InvalidPublicGamesQueryError extends Error {
 }
 
 export async function readPublicGamesPage(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "transaction">,
   searchParams: URLSearchParams,
 ): Promise<PublicGamesPageResult> {
   let request: ReturnType<typeof parsePublicGamesPageQuery>;

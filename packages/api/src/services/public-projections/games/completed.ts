@@ -240,7 +240,7 @@ export async function mergeCompletedGameViewMapToStore<V>(
       && !Array.isArray(current.payload)
         ? (current.payload as Record<string, V>)
         : {};
-    const merged = await mergeEntries(existing, tx as unknown as DrizzleDB);
+    const merged = await mergeEntries(existing, tx);
     if (merged === null) {
       return false;
     }
@@ -291,7 +291,6 @@ export async function buildAndWriteCompletedGameViewToStore<T>(
   }
 
   return withGameProjectionLock(db, game.id, async (tx) => {
-    const txDb = tx as unknown as DrizzleDB;
     const [fresh] = await tx
       .select({
         id: schema.games.id,
@@ -304,7 +303,7 @@ export async function buildAndWriteCompletedGameViewToStore<T>(
       .from(schema.games)
       .where(eq(schema.games.id, game.id))
       .limit(1);
-    const built = await build(txDb);
+    const built = await build(tx);
     if (
       built.shouldCache === false
       || !fresh

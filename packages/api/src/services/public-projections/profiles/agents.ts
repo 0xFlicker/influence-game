@@ -26,9 +26,7 @@ import type {
 } from "./contracts.js";
 import { isPublicAgentProfileSnapshot, isPublicAgentArtworkSourceSnapshot } from "./validation.js";
 
-// ---------------------------------------------------------------------------
-// Read-through helpers (0 DB queries on hit; deferred wake + backfill on miss)
-// ---------------------------------------------------------------------------
+// Cache hits avoid PostgreSQL. Misses wake the database before backfilling.
 
 function projectAgentEnvelope(
   snapshot: PublicAgentProfileSnapshot,
@@ -65,9 +63,9 @@ export async function readPublicAgentProfileSnapshot(
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const now = options.now?.() ?? new Date();
   const built = store.backend === "disabled"
-    ? await buildPublicAgentProfileSnapshotInternal(db, agentId, now, false)
+    ? await buildPublicAgentProfileSnapshotInternal({ db }, agentId, now)
     : await withProfileProjectionLock(db, "agent", agentId, async (tx) => {
-        const snapshot = await buildPublicAgentProfileSnapshotInternal(tx, agentId, now, true);
+        const snapshot = await buildPublicAgentProfileSnapshotInternal({ db: tx, inTransaction: true }, agentId, now);
         if (!snapshot) {
           await Promise.all([
             deleteStoreKeyBestEffort(store, key),

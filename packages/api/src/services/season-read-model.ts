@@ -140,7 +140,7 @@ export function parsePublicSeasonGamesQuery(
 
 /** Small discovery projection: no transcripts, media, provider inputs or results spoilers. */
 export async function getPublicSeasonGames(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   idOrSlug: string,
   options: { limit?: number; cursor?: string | null } = {},
 ) {
@@ -176,7 +176,7 @@ export async function getPublicSeasonGames(
 }
 
 export async function readSeasonGamePage(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   seasonId: string,
   after?: SeasonGamePosition,
   allowedGameIds?: string[],
@@ -327,7 +327,7 @@ interface InternalArchitectStanding extends Omit<PublicArchitectStanding, "owner
   ownerId: string;
 }
 
-export async function listPublicSeasons(db: DrizzleDB): Promise<PublicSeasonIdentity[]> {
+export async function listPublicSeasons(db: Pick<DrizzleDB, "select">): Promise<PublicSeasonIdentity[]> {
   const rows = await db.select({
     id: schema.seasons.id,
     slug: schema.seasons.slug,
@@ -354,7 +354,7 @@ export async function getCurrentPublicSeasonDashboard(
 }
 
 export async function getPublicSeasonDashboard(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   idOrSlug: string,
 ): Promise<PublicSeasonDashboard | null> {
   const seasonRow = await resolveSeason(db, idOrSlug);
@@ -730,7 +730,7 @@ type SeasonRow = typeof schema.seasons.$inferSelect;
 type ReceiptReadRow = Awaited<ReturnType<typeof loadReceiptRows>>[number];
 
 export async function readSeasonEnrollment(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "transaction">,
   season: Pick<SeasonRow, "id" | "status">,
   includeEligibility: boolean,
   now = new Date(),
@@ -804,7 +804,7 @@ async function readPublicOpeningAgents(db: Pick<DrizzleDB, "select">): Promise<S
   });
 }
 
-async function resolveSeason(db: DrizzleDB, idOrSlug: string): Promise<SeasonRow | null> {
+async function resolveSeason(db: Pick<DrizzleDB, "select">, idOrSlug: string): Promise<SeasonRow | null> {
   return (await db.select().from(schema.seasons)
     .where(or(eq(schema.seasons.id, idOrSlug), eq(schema.seasons.slug, idOrSlug))).limit(1))[0] ?? null;
 }

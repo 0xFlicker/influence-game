@@ -13,9 +13,7 @@ import { tryReadPublicGamesCatalogFromStore, buildPublicGamesCatalogSnapshot } f
 import { isPublicGamesPageStaleForActiveInfluence } from "./freshness.js";
 import { isGamesOverviewSnapshot, isGamesCollectionSnapshot } from "./page-validation.js";
 
-// ---------------------------------------------------------------------------
 // Canonical Public Games Collection First Pages
-// ---------------------------------------------------------------------------
 
 export interface PublicGamesCollectionSnapshot {
   schemaVersion: 1;
@@ -201,7 +199,7 @@ export async function refreshPublicGamesCollectionSnapshots(
     specs.map(async ({ key, params }) => {
       const storageKey = GAME_PROJECTION_KEYS.gamesCollection(key);
       await withSnapshotProjectionLock(db, `collection:${key}`, async (tx) => {
-        const page = await readPublicGamesPage(tx as unknown as DrizzleDB, params);
+        const page = await readPublicGamesPage(tx, params);
         const snapshot: PublicGamesCollectionSnapshot = {
           schemaVersion: 1,
           generatedAt: now.toISOString(),
@@ -280,7 +278,7 @@ export async function readPublicGamesPageSnapshot(
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   if (collectionKey && store.backend !== "disabled") {
     return withSnapshotProjectionLock(db, `collection:${collectionKey}`, async (tx) => {
-      const page = await readPublicGamesPage(tx as unknown as DrizzleDB, searchParams);
+      const page = await readPublicGamesPage(tx, searchParams);
       let persistCollectionKey: string | null = collectionKey;
       if (persistCollectionKey.startsWith("season-influence-")) {
         const requestedSeasonId = searchParams.get("season")?.trim();
@@ -317,7 +315,7 @@ export async function readPublicGamesPageSnapshot(
   if (store.backend !== "disabled") {
     const now = options.now?.() ?? new Date();
     const catalog = await withSnapshotProjectionLock(db, "games-catalog", async (tx) => {
-      const snapshot = await buildPublicGamesCatalogSnapshot(tx as unknown as DrizzleDB, now);
+      const snapshot = await buildPublicGamesCatalogSnapshot(tx, now);
       await tryStorePutJson(store, GAME_PROJECTION_KEYS.gamesCatalog, snapshot);
       return snapshot;
     });

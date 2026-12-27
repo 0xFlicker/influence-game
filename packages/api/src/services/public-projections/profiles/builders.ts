@@ -20,7 +20,7 @@ import {
 import { isImportedSyntheticPlayer, resolvePublicPlayer } from "../../public-player-identity.js";
 import { assemblePublicPlayerProfile } from "../../public-player-profile.js";
 import { getCurrentPublicSeasonDashboard } from "../../season-read-model.js";
-import type { ProjectionReadDB } from "../locks.js";
+import type { ProfileRead } from "../locks.js";
 import { type PublicProjectionStore, waitForProjectionWrites } from "../store/contract.js";
 import { tryStorePutJson } from "../store/json.js";
 import type {
@@ -52,15 +52,12 @@ export async function warmPublicAgentImagePointers(
   );
 }
 
-// ---------------------------------------------------------------------------
 // Builders (PostgreSQL -> canonical allowlisted JSON snapshot)
-// ---------------------------------------------------------------------------
 
 export async function buildPublicAgentProfileSnapshotInternal(
-  db: ProjectionReadDB,
+  { db, inTransaction }: ProfileRead,
   agentId: string,
   now: Date,
-  inTransaction: boolean,
 ): Promise<PublicAgentProfileSnapshot | null> {
   if (!isValidPublicAgentId(agentId)) return null;
   const identity = await readPublicAgentIdentity(db, agentId);
@@ -72,7 +69,7 @@ export async function buildPublicAgentProfileSnapshotInternal(
   const readHistory = (gameKind: ParticipationFilter) =>
     inTransaction
       ? readHouseParticipationInTransaction(db, identity.ownerId, { ...history, gameKind })
-      : readHouseParticipation(db as DrizzleDB, identity.ownerId, { ...history, gameKind });
+      : readHouseParticipation(db, identity.ownerId, { ...history, gameKind });
 
   const [awards, allHistory, influenceHistory, werewolfHistory, publicImpressions] = await Promise.all([
     publicAgentAwards(db, agentId),
@@ -113,7 +110,7 @@ export async function buildPublicAgentProfileSnapshot(
   agentId: string,
   now = new Date(),
 ): Promise<PublicAgentProfileSnapshot | null> {
-  return buildPublicAgentProfileSnapshotInternal(db, agentId, now, false);
+  return buildPublicAgentProfileSnapshotInternal({ db }, agentId, now);
 }
 
 export async function buildPublicAgentArtworkSourceWithPointers(
@@ -171,10 +168,9 @@ export async function buildPublicAgentArtworkSourceSnapshot(
 }
 
 export async function buildPublicPlayerProfileSnapshotInternal(
-  db: ProjectionReadDB,
+  { db, inTransaction }: ProfileRead,
   identifier: string,
   now: Date,
-  inTransaction: boolean,
 ): Promise<PublicPlayerProfileSnapshot | null> {
   const player = await resolvePublicPlayer(db, identifier);
   if (!player) return null;
@@ -182,7 +178,7 @@ export async function buildPublicPlayerProfileSnapshotInternal(
   const readHistory = (gameKind: ParticipationFilter, limit: number) =>
     inTransaction
       ? readHouseParticipationInTransaction(db, player.internalUserId, { publicOnly: true, gameKind, limit })
-      : readHouseParticipation(db as DrizzleDB, player.internalUserId, { publicOnly: true, gameKind, limit });
+      : readHouseParticipation(db, player.internalUserId, { publicOnly: true, gameKind, limit });
 
   const [
     competition,
@@ -229,5 +225,5 @@ export async function buildPublicPlayerProfileSnapshot(
   identifier: string,
   now = new Date(),
 ): Promise<PublicPlayerProfileSnapshot | null> {
-  return buildPublicPlayerProfileSnapshotInternal(db, identifier, now, false);
+  return buildPublicPlayerProfileSnapshotInternal({ db }, identifier, now);
 }

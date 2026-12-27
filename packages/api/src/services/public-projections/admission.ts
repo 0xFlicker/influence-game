@@ -7,9 +7,7 @@ import { withSnapshotProjectionLock } from "./locks.js";
 import { type PublicProjectionStore } from "./store/contract.js";
 import { tryStoreGetJson, tryStorePutJson } from "./store/json.js";
 
-// ---------------------------------------------------------------------------
 // Public Auth Settings Projections (`auth/signup-bucket.json`, `auth/invite-required.json`)
-// ---------------------------------------------------------------------------
 
 export interface PublicSignupBucketSnapshot {
   schemaVersion: 1;

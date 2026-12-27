@@ -33,7 +33,7 @@ export async function readPublicSeasonsIndexSnapshot(
 
   const dbState = options.ensureDatabaseReady ? await options.ensureDatabaseReady() : "warm";
   const now = options.now?.() ?? new Date();
-  const buildAndPersist = async (readDb: DrizzleDB) => {
+  const buildAndPersist = async (readDb: Pick<DrizzleDB, "select">) => {
     if (store.backend !== "disabled") {
       // Recheck under the "season-bundle" lock so a queued index miss does not
       // evict canonical bundles that a preceding writer just rebuilt and published.
@@ -69,9 +69,7 @@ export async function readPublicSeasonsIndexSnapshot(
     return { snapshot, body, etag };
   };
   const { snapshot, body, etag } = store.backend !== "disabled"
-    ? await withSnapshotProjectionLock(db, "season-bundle", (tx) =>
-        buildAndPersist(tx as unknown as DrizzleDB),
-      )
+    ? await withSnapshotProjectionLock(db, "season-bundle", buildAndPersist)
     : await buildAndPersist(db);
   return {
     data: snapshot,

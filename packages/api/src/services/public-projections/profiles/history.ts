@@ -16,8 +16,7 @@ import {
 import type { ProjectionStoreReadOptions } from "../contracts.js";
 import { PROFILE_PROJECTION_KEYS } from "../keys.js";
 import {
-  type ProjectionReadDB,
-  type ProjectionTx,
+  type ProfileRead,
   withProfileProjectionLock,
 } from "../locks.js";
 import { tryStoreGetJson, tryStorePutJson } from "../store/json.js";
@@ -80,20 +79,19 @@ function isPublicPlayerHistorySnapshot(value: unknown): value is PublicPlayerHis
 }
 
 export async function buildPublicPlayerHistorySnapshotInternal(
-  db: ProjectionReadDB,
+  { db, inTransaction }: ProfileRead,
   identifier: string,
   now: Date,
-  inTransaction: boolean,
 ): Promise<PublicPlayerHistorySnapshot | null> {
-  const player = await resolvePublicPlayer(db as DrizzleDB, identifier);
+  const player = await resolvePublicPlayer(db, identifier);
   if (!player) return null;
   const allEntries = inTransaction
     ? await readPublicHouseParticipationAllWithCursorsInTransaction(
-        db as ProjectionTx,
+        db,
         player.internalUserId,
       )
     : await readPublicHouseParticipationAllWithCursors(
-        db as DrizzleDB,
+        db,
         player.internalUserId,
       );
   const allPage = slicePublicHouseParticipationEntries(allEntries, "all", null, 20);
@@ -202,7 +200,7 @@ export async function readPublicPlayerHistoryPageSnapshot(
       : slicePublicHouseParticipationEntries(snapshot.allEntries ?? [], gameKind, cursor, 20);
 
   if (store.backend === "disabled") {
-    const built = await buildPublicPlayerHistorySnapshotInternal(db, identifier, now, false);
+    const built = await buildPublicPlayerHistorySnapshotInternal({ db }, identifier, now);
     if (!built) return { status: "not_found", source: "miss", dbState };
     const data = { identity: built.identity, ...extractPage(built) };
     return {
@@ -238,7 +236,7 @@ export async function readPublicPlayerHistoryPageSnapshot(
       "player",
       targetPublicId,
       async (tx) => {
-        const built = await buildPublicPlayerHistorySnapshotInternal(tx, targetPublicId, now, true);
+        const built = await buildPublicPlayerHistorySnapshotInternal({ db: tx, inTransaction: true }, targetPublicId, now);
         if (!built) {
           await deleteStoreKeyBestEffort(store, PROFILE_PROJECTION_KEYS.playerHistoryByPublicId(targetPublicId));
           if (parsed.kind === "handle") {

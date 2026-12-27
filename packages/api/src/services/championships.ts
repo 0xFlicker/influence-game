@@ -66,7 +66,7 @@ export async function readFrozenCompetitionBuild(db: DrizzleDB, eventId: string,
   }
   return build;
 }
-export async function readChampionship(db: DrizzleDB, idOrSlug: string, producer = false) {
+export async function readChampionship(db: Pick<DrizzleDB, "select">, idOrSlug: string, producer = false) {
   const [event] = await db.select().from(schema.championshipEvents).where(and(
     or(eq(schema.championshipEvents.id, idOrSlug), eq(schema.championshipEvents.slug, idOrSlug)),
     producer ? undefined : eq(schema.championshipEvents.published, true),

@@ -11,9 +11,7 @@ import {
 } from "./store/contract.js";
 import { tryStoreGetJson, tryStorePutJson } from "./store/json.js";
 
-// ---------------------------------------------------------------------------
 // Public Championship Projections (`championships/by-slug/<slug>.json`)
-// ---------------------------------------------------------------------------
 
 export interface PublicChampionshipDocumentSnapshot {
   schemaVersion: 1;
@@ -63,7 +61,7 @@ export async function readPublicChampionshipSnapshot(
         .where(eq(schema.championshipEvents.id, event!.id))
         .limit(1);
       if (!fresh?.published || !isValidProjectionSlug(fresh.slug)) return null;
-      const freshEvent = await readChampionship(tx as unknown as DrizzleDB, fresh.slug);
+      const freshEvent = await readChampionship(tx, fresh.slug);
       if (!freshEvent) return null;
       const doc: PublicChampionshipDocumentSnapshot = {
         schemaVersion: 1,
@@ -111,7 +109,7 @@ export async function refreshPublicChampionshipSnapshots(
         deletedKeys.push(key);
         return;
       }
-      const event = await readChampionship(tx as unknown as DrizzleDB, fresh.slug);
+      const event = await readChampionship(tx, fresh.slug);
       if (event) {
         const doc: PublicChampionshipDocumentSnapshot = {
           schemaVersion: 1,
