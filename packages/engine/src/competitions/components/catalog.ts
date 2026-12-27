@@ -17,6 +17,8 @@ export const competitionComponentCatalog = {
       use: "Grant knowledge slots to participants and project them to the requested audience." },
     { id: "house-conversation.v1", module: "competitions/communication", exports: ["conversationProfile", "profiledWindow", "serialCommunicationWindows"],
       use: "Describe bounded conversation threads using the House profiles." },
+    { id: "house-mingle.v1", module: "competitions/communication", exports: ["MinglePolicy", "MinglePhase"],
+      use: "Open a player-led discussion with a shared speech budget and action ceiling. The House handles groups, votes, invitations and private whispers." },
     { id: "house-scene.v1", module: "competitions/scene", exports: ["SceneRecipe", "SceneBlock", "SceneZone", "SceneGridMark"],
       use: "Use zones for competing destinations, offers or ledger changes. Mark spatial boards with coordinates, terrain and participant tokens. Pair a play with its visible inventory and carry the same board into conversation." },
     { id: "sandbox-package.v1", module: "competitions/package-contract", exports: ["packageOperations"],

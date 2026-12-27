@@ -133,7 +133,7 @@ export function planBuildRooms(design: Pick<CompetitionDesign, "communication">)
     kind: "main",
   }];
   const windowKinds = new Set(
-    design.communication.flatMap(phase => phase.windows.map(window => window.kind)),
+    design.communication.flatMap(phase => "windows" in phase ? phase.windows.map(window => window.kind) : ["group", "whisper"]),
   );
   if (windowKinds.has("group")) {
     rooms.push({

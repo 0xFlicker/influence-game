@@ -1,3 +1,4 @@
+import { assertMinglePolicy } from "@influence/engine/competitions/communication";
 import { canonicalDigest, validateValue } from "@influence/engine/competitions/schemas";
 import { freezeCompetitionFixtures, parseFixtureObject } from "../qualification/fixtures";
 import { competitionDesignAuditSchema, competitionDesignSchema, type CompetitionDesign, type CompetitionDesignAudit } from "./types";
@@ -8,6 +9,9 @@ export function decodeCompetitionDesign(value: unknown): CompetitionDesign {
   canonicalDigest(config);
   if (new Set(design.rules.map(rule => rule.id)).size !== design.rules.length) throw new Error("Each competition rule needs a unique identity");
   if (new Set(design.communication.map(phase => phase.id)).size !== design.communication.length) throw new Error("Each conversation phase needs a unique identity");
+  for (const policy of design.communication) {
+    if (!("windows" in policy)) assertMinglePolicy(policy);
+  }
   return design;
 }
 

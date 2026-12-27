@@ -24,6 +24,8 @@ A **build** is an operator's request for a new game or a revision. The worker fr
 
 A **player ID** in Puzzler is the seat's short name in this match, from `p1` through `pN` in seating order. The same ID identifies the player in actions, dialogue, observations, replay and standings. An agent profile identifies the reusable character outside that match.
 
+**[Mingle](docs/solutions/architecture-patterns/puzzler-mingle.md)** is one Puzzler phase in which players can move among open groups and talk privately in parallel. The author chooses when to open it, who participates and the shared limits. The House records each audience at delivery. A player keeps what they heard when they leave and hears only new lines when they join.
+
 A **game version** freezes gameplay, observations, tools, scoring and its original presentation. Releasing a candidate requires independent rules checks and review of its first successful model playtest. Release authority stays in that installation.
 
 A **presentation revision** is an immutable alternative to the version’s presentation entry. A **publication** chooses the default for all recordings of that version. A **source digest** identifies the rendered scene data for one audience and recording at an accepted position. Studio can pin that picture even as the default changes. See [Puzzler operator workflows](docs/deployment/puzzler-access.md).

@@ -1,8 +1,9 @@
-import { assertCommunicationPhaseMatchesPolicy, type CommunicationPhase } from "@influence/engine/competitions/communication";
+import { assertCommunicationPhaseMatchesPolicy, assertMinglePhaseMatchesPolicy, type CommunicationPhase, type MinglePhase } from "@influence/engine/competitions/communication";
 import type { PackageAudience, PackageNext, PackageObservation, PackageTransition } from "@influence/engine/competitions/package-contract";
+import { assertMingleLookupSupport } from "@influence/engine/competitions/package-integrity";
 import { resultFromRanking } from "@influence/engine/competitions/result";
 import { validateSceneRecipe, type SceneRecipe, type SceneResult, type SceneSpeech } from "@influence/engine/competitions/scene";
-import { assertConcreteSchema, canonicalDigest, idSchema, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
+import { canonicalDigest, idSchema, objectSchema, parsePackageSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { GuestError, type Workspace } from "./workspace";
 
 type Next = Exclude<PackageNext, { kind: "decision" }> | {
@@ -26,15 +27,6 @@ const scenarioSchema = objectSchema({
   ] } },
   expect: { type: "array", items: objectSchema({ path: { type: "array", items: idSchema }, equals: {} }) },
 }, ["seed", "audience", "expect"]);
-
-function dynamicSchema(text: string): object {
-  const schema: object = JSON.parse(text, (key, value) => {
-    if (key === "$ref") throw new Error("Dynamic decision and tool schemas must use inline definitions");
-    return value;
-  });
-  assertConcreteSchema(schema);
-  return schema;
-}
 
 function assertExpected(output: unknown, expected: NonNullable<Scenario["expect"]>) {
   for (const { path, equals } of expected) {
@@ -68,12 +60,16 @@ export async function runScenario(workspace: Workspace, input: unknown) {
   if (audience.kind === "seat" && !roster.includes(audience.playerId)) throw new Error("Unknown scenario seat");
   const scenes: { scene: SceneRecipe; speech?: SceneSpeech; result?: SceneResult }[] = [];
   const history: unknown[] = [];
-  const phases: CommunicationPhase[] = [];
+  const phases: (CommunicationPhase | MinglePhase)[] = [];
   const lookups: unknown[] = [];
   let reads = 0;
   let result: SceneResult | undefined;
   let observation: unknown;
   let context: unknown;
+
+  function sampleActor(phase: MinglePhase) {
+    return audience.kind === "seat" && phase.eligible.includes(audience.playerId) ? audience.playerId : phase.eligible[0]!;
+  }
 
   async function project(state: unknown, kind: SceneRecipe["kind"], events: unknown[], speech?: SceneSpeech) {
     const seen = await invoke<PackageObservation>("observe", { state, audience, events });
@@ -99,34 +95,49 @@ export async function runScenario(workspace: Workspace, input: unknown) {
       const { orderedPlayerIds } = await invoke<{ orderedPlayerIds: string[] }>("result", { state });
       result = { orderedPlayerIds, outcome: resultFromRanking(roster, orderedPlayerIds, commission.outcome) };
       await project(state, "results", []);
-    } else if (next.kind === "decision" || next.kind === "communication") {
-      if (next.kind === "communication") {
+    } else if (next.kind !== "automatic") {
+      if (next.kind !== "decision") {
         const policy = design.communication.find(item => item.id === next.policyId);
-        const priorWindows = new Set(phases.flatMap(phase => phase.windows.map(item => item.window.id)));
-        if (!policy || phases.some(p => p.phaseId === next.phaseId) || phases.filter(p => p.policyId === policy.id).length >= policy.maxOccurrences
-          || next.windows.some(item => priorWindows.has(item.window.id))) {
+        if (!policy || phases.some(p => p.phaseId === next.phaseId) || phases.filter(p => p.policyId === policy.id).length >= policy.maxOccurrences) {
           throw new Error("Undeclared or repeated conversation phase " + next.phaseId);
         }
-        assertCommunicationPhaseMatchesPolicy(next, policy, roster);
+        const samples: Pick<SceneSpeech, "channelKind" | "participants" | "speakerId">[] = [];
+        if (next.kind === "mingle") {
+          assertMinglePhaseMatchesPolicy(next, policy, roster);
+          assertMingleLookupSupport(policy, workspace.contracts.compose_context);
+          const speakerId = sampleActor(next);
+          // Show an illustrative pair after a solo start, without running a player or staging a ballot.
+          const participants = policy.start === "shared" ? next.eligible : [speakerId, next.eligible.find(id => id !== speakerId)!];
+          samples.push({ speakerId, participants, channelKind: "group" });
+        } else {
+          assertCommunicationPhaseMatchesPolicy(next, policy, roster);
+          const priorWindows = new Set(phases.flatMap(phase => phase.kind === "communication" ? phase.windows.map(item => item.window.id) : []));
+          for (const { window } of next.windows) {
+            if (priorWindows.has(window.id)) throw new Error("Repeated conversation window " + window.id);
+            const { members, kind } = window.channels[0]!;
+            samples.push({ speakerId: window.order[0]!, participants: members, channelKind: kind });
+          }
+        }
         phases.push(next);
-        for (const { window } of next.windows) {
-          const { members, kind } = window.channels[0]!;
-          if (audience.kind === "seat" && !members.includes(audience.playerId) || audience.kind === "shared" && members.length !== roster.length) continue;
+        for (const sample of samples) {
+          if (audience.kind === "seat" && !sample.participants.includes(audience.playerId)
+            || audience.kind === "shared" && (sample.channelKind === "whisper" || sample.participants.length !== roster.length)) continue;
           await project(state, "conversation", [], {
-            speakerId: window.order[0]!, participants: members, channelKind: kind,
+            ...sample,
             previousSpeakerId: null, addressedPlayerId: null, replyToPlayerId: null, text: "What would make you change your mind?",
           });
         }
       } else {
-        dynamicSchema(next.actionSchema);
+        parsePackageSchema(next.actionSchema);
         const tools = next.tools ?? [];
         if (new Set(tools.map(t => t.id)).size !== tools.length) throw new Error("Duplicate lookup IDs");
-        for (const tool of tools) dynamicSchema(tool.inputSchema);
+        for (const tool of tools) parsePackageSchema(tool.inputSchema);
       }
-      const actorId = next.kind === "decision" ? next.actorId : next.windows[0]!.window.order[0]!;
+      const actorId = next.kind === "decision" ? next.actorId : next.kind === "mingle" ? sampleActor(next) : next.windows[0]!.window.order[0]!;
       if (!roster.includes(actorId)) throw new Error("Unknown actor " + actorId);
       const observed = await invoke<PackageObservation>("observe", { state, audience: { kind: "seat", playerId: actorId }, events: [] });
       const opportunity = next.kind === "decision" ? { kind: "action", instructions: next.instructions }
+        : next.kind === "mingle" ? { kind: "speech", instructions: "Negotiate during Mingle. The House supplies the current choices." }
         : { kind: "speech", instructions: next.windows[0]!.purpose ?? "Speak briefly or pass." };
       const composed = await invoke<{ kind: string; value: unknown }>("compose_context", {
         kind: "context", actorId, observation: observed.observation, opportunity: { id: "turn", ...opportunity }, dialogue: [],
@@ -145,7 +156,7 @@ export async function runScenario(workspace: Workspace, input: unknown) {
       let command;
       if ("advance" in step) {
         if (next.kind === "automatic") command = next;
-        else if (next.kind === "communication") command = { kind: "communication_completed", phaseId: next.phaseId };
+        else if (next.kind === "communication" || next.kind === "mingle") command = { kind: "communication_completed", phaseId: next.phaseId };
         else throw new Error("Advance requires an automatic or communication step");
       } else if ("reject" in step) {
         try { await invoke("propose", { state, command: step.reject }); }
@@ -155,13 +166,15 @@ export async function runScenario(workspace: Workspace, input: unknown) {
         }
         throw new Error("Expected invalid_action but the command succeeded");
       } else {
-        if (next.kind !== "decision") throw new Error("Expected a decision");
-        const { actorId, opportunityId } = next;
         if ("lookup" in step) {
-          const tool = next.tools?.find(t => t.id === step.lookup);
+          if (next.kind !== "decision" && next.kind !== "mingle") throw new Error("Expected a decision or Mingle");
+          const actorId = next.kind === "decision" ? next.actorId : sampleActor(next);
+          const pending = next;
+          const source = pending.kind === "decision" ? pending : design.communication.find(item => item.id === pending.policyId);
+          const tool = source && "tools" in source && source.tools?.find(t => t.id === step.lookup);
           if (!tool) throw new Error("Unavailable lookup " + step.lookup);
           if (++reads > 2) throw new Error("Only two read-only checks are available per decision");
-          validateValue(dynamicSchema(tool.inputSchema), step.input, "lookup input");
+          validateValue(parsePackageSchema(tool.inputSchema), step.input, "lookup input");
           const observed = await invoke<PackageObservation>("observe", { state, audience: { kind: "seat", playerId: actorId }, events: [] });
           const response = await invoke<{ kind: string; value: unknown }>("compose_context", {
             kind: "lookup", actorId, observation: observed.observation, toolId: step.lookup, input: step.input,
@@ -170,7 +183,9 @@ export async function runScenario(workspace: Workspace, input: unknown) {
           lookups.push(response.value);
           continue;
         }
-        validateValue(dynamicSchema(next.actionSchema), step.action, "action");
+        if (next.kind !== "decision") throw new Error("Expected a decision");
+        const { actorId, opportunityId } = next;
+        validateValue(parsePackageSchema(next.actionSchema), step.action, "action");
         command = { kind: "action", actorId, opportunityId, action: step.action };
       }
       current = await invoke<PackageTransition>("propose", { state, command });

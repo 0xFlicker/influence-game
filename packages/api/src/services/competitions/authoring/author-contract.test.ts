@@ -33,6 +33,11 @@ function assertNativeShape(node: Record<string, unknown>) {
   if (node.anyOf) {
     const variants = node.anyOf as { properties: Record<string, { enum?: unknown[] }> }[];
     const kinds = variants.map(variant => {
+      if ("windows" in variant.properties) {
+        // A fixed schedule has a distinct leading field and no kind discriminator.
+        expect(Object.keys(variant.properties)).toEqual(["id", "maxOccurrences", "windows"]);
+        return "windows";
+      }
       expect(Object.keys(variant.properties)[0]).toBe("kind");
       expect(variant.properties.kind!.enum).toHaveLength(1);
       return variant.properties.kind!.enum![0];
@@ -58,6 +63,22 @@ test("each scoped response compiles as a native exact model decision and rejects
       expect(() => decode(value)).toThrow();
     }
   }
+});
+
+test("the designer freezes Mingle budgets and read-only queries independently of fixed conversations", () => {
+  const { schema } = designTask(brief);
+  const tool = { id: "score", label: "Preview score", inputSchema: '{"type":"object","properties":{},"required":[],"additionalProperties":false}' };
+  const mingle = { kind: "mingle" as const, id: "negotiate", maxOccurrences: 2, start: "shared" as const, maxActions: 12, totalBytes: 2560, messageBytes: 320, tools: [tool] };
+  const fixed = { id: "opening", maxOccurrences: 1, windows: [{ kind: "lobby" as const, profile: "short" as const }] };
+  const candidate: typeof design = { ...design, communication: [fixed, mingle] };
+  expect(validateValue<typeof design>(schema, candidate)).toEqual(candidate);
+  expect(decodeDesign(candidate)).toEqual(candidate);
+  for (const replacement of [
+    { start: "random" }, { maxActions: 0 }, { totalBytes: 1.5 }, { messageBytes: -1 }, { maxOccurrences: 0 },
+    { windows: fixed.windows }, { tools: [tool, tool] }, { tools: [{ ...tool, id: "search_memory" }] },
+    ...["{", "{}", '{"type":"object"}', '{"$ref":"#/anything"}',
+      '{"type":"object","properties":{"id":{"type":"string"}},"additionalProperties":false}'].map(inputSchema => ({ tools: [{ ...tool, inputSchema }] })),
+  ]) expect(() => decodeDesign({ ...design, communication: [{ ...mingle, ...replacement }] })).toThrow();
 });
 
 test("the authoring and provider schemas allow repeated discussions up to positive safe integer counts", () => {

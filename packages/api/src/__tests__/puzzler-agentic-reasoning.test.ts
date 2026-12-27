@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import {
   classifyProviderError,
+  createLlmProviderRuntimesFromEnv,
   DEFAULT_MODEL_CATALOG_ID,
   MEMORY_EMBEDDING_CATALOG_ID,
   MEMORY_EMBEDDING_DIMENSIONS,
@@ -11,6 +12,7 @@ import {
   type GeminiMemoryEmbedderOptions,
   type LlmProviderRuntime,
   type ModelInvocation,
+  type PrivateDecisionTrace,
   type ProviderModelOutcome,
 } from "@influence/engine";
 import { audioDeliveryGuidance } from "@influence/engine/audio-delivery";
@@ -64,6 +66,8 @@ import {
 import { readPuzzlerSceneSource } from "../services/puzzler/scene-source";
 import { grantTestAuthority } from "./rbac-fixtures";
 import { setupTestDB } from "./test-utils";
+import { startMingleTest } from "./puzzler-mingle-fixture";
+import { readMingleReport } from "../services/puzzler/mingle-report";
 
 const originalEnv = {
   OPENAI_API_KEY: process.env.OPENAI_API_KEY,
@@ -72,6 +76,9 @@ const originalEnv = {
 
 class MemoryTraceStorage implements PrivateTraceStorageAdapter {
   private readonly objects = new Map<string, { body: Uint8Array; contentType?: string }>();
+  traces(): PrivateDecisionTrace[] {
+    return [...this.objects.values()].map(({ body }) => JSON.parse(new TextDecoder().decode(body)));
+  }
   async putObject(input: PrivateTracePutObjectInput): Promise<{ etag?: string }> {
     this.objects.set(`${input.bucket}/${input.key}`, {
       body: new TextEncoder().encode(input.body),
@@ -382,6 +389,15 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
     expect(p3PublicSearch.matchCount).toBe(1);
     expect(p3PublicSearch.matches[0]!.text).toContain("northern bridge");
 
+    // Neither tool may accept an injected actor or an undeclared query.
+    expect(JSON.parse(await p1Executor.executeTool("search_memory", JSON.stringify({
+      query: "vault", speaker: null, mentions: null, scope: "all", actorId: "p3",
+    })))).toMatchObject({ ok: false });
+    expect(JSON.parse(await p1Executor.executeTool("lookup_check_board", JSON.stringify({
+      tile: "A1", actorId: "p3",
+    })))).toMatchObject({ ok: false });
+    expect(JSON.parse(await p1Executor.executeTool("lookup_hidden_inventory", "{}"))).toMatchObject({ ok: false });
+    expect(JSON.parse(await p1Executor.executeTool("lookup_check_board", "{"))).toMatchObject({ ok: false });
     // Plugin lookup enforces budget
     const lookup1 = JSON.parse(await p1Executor.executeTool("lookup_check_board", JSON.stringify({ tile: "A1" }))) as { ok: boolean; remainingLookups: number };
     expect(lookup1).toMatchObject({ ok: true, remainingLookups: 0 });
@@ -389,6 +405,181 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
     expect(lookup2.ok).toBe(false);
     expect(lookup2.error).toContain("limit reached");
   });
+
+
+  test("Mingle retains a negotiation through votes, bounded checks, retries, recovery and context adaptation", async () => {
+    const db = await setupTestDB();
+    process.env.LINODE_PRIVATE_CONTENT_BUCKET = "test-puzzler-private-bucket";
+    const traceStorage = new MemoryTraceStorage();
+    const { run, dispose } = await startMingleTest(db);
+    try {
+      const actorId = (await preparePackageDecision(run))!.actorId;
+      const [partner, outsider] = run.input.initialize.roster.filter(id => id !== actorId);
+      const route = createLlmProviderRuntimesFromEnv(resolveProviderManifest([{ catalogId: DEFAULT_MODEL_CATALOG_ID }]),
+        { OPENAI_API_KEY: "fixture" })![0]!;
+      const options = {
+        traceStorage,
+        embedder: { embedBatch: async (texts: readonly string[]) => ({
+          model: "test", vectors: texts.map(() => null),
+          usage: { promptTokens: 0, tokenCountSource: "provider_reported" as const, latencyMs: 0 },
+        }) },
+      };
+      type Request = { instructions: string; input: unknown[]; tools: unknown[]; text: unknown; prompt_cache_key: string };
+      const initial: Request[] = [];
+      const capture = (decision: unknown): ProviderModelOutcome => ({
+        transport: "openai.responses", toolCalls: [], text: JSON.stringify({ decision, thinking: "I want a good deal." }),
+        nativeResponse: { output: [] }, accounting: { usage: { promptTokens: 100, completionTokens: 20, cachedTokens: 50 } },
+      });
+      let paired = false, proposed = false, voted = false, compacted = false, checkedFallback = false;
+      let summaries = 0;
+      const promise = "I will give you the key at midnight.";
+      for (let step = 0; step < 40; step++) {
+        const plan = await preparePackageDecision(run);
+        if (!plan) break;
+        const current = JSON.parse(plan.input.opportunity.instructions);
+        const { chooseOne } = current;
+        const say = (text: string, to: string) => ({ kind: "speech", text, whisperTo: to, addressedPlayerId: to, replyTo: null });
+        if (plan.actorId !== actorId) {
+          if (plan.actorId === partner) {
+            const answer = chooseOne.reply ? { kind: "reply", accept: true }
+              : chooseOne.vote ? { kind: "vote", approve: false }
+              : !paired ? { kind: "breakaway", playerId: actorId }
+              : say("Negotiate with me. " + "More time. ".repeat(20) + step, actorId);
+            await submitPackageDecision(run, plan, answer);
+          } else if (!checkedFallback) {
+            // The mixed-route path can check game facts without native tools.
+            const fallback = (answer: unknown) => makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async invocation => {
+              expect(invocation.tools).toBeUndefined();
+              expect(JSON.stringify(invocation.messages)).not.toContain(promise);
+              return capture(answer);
+            }, { supportsTools: false });
+            const ask = fallback({ kind: "lookup", toolId: "peek", input: {} });
+            const read = await executePackageProviderDecision(run, plan, { ...options, runtimes: [ask] });
+            await submitPackageDecision(run, plan, read.decision, read.thinking);
+            const resumed = (await preparePackageDecision(run))!;
+            expect(resumed.slot).toBe(plan.slot);
+            expect(resumed.queryCount).toBe(1);
+            const pass = await executePackageProviderDecision(run, resumed, { ...options, runtimes: [fallback({ kind: "pass" })] });
+            await submitPackageDecision(run, resumed, pass.decision, pass.thinking);
+            checkedFallback = true;
+          } else {
+            expect(JSON.stringify(plan.input)).not.toContain(promise);
+            await submitPackageDecision(run, plan, { kind: "pass" });
+          }
+          continue;
+        }
+        const answer = chooseOne.reply ? { kind: "reply", accept: true }
+          : chooseOne.vote ? { kind: "vote", approve: false }
+          : !current.whisperPartners.length ? { kind: "whisper", playerId: partner }
+          : !paired ? say(promise, partner!)
+          : !proposed ? { kind: "invite", playerId: outsider }
+          : say("What about the second key? " + step, partner!);
+        if (answer.kind === "reply") {
+          paired = true;
+          // Lose the worker after a game check, before its final answer.
+          const interruption = new AbortController();
+          const interrupted = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async invocation => {
+            if (invocation.messages.at(-1)?.role === "tool") {
+              interruption.abort();
+              interruption.signal.throwIfAborted();
+            }
+            return { ...capture(null), text: "", toolCalls: [{ id: "first", name: "lookup_peek", arguments: "{}" }] };
+          });
+          await expect(executePackageProviderDecision({ ...run, signal: interruption.signal }, plan,
+            { ...options, runtimes: [interrupted] })).rejects.toThrow();
+          expect(interruption.signal.aborted).toBe(true);
+          expect(await preparePackageDecision(run)).toEqual(plan);
+        }
+        if (answer.kind === "invite") proposed = true;
+        let dispatch = 0;
+        const runtime = makeMockRuntime(DEFAULT_MODEL_CATALOG_ID, async invocation => {
+          if (invocation.result.kind === "structured" && invocation.result.artifact.name === "context_summary") {
+            summaries++;
+            return { ...capture(null), text: JSON.stringify({ summary: "Remember the key." }) };
+          }
+          // Compile with the actual Responses adapter, leaving dispatch local.
+          const request = route.adapter.compile(invocation, route).body as Request;
+          if (++dispatch === 1) initial.push(request);
+          if (chooseOne.reply) {
+            expect(invocation.messages.at(-1)?.content).toContain('"remainingReads":1');
+          }
+          if (initial.length === 11 && !compacted) {
+            compacted = true;
+            throw Object.assign(new Error("maximum context length exceeded"), { status: 400, code: "context_length_exceeded" });
+          }
+          if (chooseOne.vote) {
+            voted = true;
+            if (dispatch === 1) return {
+              ...capture(null), text: "",
+              toolCalls: [
+                { id: "recall", name: "search_memory", arguments: JSON.stringify({ query: "key", speaker: actorId, mentions: null, scope: "private" }) },
+                { id: "inspect", name: "lookup_peek", arguments: "{}" },
+              ],
+            };
+            if (dispatch === 2) {
+              const results = invocation.messages.filter(m => m.role === "tool").map(m => JSON.parse(m.content!));
+              expect(results[0].matches[0]).toMatchObject({ channel: "whisper", text: promise, audience: [actorId, partner] });
+              expect(results[1]).toMatchObject({ data: { seat: actorId }, remainingLookups: 1 });
+              return capture({ kind: "pass" }); // A ballot must be answered.
+            }
+            if (dispatch === 3) return {
+              ...capture(null), text: "",
+              toolCalls: [
+                { id: "inspect-again", name: "lookup_peek", arguments: "{}" },
+                { id: "third", name: "lookup_peek", arguments: "{}" },
+              ],
+            };
+            const results = invocation.messages.filter(m => m.role === "tool");
+            expect(JSON.parse(results.at(-2)!.content!)).toMatchObject({ ok: true, remainingLookups: 0 });
+            expect(JSON.parse(results.at(-1)!.content!).error).toContain("limit reached");
+          }
+          return capture(answer);
+        });
+        const result = await executePackageProviderDecision(run, plan, { ...options, runtimes: [runtime] });
+        if (chooseOne.vote) {
+          const receipts = await db.select().from(schema.puzzlerQueries)
+            .where(and(eq(schema.puzzlerQueries.gameId, run.gameId), eq(schema.puzzlerQueries.slot, plan.slot)));
+          expect(receipts).toHaveLength(2);
+          const replay = await executePackageProviderDecision(run, (await preparePackageDecision(run))!, { ...options, runtimes: [runtime] });
+          expect(replay).toEqual(result);
+          expect(dispatch).toBe(4);
+        }
+        await submitPackageDecision(run, plan, result.decision, result.thinking);
+      }
+      expect([paired, proposed, voted, checkedFallback]).toEqual([true, true, true, true]);
+      expect(initial.length).toBeGreaterThanOrEqual(12);
+      for (const [index, request] of initial.slice(0, 10).entries()) {
+        expect(request.prompt_cache_key).toBe(puzzlerPromptCacheKey(run.gameId, actorId));
+        expect(request.instructions).toBe(initial[0]!.instructions);
+        expect(request.text).toEqual(initial[0]!.text);
+        expect(request.tools).toEqual(initial[0]!.tools);
+        if (index) {
+          const previous = initial[index - 1]!.input;
+          expect(request.input.slice(0, previous.length)).toEqual(previous);
+        }
+      }
+      const tenth = JSON.stringify(initial[9]!.input);
+      expect(tenth.split(promise)).toHaveLength(2);
+      expect(tenth).toContain("function_call_output");
+      expect(tenth).toContain("inspect-again");
+      expect(summaries).toBeGreaterThan(0);
+      expect(JSON.stringify(initial[11]!.input)).toContain("Remember the key.");
+      expect(JSON.stringify(initial[11]!.input.at(-1))).toContain("chooseOne");
+      const traces = traceStorage.traces().filter(trace => trace.actor.id === actorId);
+      expect(traces.filter(trace => trace.action === "puzzler.mingle.vote")).toHaveLength(1);
+      expect(traces[0]!.promptReuse?.comparable).toBe(false);
+      expect(traces[9]!.promptReuse?.reusableCharacters).toBeGreaterThan(0);
+      expect(traces[9]!.promptReuse?.usage).toEqual({ promptTokens: 100, cachedTokens: 50 });
+      expect(JSON.stringify(traces[9]!.promptReuse)).not.toContain(promise);
+      const report = await readMingleReport(db, run.gameId);
+      const attempts = report.phases[0]!.decisions.flatMap(d => d.attempts);
+      expect(attempts.length).toBeGreaterThanOrEqual(12);
+      expect(attempts[0]).toMatchObject({ promptTokens: 100, cachedTokens: 50, cacheWriteTokens: null, uncachedTokens: null });
+      expect(JSON.stringify(report)).not.toContain(promise);
+    } finally {
+      await dispose();
+    }
+  }, 120_000);
 
   test("end-to-end Postgres match: reasoningEffort, promptCache, tool loop, cross-turn passback, thinking projection, private traces, and producer access boundaries", async () => {
     const db = await setupTestDB();
@@ -1083,7 +1274,7 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
           return {
             transport: "openai.responses",
             text: "",
-            toolCalls: [{ id: "tc_mem_1", name: "search_memory", arguments: JSON.stringify({ query: "northern vault" }) }],
+            toolCalls: [{ id: "tc_mem_1", name: "search_memory", arguments: JSON.stringify({ query: "northern vault", speaker: null, mentions: null, scope: "all" }) }],
             nativeResponse: { id: "resp_embed_p2_r1", output: [] },
             accounting: { usage: { promptTokens: 60, completionTokens: 20, cachedTokens: 0, totalTokens: 80 } },
           };
@@ -1153,7 +1344,7 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
           return {
             transport: "openai.responses",
             text: "",
-            toolCalls: [{ id: "tc_mem_2", name: "search_memory", arguments: JSON.stringify({ query: "vault key" }) }],
+            toolCalls: [{ id: "tc_mem_2", name: "search_memory", arguments: JSON.stringify({ query: "vault key", speaker: null, mentions: null, scope: "all" }) }],
             nativeResponse: { id: "resp_embed_p3_r1", output: [] },
             accounting: { usage: { promptTokens: 60, completionTokens: 20, cachedTokens: 0, totalTokens: 80 } },
           };
@@ -1194,7 +1385,7 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
         return {
           transport: "openai.responses",
           text: "",
-          toolCalls: [{ id: "tc_mem_budget", name: "search_memory", arguments: JSON.stringify({ query: "vault" }) }],
+          toolCalls: [{ id: "tc_mem_budget", name: "search_memory", arguments: JSON.stringify({ query: "vault", speaker: null, mentions: null, scope: "all" }) }],
           nativeResponse: { id: "resp_embed_p4_r1", output: [] },
           accounting: { usage: { promptTokens: 60, completionTokens: 20, cachedTokens: 0, totalTokens: 80 } },
         };
@@ -1240,7 +1431,7 @@ describe("Puzzler host-owned agentic reasoning, thinking capture, and producer t
         return {
           transport: "openai.responses",
           text: "",
-          toolCalls: [{ id: "tc_mem_over", name: "search_memory", arguments: JSON.stringify({ query: "vault" }) }],
+          toolCalls: [{ id: "tc_mem_over", name: "search_memory", arguments: JSON.stringify({ query: "vault", speaker: null, mentions: null, scope: "all" }) }],
           nativeResponse: { id: "resp_expensive_r1", output: [] },
           // Explicit actualCostMicrousd of 1_000 ($0.001 > $0.0005 maxProviderCostUsd) on round 1 alone!
           accounting: {

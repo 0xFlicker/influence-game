@@ -1,8 +1,9 @@
 import Ajv from "ajv";
 import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
+import { parsePackageSchema } from "../schemas";
 import {
   allocationPolicySchema, assertAllocationPolicy, assertWindowPolicy, CommunicationError,
-  exactObject, idSchema, positiveCountSchema, windowPolicySchema, type CommunicationAllocationPolicy, type CommunicationChannelPolicy, type CommunicationWindowPolicy,
+  exactObject, idSchema, idsSchema, positiveCountSchema, windowPolicySchema, type CommunicationAllocationPolicy, type CommunicationChannelPolicy, type CommunicationWindowPolicy,
 } from "./policy";
 import type { CommunicationDirectorState } from "./state";
 
@@ -24,6 +25,40 @@ export interface CommunicationPhasePolicy {
   maxOccurrences: number;
   windows: { kind: CommunicationChannelPolicy["kind"]; profile: CommunicationProfile["id"] }[];
 }
+
+/** The package chooses when and with whom. Only the House can open or change rooms. */
+export interface MinglePhase {
+  kind: "mingle";
+  phaseId: string;
+  policyId: string;
+  eligible: string[];
+}
+
+export interface MinglePolicy {
+  kind: "mingle";
+  id: string;
+  maxOccurrences: number;
+  start: "shared" | "solo";
+  maxActions: number;
+  totalBytes: number;
+  messageBytes: number;
+  tools?: { id: string; label: string; inputSchema: string }[];
+}
+
+export type CommunicationPolicy = CommunicationPhasePolicy | MinglePolicy;
+export const minglePhaseSchema = exactObject({
+  kind: { const: "mingle" }, phaseId: idSchema, policyId: idSchema, eligible: { ...idsSchema, minItems: 2 },
+});
+
+export const minglePolicySchema = {
+  type: "object", additionalProperties: false,
+  required: ["kind", "id", "maxOccurrences", "start", "maxActions", "totalBytes", "messageBytes"],
+  properties: {
+    kind: { const: "mingle" }, id: idSchema, maxOccurrences: positiveCountSchema, start: { enum: ["shared", "solo"] },
+    maxActions: positiveCountSchema, totalBytes: positiveCountSchema, messageBytes: positiveCountSchema,
+    tools: { type: "array", items: exactObject({ id: idSchema, label: idSchema, inputSchema: idSchema }) },
+  },
+};
 
 const profileIds = ["single", "short", "medium", "long"] as const;
 export const communicationPhasePolicySchema = exactObject({
@@ -47,6 +82,32 @@ export const communicationPhaseSchema = {
 
 const ajv = new Ajv({ strict: true });
 
+export function assertMinglePolicy(value: unknown): asserts value is MinglePolicy {
+  if (!ajv.validate<MinglePolicy>(minglePolicySchema, value)) throw new CommunicationError("invalid_policy", "Invalid Mingle policy schema");
+  const names = new Set(["search_memory", "lookup"]);
+  for (const tool of value.tools ?? []) {
+    if (names.has(tool.id)) throw new CommunicationError("invalid_policy", "Duplicate or reserved Mingle tool ID " + tool.id);
+    names.add(tool.id);
+    try {
+      const schema = parsePackageSchema(tool.inputSchema, { requireAllFields: true });
+      if (!("type" in schema) || schema.type !== "object") throw new Error("Expected an object for tool arguments");
+    } catch (error) {
+      throw new CommunicationError("invalid_policy", `Invalid Mingle tool ${tool.id} input schema: ${error}`);
+    }
+  }
+}
+
+export function assertMinglePhaseMatchesPolicy(phase: MinglePhase, policy: CommunicationPolicy, roster: readonly string[]): asserts policy is MinglePolicy {
+  assertMinglePolicy(policy);
+  if (!ajv.validate(minglePhaseSchema, phase) || phase.policyId !== policy.id || phase.eligible.some(id => !roster.includes(id))) {
+    throw new CommunicationError("invalid_policy", "Mingle requires its declared policy and at least two distinct eligible seats from the roster");
+  }
+  const minimumBytes = phase.eligible.length * policy.messageBytes;
+  if (!Number.isSafeInteger(minimumBytes) || policy.maxActions < phase.eligible.length || policy.totalBytes < minimumBytes) {
+    throw new CommunicationError("invalid_policy", `Mingle needs at least ${phase.eligible.length} actions and ${minimumBytes} bytes for every eligible player's opening`);
+  }
+}
+
 export function assertCommunicationPhase(value: unknown, roster: readonly string[]): asserts value is CommunicationPhase {
   if (!ajv.validate<CommunicationPhase>(communicationPhaseSchema, value)) throw new CommunicationError("invalid_policy", "Invalid communication phase schema");
 
@@ -68,9 +129,9 @@ export function assertCommunicationPhase(value: unknown, roster: readonly string
 }
 
 /** Match the package request to its sealed House schedule and cap its accounting. */
-export function assertCommunicationPhaseMatchesPolicy(phase: CommunicationPhase, policy: CommunicationPhasePolicy, roster: readonly string[]): void {
+export function assertCommunicationPhaseMatchesPolicy(phase: CommunicationPhase, policy: CommunicationPolicy, roster: readonly string[]): asserts policy is CommunicationPhasePolicy {
   assertCommunicationPhase(phase, roster);
-  if (phase.policyId !== policy.id || phase.windows.length !== policy.windows.length) {
+  if (!("windows" in policy) || phase.policyId !== policy.id || phase.windows.length !== policy.windows.length) {
     throw new CommunicationError("invalid_policy", "Communication phase differs from its frozen policy");
   }
 

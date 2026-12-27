@@ -10,6 +10,7 @@ import { readPuzzlerMedia } from "../services/puzzler/presentation-assets";
 import { readPayload } from "../services/payload-storage";
 import { listPresentationRecordings } from "../services/puzzler/recordings";
 import { readPuzzlerMatchDiagnostics } from "../services/puzzler/diagnostics";
+import { readMingleReport } from "../services/puzzler/mingle-report";
 import { readSceneAcceptedResult, requestScenePage } from "../services/puzzler/scene-source";
 import { providerModelInventory } from "./provider-models";
 
@@ -43,6 +44,11 @@ export function createPuzzlerRoutes(db: DrizzleDB) {
   app.get("/api/admin/puzzler/matches/:id/diagnostics", async c => {
     c.header("Cache-Control", "private, no-store");
     return c.json(await readPuzzlerMatchDiagnostics(db, c.req.param("id")));
+  });
+  app.get("/api/admin/puzzler/matches/:id/diagnostics/mingle", async c => {
+    c.header("Cache-Control", "private, no-store");
+    const game = await resolvePuzzlerGame(db, c.req.param("id"));
+    return c.json(await readMingleReport(db, game.id));
   });
 
   app.get("/api/puzzler/:id/assets/:assetId", async c => {

@@ -31,9 +31,10 @@ export function observeCommunication(state: CommunicationDirectorState, viewer: 
   return visible.map((entry) => {
     let channel: VisibleCommunication["channel"] = null;
     if (entry.windowId !== null && entry.channelId !== null) {
-      const key = JSON.stringify([entry.windowId, entry.channelId]);
+      const key = JSON.stringify([entry.mingleKind ?? null, entry.windowId, entry.channelId]);
       if (!channels.has(key)) channels.set(key, `c${channels.size + 1}`);
-      const policy = state.windows.find((window) => window.policy.id === entry.windowId)?.policy.channels.find((c) => c.id === entry.channelId);
+      const policy = entry.mingleKind ? { kind: entry.mingleKind, members: entry.audience }
+        : state.windows.find((window) => window.policy.id === entry.windowId)?.policy.channels.find((c) => c.id === entry.channelId);
       if (!policy) throw new CommunicationError("invalid_state", "Accepted speech has no frozen channel");
       channel = { id: channels.get(key)!, kind: policy.kind, members: [...policy.members] };
     }
@@ -48,6 +49,10 @@ export function observeCommunication(state: CommunicationDirectorState, viewer: 
 /** Only the participant's channel; no foreign group IDs, counters or scheduling cursor. */
 export function observeCurrentChannel(state: CommunicationDirectorState, playerId: string) {
   if (!state.roster.includes(playerId)) throw new CommunicationError("invalid_action", "Unknown communication audience");
+  if (state.mingle?.endReason === null) {
+    const group = state.mingle.groups.find(g => g.members.includes(playerId));
+    return group ? { phase: state.mingle.phase.phaseId, kind: "group" as const, members: [...group.members] } : null;
+  }
   const window = state.windows.find((w) => !w.closed);
   const channel = window?.policy.channels.find((c) => c.members.includes(playerId)
     && window.channels.some((active) => active.channelId === c.id && !active.closed));
@@ -57,7 +62,7 @@ export function observeCurrentChannel(state: CommunicationDirectorState, playerI
 /** Freeze only audience-local references that this exact conversation may answer. */
 export function communicationOpportunityContract(state: CommunicationDirectorState, opportunity: CommunicationOpportunity) {
   const replyIds = visibleContributions(state, { kind: "seat", playerId: opportunity.actorId }).flatMap((entry, index) =>
-    entry.windowId === opportunity.windowId && entry.channelId === opportunity.channelId ? [`m${index + 1}`] : []);
+    !entry.mingleKind && entry.windowId === opportunity.windowId && entry.channelId === opportunity.channelId ? [`m${index + 1}`] : []);
   const addressedPlayerIds = [...opportunity.audience];
   return {
     maxBytes: opportunity.maxBytes, replyIds, addressedPlayerIds,

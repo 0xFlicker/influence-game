@@ -155,6 +155,12 @@ test("Puzzler diagnostics endpoint requires manage_competitions and exposes save
   ]);
 
   const url = `/api/admin/puzzler/matches/${gameId}/diagnostics`;
+  const mingle = url + "/mingle";
+  expect((await app.request(mingle)).status).toBe(401);
+  expect((await app.request(mingle, { headers: guestHeaders })).status).toBe(403);
+  const report = await app.request(mingle, { headers: operatorHeaders });
+  expect(report.headers.get("cache-control")).toBe("private, no-store");
+  expect(await report.json()).toEqual({ gameId, phases: [] });
   expect((await app.request(url)).status).toBe(401);
   expect((await app.request(url, { headers: guestHeaders })).status).toBe(403);
   expect((await app.request(`/api/admin/puzzler/matches/${randomUUID()}/diagnostics`, { headers: operatorHeaders })).status).toBe(404);

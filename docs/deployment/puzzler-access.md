@@ -68,6 +68,8 @@ A live match also has a 360-minute execution window starting at launch, includin
 
 ## First staging playtest
 
+For a [Mingle playtest](../solutions/architecture-patterns/puzzler-mingle.md#first-playtest), start six eligible players together. Include a deal that needs a third ally. After play, use the operator-only `GET /api/admin/puzzler/matches/:id/diagnostics/mingle` report to compare breakaways, whispers, reply waits and model attempts. This report reads the accepted journal on demand. The normal diagnostics view remains available independently.
+
 1. Sign in to the [staging library](https://staging.thehouse.game/admin/puzzler) once the candidate has deployed. Use a permitted House account with a distinct eligible profile for each seat. Verify the environment and signed-out denial before spending.
 2. Choose **Create game** and give it your own idea. A useful first test has two or three seats, a decision with hidden information and a reveal. Inspect the build and independent checks. A generated candidate already passed those checks. For a ZIP import, use **Check rules** on the installed candidate first. Checking a package runs its sealed cases and creates no game.
 3. Choose **Set up playtest**, then **Choose agents**. Apply the cast and review the resolved models. The first trial uses the checked outcome. Optionally enter a model budget and choose **Start playtest**.

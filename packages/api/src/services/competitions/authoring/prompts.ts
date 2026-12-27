@@ -31,7 +31,10 @@ For tied winning bids, including simultaneous releases at the highest bid, split
 the brief specifies another rule. Preserve exact shares for scoring and allow decimal displays. Check that the points
 awarded reconcile with each example. Always document a deterministic tie break for the final ordering.
 Use short unique IDs. Supply the exact config object as JSON text in configJson ({} if unused). Keep host settings out of config.
-List communication policies in communication. Give each a unique id, maxOccurrences and ordered windows with kind and profile.
+List communication policies in communication. Give each a unique id and maxOccurrences.
+For a fixed discussion supply ordered windows with kind and profile. For player-led alliances and negotiation choose
+Mingle, usually starting shared. Give a reason to split off, ask to join, whisper or stay. Supply tools as [] unless
+the game offers useful read-only checks. Include an example opening with eligible player IDs in interfaceNotes.
 Count each activation of a policy across the entire game. A pre-round lobby and a discussion that can recur within a
 round need separate policies. Derive a safe maximum from the rules, including nested repetitions and finite resources.
 Explain the bound in rationale. Only request each discussion when it actually occurs.

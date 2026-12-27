@@ -4,7 +4,7 @@ import { join, resolve } from "node:path";
 import { chromium, type Page } from "@playwright/test";
 import { bundle } from "@remotion/bundler";
 import { openBrowser, renderMedia, renderStill, selectComposition } from "@remotion/renderer";
-import type { SceneBlock, SceneMoment } from "@influence/engine/competitions/scene";
+import { mingleMovementScene, type SceneBlock, type SceneMoment } from "@influence/engine/competitions/scene";
 import { assembleProductionCatalog, type ProductionSource } from "@influence/engine/production-moments";
 import { buildPuzzlerReplayManifest, type PuzzlerBoardMode } from "../components/games/puzzler/puzzler-cues";
 import { bindPuzzlerProductionPresentation } from "../lib/production-studio";
@@ -108,6 +108,28 @@ augmentedMoments.splice(2, 0, {
     text: "Advancing early pressures Briar to spend a reserve card.",
   },
 });
+
+// Same cast, then a breakaway, a private line, and a third member joining.
+// Each accepted speech carries its own cast, including when earlier cues are omitted.
+function mingleLine(id: string, participants: string[], speakerId: string, text: string): SceneMoment {
+  return {
+    id, ordinal: 0, scene: { kind: "conversation", title: "Mingle", backgroundAssetId: "lobby" },
+    speech: { speakerId, participants, text, channelKind: "group", previousSpeakerId: null, addressedPlayerId: null, replyToPlayerId: null },
+  };
+}
+const negotiation = augmentedMoments.findIndex(moment => moment.id === "moment-3");
+augmentedMoments.splice(negotiation, 0,
+  mingleLine("mingle-shared", baseSource.seats.map(seat => seat.id), "p1",
+    "Before the ferry leaves, can anyone offer a blue card? I have enough coins to pay for two crossings. If we can agree on a price here, we might all get across before the river rises."),
+  mingleLine("mingle-breakaway", ["p1", "p2"], "p2", "Let’s agree on the price before we bring anyone else in."),
+);
+augmentedMoments.splice(negotiation + 3, 0,
+  { id: "mingle-movement", ordinal: 0, ...mingleMovementScene(
+    [{ id: "g1", members: ["p3", "p5", "p6"] }, { id: "g2", members: ["p1", "p2", "p4"] }],
+    { groupId: "g2", players: ["p4"] }, baseSource.seats, "lobby",
+  ) },
+  mingleLine("mingle-joined", ["p1", "p2", "p4"], "p4", "I have the last key. What are you offering?"),
+);
 
 const source: PuzzlerSource = {
   ...baseSource,
@@ -367,6 +389,16 @@ async function captureSurface(options: {
     const beforePath = options.outputPath.replace(/\.png$/, "-before-reverse.png");
     await waitForFrame(options.sampleFrame);
     await auditNoScroll(page);
+    if (options.caseId.startsWith("mingle-")) {
+      const id = options.caseId === "mingle-full" ? "mingle-breakaway" : options.caseId;
+      const moment = source.moments.find(entry => entry.id === id)!;
+      const expected = moment.movement?.members ?? moment.speech!.participants;
+      const actual = await page.locator(`[data-scene-id="${id}"] [data-room-player]`)
+        .evaluateAll(nodes => nodes.map(node => node.getAttribute("data-room-player")));
+      if (JSON.stringify(actual.sort()) !== JSON.stringify([...expected].sort())) {
+        throw new Error(`[${options.caseId}:${options.surface}] Expected cast ${expected}, found ${actual}`);
+      }
+    }
     await page.locator("[data-puzzler-picture]").screenshot({ path: beforePath });
 
     await waitForFrame(options.lastFrame);
@@ -412,6 +444,35 @@ const cases: {
   sampleAtCue?: number;
   geometries: readonly (readonly [number, number])[];
 }[] = [
+  {
+    id: "mingle-full",
+    studioSurface: "studio-source",
+    selectedIds: sourceThinkingOffIds,
+    viewerSelectedIds: sourceThinkingOffIds,
+    sampleAtCue: sourceThinkingOffIds.indexOf("mingle-breakaway"),
+    geometries: [[1280, 720]],
+  },
+  {
+    id: "mingle-shared",
+    studioSurface: "studio-cut",
+    selectedIds: ["mingle-shared"],
+    viewerSelectedIds: ["mingle-shared"],
+    geometries: [[640, 360], [316, 674]],
+  },
+  {
+    id: "mingle-movement",
+    studioSurface: "studio-cut",
+    selectedIds: ["mingle-movement:narrator"],
+    viewerSelectedIds: ["mingle-movement:narrator"],
+    geometries: [[1280, 720], [640, 360], [316, 674]],
+  },
+  {
+    id: "mingle-joined",
+    studioSurface: "studio-cut",
+    selectedIds: ["mingle-joined"],
+    viewerSelectedIds: ["mingle-joined"],
+    geometries: [[640, 360], [1280, 720], [316, 674]],
+  },
   {
     id: "studio-source-full",
     studioSurface: "studio-source",
@@ -626,7 +687,7 @@ try {
         viewerSameInstance: viewerProof.sameInstance,
       });
 
-      if (width === 640 && testCase.id === "svg-play") {
+      if (width === 640 && ["svg-play", "mingle-joined", "mingle-movement"].includes(testCase.id)) {
         const mp4 = `${stem}.mp4`;
         const decoded = `${stem}-decoded.png`;
         await renderMedia({

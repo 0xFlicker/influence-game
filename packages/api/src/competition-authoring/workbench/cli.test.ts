@@ -102,3 +102,28 @@ test("in-memory scenarios catch replay divergence, false claims and malformed mo
   await writeFile(entry, 'import fs from "node:fs";');
   await expect(openWorkspace(other)).rejects.toThrow("External import denied");
 }, 30_000);
+
+test("the offline SDK previews Mingle, scopes lookups and completes the phase without scheduling players", async () => {
+  const other = await mkdtemp(join(root, "mingle-"));
+  const peek = { id: "peek", label: "Peek", inputSchema: '{"type":"object","properties":{},"required":[],"additionalProperties":false}' };
+  const policy = { kind: "mingle", id: "talk", maxOccurrences: 1, start: "shared", maxActions: 6, totalBytes: 640, messageBytes: 320, tools: [peek] };
+  await writeFile(join(other, "brief.json"), JSON.stringify({ ...brief, design: { ...brief.design, communication: [policy] } }));
+  await scaffoldWorkspace(other);
+  await writeFile(join(other, "source/game.ts"), counter
+    .replace('state.tokens ? {kind:"decision"', 'state.tokens === 2 ? {kind:"mingle",phaseId:"talk1",policyId:"talk",eligible:["p1","p2"]} : state.tokens ? {kind:"decision"')
+    .replace('if (command.actorId !== "p1")', 'if (command.kind === "communication_completed" && command.phaseId === "talk1") return {state:{tokens:1},events:[{tokens:1}]}; if (command.actorId !== "p1")'));
+  const workspace = await openWorkspace(other);
+  const check = { lookup: "peek", input: {} };
+  const opening = await runScenario(workspace, { audience: { kind: "seat", playerId: "p2" }, steps: [check] });
+  expect(opening.next.kind).toBe("mingle");
+  expect(opening.lookups).toEqual([{ data: { tokens: -1 } }]);
+  expect(opening.scenes.at(-1)?.speech).toMatchObject({ channelKind: "group", participants: ["p1", "p2"], speakerId: "p2" });
+  await expect(runScenario(workspace, { steps: [check, check, check] })).rejects.toThrow("two read-only checks");
+  await expect(runScenario(workspace, { steps: [{ lookup: "private", input: {} }] })).rejects.toThrow("Unavailable lookup");
+  const complete = await runScenario(workspace, { steps: [{ advance: true }, { action }] });
+  expect(complete.events).toEqual([{ tokens: 2 }, { tokens: 1 }, { tokens: 0 }]);
+  expect(complete.next.kind).toBe("terminal");
+  const game = join(other, "source/game.ts");
+  await writeFile(game, (await readFile(game, "utf8")).replace("lookup: ({observation}) => ({data:observation}),", ""));
+  await expect(runScenario(await openWorkspace(other), { steps: [] })).rejects.toThrow("lookup contract");
+}, 30_000);

@@ -1,6 +1,8 @@
 import {
   assertCommunicationPhaseMatchesPolicy,
+  assertMinglePhaseMatchesPolicy,
   type CommunicationPhase,
+  type MinglePhase,
 } from "@influence/engine/competitions/communication";
 import { competitionRoster, type BuiltCompetitionPackage } from "@influence/engine/competitions/manifest";
 import { CompetitionRuntimeError } from "@influence/engine/competitions/protocol";
@@ -1885,7 +1887,7 @@ interface NextDecision {
   actionSchema: string;
   instructions: string;
 }
-type NextCommunication = CommunicationPhase;
+type NextCommunication = CommunicationPhase | MinglePhase;
 interface NextAutomatic {
   kind: "automatic";
   trigger: unknown;
@@ -1939,6 +1941,7 @@ export async function runAdversarialFuzzRollout(
     const rng = mulberry32(hashSeed(seed));
     summary.gamesAttempted++;
     const policyCounts = new Map<string, number>();
+    const phaseIds = new Set<string>();
     let steps = 0;
     let terminated = false;
     let failure: string | undefined;
@@ -1985,19 +1988,23 @@ export async function runAdversarialFuzzRollout(
         steps++;
         summary.totalSteps++;
 
-        if (nextResult.kind === "communication") {
+        if (nextResult.kind === "communication" || nextResult.kind === "mingle") {
           consecutiveAutomatic = 0;
           const policy = policyById.get(nextResult.policyId);
           if (!policy) {
             throw new Error(`Undeclared communication policy "${nextResult.policyId}" requested at step ${steps}`);
           }
-          assertCommunicationPhaseMatchesPolicy(nextResult, policy, roster);
+          if (nextResult.kind === "mingle") assertMinglePhaseMatchesPolicy(nextResult, policy, roster);
+          else assertCommunicationPhaseMatchesPolicy(nextResult, policy, roster);
+          if (phaseIds.has(nextResult.phaseId)) throw new Error(`Repeated communication phase "${nextResult.phaseId}"`);
+          phaseIds.add(nextResult.phaseId);
           const used = (policyCounts.get(nextResult.policyId) ?? 0) + 1;
           policyCounts.set(nextResult.policyId, used);
           if (used > policy.maxOccurrences) {
             throw new Error(`Communication policy "${nextResult.policyId}" exceeded maxOccurrences (${used}/${policy.maxOccurrences})`);
           }
-          if (gameIndex === 0 && !summary.capturedStates.some(item => item.kind === "conversation")) {
+          // A contingent discussion may first appear on a later rollout.
+          if (!summary.capturedStates.some(item => item.kind === "conversation")) {
             const obs = (await invoke({
               package: artifact,
               operation: "observe",

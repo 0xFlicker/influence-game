@@ -1,5 +1,6 @@
 import Ajv from "ajv";
 import { hashCanonicalJson } from "@influence/prompt-lab-protocol";
+import { assertMingleState, mingleStateSchema, type MingleState } from "./mingle-state";
 import {
   CommunicationError, allocationPolicySchema, assertAllocationPolicy, assertTurnGrant, assertWindowPolicy,
   countSchema, exactObject, idSchema, idsSchema, nullableIdSchema, turnGrantSchema, windowPolicySchema,
@@ -26,6 +27,8 @@ export interface CommunicationContribution {
   opportunityId: string;
   windowId: string | null;
   channelId: string | null;
+  /** Dynamic channels retain their send-time cast in audience. */
+  mingleKind?: "group" | "whisper";
   grantId: string | null;
   actorId: string;
   audience: string[];
@@ -42,19 +45,23 @@ export interface CommunicationDirectorState {
   revision: number;
   allocations: CommunicationAllocation[];
   windows: CommunicationWindow[];
+  mingle?: MingleState;
   turnGrants: Array<{ grant: TurnMessageGrant; consumed: boolean }>;
   contributions: CommunicationContribution[];
   receipts: CommunicationReceipt[];
 }
 
 const seatSchema = exactObject({ playerId: idSchema, turns: countSchema, bytes: countSchema });
-export const contributionSchema = exactObject({
+const contribution = exactObject({
   id: idSchema, kind: { enum: ["speech", "turn_message"] }, opportunityId: idSchema,
   windowId: nullableIdSchema, channelId: nullableIdSchema, grantId: nullableIdSchema,
   actorId: idSchema, audience: { ...idsSchema, minItems: 1 }, isPublic: { type: "boolean" }, text: idSchema,
   addressedPlayerId: nullableIdSchema, replyToContributionId: nullableIdSchema, bytes: countSchema,
 });
-export const communicationDirectorStateSchema = exactObject({
+export const contributionSchema = {
+  ...contribution, properties: { ...contribution.properties, mingleKind: { enum: ["group", "whisper"] } },
+};
+const director = exactObject({
   version: { const: 1 }, roster: { ...idsSchema, minItems: 1 }, revision: countSchema,
   allocations: { type: "array", items: exactObject({
     policy: allocationPolicySchema, turns: countSchema, bytes: countSchema, seats: { type: "array", items: seatSchema },
@@ -69,6 +76,9 @@ export const communicationDirectorStateSchema = exactObject({
   contributions: { type: "array", items: contributionSchema },
   receipts: { type: "array", items: exactObject({ submissionId: idSchema, fingerprint: idSchema, opportunityId: idSchema }) },
 });
+export const communicationDirectorStateSchema = {
+  ...director, properties: { ...director.properties, mingle: mingleStateSchema },
+};
 const ajv = new Ajv({ strict: true, allErrors: true });
 
 export function createDirector(roster: readonly string[]): CommunicationDirectorState {
@@ -87,6 +97,7 @@ export function assertDirectorState(value: unknown): asserts value is Communicat
     || !unique(value.receipts.map((r) => r.opportunityId)) || value.windows.filter((w) => !w.closed).length > 1) {
     throw new CommunicationError("invalid_state", "Duplicate identities or overlapping communication windows");
   }
+  if (value.mingle) assertMingleState(value, value.mingle);
   for (const allocation of value.allocations) {
     assertAllocationPolicy(allocation.policy);
     assertSeats(allocation.seats, value.roster, allocation.turns, allocation.bytes);
@@ -118,6 +129,12 @@ export function assertDirectorState(value: unknown): asserts value is Communicat
     if (!value.allocations.some((a) => a.policy.id === grant.allocationId)) throw new CommunicationError("invalid_state", "Missing turn-message allocation");
   }
   for (const contribution of value.contributions) {
+    if (contribution.mingleKind && (contribution.kind !== "speech" || !contribution.windowId || !contribution.channelId
+      || contribution.grantId !== null || contribution.audience.length < 2
+      || (contribution.mingleKind === "whisper" && contribution.audience.length !== 2)
+      || contribution.isPublic !== (contribution.mingleKind === "group" && contribution.audience.length === value.roster.length))) {
+      throw new CommunicationError("invalid_state", "Invalid frozen Mingle audience");
+    }
     if (!value.roster.includes(contribution.actorId) || !contribution.audience.includes(contribution.actorId)
       || contribution.audience.some((id) => !value.roster.includes(id))
       || new TextEncoder().encode(contribution.text).length !== contribution.bytes

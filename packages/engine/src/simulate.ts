@@ -1,4 +1,6 @@
 #!/usr/bin/env bun
+/** Evaluate Puzzler Mingle through the operator playtest API. Preserve the game ID,
+ * accepted openings, reply waits and private request evidence. See docs/solutions/architecture-patterns/puzzler-mingle.md. */
 /** Werewolf v14 reveals only eliminated wolves/village alignments in every contestant observation; preserve historical information boundaries. */
 /** Werewolf v13 API evaluations inspect shared night speech and next-day voting plans; retain durable game IDs and private evidence, use direct House calls and no `as any`. */
 /** Strategy evaluations use existing private role coaching and a concise glossary; retain character voice and distinguish claims from verified knowledge. */

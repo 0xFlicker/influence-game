@@ -12,8 +12,23 @@ export const objectSchema = (properties: Record<string, object>, optional: strin
 const ajv = new Ajv({ allErrors: true, strict: false, allowUnionTypes: true, inlineRefs: false });
 const validators = new WeakMap<object, ValidateFunction>();
 
+/** Dynamic action and tool schemas are inserted into larger provider schemas. */
+export function parsePackageSchema(text: string, options?: { requireAllFields: boolean }): object {
+  const schema: object = JSON.parse(text, (key, value) => {
+    if (key === "$ref" || key === "$id") throw new Error("Dynamic decision and tool schemas must use inline definitions");
+    return value;
+  });
+  try {
+    assertConcreteSchema(schema, options);
+    return schema;
+  } finally {
+    // A fresh parsed object on each checkpoint read would outlive the game in Ajv's identity cache.
+    if (schema && typeof schema === "object") ajv.removeSchema(schema);
+  }
+}
+
 /** Schemas are package data, not an escape hatch to unconstrained JSON. */
-export function assertConcreteSchema(schema: object): void {
+export function assertConcreteSchema(schema: object, options?: { requireAllFields: boolean }): void {
   if (new TextEncoder().encode(JSON.stringify(schema)).byteLength > 512 * 1024) throw new Error("Schema definition exceeds the supported complexity limit");
   const supported = new Set(["$ref", "$defs", "definitions", "type", "properties", "required", "additionalProperties", "items", "minItems", "maxItems", "uniqueItems", "minLength", "maxLength", "minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf", "const", "enum", "anyOf", "oneOf", "allOf", "description", "title", "pattern"]);
   const visited = new WeakSet<object>();
@@ -53,6 +68,11 @@ export function assertConcreteSchema(schema: object): void {
       if (s.additionalProperties !== false) throw new Error(`Object schema must be closed at ${path}`);
       if (!s.properties || typeof s.properties !== "object" || Array.isArray(s.properties)) throw new Error(`Missing properties at ${path}`);
       if (Object.keys(s.properties).length > 256) throw new Error("Schema properties exceed the supported complexity limit");
+      if (options?.requireAllFields) {
+        const required = new Set(Array.isArray(s.required) ? s.required : []);
+        const keys = Object.keys(s.properties);
+        if (required.size !== keys.length || keys.some(key => !required.has(key))) throw new Error(`All fields must be required at ${path}`);
+      }
       for (const [key, child] of Object.entries(s.properties)) walk(child, `${path}.${key}`, depth + 1, nesting + 1);
     }
     if (s.type === "array" || Array.isArray(s.type) && s.type.includes("array")) walk(s.items, `${path}[]`, depth + 1, nesting + 1);

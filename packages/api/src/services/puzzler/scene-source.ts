@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, gte, gt, lt, lte } from "drizzle-orm";
+import { and, asc, desc, eq, gte, gt, inArray, lt, lte } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson } from "../payload-storage";
 import { canonicalDigest } from "@influence/engine/competitions/schemas";
@@ -6,6 +6,7 @@ import type { BuiltCompetitionPackage } from "@influence/engine/competitions/man
 import type { PackageObservation } from "@influence/engine/competitions/package-contract";
 import { resultFromRanking } from "@influence/engine/competitions/result";
 import {
+  mingleMovementScene,
   validateSceneMoment,
   type SceneMoment,
   type SceneRecipe,
@@ -127,29 +128,35 @@ export function acceptedSpeech(
   audience: PuzzlerAudience,
   roster: readonly string[],
 ): SceneSpeech | undefined {
-  if (body.kind !== "communication" || body.operation !== "contribute" || body.input.decision.kind !== "speech") return;
+  if (body.kind !== "communication" || (body.operation !== "contribute" && body.operation !== "mingle")
+    || body.input.decision.kind !== "speech") return;
   const speech = checkpoint.director.contributions.find((item) => item.opportunityId === body.input.opportunityId);
   if (!speech) throw new Error("Accepted speech lacks a contribution");
   if (
     (audience.kind === "seat" && !speech.audience.includes(audience.playerId)) ||
-    (audience.kind === "public" && !roster.every((seat) => speech.audience.includes(seat)))
+    (audience.kind === "public" && (speech.mingleKind === "whisper" || !roster.every((seat) => speech.audience.includes(seat))))
   )
     return;
-  const channel = checkpoint.director.windows
+  const channelKind = speech.mingleKind ?? checkpoint.director.windows
     .find((item) => item.policy.id === speech.windowId)
-    ?.policy.channels.find((item) => item.id === speech.channelId);
-  if (!channel) throw new Error("Accepted speech lacks its channel");
+    ?.policy.channels.find((item) => item.id === speech.channelId)?.kind;
+  if (!channelKind) throw new Error("Accepted speech lacks its channel");
   const earlier = checkpoint.director.contributions.slice(0, checkpoint.director.contributions.indexOf(speech));
-  const previous = earlier.findLast((item) => item.windowId === speech.windowId && item.channelId === speech.channelId);
-  const reply = earlier.find((item) => item.id === speech.replyToContributionId);
+  const sameRoom = earlier.filter((item) => item.windowId === speech.windowId && item.channelId === speech.channelId
+    && item.mingleKind === speech.mingleKind);
+  // A cut must stand alone. Do not point the camera at someone who left, or reveal a
+  // speaker a new member could not hear, even when no intervening speech was selected.
+  const visibleSpeaker = (item: typeof speech | undefined) => item && speech.audience.includes(item.actorId)
+    && speech.audience.every(id => item.audience.includes(id)) ? item.actorId : null;
+  const reply = visibleSpeaker(sameRoom.find((item) => item.id === speech.replyToContributionId));
   return {
     speakerId: speech.actorId,
-    previousSpeakerId: previous?.actorId ?? null,
-    channelKind: channel.kind,
+    previousSpeakerId: visibleSpeaker(sameRoom.at(-1)),
+    channelKind,
     participants: speech.audience,
     text: speech.text,
     addressedPlayerId: speech.addressedPlayerId,
-    replyToPlayerId: reply?.actorId !== speech.actorId ? (reply?.actorId ?? null) : null,
+    replyToPlayerId: reply === speech.actorId ? null : reply,
   };
 }
 
@@ -162,6 +169,19 @@ async function projectionInput(
   event: typeof schema.puzzlerEvents.$inferSelect,
 ) {
   const { body, checkpoint } = await readPackageEvent(event);
+  const key = sceneKey(artifact.manifest, audience, event.sequence, body, checkpoint);
+  if (!key) return;
+  if (body.kind === "communication" && body.operation === "mingle" && body.movement) {
+    const mingle = checkpoint.director.mingle;
+    if (!mingle) throw new Error("Accepted movement has no Mingle directory");
+    const { eligible } = mingle.phase;
+    if ((audience.kind === "seat" && !eligible.includes(audience.playerId))
+      || (audience.kind === "public" && eligible.length !== loaded.input.initialize.roster.length)) return;
+    const movement = mingleMovementScene(mingle.groups, body.movement, loaded.input.seats,
+      resolveSceneBackground(artifact.manifest.presentation, undefined, "group"));
+    const request: SceneInput = { kind: "play", observation: { groups: mingle.groups }, events: [body.movement] };
+    return { key, request, movement };
+  }
   const speech = acceptedSpeech(checkpoint, body, audience, loaded.input.initialize.roster);
   if (body.kind === "communication" && !speech) return;
   const result = body.kind === "result" ? (await verifySceneResultReceipt(db, loaded, event, body)).result : undefined;
@@ -172,11 +192,34 @@ async function projectionInput(
     events: body.kind === "domain" ? body.events : [],
   });
   const request: SceneInput = { observation: observation.observation, kind, events: observation.visibleEvents ?? [] };
-  return { request, speech, result };
+  return { key, request, speech, result, room: body.kind === "communication" && body.operation === "mingle" ? speech?.channelKind : undefined };
 }
 
 function audienceIncludesThinking(audience: PuzzlerAudience): boolean {
   return audience.kind === "combined" || audience.kind === "operator";
+}
+
+/** Public recording keys must also identify exactly the same lines in the combined
+ * cut. Only count domain changes and publicly observable speech and movement.
+ * Private scenes have their own namespace, and seat views count only attended events. */
+function sceneKey(manifest: BuiltCompetitionPackage["manifest"], audience: PuzzlerAudience,
+  sequence: number, body: PackageRootEvent, checkpoint: PackageCheckpoint): string | undefined {
+  if (!manifest.game.communication.some(policy => "kind" in policy)) return `event-${sequence}`;
+  const { director, rule } = checkpoint;
+  const visible = (members: string[], whisper = false) => audience.kind === "seat"
+    ? members.includes(audience.playerId) : !whisper && members.length === director.roster.length;
+  if (body.kind === "communication") {
+    if (body.operation === "mingle" && body.movement) {
+      if (!visible(director.mingle!.phase.eligible)) return audienceIncludesThinking(audience) ? `private-${sequence}` : undefined;
+    } else if ((body.operation === "mingle" || body.operation === "contribute") && body.input.decision.kind === "speech") {
+      const line = director.contributions.at(-1)!;
+      if (!visible(line.audience, line.mingleKind === "whisper")) return audienceIncludesThinking(audience) ? `private-${sequence}` : undefined;
+    } else return;
+  }
+  const speech = director.contributions.filter(line => visible(line.audience, line.mingleKind === "whisper")).length;
+  const moves = director.mingle?.notices.filter(n => n.kind === "movement" && visible(n.audience)).length ?? 0;
+  const index = rule.revision + speech + moves + Number(body.kind === "result");
+  return `${audience.kind === "seat" ? "seat" : "shared"}-${index}`;
 }
 
 async function loadAcceptedThinkingByEventSequence(
@@ -230,7 +273,11 @@ async function projectSceneEvent(
 ) {
   const input = await projectionInput(db, loaded, artifact, audience, event);
   if (!input) return [];
-  const { request, speech, result } = input;
+  if (input.movement) {
+    // The package cannot rewrite who moved or attach the deciding voter's thoughts.
+    return [{ id: input.key + "-1", ...input.movement }];
+  }
+  const { key, request, speech, result, room } = input;
   const { kind } = request;
   const allowThinking = audienceIncludesThinking(audience) && Boolean(eventThinking);
   const original = await callPackage<SceneRecipe[]>(artifact, "present", request);
@@ -252,7 +299,7 @@ async function projectSceneEvent(
       throw new Error("A presentation must preserve each accepted scene and its actor");
     if (kind !== "play" && recipes.length !== 1) throw new Error(`Package ${kind} moment requires exactly one scene`);
     let attachedPlayThinking = false;
-    return recipes.map((recipe) => {
+    return recipes.map((recipe, index) => {
       if (recipe.kind !== kind) throw new Error("Package scene does not match its accepted moment");
       const scene =
         recipe.kind === "conversation" && speech
@@ -269,7 +316,7 @@ async function projectSceneEvent(
               }),
             }
           : recipe;
-      const backgroundAssetId = resolveSceneBackground(manifest.presentation, scene.backgroundAssetId);
+      const backgroundAssetId = resolveSceneBackground(manifest.presentation, scene.backgroundAssetId, room);
       let thinking: SceneThinking | undefined;
       if (allowThinking && eventThinking) {
         if (scene.kind === "conversation" && speech && eventThinking.actorId === speech.speakerId) {
@@ -285,6 +332,7 @@ async function projectSceneEvent(
         }
       }
       return {
+        id: `${key}-${index + 1}`,
         scene: { ...scene, backgroundAssetId },
         ...(speech && { speech }),
         ...(thinking && { thinking }),
@@ -546,9 +594,9 @@ async function derive(
       presenter,
       thinkingBySequence.get(event.sequence),
     );
-    for (const [i, moment] of scenes.entries()) {
+    for (const moment of scenes) {
       const ordinal = moments.length + 1;
-      const scene = { ...moment, ordinal, id: `event-${event.sequence}-${i + 1}` };
+      const scene = { ...moment, ordinal };
       const check = () => validateSceneMoment(scene, input.initialize.roster, assetIds);
       moments.push(presenter ? await validatePresenter(async () => check()) : check());
     }
@@ -643,22 +691,8 @@ export async function readPuzzlerSceneView(
 export async function readFeedbackExample(db: DrizzleDB, source: PuzzlerSceneSource, momentId: string) {
   const selected = source.moments.find((moment) => moment.id === momentId);
   if (!selected) throw new PuzzlerError("Choose an accepted moment from this replay", 400);
-  const loaded = await loadPackageMatch(db, source.gameId);
-  const artifact = await restoreCompetitionPackage(db, source.versionDigest, loaded.input.purpose);
-  try {
-    const t = schema.puzzlerEvents;
-    const sequence = /^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(momentId)?.[1];
-    if (!sequence) throw new PuzzlerError("Invalid source event", 400);
-    const [event] = await db
-      .select()
-      .from(t)
-      .where(and(eq(t.gameId, source.gameId), eq(t.sequence, Number(sequence))));
-    const example = event && (await projectionInput(db, loaded, artifact, source.audience, event));
-    if (example?.request.kind === selected.scene.kind) return example.request;
-    throw new PuzzlerError("This recording does not contain the selected source event");
-  } finally {
-    await artifact.dispose();
-  }
+  const { requestsByMomentId } = await readFeedbackMatchReviewInputs(db, source, [momentId], 1);
+  return requestsByMomentId.get(momentId)!;
 }
 
 /**
@@ -699,27 +733,35 @@ export async function readFeedbackMatchReviewInputs(
     const lastPlay = source.moments.findLast((m) => m.scene.kind === "play");
     if (lastPlay) chosenIds.add(lastPlay.id);
   }
-  const sequences = new Set<number>();
-  for (const id of chosenIds) {
-    const seq = /^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(id)?.[1];
-    if (!seq) throw new PuzzlerError("Invalid source event", 400);
-    sequences.add(Number(seq));
-  }
+  const keyOf = (id: string) => id.slice(0, id.lastIndexOf("-"));
+  const keys = new Set([...chosenIds].map(keyOf));
   const loaded = await loadPackageMatch(db, source.gameId);
   const artifact = await restoreCompetitionPackage(db, source.versionDigest, loaded.input.purpose);
   try {
     const t = schema.puzzlerEvents;
+    const scoped = artifact.manifest.game.communication.some(policy => "kind" in policy);
+    // Ordinary recordings have direct event coordinates. Audience-local
+    // coordinates require resolving the accepted projection instead.
+    const sequences = scoped ? undefined : [...keys].map(key => Number(key.slice("event-".length)));
     const allEvents = await db
       .select()
       .from(t)
-      .where(eq(t.gameId, source.gameId))
+      .where(and(eq(t.gameId, source.gameId), sequences && inArray(t.sequence, sequences)))
       .orderBy(asc(t.sequence));
-    const eventBySeq = new Map(allEvents.map((row) => [row.sequence, row]));
+    const byKey = new Map<string, EventRow>();
+    for (const event of allEvents) {
+      let key: string | undefined = `event-${event.sequence}`;
+      if (scoped) {
+        const { body, checkpoint } = await readPackageEvent(event);
+        key = sceneKey(artifact.manifest, source.audience, event.sequence, body, checkpoint);
+      }
+      if (key && keys.has(key)) byKey.set(key, event);
+      if (byKey.size === keys.size) break;
+    }
     const requestsByMomentId = new Map<string, SceneInput>();
     for (const moment of source.moments) {
       if (!chosenIds.has(moment.id)) continue;
-      const seq = Number(/^event-([1-9]\d{0,9})-[1-9]\d{0,4}$/.exec(moment.id)![1]);
-      const event = eventBySeq.get(seq);
+      const event = byKey.get(keyOf(moment.id));
       const projected = event && (await projectionInput(db, loaded, artifact, source.audience, event));
       if (projected?.request.kind === moment.scene.kind) {
         requestsByMomentId.set(moment.id, projected.request);

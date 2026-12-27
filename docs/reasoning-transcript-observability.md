@@ -1,5 +1,27 @@
 # Reasoning & Transcript Observability
 
+## Puzzler Mingle
+
+Inspect the operator-only [Mingle report](solutions/architecture-patterns/puzzler-mingle.md#first-playtest)
+alongside private traces. Each accepted choice has a slot. Match its attempts
+to the trace's `request.slot`, including structured `puzzler.lookup` calls and
+corrections. The final choice has an action such as `puzzler.mingle.vote`,
+`puzzler.mingle.reply` or `puzzler.mingle.speech`. Only the validated final
+choice changes play. Keep prompts, private results, ballots and reasoning
+inside the private evidence boundary.
+
+Compare the structural `promptReuse` receipt with provider-reported prompt,
+read, write, output and reasoning tokens. A matching prefix alone cannot
+prove a hit. The report leaves missing measurements null and computes
+uncached input only when all three input counts are known and complete.
+Inspect attempt latency and reported or estimated microdollars for every
+model call in a decision. Distinguish partial usage, retries and switches
+of model from cold starts. Track embedding work separately and use the
+match ledger for all-in spend. The compiled-request tests use doubles.
+Only a live run can establish real savings and effects on negotiation.
+
+## Contestant evidence
+
 Werewolf v14 prompts carry public eliminated alignments (`board.players[].alignment`, `wolves` or `village`) for every role and decision type. This is canonical public knowledge, distinct from private exact roles, thinking and provider evidence. V7–v13 observations stay frozen. Verify the accepted death/vote boundary before judging a model's wolf-count reasoning; no future death or living alignment enters its prompt.
 
 Contestant prompts in both games include each character's stored gender from the frozen roster, including the acting character. Influence renders cast identity in its shared system prompt; Werewolf includes `gender` in `board.players`. Missing values remain unspecified, with instructions to use names or neutral language instead of guessing. This shares no private personality, backstory, strategy, or reasoning. Existing frozen rosters are never filled from mutable profiles.

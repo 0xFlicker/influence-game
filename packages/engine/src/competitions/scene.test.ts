@@ -1,8 +1,23 @@
 import { expect, test } from "bun:test";
-import { validateSceneMoment, validateSceneRecipe, type SceneMoment, type SceneRecipe } from "./scene";
+import { mingleMovementScene, validateSceneMoment, validateSceneRecipe, type SceneMoment, type SceneRecipe } from "./scene";
 
 const roster = ["a", "b"];
 const assets = ["lobby"];
+
+test("binds a group change to the post-move cast and leaves historical play scenes alone", () => {
+  const seats = [{ id: "a", name: "Ada" }, { id: "b", name: "Ben" }];
+  const groups = [{ id: "g2", members: roster }];
+  const moment = { id: "shared-2", ordinal: 2, ...mingleMovementScene(groups, { groupId: "g2", players: ["b"] }, seats, "lobby") };
+  expect(validateSceneMoment(moment, roster, assets)).toEqual(moment);
+  expect(moment.scene).toMatchObject({ text: "Ben joins Group 2." });
+  expect(() => mingleMovementScene(groups, { groupId: "g3", players: ["b"] }, seats, "lobby")).toThrow("directory");
+  for (const members of [["a"], ["b", "outsider"], ["b", "b"], []]) {
+    expect(() => validateSceneMoment({ ...moment, movement: { players: ["b"], members } }, roster, assets)).toThrow();
+  }
+  expect(() => validateSceneMoment({ ...moment, thinking: { actorId: "b", text: "A secret ballot" } }, roster, assets)).toThrow("movement");
+  const historical = { id: "event-2-1", ordinal: 2, scene: { kind: "play", title: "Puzzle", action: "Play" } } satisfies SceneMoment;
+  expect(validateSceneMoment(historical, roster, assets)).toEqual(historical);
+});
 
 test("accepts reusable scene composition and rejects out-of-bounds or undeclared data", () => {
   const play = { kind: "play", action: "Place Shape", title: "Mosaic", backgroundAssetId: "lobby", actorId: "a",

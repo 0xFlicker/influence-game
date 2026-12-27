@@ -158,11 +158,17 @@ test("updateWorkspaceModel issues Option B sessions.update with model and reason
   });
 });
 
+const mingle = {
+  kind: "mingle" as const, start: "shared" as const, id: "negotiate", maxOccurrences: 2,
+  maxActions: 12, messageBytes: 320, totalBytes: 1280,
+};
+
 function makeRuntimePackage(options: {
   infinite?: boolean;
   corruptReplay?: boolean;
   badSchema?: boolean;
   communication?: "valid" | "exceed";
+  mingle?: "valid" | "repeat" | "exceed" | "unknown" | "underfunded";
   referencedActionSchema?: boolean;
   allOfActionSchema?: boolean;
 } = {}) {
@@ -214,6 +220,10 @@ function makeRuntimePackage(options: {
       initialize: () => ({ state: { step: 0 }, events: [{ step: 0 }] }),
       next: ({ state }) => {
         if (!options.infinite && state.step >= 2) return { kind: "terminal" };
+        if (options.mingle) return {
+          kind: "mingle", policyId: mingle.id, phaseId: options.mingle === "repeat" ? "meeting" : `meeting-${state.step}`,
+          eligible: ["p1", "p2", "p3", options.mingle === "unknown" ? "p8" : "p4"],
+        };
         if (options.communication === "valid" && state.step === 0) {
           return {
             kind: "communication",
@@ -288,7 +298,9 @@ function makeRuntimePackage(options: {
         criteriaId: "score",
         tiePolicyId: "roster",
         config: {},
-        communication: options.communication
+        communication: options.mingle
+          ? [{ ...mingle, maxOccurrences: options.mingle === "exceed" ? 1 : 2, totalBytes: options.mingle === "underfunded" ? 1279 : 1280 }]
+          : options.communication
           ? [{ id: "opening_lobby", maxOccurrences: 1, windows: [{ kind: "lobby" as const, profile: "short" as const }] }]
           : [],
       },
@@ -315,6 +327,25 @@ function makeRuntimePackage(options: {
   };
   return { artifact, invoke, completedPhaseIds };
 }
+
+test("qualification checks Mingle admission and completion, leaving ballots and speech to the shared suite", async () => {
+  const commission = { outcome: { kind: "ranking" as const }, consequence: { kind: "record_result" as const }, criteriaId: "score", tiePolicyId: "roster" };
+  const sample = makeRuntimePackage({ mingle: "valid" });
+  const report = await runAdversarialFuzzRollout(sample.artifact, commission, { gameCount: 5, invoke: sample.invoke });
+  expect(report.gamesCompleted).toBe(5);
+  expect(report.totalSteps).toBe(10);
+  expect(report.capturedStates.filter(item => item.kind === "conversation")).toHaveLength(1);
+  expect(sample.completedPhaseIds).toEqual(Array(5).fill(["meeting-0", "meeting-1"]).flat());
+  for (const [kind, message] of [
+    ["repeat", "Repeated communication phase"], ["exceed", "exceeded maxOccurrences"],
+    ["unknown", "eligible seats"], ["underfunded", "1280 bytes"],
+  ] as const) {
+    const bad = makeRuntimePackage({ mingle: kind });
+    const failure = await runAdversarialFuzzRollout(bad.artifact, commission, { gameCount: 5, invoke: bad.invoke });
+    expect(failure.gamesCompleted).toBe(0);
+    expect(failure.failures[0]).toContain(message);
+  }
+});
 
 test("deterministic adversarial fuzz rollout verifies termination, replay parity, privacy, and detects defects", async () => {
   const commission = { outcome: { kind: "ranking" as const }, consequence: { kind: "record_result" as const }, criteriaId: "score", tiePolicyId: "roster" };
@@ -440,6 +471,7 @@ test("Milestone 3 room planning, handoff maxImageRequests, portable lock packing
   };
   const planned = planBuildRooms(multiRoomDesign);
   expect(planned.map(r => r.id)).toEqual(["main_arena", "side_lounge", "whisper_alcove"]);
+  expect(planBuildRooms({ communication: [mingle, { ...mingle, start: "solo", id: "other" }] })).toEqual(planned);
   expect(buildRoomPrompt(multiRoomDesign, planned[0]!, "Influence · Lobby")).toContain("empty wide room, zero people");
 
   const handoff = competitionHandoff(
