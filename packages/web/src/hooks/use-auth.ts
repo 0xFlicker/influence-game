@@ -46,6 +46,7 @@ import { currentPrivyProof } from "@/lib/privy-proof";
 import type { DecodedSessionTokenClaims } from "@/lib/session-token";
 
 const AUTH_BROADCAST_KEY = "influence_auth_broadcast";
+const PROVIDER_ATTEMPT_KEY = "influence_auth_provider_attempt";
 const AUTH_CHANNEL = "influence_auth";
 
 /**
@@ -179,6 +180,14 @@ function createBrowserPersistence(): AuthSessionPersistence {
       if (typeof window === "undefined") return;
       localStorage.setItem(AUTH_GENERATION_KEY, generation);
     },
+    getProviderAttempt: () => typeof window === "undefined"
+      ? null
+      : localStorage.getItem(PROVIDER_ATTEMPT_KEY),
+    setProviderAttempt: (attempt) => {
+      if (typeof window === "undefined") return;
+      if (attempt === null) localStorage.removeItem(PROVIDER_ATTEMPT_KEY);
+      else localStorage.setItem(PROVIDER_ATTEMPT_KEY, attempt);
+    },
     hasRefreshHint: hasAuthRefreshHint,
     setRefreshHint: setAuthRefreshHint,
     clearRefreshHint: clearAuthRefreshHint,
@@ -192,8 +201,7 @@ function parseRemoteMessage(value: unknown): AuthSessionRemoteMessage | null {
     typeof message.generation !== "string"
     || typeof message.sourceId !== "string"
     || (
-      message.transition !== "attempt"
-      && message.transition !== "signed-in"
+      message.transition !== "signed-in"
       && message.transition !== "logout"
       && message.transition !== "expired"
       && message.transition !== "refreshed"

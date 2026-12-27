@@ -589,9 +589,15 @@ test.describe("deterministic layered authentication", () => {
     const observerNav = observer.getByRole("navigation");
     const observerSignIn = observerNav.getByRole("button", { name: "Sign in", exact: true });
     await expect(observerSignIn).toBeVisible();
+    await clickNavigationSignIn(observer);
+    const oldDialog = observer.getByRole("dialog", { name: "Influence authentication" });
+    await expect(oldDialog.getByLabel("Email", { exact: true })).toBeVisible();
     await clickNavigationSignIn(page);
     await page.getByLabel("Email").fill("ui-new+e2e@example.test");
     await page.getByLabel("Password").fill("test-password");
+    // Dismissing the older dialog must leave the newer tab's attempt intact.
+    await oldDialog.getByRole("button", { name: "Close authentication" }).click();
+    await expect(oldDialog).toBeHidden();
     await page.getByRole("button", { name: "Sign in with email" }).click();
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
     await expect(observerNav.getByRole("button", { name: "Sign out" })).toBeVisible();

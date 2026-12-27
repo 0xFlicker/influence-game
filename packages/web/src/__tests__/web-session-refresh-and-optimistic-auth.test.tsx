@@ -50,6 +50,7 @@ function createSharedHarness(initial?: { token?: string | null; refreshHint?: bo
     token: initial?.token ?? null,
     refreshHint: initial?.refreshHint ?? false,
     generation: "initial",
+    attempt: null as string | null,
     listeners: new Set<(message: AuthSessionRemoteMessage) => void>(),
   };
   const persistence: AuthSessionPersistence = {
@@ -58,6 +59,8 @@ function createSharedHarness(initial?: { token?: string | null; refreshHint?: bo
     clearToken: () => { state.token = null; },
     getGeneration: () => state.generation,
     setGeneration: (generation) => { state.generation = generation; },
+    getProviderAttempt: () => state.attempt,
+    setProviderAttempt: (attempt) => { state.attempt = attempt; },
     hasRefreshHint: () => state.refreshHint,
     setRefreshHint: () => { state.refreshHint = true; },
     clearRefreshHint: () => { state.refreshHint = false; },
@@ -157,6 +160,40 @@ describe("inspectStoredSessionToken", () => {
 describe("optimistic-valid session coordinator and refresh lifecycle", () => {
   const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
   const nowSec = Math.floor(nowMs / 1000);
+
+  test("a passive tab replaces prior roles on remote sign-in without waking the API", async () => {
+    const harness = createSharedHarness({
+      token: makeJwt({ sub: "old", exp: nowSec + 7 * 86400, roles: ["admin"], perms: ["view_admin"] }),
+    });
+    let requests = 0;
+    const coordinator = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: harness.persistence,
+      transport: harness.transport,
+      hydrate: async () => {
+        requests++;
+        throw new Error("Passive sessions must not hydrate");
+      },
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => "passive",
+      now: () => nowMs,
+      deferHydrate: () => true,
+    });
+    const observed: string[] = [];
+    coordinator.subscribe(() => {
+      const claims = coordinator.getTokenClaims();
+      if (claims) observed.push([claims.userId, ...claims.roles, ...claims.permissions].join("/"));
+    });
+    coordinator.start();
+    await coordinator.bootstrap();
+    harness.state.generation = "new-session";
+    harness.state.token = makeJwt({ sub: "new", exp: nowSec + 7 * 86400, roles: [], perms: [] });
+    harness.transport.publish({ transition: "signed-in", sourceId: "other", generation: "new-session" });
+    await Promise.resolve();
+    expect(observed).toEqual(["old/admin/view_admin", "new"]);
+    expect(requests).toBe(0);
+    coordinator.destroy();
+  });
 
   test("exposes optimistic authenticated=true immediately for an unexpired JWT while keeping ready=false until hydration finishes", async () => {
     const validJwt = makeJwt({ sub: "user-1", exp: nowSec + 5 * 24 * 60 * 60 });
@@ -639,7 +676,7 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
   });
 
   for (const mode of ["proactive", "401 recovery"] as const) {
-    test(`a late ${mode} refresh cannot expire a login completed in the same generation`, async () => {
+    test(`a late ${mode} refresh cannot expire a login started before it`, async () => {
       const { store } = installBrowserStorage();
       const now = Math.floor(Date.now() / 1000);
       const original = makeJwt({ sub: "old", exp: now + (mode === "proactive" ? 3600 : 7 * 86400) });
@@ -665,6 +702,11 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
           setRefreshHint: setAuthRefreshHint, hasRefreshHint: hasAuthRefreshHint,
           getGeneration: () => store.get("influence_auth_generation") ?? "initial",
           setGeneration: value => { store.set("influence_auth_generation", value); },
+          getProviderAttempt: () => store.get("providerAttempt") ?? null,
+          setProviderAttempt: value => {
+            if (value) store.set("providerAttempt", value);
+            else store.delete("providerAttempt");
+          },
         },
         transport: createSharedHarness().transport,
         hydrate: async () => { throw Object.assign(new Error("Expired"), { status: 401 }); },
@@ -676,7 +718,7 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
         emit: event => events.push(event),
         createGeneration: () => crypto.randomUUID(),
       });
-      // The generation advances when sign-in starts. Bootstrap can begin before sign-in finishes.
+      // Bootstrap can begin before sign-in finishes. Only the successful exchange changes the session.
       const attempt = coordinator.beginProviderAttempt();
       const boot = coordinator.bootstrap();
       await started.promise;

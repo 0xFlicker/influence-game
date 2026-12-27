@@ -53,6 +53,12 @@ login, logout and cross-tab transitions. A remote sign-in sends a generation
 and source ID. The receiver reads its local session once, even if both storage
 and BroadcastChannel deliver the message. Credentials stay out of these messages.
 
+The active session generation changes on successful sign-in, logout or expiry.
+A separate shared attempt ID selects which provider dialog can complete a sign-in.
+Opening or closing a password prompt leaves pending reads and artwork streams
+alone. Only the owning dialog can dismiss its attempt. On passive pages the
+coordinator publishes updated roles from the winning token without an API call.
+
 For a read on mount and sign-in, pass a stable callback to
 [`useSessionReady`](../../hooks/use-session-ready.ts). Pass the expected account ID
 when the component already knows its owner. Check `isCurrent()` after awaiting a

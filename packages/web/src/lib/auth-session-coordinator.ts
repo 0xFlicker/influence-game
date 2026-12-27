@@ -10,7 +10,6 @@ export type AuthSessionEvent =
   | "auth:expired";
 
 export type AuthSessionTransition =
-  | "attempt"
   | "signed-in"
   | "logout"
   | "expired"
@@ -29,6 +28,8 @@ export interface AuthSessionPersistence {
   clearToken(): void;
   getGeneration(): string;
   setGeneration(generation: string): void;
+  getProviderAttempt(): string | null;
+  setProviderAttempt(attempt: string | null): void;
   hasRefreshHint?(): boolean;
   setRefreshHint?(): void;
   clearRefreshHint?(): void;
@@ -142,6 +143,7 @@ export class InfluenceSessionCoordinator<Account> {
   // A newer login or synchronous refresh notification can settle while a
   // bootstrap is pending. The new session can even reuse the same bearer.
   private sessionRevision = 0;
+  private localAttempt: string | null = null;
   private remoteSignInGeneration: string | undefined;
   private tokenClaims: DecodedSessionTokenClaims | null = null;
   private snapshot: AuthSessionSnapshot<Account> = {
@@ -191,13 +193,12 @@ export class InfluenceSessionCoordinator<Account> {
     // Anonymous visitor with neither a stored token nor a refresh hint: settle
     // immediately on frame 1 without waking the API or database.
     if (inspection.kind === "missing" && !hasRefreshHint) {
-      this.tokenClaims = null;
       this.updateSnapshot({
         ready: true,
         authenticated: false,
         account: null,
         hydrationError: false,
-      });
+      }, null);
       return;
     }
 
@@ -209,17 +210,16 @@ export class InfluenceSessionCoordinator<Account> {
     ) {
       this.persistence.clearToken();
       this.persistence.clearRefreshHint?.();
-      this.tokenClaims = null;
       this.updateSnapshot({
         ready: true,
         authenticated: false,
         account: null,
         hydrationError: false,
-      });
+      }, null);
       return;
     }
 
-    this.tokenClaims = inspection.kind === "valid"
+    const claims = inspection.kind === "valid"
       ? {
         userId: inspection.userId,
         roles: inspection.roles,
@@ -252,7 +252,7 @@ export class InfluenceSessionCoordinator<Account> {
         authenticated: true,
         account: null,
         hydrationError: false,
-      });
+      }, claims);
       return;
     }
 
@@ -265,11 +265,10 @@ export class InfluenceSessionCoordinator<Account> {
       authenticated: true,
       account: null,
       hydrationError: false,
-    });
+    }, claims);
 
-    // A sign-in takes its generation when the provider attempt begins. A bootstrap
-    // started during that attempt can therefore lose ownership without a generation
-    // change. A refresh may have already stored its own replacement bearer.
+    // The current session can refresh during bootstrap, even with an unchanged
+    // generation and bearer. A later hydration must not overwrite that result.
     const revision = this.sessionRevision;
     const ownsSession = (replacement?: string) => {
       const current = this.persistence.getToken();
@@ -309,13 +308,12 @@ export class InfluenceSessionCoordinator<Account> {
           throw error;
         }
         if (!ownsSession()) return restartIfPending();
-        this.tokenClaims = readSessionTokenClaims(token, this.now());
         this.updateSnapshot({
           ready: true,
           authenticated: true,
           account,
           hydrationError: false,
-        });
+        }, readSessionTokenClaims(token, this.now()));
 
         // One-time silent upgrade for active pre-refresh sessions: DB is already
         // warm from /api/auth/me, so establish a refresh cookie in the background.
@@ -355,13 +353,12 @@ export class InfluenceSessionCoordinator<Account> {
     if (this.persistence.getToken() !== result.token) return;
     this.sessionRevision += 1;
     this.persistence.setRefreshHint?.();
-    this.tokenClaims = readSessionTokenClaims(result.token, this.now());
     this.updateSnapshot({
       ready: true,
       authenticated: true,
       account: result.account,
       hydrationError: false,
-    });
+    }, readSessionTokenClaims(result.token, this.now()));
     this.transport.publish({
       generation: this.persistence.getGeneration(),
       sourceId: this.sourceId,
@@ -370,8 +367,11 @@ export class InfluenceSessionCoordinator<Account> {
   }
 
   beginProviderAttempt(): ProviderAuthenticationAttempt {
-    const generation = this.publishTransition("attempt");
-    return { generation };
+    // Pending dialogs compete with each other, independently of the active
+    // session's reads, refresh, image streams and buffered logout messages.
+    this.localAttempt = this.createGeneration();
+    this.persistence.setProviderAttempt(this.localAttempt);
+    return { generation: this.localAttempt };
   }
 
   isProviderAttemptCurrent(attempt: ProviderAuthenticationAttempt): boolean {
@@ -390,15 +390,16 @@ export class InfluenceSessionCoordinator<Account> {
     }
 
     this.sessionRevision += 1;
+    this.persistence.setGeneration(attempt.generation);
     this.persistence.setToken(result.token);
     this.persistence.setRefreshHint?.();
-    this.tokenClaims = readSessionTokenClaims(result.token, this.now());
+    this.cancelProviderAttempt();
     this.updateSnapshot({
       ready: true,
       authenticated: true,
       account: result.account,
       hydrationError: false,
-    });
+    }, readSessionTokenClaims(result.token, this.now()));
     this.transport.publish({
       generation: attempt.generation,
       sourceId: this.sourceId,
@@ -423,11 +424,15 @@ export class InfluenceSessionCoordinator<Account> {
   }
 
   cancelProviderAttempt(): void {
-    this.publishTransition("attempt");
+    if (this.localAttempt && this.persistence.getProviderAttempt() === this.localAttempt) {
+      this.persistence.setProviderAttempt(null);
+    }
+    this.localAttempt = null;
   }
 
   private isCurrentAttempt(attempt: ProviderAuthenticationAttempt): boolean {
-    return this.persistence.getGeneration() === attempt.generation;
+    return this.localAttempt === attempt.generation
+      && this.persistence.getProviderAttempt() === attempt.generation;
   }
 
   private restartBootstrap(): void {
@@ -498,8 +503,12 @@ export class InfluenceSessionCoordinator<Account> {
     if (this.exitPromise) return this.exitPromise;
 
     this.exitPromise = (async () => {
-      this.publishTransition(transition);
+      const generation = this.createGeneration();
+      this.localAttempt = null;
+      this.persistence.setProviderAttempt(null);
+      this.persistence.setGeneration(generation);
       this.clearLocalSession(transition);
+      this.transport.publish({ generation, sourceId: this.sourceId, transition });
       const logouts = transition === "logout" && this.serverLogout
         ? [this.serverLogout, ...this.providerLogouts]
         : this.providerLogouts;
@@ -527,17 +536,6 @@ export class InfluenceSessionCoordinator<Account> {
     } finally {
       if (timeout) clearTimeout(timeout);
     }
-  }
-
-  private publishTransition(transition: AuthSessionTransition): string {
-    const generation = this.createGeneration();
-    this.persistence.setGeneration(generation);
-    this.transport.publish({
-      generation,
-      sourceId: this.sourceId,
-      transition,
-    });
-    return generation;
   }
 
   private handleRemoteTransition(message: AuthSessionRemoteMessage): void {
@@ -577,27 +575,33 @@ export class InfluenceSessionCoordinator<Account> {
       || this.snapshot.authenticated;
     this.persistence.clearToken();
     this.persistence.clearRefreshHint?.();
-    this.tokenClaims = null;
     this.updateSnapshot({
       ready: true,
       authenticated: false,
       account: null,
       hydrationError: false,
-    });
+    }, null);
     if (!hadSession) return;
     this.emit("auth:session-cleared");
     if (transition === "expired") this.emit("auth:expired");
   }
 
-  private updateSnapshot(snapshot: AuthSessionSnapshot<Account>): void {
+  // A passive page has no hydrated account. Changed claims alone must notify
+  // subscribers so another tab's sign-in replaces the prior roles immediately.
+  private updateSnapshot(
+    snapshot: AuthSessionSnapshot<Account>,
+    claims: DecodedSessionTokenClaims | null = this.tokenClaims,
+  ): void {
     if (
       this.snapshot.ready === snapshot.ready
       && this.snapshot.authenticated === snapshot.authenticated
       && this.snapshot.account === snapshot.account
       && this.snapshot.hydrationError === snapshot.hydrationError
+      && this.tokenClaims === claims
     ) {
       return;
     }
+    this.tokenClaims = claims;
     this.snapshot = snapshot;
     for (const listener of this.listeners) listener();
   }

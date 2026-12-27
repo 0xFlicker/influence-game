@@ -17,6 +17,7 @@ interface TestAccount {
 interface SharedState {
   token: string | null;
   generation: string;
+  attempt: string | null;
   listeners: Set<(message: AuthSessionRemoteMessage) => void>;
 }
 
@@ -24,6 +25,7 @@ function createSharedState(token: string | null = null): SharedState {
   return {
     token,
     generation: "initial",
+    attempt: null,
     listeners: new Set(),
   };
 }
@@ -41,6 +43,8 @@ function createPersistence(shared: SharedState): AuthSessionPersistence {
     setGeneration: (generation) => {
       shared.generation = generation;
     },
+    getProviderAttempt: () => shared.attempt,
+    setProviderAttempt: (attempt) => { shared.attempt = attempt; },
   };
 }
 
@@ -138,7 +142,7 @@ describe("Influence session coordinator", () => {
     expect(coordinator.getSnapshot().authenticated).toBe(true);
   });
 
-  it("restarts initial hydration when another attempt changes the generation", async () => {
+  it("keeps account reads running if a provider dialog opens and closes in another tab", async () => {
     const shared = createSharedState("existing-jwt");
     const firstHydration = deferred<TestAccount>();
     let hydrations = 0;
@@ -146,24 +150,65 @@ describe("Influence session coordinator", () => {
       shared,
       hydrate: async () => {
         hydrations += 1;
-        if (hydrations === 1) return firstHydration.promise;
-        return { id: "user-after-retry", email: null };
+        return firstHydration.promise;
       },
     });
 
     const bootstrap = coordinator.bootstrap();
-    coordinator.beginProviderAttempt();
-    firstHydration.resolve({ id: "stale-user", email: null });
+    const other = createCoordinator({ shared, generations: ["other", "add-password"] }).coordinator;
+    const attempt = other.beginProviderAttempt();
+    expect(shared.generation).toBe("initial");
+    other.cancelProviderAttempt();
+    expect(other.isProviderAttemptCurrent(attempt)).toBe(false);
+    expect(shared.generation).toBe("initial");
+    firstHydration.resolve({ id: "current-user", email: null });
     await bootstrap;
-    await new Promise((resolve) => setTimeout(resolve, 0));
 
-    expect(hydrations).toBe(2);
+    expect(hydrations).toBe(1);
     expect(coordinator.getSnapshot()).toEqual({
       ready: true,
       authenticated: true,
-      account: { id: "user-after-retry", email: null },
+      account: { id: "current-user", email: null },
       hydrationError: false,
     });
+  });
+
+  it("delivers a buffered logout even if the signing-out tab opened then cancelled a new login", async () => {
+    const shared = createSharedState("old-jwt");
+    const events: string[] = [];
+    const viewer = createCoordinator({ shared, events, generations: ["background"] }).coordinator;
+    await viewer.bootstrap();
+    const listeners = Array.from(shared.listeners);
+    shared.listeners.clear();
+    const queued: AuthSessionRemoteMessage[] = [];
+    shared.listeners.add(message => queued.push(message));
+    const other = createCoordinator({ shared, generations: ["other", "logout", "sign-in"] }).coordinator;
+    await other.logout();
+    other.beginProviderAttempt();
+    other.cancelProviderAttempt();
+    for (const message of queued) {
+      for (const listener of listeners) listener(message);
+    }
+    expect(viewer.getSnapshot()).toMatchObject({ authenticated: false, account: null });
+    expect(events).toEqual(["auth:session-cleared"]);
+    expect(shared.token).toBeNull();
+  });
+
+  it("dismisses an older dialog without cancelling the winning exchange in another tab", async () => {
+    const shared = createSharedState();
+    const first = createCoordinator({ shared, generations: ["first", "attempt-1"] }).coordinator;
+    const second = createCoordinator({ shared, generations: ["second", "attempt-2"] }).coordinator;
+    const old = first.beginProviderAttempt();
+    const current = second.beginProviderAttempt();
+    first.cancelProviderAttempt();
+    expect(first.isProviderAttemptCurrent(old)).toBe(false);
+    expect(second.isProviderAttemptCurrent(current)).toBe(true);
+    expect(await second.completeProviderAttempt(current, async () => ({
+      token: "winning-session", account: { id: "winner", email: null },
+    }))).toBe(true);
+    expect(shared.generation).toBe(current.generation);
+    expect(shared.token).toBe("winning-session");
+    expect(second.isProviderAttemptCurrent(current)).toBe(false);
   });
 
   it("does not clear a valid Influence JWT when a provider signs out", async () => {
