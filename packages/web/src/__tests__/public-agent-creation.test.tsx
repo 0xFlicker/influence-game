@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { useState } from "react";
 import { Window } from "happy-dom";
 import { AgentForm } from "../app/dashboard/agents/agent-form";
-import { readPendingPostAuthAction } from "../app/dashboard/agents/agent-editor-storage";
+import { agentEditorDraftKey, readPendingPostAuthAction } from "../app/dashboard/agents/agent-editor-storage";
 import { writeCampaignIdea } from "../components/campaigns/season-one-entry";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { RuntimeConfigProvider } from "../lib/runtime-config";
@@ -54,14 +54,23 @@ afterEach(async () => {
   dom.close(); globalThis.fetch = originalFetch;
   for (const key of globalKeys) { const descriptor = saved.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 });
-function mount(ideaRequest?: string, options?: { turnstileSiteKey?: string; initialAuthenticated?: boolean }) {
+function mount(ideaRequest?: string, options?: {
+  turnstileSiteKey?: string;
+  initialAuthenticated?: boolean;
+  initialAccountId?: string | null;
+}) {
   function Harness() {
     const [authenticated, setAuthenticated] = useState(options?.initialAuthenticated ?? false);
-    signIn = () => { dom.localStorage.setItem("influence_session", "test-session"); setAuthenticated(true); };
+    const [accountId, setAccountId] = useState(options?.initialAccountId === undefined ? "new-account" : options.initialAccountId);
+    signIn = () => {
+      dom.localStorage.setItem("influence_session", "test-session");
+      setAccountId("new-account");
+      setAuthenticated(true);
+    };
     const auth = {
       ready: true,
       authenticated,
-      account: authenticated ? { id: "new-account" } : null,
+      account: authenticated && accountId ? { id: accountId } : null,
       openCreateAccount: () => { signupCalls++; },
       beginAuthenticationAttempt: () => ({ generation: "test-attempt" }),
       cancelAuthenticationAttempt: () => {},
@@ -140,6 +149,90 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
   expect(view.getByText(/Entering The House with Mira Vale/)).toBeTruthy();
   expect(view.queryByText("Old Stale Draft")).toBeNull();
   expect(view.queryByText("A local draft is available.")).toBeNull();
+  const accountKey = agentEditorDraftKey("new-account", "create:manage:none");
+  await waitFor(() => expect(dom.sessionStorage.getItem(`${accountKey}:visual-reference`)).toBeTruthy());
+  expect(dom.sessionStorage.getItem(`${draftKey}:visual-reference`)).toBeNull();
+});
+
+test("sign-in moves the live preview into the first account before saving private edits", async () => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/creation-turn")) {
+      return Response.json({
+        action: "update_character",
+        reply: "Updated the name.",
+        updatedFields: ["name"],
+        profile: { ...character, name: "Private Name" },
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  const view = mount();
+  const send = async (message: string) => {
+    const input = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.input(input, { target: { value: message } });
+    await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  };
+  await send("A public diplomat");
+  await waitFor(() => expect(dom.sessionStorage.getItem(draftKey)).toBeTruthy(), { timeout: 3000 });
+  const original = JSON.parse(dom.sessionStorage.getItem(draftKey)!);
+  await act(async () => signIn());
+  await send("Change her name privately");
+  const key = agentEditorDraftKey("new-account", "create:manage:none");
+  await waitFor(() => expect(dom.sessionStorage.getItem(key)).toContain("Private Name"), { timeout: 3000 });
+  expect(JSON.parse(dom.sessionStorage.getItem(key)!).creationRequestId).toBe(original.creationRequestId);
+  expect(dom.sessionStorage.getItem(draftKey)).toBeNull();
+  view.unmount();
+
+  const next = mount(undefined, { initialAuthenticated: true, initialAccountId: "other-account" });
+  await waitFor(() => expect(next.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false));
+  expect(next.container.textContent).not.toContain("Private Name");
+  expect(next.container.textContent).toContain("Your character starts here.");
+});
+
+test("an optimistic signed-in session waits for its account before reading a draft", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  mount(undefined, { initialAuthenticated: true, initialAccountId: null });
+  await act(async () => {});
+  expect(paths.filter((path) => path.includes("/drafts/"))).toHaveLength(0);
+  await act(async () => signIn());
+  await waitFor(() => expect(paths.filter((path) => path.includes("/drafts/"))).toHaveLength(1));
+});
+
+test("a late visual brief cannot rewrite the public draft or retire a newer preview", async () => {
+  const brief = Promise.withResolvers<Response>();
+  const accountRead = Promise.withResolvers<Response>();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/anonymous/visual-design")) return brief.promise;
+    if (String(input).includes("/drafts/") && (init?.method ?? "GET") === "GET") {
+      return accountRead.promise;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  const view = mount();
+  const input = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  await waitFor(() => expect(input.disabled).toBe(false));
+  fireEvent.input(input, { target: { value: "A public diplomat" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  const original = dom.sessionStorage.getItem(draftKey)!;
+  const scope = "create:manage:none";
+  await act(async () => signIn());
+  await act(async () => brief.resolve(Response.json({ visualDesign: "Late brief.", db: "warm" })));
+  await waitFor(() => {
+    const continuation = readPendingPostAuthAction(scope);
+    expect(continuation?.kind === "visual_reveal" && continuation.visualDesign).toBe("Late brief.");
+  });
+  expect(dom.sessionStorage.getItem(draftKey)).toBe(original);
+
+  const replacement = JSON.stringify({ ...JSON.parse(original), creationRequestId: crypto.randomUUID() });
+  dom.sessionStorage.setItem(draftKey, replacement);
+  await act(async () => accountRead.resolve(Response.json(null)));
+  const accountKey = agentEditorDraftKey("new-account", scope);
+  await waitFor(() => expect(dom.sessionStorage.getItem(accountKey)).toContain("Late brief."), { timeout: 3000 });
+  expect(dom.sessionStorage.getItem(draftKey)).toBe(replacement);
 });
 
 test("Advanced is visible before a preview and requests an account without spending it", async () => {
@@ -536,8 +629,7 @@ test("generateAnonymousCharacter preserves Idempotency-Key across response-loss 
   let attempt = 0;
   globalThis.fetch = Object.assign(
     async (_input: string | URL | Request, init?: RequestInit) => {
-      const headers = init?.headers as Record<string, string> | undefined;
-      seenKeys.push(headers?.["Idempotency-Key"] ?? "");
+      seenKeys.push(new Headers(init?.headers).get("Idempotency-Key") ?? "");
       attempt += 1;
       if (attempt === 1) {
         throw new TypeError("Network connection lost after dispatch");

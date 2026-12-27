@@ -1,0 +1,71 @@
+# Agent editor
+
+Start at [AgentForm](../agent-form.tsx). The [creator](../agent-create-content.tsx),
+[edit and strategy review page](../agent-edit-content.tsx), and
+[entry preparation](../agent-entry-preparation.tsx) supply the draft scope,
+initial agent, and save or cancel handlers. Each mounted form has its own
+[workspace](use-editor-workspace.ts). Guided, Advanced, artwork, and review
+read the same profile.
+
+## Where to change behavior
+
+| Change | Start here |
+| --- | --- |
+| Defaults, validation, review labels, field grouping | [Profile model](profile-model.ts) and [profile edits and undo](use-editor-profile.ts) |
+| Sections, focus and tab navigation | [Mode](use-editor-mode.ts), [Advanced](advanced-editor.tsx), [character](character-fields.tsx), [strategy](strategy-fields.tsx), [appearance](appearance-fields.tsx) |
+| Composer, targeted revisions, account creation | [Guided](guided-editor.tsx), [chat turns](use-guided-turns.ts), [authoring](use-profile-authoring.ts), [session](use-editor-session.ts) |
+| Signup handoff and visual brief | [Visual reveal](use-visual-reveal.ts) and [onboarding](editor-onboarding.tsx) |
+| Image status, selection, cancellation, portrait framing | [Generation jobs](use-generation-jobs.ts), [artwork commands](use-artwork.ts), [artwork UI](editor-artwork.tsx) |
+| Resume, compare or discard a draft | [Draft commands](use-editor-draft.ts), [reads and conflicts](use-draft-recovery.ts), [writes](use-draft-writes.ts), [recovery panel](draft-recovery-panel.tsx) |
+| Save, review, retry and user feedback | [Submission](use-submission.ts), [dialogs](editor-dialogs.tsx), [controls](editor-controls.tsx), [status](use-editor-status.tsx) |
+
+## Adding a field
+
+1. Update the shared profile contract and its limits. Add the default in
+   `initialValues`, then update validation and `sameSnapshot`. For fields the
+   assistant can change, TypeScript checks `reviewLabels` and
+   `applyGeneratedCharacter` against `CharacterField`.
+2. Put the control in its section and use `profile.edit` for user edits. Keep
+   its label, focus target, validation message and privacy mask together.
+   `advancedSections` defines tab order. Keep Influence and Werewolf strategy
+   fields independent through validation, review, undo, and submission.
+3. Classify the field for recovery. Profile fields merge independently.
+   The image source, crop, head position, suggestion, and avatar form one
+   selection. Update the [stored document guards and merge](draft-model.ts),
+   [tab storage](../agent-editor-storage.ts), and submission payload as needed.
+4. Exercise edit, undo, remount, conflict, and failed-save retry. Keep the
+   original field values and conversation out of analytics and logs.
+
+## Operational boundaries
+
+- `editorTiming` in [draft-model.ts](draft-model.ts) sets browser deadlines
+  and the autosave delay. The service owns generation limits and retries.
+  A dropped connection should resume observation of the same request ID.
+- Wait for the signed-in account ID before loading a private draft. A public
+  preview keeps its creation ID when it moves to that first account. Store
+  later edits and artwork pointers under the account key. Retire the original
+  public copy after the local save succeeds, provided it is still unchanged.
+  Reject stale public writes and writes after an account switch.
+- Wait for recovery before issuing account mutations. Queue versioned writes
+  and ignore stale acknowledgements in the UI.
+- A text edit and an image request may overlap. Each uses its own generation
+  counter. Ignore completions after cancellation, unmount, or account change.
+  Preserve the request pointer on uncertain outcomes.
+- Every save flows through `submitDraft`. Persist the recovery snapshot before
+  submitting. Reuse the submission ID for the same payload. Keep the creation
+  ID across edits to that draft. Preserve unfinished artwork after saving text.
+
+## Focused verification
+
+Run from the repository root with local fixtures.
+
+```sh
+bun test --max-concurrency 1 \
+  ./packages/web/src/__tests__/agent-editor-model.test.ts \
+  ./packages/web/src/__tests__/agent-editor-storage.test.ts \
+  ./packages/web/src/__tests__/agent-form-draft-recovery.test.tsx \
+  ./packages/web/src/__tests__/agent-form-gender.test.tsx \
+  ./packages/web/src/__tests__/agent-creation-chat.test.tsx \
+  ./packages/web/src/__tests__/public-agent-creation.test.tsx \
+  ./packages/web/src/__tests__/campaign-entry.test.tsx
+```

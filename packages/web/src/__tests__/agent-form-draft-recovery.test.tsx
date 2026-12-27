@@ -72,7 +72,7 @@ afterEach(async () => {
   }
 });
 
-async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfileWriteParams) => Promise<void> = async () => {}, emptyText = false, initialOverrides: Partial<SavedAgent> = {}, scope = draftScope, signedIn = false, imageRequest?: string): Promise<RenderResult> {
+function installEditorFixtures() {
   const fetcher=globalThis.fetch;
   globalThis.fetch=Object.assign(async (input:RequestInfo|URL,init?:RequestInit) => {
     const url = String(input);
@@ -101,6 +101,10 @@ async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfil
     }
     return fetcher(input,init);
   },{preconnect:originalFetch.preconnect}) as typeof fetch;
+}
+
+async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfileWriteParams) => Promise<void> = async () => {}, emptyText = false, initialOverrides: Partial<SavedAgent> = {}, scope = draftScope, signedIn = false, imageRequest?: string): Promise<RenderResult> {
+  installEditorFixtures();
   let mounted!: RenderResult;
   await act(async () => {
     mounted = render(
@@ -890,4 +894,103 @@ test("editing a legacy agent with a distinct cropped avatarUrl does not require 
   );
 
   expect(view.queryByRole("button", { name: "Confirm headshot" })).toBeNull();
+});
+
+test("switching accounts while a recovery write is pending never submits or deletes the earlier owner's draft", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "owner-session");
+  const pending = Promise.withResolvers<Response>();
+  const methods: string[] = [];
+  const submitted: AgentProfileWriteParams[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/drafts/")) {
+        methods.push(init?.method ?? "GET");
+        if (init?.method === "PUT") return pending.promise;
+        return Response.json(null);
+      }
+
+      return Response.json([]);
+    },
+    { preconnect: originalFetch.preconnect },
+  ) as typeof fetch;
+
+  installEditorFixtures();
+  const initial = agent();
+  const editor = (owner: string) => (
+    <InfluenceAuthContext.Provider
+      value={
+        { ...auth, account: { id: owner }, authenticated: true, ready: true } as InfluenceAuthState
+      }
+    >
+      <AgentForm
+        initial={initial}
+        draftScope={draftScope}
+        onSubmit={async (params) => {
+          submitted.push(params);
+        }}
+        onCancel={() => undefined}
+      />
+    </InfluenceAuthContext.Provider>
+  );
+  let view!: RenderResult;
+  await act(async () => {
+    view = render(editor("user-1"));
+  });
+  expect(view.queryByText("Loading draft…")).toBeNull();
+  const input = view.getByLabelText("Agent name");
+  input.focus();
+  fireEvent.input(input, { target: { value: "Arden Vale" } });
+  fireEvent.keyUp(input, { key: "e" });
+  fireEvent.click(view.getByRole("button", { name: "Review" }));
+  const review = await view.findByRole("dialog", { name: "Review changes" });
+  fireEvent.click(within(review).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(methods).toContain("PUT"));
+  view.rerender(editor("user-2"));
+  await act(async () => pending.resolve(Response.json({ version: "owner-one:2" })));
+  await waitFor(() => expect(view.getByText("Your account changed.")).toBeTruthy());
+  expect(submitted).toHaveLength(0);
+  expect(methods).toEqual(["GET", "PUT"]);
+  expect(JSON.parse(domWindow.sessionStorage.getItem(draftKey)!).current.name).toBe("Arden Vale");
+});
+
+test("a late autosave acknowledgement cannot mark a newer edit as saved", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "test-session");
+  const first = Promise.withResolvers<Response>();
+  const second = Promise.withResolvers<Response>();
+  const saved: { version: string | null; document: { current: EditorSnapshot } }[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith("/generations")) return Response.json([]);
+      if (init?.method === "PUT") {
+        saved.push(JSON.parse(String(init.body)));
+        return saved.length === 1 ? first.promise : second.promise;
+      }
+      return Response.json(null);
+    },
+    { preconnect: originalFetch.preconnect },
+  ) as typeof fetch;
+  const view = await renderForm(false, async () => {}, false, {}, draftScope, true);
+  expect(view.queryByText("Loading draft…")).toBeNull();
+  const input = view.getByLabelText("Agent name");
+  function edit(value: string) {
+    input.focus();
+    fireEvent.input(input, { target: { value } });
+    fireEvent.keyUp(input, { key: "e" });
+  }
+  edit("First name");
+  await waitFor(() => expect(saved).toHaveLength(1), { timeout: 3000 });
+  edit("Second name");
+  await act(async () => first.resolve(Response.json({ version: "saved:1" })));
+  expect(view.queryByText("Draft saved")).toBeNull();
+  expect(view.getByText("Saving draft…")).toBeTruthy();
+  await waitFor(() => expect(saved).toHaveLength(2), { timeout: 3000 });
+  expect(saved[0].document.current.name).toBe("First name");
+  expect(saved[1].document.current.name).toBe("Second name");
+  expect(saved[1].version).toBe("saved:1");
+  await act(async () => second.resolve(Response.json({ version: "saved:2" })));
+  await waitFor(() => expect(view.getByText("Draft saved")).toBeTruthy());
 });
