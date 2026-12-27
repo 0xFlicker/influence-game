@@ -25,7 +25,7 @@ import { recordPhaseCost, type BuildCostPhase, type BuildPhaseCostEntry } from "
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
 
 export const MAX_RENDER_ATTEMPTS = 3; // 1 initial rendering pass + up to 2 visual polish passes
-const reconciliationMs = 60_000;
+export const reconciliationMs = 60_000;
 const timeoutMessage = "Codex reached the workspace time limit. Extend time or continue in the warm workspace.";
 
 type Receipt = Awaited<ReturnType<typeof runImplementation>>["receipt"];

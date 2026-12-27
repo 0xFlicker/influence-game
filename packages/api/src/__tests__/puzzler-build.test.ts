@@ -7,6 +7,7 @@ import sharp from "sharp";
 import { counterDraft } from "../competition-authoring/workbench/test-counter";
 import { loadBuild } from "../services/competitions/authoring/build-store";
 import { buildCharge } from "../services/competitions/authoring/build-provider";
+import { runAuthorBuild } from "../services/competitions/authoring/build-worker";
 import { storeJson } from "../services/payload-storage";
 import { defaultCompetitionBackgroundId } from "@influence/engine/competitions/backgrounds";
 import { schema } from "../db";
@@ -458,7 +459,7 @@ test("cancelling an in-flight build keeps its receipt and blocks later stages", 
 });
 
 test("a worker can finish cancelling a pending Codex job after its first owner disappears", async () => {
-  const { db, create, request, run, read, hosted } = await setup();
+  const { db, create, request, run, read, hosted, providerRequests } = await setup();
   const { id } = await create(idea);
   const builds = schema.competitionBuilds;
   const [row] = await db.select().from(builds).where(eq(builds.id, id));
@@ -469,12 +470,41 @@ test("a worker can finish cancelling a pending Codex job after its first owner d
   await db.update(builds).set({ checkpoint: await storeJson(progress), stage: "authoring",
     ownerEpoch: crypto.randomUUID(), leaseExpiresAt: new Date(Date.now() + 30_000) }).where(eq(builds.id, id));
   expect(await (await request("/builds/" + id + "/cancel", {})).json()).toMatchObject({ stage: "interrupted" });
+  delete process.env.OPENAI_PUZZLER_API_KEY;
+  await run(id);
+  const waiting = await read(id);
+  expect(waiting.stage).toBe("interrupted");
+  expect(waiting.diagnostic).toContain("OPENAI_PUZZLER_API_KEY");
+  expect(await runAuthorBuild(db)).toBe(false);
+  expect(providerRequests).toHaveLength(0);
+  const [paused] = await db.select().from(builds).where(eq(builds.id, id));
+  expect((await loadBuild(paused!)).progress.codex?.pending).toBe("request");
+  process.env.OPENAI_PUZZLER_API_KEY = testEnv.OPENAI_PUZZLER_API_KEY;
+  await db.update(builds).set({ leaseExpiresAt: new Date(0) }).where(eq(builds.id, id));
   await run(id);
   expect(await read(id)).toMatchObject({ stage: "cancelled" });
   expect(hosted.messages).toHaveLength(0);
   expect(hosted.closed).toEqual(["idle_session"]);
   await run(id);
   expect(hosted.closed).toHaveLength(1);
+});
+
+test("a missing key cannot keep a cancellation alive past the reconciliation window", async () => {
+  const { db, create, request, run, read, providerRequests } = await setup();
+  const { id } = await create(idea);
+  const builds = schema.competitionBuilds;
+  const [row] = await db.select().from(builds).where(eq(builds.id, id));
+  const { progress } = await loadBuild(row!);
+  progress.codex = { id: "old_session", deadline: Date.now() - 120_000, pending: "request", accounted: 0, tokenEstimate: 0 };
+  await db.update(builds).set({ checkpoint: await storeJson(progress), stage: "authoring" }).where(eq(builds.id, id));
+  await request("/builds/" + id + "/cancel", {});
+  delete process.env.OPENAI_PUZZLER_API_KEY;
+  await run(id);
+  const stopped = await read(id);
+  expect(stopped).toMatchObject({ stage: "cancelled", unpricedAttempts: 1 });
+  expect(stopped.diagnostic).toContain("Cancellation could not be confirmed");
+  expect(await runAuthorBuild(db)).toBe(false);
+  expect(providerRequests).toHaveLength(0);
 });
 
 test("a Puzzler build repairs a broken draft against its original audit and exports a checked candidate", async () => {
