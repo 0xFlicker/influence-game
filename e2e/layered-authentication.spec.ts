@@ -940,7 +940,12 @@ test.describe("deterministic layered authentication", () => {
     await agreeButton.click();
     await expect(page.getByRole("heading", { name: "Game MCP Access" }))
       .toBeVisible();
-    await expect(page.getByText("No wallet", { exact: true })).toBeVisible();
+    const signedInRow = page
+      .getByText("Signed in as", { exact: true })
+      .locator("..");
+    await expect(signedInRow).toContainText("Walletless OAuth User");
+    await expect(signedInRow).toContainText("@e2e-walletless");
+    await expect(page.getByText("No wallet", { exact: true })).toHaveCount(0);
     await page.getByRole("button", { name: "Approve" }).click();
     await expect(page).toHaveURL(/oauth\/callback\?.*code=/);
     const callback = new URL(page.url());
