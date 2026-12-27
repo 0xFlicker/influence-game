@@ -489,15 +489,75 @@ test("delayed handoff closes open Character ideas popover so interactive Turnsti
   await waitFor(() => expect(typeof resolveUsage).toBe("function"));
   fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+  expect(beforeInteractiveCallback).toBeNull();
 
   await act(async () => {
     resolveUsage(Response.json({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false }));
   });
-  await waitFor(() => expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull());
+  await waitFor(() => expect(typeof beforeInteractiveCallback).toBe("function"));
+  expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
   await act(async () => {
     beforeInteractiveCallback?.();
   });
   expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+});
+
+test("a failed allowance lookup still verifies and sends the queued campaign idea exactly once", async () => {
+  const usage = Promise.withResolvers<Response>();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/anonymous") && (init?.method ?? "GET") === "GET") {
+      return usage.promise;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  let checks = 0;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_element: HTMLElement, options: { callback: (token: string) => void }) {
+      checks++;
+      options.callback("raw-token");
+      return "campaign-widget";
+    },
+    remove() {},
+  };
+  writeCampaignIdea("usage-failure", { text: "An observant diplomat", autoStart: true });
+  const view = mount("usage-failure", { turnstileSiteKey: "fixture" });
+  await act(async () => {});
+  expect(checks).toBe(0);
+  await act(async () => usage.resolve(Response.json({ error: "Unavailable" }, { status: 503 })));
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(checks).toBe(1);
+  expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/anonymous/warm",
+    "POST /api/agent-profiles/anonymous",
+  ]);
+  expect(postBodies[1]).toMatchObject({ message: "An observant diplomat", turnstileToken: "hhs1.inline-proof" });
+});
+
+test("signing in cancels a stale visitor lookup and preserves the queued message", async () => {
+  const usage = Promise.withResolvers<Response>();
+  let signal: AbortSignal | null | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/anonymous") && (init?.method ?? "GET") === "GET") {
+      signal = init?.signal;
+      return usage.promise;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  const view = mount(undefined, { turnstileSiteKey: "fixture" });
+  await waitFor(() => expect(signal?.aborted).toBe(false));
+  const message = "A diplomat with a secret";
+  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: message } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await act(async () => signIn());
+  expect(signal?.aborted).toBe(true);
+  await act(async () => usage.resolve(Response.json({ used: true, remaining: 0 })));
+  await waitFor(() => expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/creation-turn",
+  ]));
+  expect(postBodies[0]?.message).toBe(message);
+  expect(signupCalls).toBe(0);
 });
 
 test("repeated Turnstile load failures on explicit Send still unlock the composer without deadlocking (F-004)", async () => {

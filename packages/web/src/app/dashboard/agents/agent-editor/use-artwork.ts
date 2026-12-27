@@ -194,6 +194,8 @@ export function useArtwork(
         jobs.setReferenceChecking(true);
       });
       if (epoch !== referenceEpoch.current || accountChanged()) return;
+      // A failed job stopped activity polling. Reload its new state so the player can cancel it.
+      jobs.generations.refresh();
       const result = await jobs.observeReference(id, epoch);
       if (result) jobs.acceptReferenceResult(result);
     } catch (cause) {
@@ -223,14 +225,15 @@ export function useArtwork(
 
   async function cancelGeneration(row: AgentGeneration) {
     jobs.generations.retire(row.id, row.source);
-    if (
-      row.id !== jobs.referenceRequest.current?.requestId &&
-      row.id !== jobs.candidateImage?.requestId &&
-      row.id !== imageRequest
-    )
-      return;
+    const activeId =
+      jobs.referenceObservation.current?.requestId ??
+      jobs.referenceRequest.current?.requestId ??
+      jobs.candidateImage?.requestId ??
+      imageRequest;
+    if (row.source !== "reference" || row.id !== activeId) return;
     ++referenceEpoch.current;
-    jobs.referenceStreamAbortRef.current?.abort();
+    jobs.referenceObservation.current?.controller.abort();
+    jobs.setReferencePreviewUrl(null);
     jobs.clearReferencePointer();
     jobs.setReferenceBusy(false);
     jobs.setReferenceChecking(false);

@@ -167,6 +167,7 @@ export function GuidedEditor({
         }}
         onGenderChange={(value) => edit("gender", value)}
         anonymous={anonymous}
+        anonymousUsageReady={anonymousUsageReady}
         anonymousUsed={anonymousUsed}
         {...turns}
         onRequireAccount={requestAccount}

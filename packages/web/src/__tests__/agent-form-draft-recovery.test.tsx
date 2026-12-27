@@ -526,6 +526,61 @@ test.each([false, true])("artwork handoff waits for recovery and only auto-resum
   expect(view.queryByRole("button",{name:"Resume"})).toBeNull();
 });
 
+test("a retry from activity becomes cancellable and ignores late artwork without a local request", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "test-token");
+  const id = "22222222-2222-4222-8222-222222222222";
+  const row = {
+    id, source: "reference", name: "Arden", agentId: "agent-1", draftScope,
+    stage: "image", createdAt: new Date().toISOString(),
+  };
+  const status = Promise.withResolvers<Response>();
+  let observer: AbortSignal | null | undefined;
+  let retries = 0;
+  let cancellations = 0;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/agent-profiles/generations")) {
+      return Response.json(cancellations ? [] : [{
+        ...row, status: retries ? "queued" : "stopped", blocksGeneration: retries > 0,
+      }]);
+    }
+    if (path.endsWith(`/visual-references/${id}/retry`) && init?.method === "POST") {
+      retries++;
+      return Response.json({ status: "queued" });
+    }
+    if (path.endsWith(`/visual-references/${id}/events`)) {
+      observer = init?.signal;
+      return status.promise;
+    }
+    if (path.endsWith(`/generations/${id}/cancel`) && init?.method === "POST") {
+      cancellations++;
+      return Response.json({ ok: true });
+    }
+    if (path.includes("/drafts/")) return Response.json(null);
+    throw new Error(`Unexpected request to ${path}`);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, undefined, false, {}, draftScope, true);
+  const retry = await view.findByRole("button", { name: "Retry image" });
+  await waitFor(() => expect(retry.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(retry);
+  const cancel = await view.findByRole("button", { name: "Cancel image" });
+  expect(retries).toBe(1);
+  expect(observer?.aborted).toBe(false);
+  fireEvent.click(cancel);
+  await waitFor(() => expect(observer?.aborted).toBe(true));
+  expect(cancellations).toBe(1);
+  await act(async () => {
+    status.resolve(Response.json({
+      status: "ready", result: { requestId: id, fullBodyReferenceUrl: "/late.webp" },
+    }));
+  });
+  expect(view.queryByRole("button", { name: "Select" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Cancel image" })).toBeNull();
+  expect(view.queryByRole("alert")).toBeNull();
+});
+
 test("a failed artwork selection never offers image generation as its retry",async()=>{
   const requestId="22222222-2222-4222-8222-222222222222";
   domWindow.sessionStorage.setItem(draftKey,JSON.stringify({version:4,savedAt:new Date().toISOString(),creationRequestId:"11111111-1111-4111-8111-111111111111",base:snapshot(proposal),current:snapshot(proposal),candidateImage:{requestId,fullBodyReferenceUrl:"/candidate.webp",width:1024,height:1536,avatarUrl:null,portraitCrop:null,cropWarning:null}}));

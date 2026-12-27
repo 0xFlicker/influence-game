@@ -60,8 +60,13 @@ export function useGenerationJobs({
   const [unfinishedReplacement, setUnfinishedReplacement] = useState(false);
   const [generationNotice, setGenerationNotice] = useAgentIssue("assistant");
   const [referencePreviewUrl, setReferencePreviewUrl] = useState<string | null>(null);
-  const referenceStreamAbortRef = useRef<AbortController | null>(null);
-  const pendingReferencePromiseRef = useRef<Promise<CharacterImageDraft | null> | null>(null);
+  // An activity retry may have no local draft pointer. Its identity, cancellation and
+  // completion must still belong to one observation.
+  const referenceObservation = useRef<{
+    requestId: string;
+    controller: AbortController;
+    result: Promise<CharacterImageDraft | null>;
+  } | null>(null);
   const generationBusy = profileGenerating || referenceBusy;
   const generations = useAgentGenerations();
   const imageGenerationBlocked =
@@ -82,7 +87,7 @@ export function useGenerationJobs({
   const invalidate = useCallback(() => {
     generationEpoch.current += 1;
     referenceEpoch.current += 1;
-    referenceStreamAbortRef.current?.abort();
+    referenceObservation.current?.controller.abort();
   }, []);
 
   useEffect(() => {
@@ -154,67 +159,62 @@ export function useGenerationJobs({
       referenceRequest.current || referenceBusy || (savedReference?.ok && savedReference.value),
     );
   }
-  async function observeReference(
+  async function readReference(
     requestId: string,
     epoch: number,
+    signal: AbortSignal,
   ): Promise<CharacterImageDraft | null> {
-    referenceStreamAbortRef.current?.abort();
-    const controller = new AbortController();
-    referenceStreamAbortRef.current = controller;
-    const deadlineMs = Date.now() + editorTiming.generationMs;
-    const observation = (async (): Promise<CharacterImageDraft | null> => {
-      try {
-        const terminal = await observeCharacterReferenceJob<CharacterImageDraft>({
-          requestId,
-          deadlineMs,
-          signal: controller.signal,
-          isCurrent: () => epoch === referenceEpoch.current && !accountChanged(),
-          onConnectionChecking: (checking) => {
-            if (epoch === referenceEpoch.current) setReferenceChecking(checking);
-          },
-          onSnapshot: (job) => {
-            if (epoch !== referenceEpoch.current) return;
-            setReferenceChecking(false);
-            setReferenceStage(job.stage);
-            setReferenceStartedAt(job.createdAt);
-            if (job.result?.fullBodyReferenceUrl) {
-              setReferencePreviewUrl(job.result.fullBodyReferenceUrl);
-            }
-          },
-        });
-        if (!terminal || epoch !== referenceEpoch.current || accountChanged()) return null;
-        if (terminal.status === "ready" && terminal.result) return terminal.result;
-        if (terminal.status === "selected" || terminal.status === "discarded") {
-          if (referenceRequest.current?.requestId === requestId) {
-            clearReferencePointer();
-            setUnfinishedReplacement(false);
-          }
-          generations.refresh();
-          return null;
+    const terminal = await observeCharacterReferenceJob<CharacterImageDraft>({
+      requestId,
+      deadlineMs: Date.now() + editorTiming.generationMs,
+      signal,
+      isCurrent: () => epoch === referenceEpoch.current && !accountChanged(),
+      onConnectionChecking: (checking) => {
+        if (epoch === referenceEpoch.current) setReferenceChecking(checking);
+      },
+      onSnapshot: (job) => {
+        if (epoch !== referenceEpoch.current) return;
+        setReferenceChecking(false);
+        setReferenceStage(job.stage);
+        setReferenceStartedAt(job.createdAt);
+        if (job.result?.fullBodyReferenceUrl) {
+          setReferencePreviewUrl(job.result.fullBodyReferenceUrl);
         }
-        if (terminal.status === "ready")
-          throw new ApiError(409, "Artwork changed", "artwork_changed");
-        if (terminal.status === "failed")
-          throw new ApiError(
-            409,
-            terminal.error ?? "Image preparation failed",
-            terminal.errorCode ?? undefined,
-            terminal.retryable,
-          );
-        return null;
-      } finally {
-        if (referenceStreamAbortRef.current === controller) {
-          referenceStreamAbortRef.current = null;
-        }
-        if (epoch === referenceEpoch.current) setReferenceChecking(false);
+      },
+    });
+    if (!terminal || epoch !== referenceEpoch.current || accountChanged()) return null;
+    if (terminal.status === "ready" && terminal.result) return terminal.result;
+    if (terminal.status === "selected" || terminal.status === "discarded") {
+      if (referenceRequest.current?.requestId === requestId) {
+        clearReferencePointer();
+        setUnfinishedReplacement(false);
       }
-    })();
-    pendingReferencePromiseRef.current = observation;
+      generations.refresh();
+      return null;
+    }
+    if (terminal.status === "ready")
+      throw new ApiError(409, "Artwork changed", "artwork_changed");
+    if (terminal.status === "failed")
+      throw new ApiError(
+        409,
+        terminal.error ?? "Image preparation failed",
+        terminal.errorCode ?? undefined,
+        terminal.retryable,
+      );
+    return null;
+  }
+
+  async function observeReference(requestId: string, epoch: number) {
+    referenceObservation.current?.controller.abort();
+    const controller = new AbortController();
+    const result = readReference(requestId, epoch, controller.signal);
+    referenceObservation.current = { requestId, controller, result };
     try {
-      return await observation;
+      return await result;
     } finally {
-      if (pendingReferencePromiseRef.current === observation) {
-        pendingReferencePromiseRef.current = null;
+      if (referenceObservation.current?.controller === controller) {
+        referenceObservation.current = null;
+        if (epoch === referenceEpoch.current) setReferenceChecking(false);
       }
     }
   }
@@ -320,8 +320,7 @@ export function useGenerationJobs({
     setReferenceStage,
     referenceStartedAt,
     setReferenceStartedAt,
-    referenceStreamAbortRef,
-    pendingReferencePromiseRef,
+    referenceObservation,
     candidateImage,
     setCandidateImage,
     hasPendingReferenceRequest,

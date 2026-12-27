@@ -59,10 +59,9 @@ export function EditorOnboarding({
     referenceError,
     saveError,
     submitting,
-    pendingReferencePromiseRef,
+    referenceObservation,
     referenceRequest,
     referenceEpoch,
-    referenceStreamAbortRef,
     setReferencePreviewUrl,
     setReferenceBusy,
     clearReferencePointer,
@@ -83,7 +82,7 @@ export function EditorOnboarding({
     } else if (referenceRequest.current) {
       const activeRequestId = referenceRequest.current.requestId;
       const epoch = ++referenceEpoch.current;
-      referenceStreamAbortRef.current?.abort();
+      referenceObservation.current?.controller.abort();
       setReferenceBusy(false);
       try {
         assertAccount();
@@ -171,15 +170,14 @@ export function EditorOnboarding({
               await acceptResolved(candidateImage);
               return;
             }
-            const inFlight = pendingReferencePromiseRef.current;
+            const inFlight = referenceObservation.current;
             if (inFlight) {
               setAwaitingPortraitFinalize(true);
               try {
-                const resolved = await inFlight;
-                if (resolved) {
-                  await acceptResolved(resolved);
-                  return;
-                }
+                const epoch = referenceEpoch.current;
+                const resolved = await inFlight.result;
+                if (resolved && epoch === referenceEpoch.current) await acceptResolved(resolved);
+                return;
               } finally {
                 setAwaitingPortraitFinalize(false);
               }

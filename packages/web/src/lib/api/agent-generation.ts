@@ -107,9 +107,11 @@ export async function runAgentCreationTurn(
   });
 }
 
-export async function getAnonymousCharacterUsage(): Promise<AnonymousUsageSummary> {
+export async function getAnonymousCharacterUsage(signal?: AbortSignal): Promise<AnonymousUsageSummary> {
+  const timeout = AbortSignal.timeout(15_000);
   return apiFetch("/api/agent-profiles/anonymous", {
     credentials: "include",
+    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
   });
 }
 

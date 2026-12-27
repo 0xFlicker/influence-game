@@ -136,6 +136,7 @@ export function AgentCreationChat({
   creationTraitIds = [],
   onCreationTraitIdsChange,
   anonymous = false,
+  anonymousUsageReady = true,
   anonymousUsed = false,
   anonymousRemaining,
   humanSessionValid = false,
@@ -159,6 +160,7 @@ export function AgentCreationChat({
   onGenderChange?: (value: AgentGender) => void;
   onIdentityChange?: (section: "name" | "personaKey", value: string) => void;
   anonymous?: boolean;
+  anonymousUsageReady?: boolean;
   anonymousUsed?: boolean;
   anonymousRemaining?: number;
   humanSessionValid?: boolean;
@@ -319,8 +321,11 @@ export function AgentCreationChat({
   const readyForDirectReveal =
     canDirectBringToLife && !input.trim() && !composerBusy;
 
+  // The allowance read establishes the visitor cookie used to sign the proof.
+  // A concurrent warm request can otherwise race it and bind to a different visitor.
   const showInlineHumanCheck =
     anonymous &&
+    anonymousUsageReady &&
     !anonymousUsed &&
     !ended &&
     !working &&

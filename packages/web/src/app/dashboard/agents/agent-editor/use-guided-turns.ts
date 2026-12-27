@@ -44,25 +44,24 @@ export function useGuidedTurns(
       return;
     }
     if (!authReady) return;
-    let active = true;
+    // Cancel the request itself so a stale response cannot replace the current visitor cookie.
+    const controller = new AbortController();
     setAnonymousUsageReady(false);
-    getAnonymousCharacterUsage()
+    getAnonymousCharacterUsage(controller.signal)
       .then((result) => {
-        if (active) {
-          setAnonymousUsed(result.used);
-          setAnonymousRemaining(result.remaining ?? (result.used ? 0 : 3));
-          setHumanSessionValid(Boolean(result.humanSessionValid));
-          setAnonymousUsageReady(true);
-        }
+        if (controller.signal.aborted) return;
+        setAnonymousUsed(result.used);
+        setAnonymousRemaining(result.remaining ?? (result.used ? 0 : 3));
+        setHumanSessionValid(Boolean(result.humanSessionValid));
+        setAnonymousUsageReady(true);
       })
       .catch((error: unknown) => {
+        if (controller.signal.aborted) return;
         console.error("[creator] Could not read preview allowance", error);
         // Admission is always checked by the POST, even if this status read fails.
-        if (active) setAnonymousUsageReady(true);
+        setAnonymousUsageReady(true);
       });
-    return () => {
-      active = false;
-    };
+    return () => controller.abort();
   }, [anonymous, authReady]);
 
   const onAnonymousMessage: NonNullable<ChatProps["onAnonymousMessage"]> = async (
