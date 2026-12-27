@@ -41,6 +41,11 @@ read the same profile.
 - `editorTiming` in [draft-model.ts](draft-model.ts) sets browser deadlines
   and the autosave delay. The service owns generation limits and retries.
   A dropped connection should resume observation of the same request ID.
+- Draft recovery and the [account image activity read](../agent-generations.tsx)
+  run in parallel with the same database wake allowance. Keep text editable
+  while checking activity. Enable image generation only after the initial
+  read succeeds and no job blocks generation. A failed read offers **Retry**.
+  Keep a signup reveal queued through that retry and abort reads on unmount.
 - The anonymous allowance lookup and the first human check both establish a
   visitor cookie. Let the lookup finish before starting verification. On a
   failed lookup the server still checks the submitted message. Abort the
@@ -73,6 +78,7 @@ Run from the repository root with local fixtures.
 bun test --max-concurrency 1 \
   ./packages/web/src/__tests__/agent-editor-model.test.ts \
   ./packages/web/src/__tests__/agent-editor-storage.test.ts \
+  ./packages/web/src/__tests__/agent-generations-polling.test.tsx \
   ./packages/web/src/__tests__/agent-form-draft-recovery.test.tsx \
   ./packages/web/src/__tests__/agent-form-gender.test.tsx \
   ./packages/web/src/__tests__/agent-creation-chat.test.tsx \

@@ -527,6 +527,71 @@ test.each([false, true])("artwork handoff waits for recovery and only auto-resum
   expect(view.queryByRole("button",{name:"Resume"})).toBeNull();
 });
 
+test.each([false, true])("Generate waits for image activity and retries stop on unmount (unmount=%s)", async (unmount) => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "test-token");
+  const id = "22222222-2222-4222-8222-222222222222";
+  const activity = Promise.withResolvers<Response>();
+  const retry = Promise.withResolvers<Response>();
+  let retrySignal: AbortSignal | null | undefined;
+  let reads = 0;
+  let cancelled = false;
+  const posts: string[] = [];
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/agent-profiles/generations")) {
+      if (cancelled) return Response.json([]);
+      if (++reads === 1) return activity.promise;
+      retrySignal = init?.signal;
+      return retry.promise;
+    }
+    if (path.endsWith(`/generations/${id}/cancel`)) {
+      cancelled = true;
+      return Response.json({ ok: true });
+    }
+    if (init?.method === "POST") posts.push(path);
+    if (path.endsWith(`/visual-references/${id}`)) return Response.json({ status: "queued" });
+    if (path.includes("/drafts/")) return Response.json(null);
+    throw new Error(`Unexpected request to ${path}`);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, undefined, false, {}, draftScope, true, id);
+  expect(view.queryByText("Loading draft…")).toBeNull();
+  expect(view.getByLabelText("Personality").hasAttribute("disabled")).toBe(false);
+  fireEvent.click(view.getByRole("tab", { name: "Appearance" }));
+  const controls = view.getAllByRole("button", { name: "Generate" });
+  expect(controls).toHaveLength(2);
+  for (const button of controls) {
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button);
+  }
+  expect(posts).toEqual([]);
+
+  await act(async () => activity.reject(new DOMException("Timed out", "TimeoutError")));
+  const issue = await view.findByRole("alert");
+  expect(issue.textContent).toContain("Couldn’t load image requests.");
+  fireEvent.click(within(issue).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(reads).toBe(2));
+  expect(controls.every((button) => button.hasAttribute("disabled"))).toBe(true);
+  expect(retrySignal?.aborted).toBe(false);
+  if (unmount) {
+    view.unmount();
+    expect(retrySignal?.aborted).toBe(true);
+    await act(async () => retry.reject(retrySignal?.reason));
+    expect(reads).toBe(2);
+    return;
+  }
+  await act(async () => retry.resolve(Response.json([{
+    id, source: "reference", name: "Arden", agentId: "agent-1", draftScope,
+    status: "queued", stage: "waiting", createdAt: new Date().toISOString(), blocksGeneration: true,
+  }])));
+  const cancel = await view.findByRole("button", { name: "Cancel image" });
+  expect(controls.every((button) => button.hasAttribute("disabled"))).toBe(true);
+  fireEvent.click(cancel);
+  await waitFor(() => expect(controls.every((button) => !button.hasAttribute("disabled"))).toBe(true));
+  expect(posts).toEqual([]);
+});
+
 test("a retry from activity becomes cancellable and ignores late artwork without a local request", async () => {
   domWindow.sessionStorage.removeItem(draftKey);
   domWindow.localStorage.setItem("influence_session", "test-token");

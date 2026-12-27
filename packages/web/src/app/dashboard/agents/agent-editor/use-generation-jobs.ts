@@ -69,8 +69,10 @@ export function useGenerationJobs({
   } | null>(null);
   const generationBusy = profileGenerating || referenceBusy;
   const generations = useAgentGenerations();
+  // Draft recovery and account image activity load independently. An unread list is
+  // not permission to start another paid request. Failed reads expose Retry in the editor.
   const imageGenerationBlocked =
-    !generations.error && generations.rows.some((row) => row.blocksGeneration);
+    generations.loading || generations.rows.some((row) => row.blocksGeneration);
 
   useEffect(() => {
     if (

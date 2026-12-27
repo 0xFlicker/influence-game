@@ -1644,6 +1644,14 @@ test("exhausted generations retain the contact dialog and the unsent revision", 
   }
 }, 120000);
 
+async function expectGenerateDisabled(page: Page) {
+  const controls = await page.evaluate(`[...document.querySelectorAll('button')]
+    .filter(button => button.textContent.trim() === 'Generate' && button.checkVisibility())
+    .map(button => button.disabled)`) as boolean[];
+  expect(controls.length).toBeGreaterThan(0);
+  expect(controls).not.toContain(false);
+}
+
 test("pending requests are visible, inline retry and cancel keep edits, and management can cancel", async () => {
   const reservationsBefore = (
     await database.db.select().from(schema.inferenceReservations)
@@ -1694,14 +1702,7 @@ test("pending requests are visible, inline retry and cancel keep edits, and mana
     await page.click('dialog[open] [aria-label="Image requests"] a');
     await button(page, "Advanced");
     await page.waitForSelector("#agent-name", { visible: true });
-    expect(
-      await page.evaluate(
-        `(() => {
-          const controls = [...document.querySelectorAll('button')].filter(button => button.textContent.trim() === 'Generate' && button.checkVisibility());
-          return controls.length > 0 && controls.every(button => button.disabled);
-        })()`,
-      ),
-    ).toBe(true);
+    await expectGenerateDisabled(page);
     await fill(
       page,
       "#agent-personality",
@@ -2199,6 +2200,11 @@ test("delayed image status keeps the editor usable in each layout", async () => 
           await button(page, guided ? "Guided" : "Advanced");
           await page.waitForSelector(`[data-agent-workspace][data-mode="${guided ? "guided" : "advanced"}"]`);
           await page.evaluate("document.fonts.ready");
+          if (editing && !guided && viewport.width === 1440) {
+            // Let the draft finish first while the independent image activity read stays pending.
+            await page.waitForFunction(`!document.body.innerText.includes("Loading draft…")`);
+            await expectGenerateDisabled(page);
+          }
           if (guided) await page.evaluate('document.querySelector("#agent-creation-message").focus({preventScroll:true})');
           const before = await editorPositions(page);
           if (guided && !editing) expect(await page.$('[aria-label="Model and voice"]')).toBeNull();

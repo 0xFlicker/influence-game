@@ -103,7 +103,7 @@ function mount(ideaRequest?: string, options?: {
   return render(<Harness />);
 }
 
-test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel visual brief + warm signup, and sign-in preserves new creation over stale account draft", async () => {
+test.each([false, true])("public creation and visual signup preserve the new character over a stale account draft (retry image activity=%s)", async (retryActivity) => {
   const staleRemoteDraft = {
     version: "22222222-2222-4222-8222-222222222222:1",
     document: {
@@ -114,9 +114,15 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
       current: { name: "Old Stale Draft", backstory: "Old.", personality: "Stale.", strategyStyle: "", werewolfStrategyStyle: "", performanceInstructions: "", gender: "male", fullBodyReferenceUrl: null },
     },
   };
+  const activity = Promise.withResolvers<Response>();
+  let firstCheck = retryActivity;
   const baseFetch = globalThis.fetch;
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
+    if (firstCheck && path.endsWith("/agent-profiles/generations")) {
+      firstCheck = false;
+      return activity.promise;
+    }
     if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
       return Response.json(staleRemoteDraft);
     }
@@ -144,6 +150,13 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
   // Existing-account sign-in preserves Mira Vale (never restores "Old Stale Draft") and transitions directly onto the stage reveal!
   await act(async () => signIn());
   await waitFor(() => expect(view.queryByText("Bring Mira Vale into The House")).toBeNull());
+  if (retryActivity) {
+    expect(readPendingPostAuthAction("create:manage:none")?.kind).toBe("visual_reveal");
+    expect(paths.some((path) => path.startsWith("POST") && path.includes("visual-reference"))).toBe(false);
+    await act(async () => activity.reject(new TypeError("Disconnected")));
+    expect(view.getByText("Couldn’t load image requests.")).toBeTruthy();
+    await act(async () => fireEvent.click(view.getByRole("button", { name: "Retry" })));
+  }
   const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
   expect(stage.getAttribute("data-contestant-reveal-stage")).toBe("true");
   expect(stage.getAttribute("data-reveal-phase")).toBe("approach");

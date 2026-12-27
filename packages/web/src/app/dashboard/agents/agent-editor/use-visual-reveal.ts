@@ -264,10 +264,13 @@ export function useVisualReveal(
     preservePendingCreationRef.current = false;
   });
 
-  // Resume exactly once when signup and both draft reads have settled.
+  // Keep the signup handoff queued until image admission is known. Text-only
+  // continuations can resume as soon as draft recovery finishes.
+  const waitingForActivity = session.pendingRevealAfterAuth && jobs.generations.loading;
   useEffect(() => {
-    if (session.authenticated && draft.remoteReady && draft.draftReady) return resumeAfterAuth();
-  }, [session.authenticated, draft.remoteReady, draft.draftReady]);
+    if (session.authenticated && draft.remoteReady && draft.draftReady && !waitingForActivity)
+      return resumeAfterAuth();
+  }, [session.authenticated, draft.remoteReady, draft.draftReady, waitingForActivity]);
 
   return handlePrepareVisualReveal;
 }
