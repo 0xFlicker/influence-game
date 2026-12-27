@@ -3,7 +3,7 @@ import path from "node:path";
 import { rm } from "node:fs/promises";
 import { hashAccountEmail } from "../lib/verified-email.js";
 import { expect, test } from "bun:test";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { schema, type DrizzleDB } from "../db/index.js";
@@ -319,6 +319,15 @@ test("public projection stores support binary get/put and prefix purge across S3
             contentType: String(cmd.input.ContentType),
           });
           return {};
+        }
+        if (name === "HeadObjectCommand") {
+          const item = objects.get(String(cmd.input.Key));
+          if (!item) throw new Error("Missing object after upload");
+          return {
+            ContentLength: item.body.byteLength,
+            ContentType: item.contentType,
+            ChecksumSHA256: createHash("sha256").update(item.body).digest("base64"),
+          };
         }
         if (name === "GetObjectCommand") {
           const item = objects.get(String(cmd.input.Key));

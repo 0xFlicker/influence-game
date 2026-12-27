@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, test } from "bun:test";
 import { mkdtempSync, rmSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { DEFAULT_MODEL_CATALOG_ID } from "@influence/engine";
 import { schema, type DrizzleDB } from "../db/index.js";
 import { seedRBAC } from "../db/rbac-seed.js";
@@ -20,11 +20,25 @@ import {
   flushPendingCloudDispatches,
   setCloudJobTransportForTests,
 } from "../services/cloud-job-dispatcher.js";
+import { warmTargetedCompletedGameViews } from "../services/completed-game-projection-warmer.js";
+import {
+  buildAndWriteCompletedGameViewToStore,
+  buildAndWritePublicNonCompletedGameViewToStore,
+  mergeCompletedGameViewMapToStore,
+  mergePublicNonCompletedCardPortraitsToStore,
+  purgeCompletedGameIdentityViewsForAgents,
+  readCompletedGameEntryMetadataFromStore,
+  readCompletedGameViewFromStore,
+  readPublicNonCompletedCardPortraitsFromStore,
+} from "../services/public-game-projections.js";
 import {
   PROJECTION_KEYS,
   createLocalFsPublicProjectionStore,
   createMemoryPublicProjectionStore,
   createS3PublicProjectionStore,
+  invalidateStalePublicProjectionsAfterFailure,
+  readPublicGameEntrySnapshot,
+  readPublicPostgameTrailersSnapshot,
   refreshPublicProjectionsBestEffort,
   refreshPublicProjectionsForTransition,
   setPublicProjectionStoreForTests,
@@ -148,6 +162,281 @@ function mountUnifiedPublicRoutes(
 }
 
 describe("S3 public read projections & unified canonical public routes", () => {
+  for (const episodeOnly of [true, false]) {
+    const scope = episodeOnly ? "episode" : "all views";
+    test(`an ID-only hide revokes documents preserved after a failed refresh of ${scope}`, async () => {
+      // Both jobs arrive after the row is gone. The index is the only way to discover the slug.
+      const gameId = crypto.randomUUID();
+      const slug = "former-public-game";
+      const index = PROJECTION_KEYS.completedGameIdIndex(gameId);
+      const pointer = { schemaVersion: 1, gameId, slug, gameKind: "influence" };
+      const identity = { ...pointer, status: "completed", visibility: "public", generatedAt: new Date().toISOString() };
+      await store.put(index, JSON.stringify(pointer));
+      await store.put(PROJECTION_KEYS.completedGameEntry(slug), JSON.stringify({ ...identity, id: gameId }));
+      for (const view of ["episode", "replay-frames-full"] as const) {
+        await store.put(PROJECTION_KEYS.completedGameView(slug, view), JSON.stringify({ ...identity, payload: {} }));
+      }
+
+      await invalidateStalePublicProjectionsAfterFailure(
+        db,
+        episodeOnly
+          ? { kind: "game_changed", gameId, views: ["episode"] }
+          : { kind: "game_changed", gameId, rewarmCompleted: true },
+        { store },
+      );
+      expect(await readCompletedGameViewFromStore(store, slug, "episode")).toBeNull();
+      expect(Boolean(await readCompletedGameViewFromStore(store, slug, "replay-frames-full"))).toBe(episodeOnly);
+      expect(Boolean(await readCompletedGameEntryMetadataFromStore(store, slug))).toBe(!episodeOnly);
+      expect(await store.get(index)).not.toBeNull();
+
+      await refreshPublicProjectionsForTransition(db, { kind: "game_hidden", gameId }, { store });
+      expect(await readCompletedGameViewFromStore(store, slug, "replay-frames-full")).toBeNull();
+      expect(await readCompletedGameEntryMetadataFromStore(store, slug)).toBeNull();
+      expect(await store.get(index)).toBeNull();
+    });
+  }
+
+  test("an ID-only hide revokes waiting portraits preserved by a profile update", async () => {
+    const gameId = crypto.randomUUID();
+    const agentId = crypto.randomUUID();
+    const slug = "waiting-room";
+    const index = PROJECTION_KEYS.publicNonCompletedGameIdIndex(gameId);
+    const pointer = { schemaVersion: 1, gameId, slug, gameKind: "influence", status: "waiting" };
+    await db.insert(schema.users).values({ id: "owner" });
+    await db.insert(schema.agentProfiles).values({ id: agentId, userId: "owner", name: "Silver Quill", personality: "Calm" });
+    await db.insert(schema.games).values({ id: gameId, slug, config: PUBLIC_CONFIG, status: "waiting" });
+    await db.insert(schema.gamePlayers).values({
+      id: "p1", agentProfileId: agentId, gameId, persona: "{}", agentConfig: "{}",
+    });
+    await store.put(index, JSON.stringify(pointer));
+    await store.put(PROJECTION_KEYS.publicNonCompletedGameCardPortraits(slug), JSON.stringify({
+      ...pointer, generatedAt: new Date().toISOString(), visibility: "public", payload: {},
+    }));
+
+    await purgeCompletedGameIdentityViewsForAgents(db, store, [agentId], { excludeCardPortraits: true });
+    expect(await readPublicNonCompletedCardPortraitsFromStore(store, slug)).not.toBeNull();
+    expect(await store.get(index)).not.toBeNull();
+
+    await db.delete(schema.gamePlayers).where(eq(schema.gamePlayers.gameId, gameId));
+    await db.delete(schema.games).where(eq(schema.games.id, gameId));
+    await refreshPublicProjectionsForTransition(db, { kind: "game_hidden", gameId }, { store });
+    expect(await readPublicNonCompletedCardPortraitsFromStore(store, slug)).toBeNull();
+    expect(await store.get(index)).toBeNull();
+  });
+
+  test("a failed view waits for sibling aliases under the game lock before an ID-only hide", async () => {
+    const gameId = crypto.randomUUID();
+    const slug = "parallel-cuts";
+    const [game] = await db.insert(schema.games)
+      .values({ id: gameId, slug, config: PUBLIC_CONFIG, status: "completed" }).returning();
+    const primary = PROJECTION_KEYS.completedGameView(slug, "cuts-default");
+    const alias = PROJECTION_KEYS.completedGameView(slug, "cuts-public");
+    const index = PROJECTION_KEYS.completedGameIdIndex(gameId);
+    const aliasStarted = Promise.withResolvers<void>();
+    const finishAlias = Promise.withResolvers<void>();
+    const failedStore: PublicProjectionStore = {
+      ...store,
+      async put(key, body) {
+        if (key === primary) throw new Error("Primary write failed");
+        if (key === alias) {
+          aliasStarted.resolve();
+          await finishAlias.promise;
+        }
+        return store.put(key, body);
+      },
+    };
+    const writing = buildAndWriteCompletedGameViewToStore(
+      db, failedStore, game!, "cuts-default",
+      async () => ({ payload: {}, additionalViews: ["cuts-public"] }),
+      new Date(), { strictWrite: true },
+    );
+    try {
+      await Promise.race([aliasStarted.promise, writing]);
+      const [probe] = await db.execute<{ locked: boolean }>(sql`
+        SELECT NOT pg_try_advisory_xact_lock(hashtext('public-game-projection'), hashtext(${gameId})) AS locked
+      `);
+      expect(probe!.locked).toBe(true);
+      expect(await store.get(index)).not.toBeNull();
+    } finally {
+      finishAlias.resolve();
+      await expect(writing).rejects.toThrow("Primary write failed");
+    }
+    expect(await store.get(alias)).not.toBeNull();
+    await db.delete(schema.games).where(eq(schema.games.id, gameId));
+    await refreshPublicProjectionsForTransition(db, { kind: "game_hidden", gameId }, { store });
+    expect(await store.get(alias)).toBeNull();
+    expect(await store.get(index)).toBeNull();
+  });
+
+  test("targeted warming counts only published keys and propagates strict index failures", async () => {
+    const gameId = crypto.randomUUID();
+    const slug = "targeted-game";
+    const [game] = await db.insert(schema.games)
+      .values({ id: gameId, slug, config: PUBLIC_CONFIG, status: "completed" }).returning();
+    const failedStore: PublicProjectionStore = {
+      ...store,
+      async put(key, body) {
+        if (key === PROJECTION_KEYS.completedGameIdIndex(gameId)) throw new Error("Index unavailable");
+        return store.put(key, body);
+      },
+    };
+    await expect(warmTargetedCompletedGameViews(db, game!, ["assets"], { store: failedStore }))
+      .rejects.toThrow("Index unavailable");
+    expect(await warmTargetedCompletedGameViews(db, game!, ["assets"], { store: failedStore, bestEffort: true }))
+      .toEqual([]);
+    expect(store.keys()).toEqual([]);
+    expect(await warmTargetedCompletedGameViews(db, game!, ["assets"], { store }))
+      .toEqual([PROJECTION_KEYS.completedGameView(slug, "assets")]);
+  });
+
+  for (const status of ["waiting", "completed"] as const) {
+    test(`a failed ${status} game ID lookup write cannot acknowledge a refresh`, async () => {
+      const gameId = crypto.randomUUID();
+      const slug = "retry-game-index";
+      await db.insert(schema.games).values({ id: gameId, slug, config: PUBLIC_CONFIG, status });
+      const indexKey = status === "completed"
+        ? PROJECTION_KEYS.completedGameIdIndex(gameId)
+        : PROJECTION_KEYS.publicNonCompletedGameIdIndex(gameId);
+      const entryKey = status === "completed"
+        ? PROJECTION_KEYS.completedGameEntry(slug)
+        : PROJECTION_KEYS.publicNonCompletedGameEntry(slug);
+      const failedStore: PublicProjectionStore = {
+        ...store,
+        async put(key, body) {
+          if (key === indexKey) throw new Error("Index upload failed verification");
+          return store.put(key, body);
+        },
+      };
+      const transition = { kind: "game_changed", gameId, gameSlug: slug } as const;
+      await expect(refreshPublicProjectionsForTransition(db, transition, { store: failedStore }))
+        .rejects.toThrow("Index upload failed verification");
+      expect(await store.get(entryKey)).toBeNull();
+      await refreshPublicProjectionsForTransition(db, transition, { store });
+      expect(JSON.parse((await store.get(indexKey))!.body)).toMatchObject({ gameId, slug });
+      expect(await store.get(entryKey)).not.toBeNull();
+    });
+
+    test(`a ${status} game without a verified index serves live data but never publishes by slug`, async () => {
+      const gameId = crypto.randomUUID();
+      const slug = "unverified-game-index";
+      const [game] = await db.insert(schema.games)
+        .values({ id: gameId, slug, config: PUBLIC_CONFIG, status }).returning();
+      const indexKey = status === "completed"
+        ? PROJECTION_KEYS.completedGameIdIndex(gameId)
+        : PROJECTION_KEYS.publicNonCompletedGameIdIndex(gameId);
+      const attempts: string[] = [];
+      const failedStore: PublicProjectionStore = {
+        ...store,
+        async put(key, body) {
+          attempts.push(key);
+          if (key === indexKey) throw new Error("Index unavailable");
+          return store.put(key, body);
+        },
+      };
+
+      const live = await readPublicGameEntrySnapshot(db, slug, { store: failedStore });
+      expect(live).toMatchObject({ source: "miss", data: { id: gameId, slug, status } });
+      const build = async () => ({ payload: "live", additionalViews: ["cuts-public"] as const });
+      if (status === "completed") {
+        expect(await buildAndWriteCompletedGameViewToStore(db, failedStore, game!, "cuts-default", build)).toBe("live");
+      } else {
+        let written = false;
+        expect(await buildAndWritePublicNonCompletedGameViewToStore(db, failedStore, game!, "detail", build, {
+          onWritten: () => { written = true; },
+        })).toBe("live");
+        expect(written).toBe(false);
+      }
+      const merge = (strictWrite: boolean) => status === "completed"
+        ? mergeCompletedGameViewMapToStore(db, failedStore, game!, "card-portraits", () => ({ p1: null }), new Date(), { strictWrite })
+        : mergePublicNonCompletedCardPortraitsToStore(db, failedStore, game!, () => ({ p1: null }), new Date(), { strictWrite });
+      expect(await merge(false)).toBe(false);
+      await expect(merge(true)).rejects.toThrow("Index unavailable");
+      expect(attempts).toEqual(Array(4).fill(indexKey));
+      expect(store.keys()).toEqual([]);
+    });
+  }
+
+  test("failed game hides revoke the trailer index under the same lock as a cache fill", async () => {
+    await seedSeasonAndGames();
+    const key = PROJECTION_KEYS.postgameTrailersIndex;
+    const publishedAt = "2026-12-05T11:30:00.000Z";
+    await store.put(key, JSON.stringify({
+      schemaVersion: 1,
+      generatedAt: publishedAt,
+      trailers: [{
+        slug: "crimson-crown",
+        gameKind: "influence",
+        gameTitle: "The Crimson Crown",
+        media: { status: "ready", publishedAt },
+      }],
+    }));
+    const before = await readPublicPostgameTrailersSnapshot(throwingDbProxy(), { store });
+    expect(before.data.trailers.map((trailer) => trailer.slug)).toEqual(["crimson-crown"]);
+    await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, "g-done"));
+
+    const remove = store.delete;
+    const locks: boolean[] = [];
+    store.delete = async (target) => {
+      if (target === key) {
+        // A second connection cannot take this lock while revocation is in progress.
+        const [probe] = await db.execute<{ locked: boolean }>(sql`
+          SELECT NOT pg_try_advisory_xact_lock(
+            hashtext('public-snapshot-projection'), hashtext('postgame-trailers-index')
+          ) AS locked
+        `);
+        locks.push(probe!.locked);
+      }
+      await remove(target);
+    };
+    await invalidateStalePublicProjectionsAfterFailure(db, {
+      kind: "game_hidden", gameId: "g-done", gameSlug: "crimson-crown",
+    }, { store });
+    expect(locks).toEqual([true]);
+    const after = await readPublicPostgameTrailersSnapshot(db, { store });
+    expect(after.source).toBe("miss");
+    expect(after.data.trailers).toEqual([]);
+  });
+
+  test("a database outage cannot block removal of a stale trailer index after a media change", async () => {
+    const key = PROJECTION_KEYS.postgameTrailersIndex;
+    await store.put(key, JSON.stringify({ schemaVersion: 1, trailers: [] }));
+    const unavailable = new Proxy(db, {
+      get() { throw new Error("Database unavailable"); },
+    });
+    await invalidateStalePublicProjectionsAfterFailure(unavailable, {
+      kind: "game_changed", gameId: "g-done", views: ["media"],
+    }, { store });
+    expect(await store.get(key)).toBeNull();
+  });
+
+  test("a queued refresh cannot republish a season removed before the lock", async () => {
+    const season = { id: "removed", slug: "last-season", name: "Last season" };
+    await db.insert(schema.seasons).values(season);
+    await refreshPublicProjectionsForTransition(db, { kind: "queue_changed" }, { store });
+    expect(store.keys()).toContain(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+
+    // The deletion commits while the refresh waits to enter its critical section.
+    const queuedDb = new Proxy(db, {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return async (...args: Parameters<DrizzleDB["transaction"]>) => {
+            await target.delete(schema.seasons).where(eq(schema.seasons.id, season.id));
+            return target.transaction(...args);
+          };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    const { updatedKeys } = await refreshPublicProjectionsForTransition(
+      queuedDb, { kind: "queue_changed" }, { store },
+    );
+    expect(updatedKeys).not.toContain(PROJECTION_KEYS.seasonBundleBySlug(season.slug));
+    const index = await store.get(PROJECTION_KEYS.seasonsIndex);
+    const bundle = await store.get(PROJECTION_KEYS.seasonsDefaultBundle);
+    expect(JSON.parse(index!.body).seasons).toEqual([]);
+    expect(JSON.parse(bundle!.body)).toMatchObject({ seasons: [], dashboard: null, selectedSlug: null });
+  });
+
   test("serves season bundle, games overview, recently-finished, and completed entry with 0 DB queries on cache hit", async () => {
     await seedSeasonAndGames();
     let wakeCalls = 0;
@@ -415,6 +704,14 @@ describe("S3 public read projections & unified canonical public routes", () => {
             });
             return {};
           }
+          if (cmd.constructor.name === "HeadObjectCommand") {
+            const entry = objects.get(cmd.input.Key);
+            return {
+              ContentLength: entry?.body.byteLength,
+              ContentType: entry?.contentType,
+              ChecksumSHA256: entry?.checksum,
+            };
+          }
           if (cmd.constructor.name === "GetObjectCommand") {
             const entry = objects.get(cmd.input.Key);
             if (!entry) {
@@ -480,6 +777,7 @@ describe("S3 public read projections & unified canonical public routes", () => {
       );
       expect(store.keys()).toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
       expect(store.keys()).toContain(PROJECTION_KEYS.gamesOverviewDefault);
+      expect(store.keys()).toContain(PROJECTION_KEYS.postgameTrailersIndex);
       expect(store.keys()).toContain(PROJECTION_KEYS.seasonBundleBySlug("season-one"));
 
       // Hide the game in PostgreSQL, then simulate S3 put() failing while delete() still works.
@@ -514,6 +812,7 @@ describe("S3 public read projections & unified canonical public routes", () => {
       expect(store.keys()).not.toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
       expect(store.keys()).not.toContain(PROJECTION_KEYS.gamesOverviewDefault);
       expect(store.keys()).not.toContain(PROJECTION_KEYS.gamesRecentlyFinished);
+      expect(store.keys()).not.toContain(PROJECTION_KEYS.postgameTrailersIndex);
       expect(store.keys()).not.toContain(PROJECTION_KEYS.seasonsDefaultBundle);
       expect(store.keys()).not.toContain(PROJECTION_KEYS.seasonBundleBySlug("season-one"));
 
@@ -534,6 +833,7 @@ describe("S3 public read projections & unified canonical public routes", () => {
       const retryResult = await executeAsyncJob(db, envelope!);
       expect(retryResult.kind).toBe("public_projection_refresh");
       expect(store.keys()).toContain(PROJECTION_KEYS.gamesOverviewDefault);
+      expect(store.keys()).toContain(PROJECTION_KEYS.postgameTrailersIndex);
       expect(store.keys()).not.toContain(PROJECTION_KEYS.completedGameEntry("crimson-crown"));
     } finally {
       setCloudJobTransportForTests(null);
