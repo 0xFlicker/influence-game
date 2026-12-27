@@ -5,7 +5,7 @@ import { championshipFixture, policies } from "./championship-fixtures.js";
 import { configureChampionshipDraft, lockChampionshipRoster } from "../services/championships.js";
 import { activateChampionship, pauseChampionship } from "../services/championship-dispatch.js";
 import { championshipScheduleManifest, dispatchScheduledChampionshipMatch, requestChampionshipScheduleSync, stopLocalChampionshipTimers } from "../services/championship-scheduling.js";
-import { schema } from "../db/index.js";
+import { type DrizzleDB, schema } from "../db/index.js";
 import { createChampionshipRoutes } from "../routes/championships.js";
 const originalFetch = globalThis.fetch;
 const keys = ["CHAMPIONSHIP_SCHEDULER_URL", "CHAMPIONSHIP_SCHEDULER_TOKEN", "JWT_SECRET", "NODE_ENV", "INFLUENCE_API_ROLE", "CHAMPIONSHIP_EVENT_ID", "INFLUENCE_DEPLOYMENT_ENVIRONMENT", "CHAMPIONSHIP_GAME_LAUNCH_URL", "CHAMPIONSHIP_GAME_LAUNCH_TOKEN"] as const;
@@ -25,7 +25,7 @@ test("delayed and duplicate triggers create one exact game and retry the same la
   const match = manifest.matches[0]!;
   const launched: string[] = [];
   let fail = true;
-  const options = { now: "2030-02-01T00:00:00.000Z", launch: async (_db: typeof db, id: string) => { launched.push(id); if (fail) throw new Error("launcher offline"); } };
+  const options = { now: "2030-02-01T00:00:00.000Z", launch: async (_db: DrizzleDB, id: string) => { launched.push(id); if (fail) throw new Error("launcher offline"); } };
   await expect(dispatchScheduledChampionshipMatch(db, match, options)).rejects.toThrow("launcher offline");
   fail = false;
   const [a, b] = await Promise.all([dispatchScheduledChampionshipMatch(db, match, options), dispatchScheduledChampionshipMatch(db, match, options)]);

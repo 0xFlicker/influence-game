@@ -6,7 +6,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { eq } from "drizzle-orm";
 import { Phase, type PrivateDecisionTrace } from "@influence/engine";
-import type { DrizzleDB } from "../db/index.js";
+import type { DrizzleConnection } from "../db/index.js";
 import { schema } from "../db/index.js";
 import { readEvidenceManifest } from "../services/evidence-access.js";
 import { createEvidenceManifest } from "../services/game-evidence.js";
@@ -130,7 +130,7 @@ function makeTrace(gameId: string, ownerEpoch: string, decisionId: string, creat
 }
 
 describe("private trace retention and audited purge execution (R4)", () => {
-  let db: DrizzleDB;
+  let db: DrizzleConnection;
   let storage: DisposableTraceStorage;
   let gameId: string;
   let ownerEpoch: string;

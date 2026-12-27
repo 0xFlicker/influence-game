@@ -10,7 +10,7 @@ import { legacyWerewolfConfig } from "@influence/engine/werewolf";
 import "./payload-test-store.js";
 import { PgTable } from "drizzle-orm/pg-core";
 import postgres from "postgres";
-import { createDB, schema, type DrizzleDB } from "../db/index.js";
+import { createDB, schema, type DrizzleConnection, type DrizzleDB } from "../db/index.js";
 import { runMigrations } from "../db/migrate.js";
 import { invalidateInfluenceProductionSnapshotCache } from "../services/influence-production-source.js";
 import { invalidateWerewolfProductionSnapshotCache } from "../services/werewolf-production-source.js";
@@ -89,7 +89,7 @@ async function createTestDatabaseProcessLock(): Promise<TestDbLockLease> {
  * (unless pre-migrated from the cached template database), then resets all dirty
  * Influence tables for isolation.
  */
-export async function setupTestDB(): Promise<DrizzleDB> {
+export async function setupTestDB(): Promise<DrizzleConnection> {
   await acquireTestDatabaseProcessLock();
   if (!migrated) {
     // This explicitly disposable test database may contain old-version fixtures.

@@ -6,7 +6,7 @@
  */
 
 import postgres from "postgres";
-import { drizzle } from "drizzle-orm/postgres-js";
+import { drizzle, type PostgresJsDatabase } from "drizzle-orm/postgres-js";
 import { sql } from "drizzle-orm";
 import * as schema from "./schema.js";
 import {
@@ -22,12 +22,15 @@ import {
   withPostCommitCloudWakeups,
 } from "../services/cloud-job-dispatcher.js";
 
-export type DrizzleDB = ReturnType<typeof createDB>;
+/** Query interface shared by a connection and its transaction or savepoint. */
+export type DrizzleDB = PostgresJsDatabase<typeof schema>;
+/** Only createDB and its consumers that require the underlying postgres.js client need this type. */
+export type DrizzleConnection = ReturnType<typeof drizzle<typeof schema>>;
 
 const DEFAULT_DATABASE_URL = "postgresql://influence:influence@127.0.0.1:54320/influence_dev";
 
 interface CachedDbEntry {
-  db: ReturnType<typeof drizzle<typeof schema>>;
+  db: DrizzleConnection;
   end: (options?: { timeout?: number }) => Promise<void>;
 }
 
@@ -629,7 +632,7 @@ export function createRotatingPostgresClient(options: {
   };
 }
 
-function wrapDrizzleTransactions(db: ReturnType<typeof drizzle<typeof schema>>) {
+function wrapDrizzleTransactions(db: DrizzleConnection) {
   const rawTransaction = db.transaction.bind(db);
   const wrapSavepoints = <Tx extends { transaction: (...args: never[]) => unknown }>(tx: Tx): Tx => {
     const rawSavepoint = tx.transaction.bind(tx) as (
@@ -645,7 +648,7 @@ function wrapDrizzleTransactions(db: ReturnType<typeof drizzle<typeof schema>>) 
   db.transaction = ((fn: Parameters<typeof rawTransaction>[0], config?: Parameters<typeof rawTransaction>[1]) =>
     withPostCommitCloudWakeups(
       () => rawTransaction((tx) => fn(wrapSavepoints(tx)), config),
-      db as DrizzleDB,
+      db,
     )) as typeof db.transaction;
   return db;
 }
@@ -669,7 +672,7 @@ function resolvePoolCacheKey(connectionString?: string): {
   return { key: url, useAwsSecret: false, staticUrl: url };
 }
 
-export function createDB(connectionString?: string) {
+export function createDB(connectionString?: string): DrizzleConnection {
   const target = resolvePoolCacheKey(connectionString);
   const existing = poolCache.get(target.key);
   if (existing) return existing.db;

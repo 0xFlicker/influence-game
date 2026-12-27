@@ -1,7 +1,7 @@
 import { loadPayloads, storeFields } from "../services/payload-storage.js";
 import { describe, expect, test } from "bun:test";
 import { asc, eq, sql } from "drizzle-orm";
-import { schema } from "../db/index.js";
+import { type DrizzleDB, schema } from "../db/index.js";
 import {
   fingerprintOwnerLearningValue,
   OWNER_LEARNING_PROMPT_VERSION,
@@ -151,7 +151,7 @@ describe("owner learning worker durability", () => {
         },
       };
       const projector = async (
-        _db: typeof db,
+        _db: DrizzleDB,
         selection: Parameters<typeof fakeOwnerLearningProjection>[0],
       ) => fakeOwnerLearningProjection(
         selection,
@@ -374,7 +374,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -472,7 +472,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -602,7 +602,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -743,7 +743,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -876,7 +876,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -1152,7 +1152,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -1266,7 +1266,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -1934,7 +1934,7 @@ describe("owner learning worker durability", () => {
     const fixture = await insertPlayedOwnerLearningAgent(db);
     const reviewId = await startFixtureOwnerLearningReview(db, fixture);
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -2149,7 +2149,7 @@ describe("owner learning worker durability", () => {
       },
     };
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -2225,7 +2225,7 @@ describe("owner learning worker durability", () => {
       now: new Date("2026-08-04T03:02:01.000Z"),
     }))!;
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -2598,7 +2598,7 @@ describe("owner learning worker durability", () => {
     const reclaimed = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:02:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
@@ -2854,7 +2854,7 @@ describe("owner learning worker durability", () => {
     const firstClaim = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) => {
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) => {
       const base = fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
@@ -3033,7 +3033,7 @@ describe("owner learning worker durability", () => {
         now: new Date("2026-08-04T03:01:00.000Z"),
       }))!;
       const projector = async (
-        _db: typeof db,
+        _db: DrizzleDB,
         selection: Parameters<typeof fakeOwnerLearningProjection>[0],
       ) => {
         const base = fakeOwnerLearningProjection(
@@ -3451,7 +3451,7 @@ describe("owner learning worker durability", () => {
     const claim = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
@@ -3537,7 +3537,7 @@ describe("owner learning worker durability", () => {
       sourceCaptureVersion: "postgame-v2:transcript-v1:cognition-v0",
     });
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => {
       const projection = fakeOwnerLearningProjection(
@@ -3672,7 +3672,7 @@ describe("owner learning worker durability", () => {
       sourceCaptureVersion: "postgame-v2:transcript-v1:cognition-v0",
     });
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => {
       const projection = fakeOwnerLearningProjection(
@@ -3849,7 +3849,7 @@ describe("owner learning worker durability", () => {
     const claim = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
@@ -3957,7 +3957,7 @@ describe("owner learning worker durability", () => {
         now: new Date("2026-08-04T03:01:00.000Z"),
       }))!;
       const projector = async (
-        _db: typeof db,
+        _db: DrizzleDB,
         selection: Parameters<typeof fakeOwnerLearningProjection>[0],
       ) => fakeOwnerLearningProjection(
         selection,
@@ -4051,7 +4051,7 @@ describe("owner learning worker durability", () => {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
     const projector = async (
-      _db: typeof db,
+      _db: DrizzleDB,
       selection: Parameters<typeof fakeOwnerLearningProjection>[0],
     ) => fakeOwnerLearningProjection(
       selection,
@@ -4160,7 +4160,7 @@ describe("owner learning worker durability", () => {
     const claim = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
@@ -4217,7 +4217,7 @@ describe("owner learning worker durability", () => {
     const claim = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),
@@ -4275,7 +4275,7 @@ describe("owner learning worker durability", () => {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
     expect(claim.reviewId).toBe(activeReviewId);
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[activeFixture.gameId, activeFixture.gameEvidenceId]]),
@@ -4348,7 +4348,7 @@ describe("owner learning worker durability", () => {
     const claim = (await claimOwnerLearningReview(db, {
       now: new Date("2026-08-04T03:01:00.000Z"),
     }))!;
-    const projector = async (_db: typeof db, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
+    const projector = async (_db: DrizzleDB, selection: Parameters<typeof fakeOwnerLearningProjection>[0]) =>
       fakeOwnerLearningProjection(
         selection,
         new Map([[fixture.gameId, fixture.gameEvidenceId]]),

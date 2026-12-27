@@ -19,6 +19,14 @@ each table is constructed once and modules can load without a catalog cycle.
 | Studio, exports, generated media and editorial assets | [production](production.ts), [postgame media](postgame-media.ts), [audio](audio.ts), [visuals](visuals.ts), [cutouts](cutouts.ts), [game assets](game-assets.ts) |
 | Game-specific records | [Werewolf](../werewolf-schema.ts), [Puzzler](../puzzler-schema.ts), [package jobs](../puzzler-package-jobs.ts) |
 
+## Passing a database handle
+
+Use `DrizzleDB` for query helpers that accept either the application database
+or an active transaction. Narrow it further for small readers, for example
+`Pick<DrizzleDB, "select">`. A helper that must run under a lock should require
+the transaction type and reuse the handle supplied by the lock. Only
+`DrizzleConnection` from `createDB()` exposes the underlying `$client`.
+
 ## Changing a table
 
 1. Keep the table, types, checks, indexes and domain-specific column helpers together.
