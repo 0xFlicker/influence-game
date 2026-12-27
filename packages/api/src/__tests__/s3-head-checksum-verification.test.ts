@@ -2,7 +2,12 @@ import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { gzipSync } from "node:zlib";
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand, S3Client } from "@aws-sdk/client-s3";
+import { ProviderImageAttachments, providerImageUri } from "@influence/engine/provider-images";
 import { objectStorageClient } from "../lib/object-storage-config.js";
+import { providerImageStorage, PROVIDER_IMAGE_URL_TTL_SECONDS } from "../services/provider-images.js";
+import { publishGameProjection } from "../services/public-projections/games/id-index.js";
+import { PROJECTION_KEYS } from "../services/public-projections/keys.js";
+import { createS3PublicProjectionStore, PUBLIC_PROJECTION_PREFIX } from "../services/public-projections/store/s3.js";
 import {
   S3PayloadObjectStore,
   setPayloadObjectStoreForTests,
@@ -24,6 +29,8 @@ const envKeys = [
   "HOUSE_PUBLIC_BASE_URL",
   "HOUSE_OBJECT_STORAGE_ACCESS_KEY",
   "HOUSE_OBJECT_STORAGE_SECRET_KEY",
+  "HOUSE_OBJECT_STORAGE_SESSION_TOKEN",
+  "HOUSE_LOCAL_OBJECT_STORAGE",
   "INFLUENCE_STORAGE_BACKEND",
   "LINODE_OBJ_BUCKET",
   "LINODE_OBJ_ENDPOINT",
@@ -56,7 +63,130 @@ afterEach(() => {
   }
 });
 
-describe("Zero-body S3 HEAD checksum verification", () => {
+describe("AWS checksummed uploads", () => {
+  const game = {
+    id: "f1cbf802-e550-493c-a238-7c4c9de803d7", slug: "winter-night",
+    gameKind: "influence", status: "completed", hiddenAt: null, config: "{}",
+  };
+  const index = PUBLIC_PROJECTION_PREFIX + PROJECTION_KEYS.completedGameIdIndex(game.id);
+  const entry = PROJECTION_KEYS.completedGameEntry(game.slug);
+  const png = Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aP9sAAAAASUVORK5CYII=", "base64");
+
+  test("publishes JSON after the ID PUT succeeds and uploads binary art with one PUT per object", async () => {
+    const receipt = Promise.withResolvers<void>();
+    const writes: PutObjectCommand[] = [];
+    const store = createS3PublicProjectionStore({
+      client: {
+        async send(command, options) {
+          if (!(command instanceof PutObjectCommand)) throw new Error("Unexpected follow-up request");
+          expect(options?.abortSignal).toBeInstanceOf(AbortSignal);
+          const { Body, Bucket, ChecksumSHA256, Key } = command.input;
+          expect(Bucket).toBe("house-test-data");
+          if (!(Body instanceof Uint8Array)) throw new Error("Missing upload bytes");
+          expect(ChecksumSHA256).toBe(createHash("sha256").update(Body).digest("base64"));
+          writes.push(command);
+          if (Key === index) await receipt.promise;
+          return {};
+        },
+      },
+    });
+    const publish = publishGameProjection(store, game, entry, { title: "Zoë" }, { strictWrite: true });
+    expect(writes.map(cmd => cmd.input.Key)).toEqual([index]);
+    receipt.resolve();
+    expect(await publish).toBe(true);
+    await store.putBinary!("art.webp", Uint8Array.of(0, 255, 1), "image/webp");
+    expect(writes.map(cmd => [cmd.input.Key, cmd.input.ContentType])).toEqual([
+      [index, "application/json"],
+      [PUBLIC_PROJECTION_PREFIX + entry, "application/json"],
+      [PUBLIC_PROJECTION_PREFIX + "art.webp", "image/webp"],
+    ]);
+  });
+
+  test("rejects a failed index PUT without publishing by slug or retrying via HEAD", async () => {
+    const keys: string[] = [];
+    const store = createS3PublicProjectionStore({
+      client: {
+        async send(command) {
+          if (!(command instanceof PutObjectCommand)) throw new Error("Unexpected follow-up request");
+          keys.push(String(command.input.Key));
+          throw new Error("BadDigest");
+        },
+      },
+    });
+    await expect(publishGameProjection(store, game, entry, {}, { strictWrite: true })).rejects.toThrow("BadDigest");
+    expect(keys).toEqual([index]);
+  });
+
+  test("only the uploading attempt signs a new image without a GET or HEAD", async () => {
+    const sha256 = createHash("sha256").update(png).digest("hex");
+    const uri = providerImageUri({ sha256, byteLength: png.length, mediaType: "image/png" });
+    const client = objectStorageClient("data");
+    const commands: string[] = [];
+    const send = spyOn(client as unknown as { send(cmd: unknown): Promise<unknown> }, "send")
+      .mockImplementation(async cmd => {
+        if (cmd instanceof PutObjectCommand) {
+          commands.push("PUT");
+          expect(cmd.input).toMatchObject({
+            ContentType: "image/png", IfNoneMatch: "*", Key: `payloads/v1/binary/${sha256}`,
+            ChecksumSHA256: Buffer.from(sha256, "hex").toString("base64"),
+          });
+          return {};
+        }
+        if (cmd instanceof HeadObjectCommand) {
+          commands.push("HEAD");
+          return { ContentType: "image/webp", ContentLength: png.length };
+        }
+        throw new Error("Unexpected download");
+      });
+    try {
+      setPayloadObjectStoreForTests(new S3PayloadObjectStore(client));
+      const images = new ProviderImageAttachments(providerImageStorage);
+      const evidence = await images.evidence({ type: "input_image", image_url: `data:image/png;base64,${png.toString("base64")}` });
+      expect(evidence).toEqual({ type: "input_image", image_url: uri });
+      const wire = await images.request(evidence) as { image_url: string };
+      const signed = new URL(wire.image_url);
+      expect(signed.pathname).toBe(`/payloads/v1/binary/${sha256}`);
+      expect(signed.searchParams.get("X-Amz-Expires")).toBe(String(PROVIDER_IMAGE_URL_TTL_SECONDS));
+      expect(await images.evidence(wire)).toEqual(evidence);
+      expect(commands).toEqual(["PUT"]);
+
+      const replay = new ProviderImageAttachments(providerImageStorage);
+      await expect(replay.request(evidence)).rejects.toThrow("Provider image storage failed");
+      expect(commands).toEqual(["PUT", "HEAD"]);
+    } finally {
+      send.mockRestore();
+    }
+  });
+
+  test("a 412 collision cannot authorize signing an existing object with a different content type", async () => {
+    const client = objectStorageClient("data");
+    const send = spyOn(client as unknown as { send(cmd: unknown): Promise<unknown> }, "send")
+      .mockImplementation(async cmd => {
+        if (cmd instanceof PutObjectCommand) {
+          throw Object.assign(new Error("PreconditionFailed"), { $metadata: { httpStatusCode: 412 } });
+        }
+        if (cmd instanceof HeadObjectCommand) {
+          return {
+            ContentType: "application/octet-stream",
+            ContentLength: png.length,
+            ChecksumSHA256: createHash("sha256").update(png).digest("base64"),
+          };
+        }
+        if (cmd instanceof GetObjectCommand) return { Body: { transformToByteArray: async () => png } };
+        throw new Error("Unexpected S3 command");
+      });
+    try {
+      setPayloadObjectStoreForTests(new S3PayloadObjectStore(client));
+      const upload = await providerImageStorage.store(png, "image/png");
+      expect(upload.sign).toBeUndefined();
+      await expect(providerImageStorage.sign(upload)).rejects.toThrow("metadata is missing or invalid");
+    } finally {
+      send.mockRestore();
+    }
+  });
+});
+
+describe("Independent S3 HEAD checksum verification", () => {
   test("verifyRenderObject validates length and ChecksumSHA256 via HeadObject without downloading object bytes", async () => {
     const body = Buffer.from("rendered-mp4-fixture");
     const sha256Hex = createHash("sha256").update(body).digest("hex");

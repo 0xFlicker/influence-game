@@ -36,10 +36,11 @@ override, and they must restore it.
 
 The [S3 adapter](store/s3.ts) accepts a client, bucket and per-command
 `timeoutMs` (15 seconds by default). JSON and binary PUTs include SHA-256.
-A metadata-only HEAD checks length, content type and checksum before the
-adapter reports success. A failed verification must not remove a newer
-writer's object. A batch DELETE with individual errors or stalled pagination
-fails the purge. Live read-through fills can serve an uncached response on
+AWS S3 verifies the checksum during the PUT. A successful response completes
+the write without a HEAD or GET. Other S3-compatible stores retain a HEAD
+check for length, content type and checksum. A failed verification must not
+remove a newer writer's object. Individual DELETE errors or stalled pagination
+fail the purge. Live read-through fills can serve an uncached response on
 write failure. Transition writers must propagate storage failures for retry.
 For example, a hide worker must reject a failed catalog write so recovery
 can remove the stale listing. Profile refreshes publish image pointers before
@@ -61,9 +62,9 @@ until all parallel uploads or deletions finish.
    the database methods they use. Pass `{ db: tx, inTransaction: true }` for
    locked profile reads so history queries stay on the same connection.
    Publish game documents through
-   [`publishGameProjection`](games/id-index.ts), which verifies the UUID lookup
-   before writing by slug and waits for all aliases. Use `strictWrite` for
-   workers that must retry. Use strict reads for merge or purge decisions
+   [`publishGameProjection`](games/id-index.ts). It writes the UUID lookup first.
+   Only after that succeeds does it publish by slug and wait for every alias.
+   Use `strictWrite` for workers that must retry. Use strict reads for merge or purge decisions
    where a failed GET must prevent an overwrite or lost pointer. An ID-only
    hide needs the lookup until every dependent document has been removed.
    Preserve it after partial purges and failed reads or deletions.
@@ -77,7 +78,8 @@ until all parallel uploads or deletions finish.
    write and purge failures. Run the focused suite from the repository root.
 
 ```sh
-bun run test:postgres ./src/__tests__/public-projection-store.test.ts \
+bun run test:postgres ./src/__tests__/s3-head-checksum-verification.test.ts \
+  ./src/__tests__/public-projection-store.test.ts \
   ./src/__tests__/public-read-projections.test.ts ./src/__tests__/public-game-projections.test.ts \
   ./src/__tests__/public-profile-projections.test.ts ./src/__tests__/public-agent-profile.test.ts \
   ./src/__tests__/mcp-zero-wake-reads.test.ts

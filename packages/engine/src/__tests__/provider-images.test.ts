@@ -27,6 +27,35 @@ function storage() {
 }
 
 describe("provider image attachments", () => {
+  test("uses a fresh upload signer once and only for the exact image it acknowledged", async () => {
+    let signs = 0;
+    const checked: string[] = [];
+    const images = new ProviderImageAttachments({
+      async store() {
+        return { ...reference, async sign() { signs++; return "https://private.example/fresh"; } };
+      },
+      async sign(ref) {
+        checked.push(providerImageUri(ref));
+        throw new Error("Unverified image");
+      },
+    });
+    const field = { type: "input_image", image_url: dataUrl };
+    const saved = await images.evidence(field);
+    expect(saved.image_url).toBe(uri);
+    expect(signs).toBe(0);
+    const signed = { ...field, image_url: "https://private.example/fresh" };
+    expect(await images.request([field, saved])).toEqual([signed, signed]);
+    expect(signs).toBe(1);
+    expect(await images.evidence(signed)).toEqual(saved);
+
+    for (const other of [{ ...reference, byteLength: bytes.length + 1 }, { ...reference, mediaType: "image/gif" }]) {
+      const image_url = providerImageUri(other);
+      await expect(images.request({ ...field, image_url })).rejects.toThrow(ProviderImageStorageError);
+      expect(checked.at(-1)).toBe(image_url);
+    }
+    expect(signs).toBe(1);
+  });
+
   test("deduplicates bytes and resolves only typed image fields, refreshing URLs each attempt", async () => {
     const s = storage();
     const first = new ProviderImageAttachments(s.adapter);

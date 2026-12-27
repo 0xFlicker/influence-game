@@ -94,7 +94,7 @@ export interface GameProjectionWriteOptions {
 }
 
 /**
- * Verify the ID lookup before publishing anything by slug. A failed upload may
+ * Await the ID lookup write before publishing anything by slug. A failed upload may
  * leave a lookup with no document, which reads as a miss. The reverse would make
  * an ID-only hide unable to revoke a public document after its row is deleted.
  * Hold the game lock until every alias has settled, including on partial failure.

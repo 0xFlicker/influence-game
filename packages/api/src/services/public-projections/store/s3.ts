@@ -8,7 +8,7 @@ import {
   type S3Client,
 } from "@aws-sdk/client-s3";
 import { createHash } from "node:crypto";
-import { objectStorageBucket, objectStorageClient } from "../../../lib/object-storage-config.js";
+import { objectStorageBucket, objectStorageClient, objectStorageProvider } from "../../../lib/object-storage-config.js";
 import {
   computeProjectionEtag,
   inferBinaryContentType,
@@ -62,15 +62,19 @@ export function createS3PublicProjectionStore(options: S3ProjectionOptions = {})
   async function putObject(key: string, body: Buffer, contentType: string) {
     const target = object(key);
     const s3 = client();
+    const aws = objectStorageProvider() === "aws_s3";
     const checksum = createHash("sha256").update(body).digest("base64");
     await s3.send(new PutObjectCommand({
       ...target,
       Body: body,
       ContentType: contentType,
       ChecksumSHA256: checksum,
-      // S3-compatible stores can omit native checksums on HEAD.
-      Metadata: { sha256: checksum },
+      // Other S3-compatible stores can omit native checksums on HEAD.
+      ...(!aws && { Metadata: { sha256: checksum } }),
     }), request());
+    // AWS verifies the supplied checksum before acknowledging the PUT.
+    if (aws) return;
+
     const head = await s3.send(new HeadObjectCommand({
       ...target,
       ChecksumMode: "ENABLED",

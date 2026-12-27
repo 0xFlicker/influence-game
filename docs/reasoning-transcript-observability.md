@@ -940,9 +940,12 @@ House MC prompts include every player’s frozen game gender on every beat, incl
 
 New API gameplay provider attempts store image bytes once in private binary payload storage.
 Prepared requests, captured HTTP evidence and frozen Visual Mode contexts retain
-`influence-image:<sha256>:<byteLength>:<mediaType>` references. The provider receives a
-fresh signed HTTPS GET URL for each attempt; URLs last 15 minutes and are replaced by
-stable references in evidence. S3 signing credentials are redacted even when echoed.
+`influence-image:<sha256>:<byteLength>:<mediaType>` references. When AWS S3 accepts a
+new checksummed image PUT, the uploading attempt can sign that exact image without
+reading it back. Saved references and conditional-write collisions still require
+metadata checks. The provider receives a fresh signed HTTPS GET URL for each attempt.
+URLs last 15 minutes and are replaced by stable references in evidence. S3 signing
+credentials are redacted even when echoed.
 Native reasoning (including opaque encrypted reasoning) is retained unchanged.
 
 Generation defaults to 300 seconds through `INFLUENCE_LLM_REQUEST_TIMEOUT_MS` (maximum

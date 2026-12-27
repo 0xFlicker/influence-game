@@ -7,8 +7,13 @@ export interface ProviderImageReference {
   mediaType: string;
 }
 
+/** A fresh upload can sign its own bytes. Only the stable reference enters evidence. */
+export interface ProviderImageUpload extends ProviderImageReference {
+  sign?: () => Promise<string>;
+}
+
 export interface ProviderImageStorage {
-  store(bytes: Uint8Array, mediaType: string): Promise<ProviderImageReference>;
+  store(bytes: Uint8Array, mediaType: string): Promise<ProviderImageUpload>;
   sign(reference: ProviderImageReference): Promise<string>;
 }
 
@@ -33,7 +38,7 @@ export class ProviderImageStorageError extends Error {
 
 /** One attempt's attachment set. Repeated prepared/raw copies share verified binary storage. */
 export class ProviderImageAttachments {
-  private readonly stored = new Map<string, Promise<string>>();
+  private readonly stored = new Map<string, Promise<ProviderImageUpload>>();
   private readonly signed = new Map<string, Promise<string>>();
   private readonly urls = new Map<string, string>();
   constructor(private readonly storage: ProviderImageStorage) {}
@@ -41,17 +46,22 @@ export class ProviderImageAttachments {
   private async store(data: string, mediaType: string): Promise<string> {
     const bytes = Buffer.from(data, "base64");
     if (!bytes.length || bytes.toString("base64") !== data) throw new ProviderImageStorageError(new Error("Invalid base64 image"));
-    const hash = createHash("sha256").update(bytes).digest("hex");
-    const key = `${hash}:${mediaType}`;
-    let pending = this.stored.get(key);
-    if (!pending) {
-      pending = this.storage.store(bytes, mediaType).then(ref => {
-        if (ref.sha256 !== hash || ref.byteLength !== bytes.length || ref.mediaType !== mediaType) throw new Error("Provider image integrity mismatch");
-        return providerImageUri(ref);
-      }).catch(error => { throw new ProviderImageStorageError(error); });
-      this.stored.set(key, pending);
+    try {
+      const sha256 = createHash("sha256").update(bytes).digest("hex");
+      const uri = providerImageUri({ sha256, byteLength: bytes.length, mediaType });
+      let pending = this.stored.get(uri);
+      if (!pending) {
+        pending = this.storage.store(bytes, mediaType).then(upload => {
+          if (providerImageUri(upload) !== uri) throw new Error("Provider image integrity mismatch");
+          return upload;
+        });
+        this.stored.set(uri, pending);
+      }
+      await pending;
+      return uri;
+    } catch (error) {
+      throw new ProviderImageStorageError(error);
     }
-    return pending;
   }
 
   async evidence<T>(value: T): Promise<T> {
@@ -84,14 +94,19 @@ export class ProviderImageAttachments {
     if (!ref) return uri;
     let pending = this.signed.get(uri);
     if (!pending) {
-      pending = this.storage.sign(ref).then(url => {
-        if (new URL(url).protocol !== "https:") throw new Error("Provider images require reachable HTTPS storage");
-        this.urls.set(url, uri);
-        return url;
-      }).catch(error => { throw new ProviderImageStorageError(error); });
+      pending = this.sign(uri, ref).catch(error => { throw new ProviderImageStorageError(error); });
       this.signed.set(uri, pending);
     }
     return pending;
+  }
+
+  private async sign(uri: string, ref: ProviderImageReference): Promise<string> {
+    // Only an exact match in this attempt can use the writer's receipt.
+    const upload = await this.stored.get(uri);
+    const url = await (upload?.sign ? upload.sign() : this.storage.sign(ref));
+    if (new URL(url).protocol !== "https:") throw new Error("Provider images require reachable HTTPS storage");
+    this.urls.set(url, uri);
+    return url;
   }
 
   /** Resolve only native image fields; never turn arbitrary model prose into a capability. */

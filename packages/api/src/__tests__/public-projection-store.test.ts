@@ -28,7 +28,7 @@ const prefix = "agents/art-cache/by-id/example/";
 const fullPrefix = PUBLIC_PROJECTION_PREFIX + prefix;
 
 describe("public projection writes", () => {
-  test("checks the byte length, digest and content type on HEAD without downloading bodies", async () => {
+  test("Linode checks the byte length, digest and content type on HEAD without downloading bodies", async () => {
     const body = JSON.stringify({ name: "Zoë" });
     const digest = createHash("sha256").update(body).digest("base64");
     const content = { ContentLength: Buffer.byteLength(body), ContentType: "application/json" };
@@ -64,9 +64,16 @@ describe("public projection writes", () => {
       },
     });
     const put = () => store.put(PROJECTION_KEYS.seasonsIndex, body);
-    expect(await put()).toEqual(await put());
-    for (let index = 0; index < 4; index++) await expect(put()).rejects.toThrow("verification failed");
-    expect(receipts).toHaveLength(0);
+    const provider = process.env.HOUSE_OBJECT_STORAGE_PROVIDER;
+    process.env.HOUSE_OBJECT_STORAGE_PROVIDER = "linode";
+    try {
+      expect(await put()).toEqual(await put());
+      for (let index = 0; index < 4; index++) await expect(put()).rejects.toThrow("verification failed");
+      expect(receipts).toHaveLength(0);
+    } finally {
+      if (provider === undefined) delete process.env.HOUSE_OBJECT_STORAGE_PROVIDER;
+      else process.env.HOUSE_OBJECT_STORAGE_PROVIDER = provider;
+    }
   });
 
   test("rejects invalid timeouts and cleans local staging files after a failed rename", async () => {
