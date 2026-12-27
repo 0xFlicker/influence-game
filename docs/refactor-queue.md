@@ -2,7 +2,7 @@
 
 Use [The House to-do list](../TODO.md) for current work across the product. This file tracks concrete seams, promotion triggers, and validation paths for open refactors and watchlist items.
 
-> **History note (2026-12-27):** Closed historical entries—including `R1`–`R38`, `W2`, `W5`, `W11`, `W18`, the October PostgreSQL-to-S3 storage migration, context-overflow adaptation, shared presentation-time scrubber, account RBAC `address_roles` removal, and PR 163 follow-ups—were pruned from this active queue on December 27, 2026. Their complete closure receipts remain preserved in Git history.
+> **History note (2026-12-27):** Closed historical entries—including `R1`–`R38`, `W2`, `W5`, `W11`, `W13` (retired single-job ECS renderer stacks deleted 2026-12-21; `HouseImageRetention` pruned and deployed via `falsefloor/infra#74` on 2026-12-27), `W18`, the October PostgreSQL-to-S3 storage migration, context-overflow adaptation, shared presentation-time scrubber, account RBAC `address_roles` removal, and PR 163 follow-ups—were pruned from this active queue on December 27, 2026. Their complete closure receipts remain preserved in Git history.
 
 Status legend:
 
@@ -13,15 +13,6 @@ Status legend:
 ---
 
 ## Active & Ready Backlog
-
-### W13. Postgame media scale-out and runtime portability
-
-- Status: `implementation_complete/operator_rollout_pending` (updated 2026-12-27).
-- Completed:
-  - Application-side retirement landed in `influence-game` (removed `"existing"` targets, `"tailnet"` networking, `POSTGAME_MEDIA_WAKE_URL` wake loops, remote direct-ECS claim/control admission, and the legacy staging ECS proof harness while preserving local development rendering, AWS Batch dispatch, and read-only historical receipts).
-  - Infrastructure teardown landed in `falsefloor/infra` (removed `HouseRender-{prod,staging}`, `HouseRender{Prod,Staging}IamBootstrap`, and `HouseRender{Prod,Staging}WakeBinding` definitions, workflows, handlers, and IAM proposals while retaining `HouseRenderPrerequisites*`, ECR repositories, `HouseCutouts-prod`, and Batch stacks).
-  - `falsefloor/infra#74` (2026-12-27) trimmed the retired `house-render-{staging,prod}` ECS cluster and `HouseRender-{staging,prod}` stack read permissions from `infra/house-ecr-retention.ts` (`HouseImageRetention`), after `0xFlicker/linode-iac` disabled its direct-ECS retention workflows (PR #110).
-- Remaining operator step: with an active AWS SSO admin session, run `aws cloudformation delete-stack` for the retired direct-ECS stacks (`HouseRender-staging`, `HouseRender-prod`, `HouseRenderStagingIamBootstrap`, `HouseRenderProdIamBootstrap`, `HouseRenderStagingWakeBinding`, `HouseRenderProdWakeBinding` — verify exact live stack names first) and deploy the pruned `HouseEcrRetention` stack. Keep `HouseRenderPrerequisites*`, ECR repositories, `HouseCutouts-prod`, and `HouseRenderBatch-*` intact. See [production Batch release notes](deployment/batch-render-production.md).
 
 ### Weekly free-game EventBridge Scheduler cutover
 
