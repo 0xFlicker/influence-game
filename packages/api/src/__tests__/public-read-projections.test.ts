@@ -29,6 +29,7 @@ import {
   purgeCompletedGameIdentityViewsForAgents,
   readCompletedGameEntryMetadataFromStore,
   readCompletedGameViewFromStore,
+  readPublicGamesCatalogSnapshot,
   readPublicNonCompletedCardPortraitsFromStore,
 } from "../services/public-game-projections.js";
 import {
@@ -355,6 +356,69 @@ describe("S3 public read projections & unified canonical public routes", () => {
       expect(store.keys()).toEqual([]);
     });
   }
+
+  test("a failed catalog write serves the live read but makes a hide worker revoke stale listings and retry", async () => {
+    await seedSeasonAndGames();
+    const failedStore: PublicProjectionStore = {
+      ...store,
+      async put(key, body) {
+        if (key === PROJECTION_KEYS.gamesCatalog) throw new Error("Catalog upload failed verification");
+        return store.put(key, body);
+      },
+    };
+    const live = await readPublicGamesCatalogSnapshot(db, { store: failedStore });
+    expect(live.source).toBe("miss");
+    expect(live.data.entries.map((entry) => entry.id)).toContain("g-done");
+    expect(await store.get(PROJECTION_KEYS.gamesCatalog)).toBeNull();
+
+    await readPublicGamesCatalogSnapshot(db, { store });
+    expect(await store.get(PROJECTION_KEYS.gamesCatalog)).not.toBeNull();
+    await db.update(schema.games).set({ hiddenAt: new Date().toISOString() }).where(eq(schema.games.id, "g-done"));
+    const job = {
+      schema: "house.async-job.v1",
+      kind: "public_projection_refresh",
+      targetId: "g-done",
+      payload: { transitionKind: "game_hidden", gameId: "g-done", gameSlug: "crimson-crown", seasonId: "season-1" },
+    } as const;
+    setPublicProjectionStoreForTests(failedStore);
+    await expect(executeAsyncJob(db, job)).rejects.toThrow("Catalog upload failed verification");
+    expect(await store.get(PROJECTION_KEYS.gamesCatalog)).toBeNull();
+
+    setPublicProjectionStoreForTests(store);
+    await executeAsyncJob(db, job);
+    const fresh = await readPublicGamesCatalogSnapshot(throwingDbProxy(), { store });
+    expect(fresh.source).toBe("hit");
+    expect(fresh.data.entries.map((entry) => entry.id)).not.toContain("g-done");
+  });
+
+  test("a targeted completed-game refresh retries a failed idle entry purge before dropping its ID index", async () => {
+    const gameId = crypto.randomUUID();
+    const slug = "targeted-idle-retry";
+    await db.insert(schema.games).values({ id: gameId, slug, config: PUBLIC_CONFIG, status: "waiting" });
+    await readPublicGameEntrySnapshot(db, slug, { store });
+    const entryKey = PROJECTION_KEYS.publicNonCompletedGameEntry(slug);
+    const indexKey = PROJECTION_KEYS.publicNonCompletedGameIdIndex(gameId);
+    expect(await store.get(entryKey)).not.toBeNull();
+    expect(await store.get(indexKey)).not.toBeNull();
+
+    await db.update(schema.games).set({ status: "completed" }).where(eq(schema.games.id, gameId));
+    const failedStore: PublicProjectionStore = {
+      ...store,
+      async delete(key) {
+        if (key === entryKey) throw new Error("Idle entry deletion failed");
+        return store.delete(key);
+      },
+    };
+    const transition = { kind: "game_changed", gameId, gameSlug: slug, views: ["assets"] } as const;
+    await expect(refreshPublicProjectionsForTransition(db, transition, { store: failedStore }))
+      .rejects.toThrow("Idle entry deletion failed");
+    expect(await store.get(entryKey)).not.toBeNull();
+    expect(await store.get(indexKey)).not.toBeNull();
+
+    await refreshPublicProjectionsForTransition(db, transition, { store });
+    expect(await store.get(entryKey)).toBeNull();
+    expect(await store.get(indexKey)).toBeNull();
+  });
 
   test("failed game hides revoke the trailer index under the same lock as a cache fill", async () => {
     await seedSeasonAndGames();

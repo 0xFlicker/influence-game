@@ -21,7 +21,7 @@ import { isImportedSyntheticPlayer, resolvePublicPlayer } from "../../public-pla
 import { assemblePublicPlayerProfile } from "../../public-player-profile.js";
 import { getCurrentPublicSeasonDashboard } from "../../season-read-model.js";
 import type { ProjectionReadDB } from "../locks.js";
-import type { PublicProjectionStore } from "../store/contract.js";
+import { type PublicProjectionStore, waitForProjectionWrites } from "../store/contract.js";
 import { tryStorePutJson } from "../store/json.js";
 import type {
   PublicAgentProfileSnapshot,
@@ -38,16 +38,16 @@ export async function warmPublicAgentImagePointers(
   store: PublicProjectionStore,
   pointers: ReadonlyMap<string, typeof schema.agentContentAssets.$inferSelect["bytes"]>,
   now: Date,
+  options: { strictWrite?: boolean } = {},
 ): Promise<void> {
   if (store.backend === "disabled" || pointers.size === 0) return;
-  await Promise.all(
+  await waitForProjectionWrites(
     Array.from(pointers.entries(), async ([hash, payload]) => {
       if (!isPublicPrivatePayloadPointer(payload)) return;
-      await tryStorePutJson(store, publicAgentImagePointerKey(hash), {
-        schemaVersion: 1,
-        generatedAt: now.toISOString(),
-        payload,
-      });
+      const key = publicAgentImagePointerKey(hash);
+      const snapshot = { schemaVersion: 1, generatedAt: now.toISOString(), payload };
+      if (options.strictWrite) await store.put(key, JSON.stringify(snapshot));
+      else await tryStorePutJson(store, key, snapshot);
     }),
   );
 }

@@ -24,6 +24,13 @@ export interface PublicProjectionStore {
   deletePrefix?(prefix: string): Promise<number>;
 }
 
+/** Keep locks held until every sibling write has finished, even if one fails. */
+export async function waitForProjectionWrites(writes: readonly Promise<unknown>[]): Promise<void> {
+  const results = await Promise.allSettled(writes);
+  const failure = results.find((result) => result.status === "rejected");
+  if (failure) throw failure.reason;
+}
+
 export function computeProjectionEtag(body: string): string {
   const hash = createHash("sha256").update(body, "utf8").digest("hex").slice(0, 32);
   return `"${hash}"`;

@@ -1496,6 +1496,38 @@ describe("public agent & player profile read projections", () => {
     expect(playerAfterBody.profile.agents[0]?.awards).toEqual([]);
   });
 
+  test("an artwork purge failure rejects an update and the worker retry sweeps derivatives even after source invalidation", async () => {
+    const { agentId, userId } = await seedPublicUserAndAgent();
+    await readPublicAgentProfileSnapshot(db, agentId, "all", { store });
+    const artKey = PROJECTION_KEYS.agentArtworkById(agentId);
+    expect(await store.get(artKey)).not.toBeNull();
+    const prefix = PROJECTION_KEYS.agentArtworkCachePrefix(agentId);
+    const staleKey = `${prefix}1234567890abcdef/portrait-w128.png`;
+    await store.putBinary!(staleKey, new Uint8Array([1]), "image/png");
+    await db.update(schema.agentProfiles).set({ avatarUrl: null }).where(eq(schema.agentProfiles.id, agentId));
+    const job = {
+      schema: "house.async-job.v1",
+      kind: "public_projection_refresh",
+      targetId: agentId,
+      payload: { transitionKind: "agent_profile_updated", agentId, ownerUserId: userId },
+    } as const;
+    setPublicProjectionStoreForTests({
+      ...store,
+      async deletePrefix(key) {
+        if (key === prefix) throw new Error("Artwork batch deletion failed");
+        return store.deletePrefix!(key);
+      },
+    });
+    await expect(executeAsyncJob(db, job)).rejects.toThrow("Artwork batch deletion failed");
+    expect(await store.get(artKey)).toBeNull();
+    expect(store.binaryKeys()).toContain(staleKey);
+
+    setPublicProjectionStoreForTests(store);
+    await executeAsyncJob(db, job);
+    expect(await store.get(artKey)).not.toBeNull();
+    expect(store.binaryKeys()).not.toContain(staleKey);
+  });
+
   test("purges agent and owner snapshots on failure during agent_visibility_changed and reconciles via SQS retry", async () => {
     const prevQueueUrl = process.env.HOUSE_ASYNC_JOBS_QUEUE_URL;
     process.env.HOUSE_ASYNC_JOBS_QUEUE_URL = "https://sqs.us-west-1.amazonaws.com/978355607658/house-async-jobs-test";
@@ -1657,15 +1689,27 @@ describe("public agent & player profile read projections", () => {
 
     // 2. Publish content images (is_public = true) and refresh public projections.
     await publishContentImages(db, { assets: { [bodyUrl]: bodyHash, [portraitUrl]: portraitHash } });
-    await refreshPublicProjectionsForTransition(
-      db,
-      {
-        kind: "agent_profile_updated",
-        agentId: seeded.agentId,
-        ownerUserId: seeded.userId,
+    const transition = {
+      kind: "agent_profile_updated",
+      agentId: seeded.agentId,
+      ownerUserId: seeded.userId,
+    } as const;
+    const failedStore: PublicProjectionStore = {
+      ...store,
+      async put(key, body) {
+        if (key === PROJECTION_KEYS.publicAgentImageByHash(bodyHash)) throw new Error("Image pointer upload failed");
+        return store.put(key, body);
       },
-      { store },
-    );
+    };
+    const artKey = PROJECTION_KEYS.agentArtworkById(seeded.agentId);
+    const draftArtwork = await store.get(artKey);
+    await expect(refreshPublicProjectionsForTransition(db, transition, { store: failedStore }))
+      .rejects.toThrow("Image pointer upload failed");
+    expect(await store.get(artKey)).toEqual(draftArtwork);
+    const live = await backfillPublicAgentArtworkSourceInStore(db, seeded.agentId, { store: failedStore });
+    expect(live?.fullBodyUrl).toBe(`public-agent-image:${bodyHash}`);
+    expect(await store.get(PROJECTION_KEYS.publicAgentImageByHash(bodyHash))).toBeNull();
+    await refreshPublicProjectionsForTransition(db, transition, { store });
 
     // 3. Verify 0-DB hits on Agent profile, Architect profile, and all 3 art kinds.
     const zeroDbRoutes = createPublicPlayerRoutes(throwingDbProxy(), { store });

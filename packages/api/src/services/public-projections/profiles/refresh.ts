@@ -4,15 +4,15 @@ import { isValidPublicAgentId } from "../../public-agent-profile.js";
 import { isImportedSyntheticPlayer } from "../../public-player-identity.js";
 import { PROFILE_PROJECTION_KEYS } from "../keys.js";
 import { withProfileProjectionLock, type ProjectionReadDB } from "../locks.js";
-import type { PublicProjectionStore } from "../store/contract.js";
-import { tryStoreGetJson } from "../store/json.js";
+import { type PublicProjectionStore, waitForProjectionWrites } from "../store/contract.js";
+import { storeGetJsonStrict } from "../store/json.js";
 import {
   buildPublicAgentProfileSnapshotInternal,
   buildPublicAgentArtworkSourceWithPointers,
   warmPublicAgentImagePointers,
   buildPublicPlayerProfileSnapshotInternal,
 } from "./builders.js";
-import { deleteHandlePointerIfOwned, purgeArtworkCacheBestEffort } from "./cleanup.js";
+import { deleteHandlePointerIfOwned } from "./cleanup.js";
 import type { ProfileRefreshMutationCounts, PublicPlayerHandlePointerSnapshot } from "./contracts.js";
 import { buildPublicPlayerHistorySnapshotInternal } from "./history.js";
 import { normalizePublicPlayerHandleKey, normalizePublicPlayerUuid } from "./identity.js";
@@ -33,55 +33,47 @@ export async function refreshAgentProfileProjection(
 
   const agentKey = PROFILE_PROJECTION_KEYS.agentProfileById(agentId);
   const artKey = PROFILE_PROJECTION_KEYS.agentArtworkById(agentId);
+  const purgeDerivatives = () => store.deletePrefix?.(PROFILE_PROJECTION_KEYS.agentArtworkCachePrefix(agentId));
+  const purgeProfile = async () => {
+    await waitForProjectionWrites([store.delete(agentKey), store.delete(artKey)]);
+    deletedKeys.push(agentKey, artKey);
+    await purgeDerivatives();
+  };
 
   await withProfileProjectionLock(db, "agent", agentId, async (tx) => {
-    const previousArtwork = options.purgeFirst
-      ? null
-      : await tryStoreGetJson(store, artKey, isPublicAgentArtworkSourceSnapshot);
-
-    if (options.purgeFirst) {
-      await Promise.all([store.delete(agentKey), store.delete(artKey)]);
-      await purgeArtworkCacheBestEffort(store, agentId);
-      deletedKeys.push(agentKey, artKey);
-    }
+    if (options.purgeFirst) await purgeProfile();
 
     const [snapshot, artworkBuilt] = await Promise.all([
       buildPublicAgentProfileSnapshotInternal(tx, agentId, now, true),
       buildPublicAgentArtworkSourceWithPointers(tx, agentId, now),
     ]);
-    const artwork = artworkBuilt?.snapshot ?? null;
-
-    const artworkChanged = Boolean(
-      previousArtwork
-      && (
-        !artwork
-        || previousArtwork.contentRevisionId !== artwork.contentRevisionId
-        || previousArtwork.portraitUrl !== artwork.portraitUrl
-        || previousArtwork.bodyUrl !== artwork.bodyUrl
-        || previousArtwork.fullBodyUrl !== artwork.fullBodyUrl
-      ),
-    );
-
-    if (snapshot) {
-      await store.put(agentKey, JSON.stringify(snapshot));
-      updatedKeys.push(agentKey);
-      if (artwork && artworkBuilt) {
-        await Promise.all([
-          store.put(artKey, JSON.stringify(artwork)),
-          warmPublicAgentImagePointers(store, artworkBuilt.publicImagePointers, now),
-        ]);
-        updatedKeys.push(artKey);
-        if (artworkChanged) await purgeArtworkCacheBestEffort(store, agentId);
-      } else if (!options.purgeFirst) {
-        await store.delete(artKey);
-        await purgeArtworkCacheBestEffort(store, agentId);
-        deletedKeys.push(artKey);
-      }
-    } else if (!options.purgeFirst) {
-      await Promise.all([store.delete(agentKey), store.delete(artKey)]);
-      await purgeArtworkCacheBestEffort(store, agentId);
-      deletedKeys.push(agentKey, artKey);
+    if (!snapshot) {
+      if (!options.purgeFirst) await purgeProfile();
+      return;
     }
+    if (artworkBuilt) {
+      const { snapshot: artwork, publicImagePointers } = artworkBuilt;
+      if (!options.purgeFirst) {
+        const previous = await storeGetJsonStrict(store, artKey, isPublicAgentArtworkSourceSnapshot);
+        // Failed refreshes invalidate the source. A missing source can still have old derivatives.
+        if (!previous
+          || previous.contentRevisionId !== artwork.contentRevisionId
+          || previous.portraitUrl !== artwork.portraitUrl
+          || previous.bodyUrl !== artwork.bodyUrl
+          || previous.fullBodyUrl !== artwork.fullBodyUrl
+        ) await purgeDerivatives();
+      }
+      // Publish dependencies first so a failed image upload cannot expose a broken source.
+      await warmPublicAgentImagePointers(store, publicImagePointers, now, { strictWrite: true });
+      await store.put(artKey, JSON.stringify(artwork));
+      updatedKeys.push(artKey);
+    } else if (!options.purgeFirst) {
+      await store.delete(artKey);
+      deletedKeys.push(artKey);
+      await purgeDerivatives();
+    }
+    await store.put(agentKey, JSON.stringify(snapshot));
+    updatedKeys.push(agentKey);
   });
 
   return { updatedKeys, deletedKeys };

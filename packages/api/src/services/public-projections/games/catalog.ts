@@ -248,7 +248,7 @@ export async function refreshPublicGamesCatalogSnapshot(
   if (store.backend === "disabled") return [];
   await withSnapshotProjectionLock(db, "games-catalog", async (tx) => {
     const snapshot = await buildPublicGamesCatalogSnapshot(tx as unknown as DrizzleDB, now);
-    await tryStorePutJson(store, GAME_PROJECTION_KEYS.gamesCatalog, snapshot);
+    await store.put(GAME_PROJECTION_KEYS.gamesCatalog, JSON.stringify(snapshot));
   });
   return [GAME_PROJECTION_KEYS.gamesCatalog];
 }

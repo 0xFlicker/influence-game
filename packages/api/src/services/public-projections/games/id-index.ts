@@ -2,7 +2,7 @@ import { type HouseGameKind, isOrdinaryGameKind } from "@influence/engine/game-a
 import { isUuidShapedPublicIdentity } from "../../../lib/public-player-identity.js";
 import { storedGameVisibility } from "../../game-visibility.js";
 import { GAME_PROJECTION_KEYS } from "../keys.js";
-import { isValidProjectionSlug, type PublicProjectionStore } from "../store/contract.js";
+import { isValidProjectionSlug, type PublicProjectionStore, waitForProjectionWrites } from "../store/contract.js";
 import { tryStoreGetJson } from "../store/json.js";
 
 export interface GameProjectionSource {
@@ -110,9 +110,7 @@ export async function publishGameProjection(
   const body = JSON.stringify(snapshot);
   try {
     if (!await writeGameIdIndex(store, game)) return false;
-    const writes = await Promise.allSettled(keys.map(async (alias) => store.put(alias, body)));
-    const failure = writes.find((write) => write.status === "rejected");
-    if (failure) throw failure.reason;
+    await waitForProjectionWrites(keys.map(async (alias) => store.put(alias, body)));
   } catch (error) {
     if (options.strictWrite) throw error;
     console.warn("[public-projections] Game cache write failed; serving live response", {

@@ -71,10 +71,7 @@ export async function syncGameEntry(
         includeEntry: false,
       }));
       await publishGameProjection(store, gameRow, PROJECTION_KEYS.completedGameEntry(snapshot.slug), snapshot, publication);
-      deletedKeys.push(...await purgePublicNonCompletedGameProjections(store, {
-        ...target,
-        bestEffort: requestedViews !== null,
-      }));
+      deletedKeys.push(...await purgePublicNonCompletedGameProjections(store, target));
       if (requestedViews) return { mode: "targeted", gameId: gameRow.id, views: requestedViews };
       if (transition.kind === "game_completed" || transition.rewarmCompleted) {
         return { mode: "full", gameId: gameRow.id };

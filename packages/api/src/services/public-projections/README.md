@@ -41,6 +41,11 @@ adapter reports success. A failed verification must not remove a newer
 writer's object. A batch DELETE with individual errors or stalled pagination
 fails the purge. Live read-through fills can serve an uncached response on
 write failure. Transition writers must propagate storage failures for retry.
+For example, a hide worker must reject a failed catalog write so recovery
+can remove the stale listing. Profile refreshes publish image pointers before
+their artwork source. A retry must sweep old derivatives even if recovery
+already removed the source. Use `waitForProjectionWrites` to keep a lock
+until all parallel uploads or deletions finish.
 
 ## Add a cached view or transition
 
