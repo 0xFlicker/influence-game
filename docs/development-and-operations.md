@@ -342,7 +342,8 @@ packages/
       game-state.ts     # Mutable game state + phase transitions
       phase-machine.ts  # xstate v5 FSM for round cycle
       game-runner.ts    # Orchestrates agents through each phase
-      agent.ts          # Provider-neutral LLM-backed player
+      agent.ts          # InfluenceAgent and cast construction
+      agent/            # Decisions, prompts, validation, seat continuity and provider calls
       provider-adapters.ts # Native provider transports and compatible local routes
       simulate.ts       # CLI batch simulation runner
       __tests__/        # Unit + integration tests
@@ -350,13 +351,17 @@ packages/
   api/              # HTTP API + WebSocket server (Bun + Hono)
     src/
       index.ts          # Server entry point
-      db/               # PostgreSQL schema, migrations, seed
+      db/schema/        # Domain tables registered in db/schema.ts
+      db/               # Connection, migrations and seed
       routes/           # REST endpoints (games, auth)
       services/         # Game lifecycle, WebSocket manager
+      services/public-projections/ # Object stores, public snapshots, refresh and revocation
       middleware/       # Account/session and scoped authorization middleware
 
   web/              # Browser frontend, shared playback and Remotion production
     src/                # App Router pages and components
+      lib/api/          # Browser transport, session and REST domains
+      app/dashboard/agents/agent-editor/ # Shared draft, hooks and form sections
 ```
 
 ## Environment Variables

@@ -832,6 +832,13 @@ Guided and Advanced are views of one owner draft, including model, voice, conver
 
 `latestContentRevisionId` names the latest immutable submission; `contentRevisionId` names accepted public content. Save queues enforced screening and returns Reviewing. The owner's Reviewing card previews the submitted artwork. New agents wait for acceptance; an edited agent's last accepted version remains usable during review or hold. Publication applies the complete content, model/voice, applicable competitive revision and waiting-seat effects together; frozen games stay pinned. See [the submission contract](docs/agent-content-submissions.md).
 
+## Public read projection
+
+A derived, audience-safe snapshot for public routes and MCP reads. A valid
+cache hit bypasses PostgreSQL. Mutations refresh or revoke affected documents
+under the same locks used to fill a miss. The [projection guide](packages/api/src/services/public-projections/README.md)
+maps each document to its builder, validation and failure handling.
+
 ## Public avatar storage key
 
 The public locator for an Influence-owned profile picture. It is a random asset identifier in `pfp/<uuid>.<ext>` or `pfp/generated/<uuid>.<ext>` form, never an ownership record or authorization boundary. User, agent, generation-request, wallet, email, handle, and provider identity values belong in the database and avatar change ledger, not in the public pathname. Identity-bearing historical keys are legacy privacy debt: current write paths reject their introduction, and the guarded storage rotation must copy, transactionally repoint every recognized database reference, verify replacement identity, and delete the old object only after a fresh whole-database scan reaches zero.
@@ -993,9 +1000,13 @@ A local-development producer MCP that inspects API-backed durable runs through p
 
 A process-lifetime PostgreSQL session advisory lock acquired by `setupTestDB()` before migrations or truncation. It makes independent Bun processes wait for exclusive use of the shared test database and releases automatically when the owning database session disconnects, including process crashes. It does not serialize `test.concurrent` calls inside one process, so shared-DB tests remain sequential within their Bun process. Browser harnesses are outside this lease: each owns and drops a uniquely named database so Browser Coverage can run beside the shared API lane without cross-truncation.
 
-## callTool reasoning augmentation
+## Decision reasoning evidence
 
-The single choke-point in `InfluenceAgent.callTool<T>` that guarantees every structured decision return and every JSON-fallback path carries model-side reasoning evidence when available (via `as T & { reasoningContext?: string }` intersections only — never `as any`). For local models this is native `reasoningContext`; for hosted OpenAI Responses calls it can be a labeled provider summary display. Tool schemas for observable decisions (cast_votes, use_power, council_vote, etc.) include a `thinking` field; the engine threads both values out to the phase loggers and `TranscriptEntry`.
+[Influence agent decisions](packages/engine/src/agent/README.md) can return
+model-authored `thinking` and provider-supplied `reasoningContext`. The provider
+layer attaches available native reasoning or a labeled summary and emits the
+private trace. Phase loggers preserve the evidence separately from public speech.
+Only accepted actions and canonical events determine the game outcome.
 
 ## Visual scene plan and accepted scene
 
