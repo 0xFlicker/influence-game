@@ -87,9 +87,13 @@ bun test --max-concurrency 1 \
 ```
 
 For browser coverage, start local PostgreSQL and run these files sequentially.
-Each suite uses a disposable database and local provider fixtures. The public
-creator supplies its own test server. The workspace and coaching tests use
-the compiled app when `INFLUENCE_E2E_WEB_MODE=production`.
+Each suite uses a disposable database and local provider fixtures. The workspace
+and coaching suites use a production build with `INFLUENCE_E2E_WEB_MODE=production`.
+The public signup suite starts its own development server because production
+disables the simulated identity provider. Its [fixture](../../../../../../api/src/e2e/public-creator-fixture.ts)
+uses local account and dashboard routes, silent voice samples, and deterministic
+text and image responses. The browser intercepts the human check on every tab
+and fails the test on unexpected external requests or failed API responses.
 
 ```sh
 cd packages/api

@@ -1,27 +1,15 @@
-import { createHash } from "node:crypto";
-import { hashAccountEmail } from "../lib/verified-email.js";
-import { rejectOptionalAnalytics } from "./test-browser.js";
-import { loadPayloads } from "../services/payload-storage.js";
-import { afterAll, beforeAll, expect, test } from "bun:test";
-import { Hono } from "hono";
+import { afterAll, afterEach, beforeAll, expect, test } from "bun:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { eq, sql } from "drizzle-orm";
-import type { Browser } from "puppeteer";
+import type { Browser, Page } from "puppeteer";
 import { schema } from "../db/index.js";
-import { createAuthRoutes } from "../routes/auth.js";
-import { createProfileRoutes } from "../routes/profile.js";
-import { createAgentProfileRoutes } from "../routes/agent-profiles.js";
-import { createAnonymousAgentCreationRoutes } from "../routes/anonymous-agent-creation.js";
-import { requireAuth, type AuthEnv } from "../middleware/auth.js";
-import { runAccountText } from "../services/account-text-usage.js";
-import {
-  createIsolatedTestDb,
-  destroyIsolatedTestDb,
-  type TestDB,
-} from "./test-db.js";
-import { launchBrowser, closeBrowser } from "./test-browser.js";
+import { hashAccountEmail } from "../lib/verified-email.js";
+import { loadPayloads } from "../services/payload-storage.js";
 import { cleanupE2eResources } from "./cleanup.js";
+import { createPublicCreatorApp } from "./public-creator-fixture.js";
+import { closeBrowser, launchBrowser, rejectOptionalAnalytics } from "./test-browser.js";
+import { createIsolatedTestDb, destroyIsolatedTestDb, type TestDB } from "./test-db.js";
 
 let database: TestDB,
   browser: Browser,
@@ -29,166 +17,11 @@ let database: TestDB,
   web: Bun.Subprocess;
 let webUrl: string;
 const temporaryPath = (name: string) => join(tmpdir(), name);
-const profile = {
-  name: "Mira Vale",
-  personaKey: "diplomat",
-  gender: "female" as const,
-  personality: "A warm diplomat who keeps receipts.",
-  backstory: "An exiled ambassador.",
-  strategyStyle: "Build trust at the risk of waiting too long.",
-  performanceInstructions: "Quiet gestures.",
-  visualDesign: "A blue coat.",
-  werewolfStrategyStyle: "Test claims as village; bluff consistently as wolf.",
-  introQuips: ["Trust takes time.", "I keep receipts.", "We can talk."],
-};
-const response = {
-  id: "deterministic-preview",
-  object: "chat.completion" as const,
-  created: 0,
-  model: "gpt-5.6-luna",
-  choices: [],
-  usage: { prompt_tokens: 20, completion_tokens: 10, total_tokens: 30 },
-};
 
 beforeAll(async () => {
   process.env.JWT_SECRET = "public-creation-browser-secret";
   database = await createIsolatedTestDb();
-  const app = new Hono<AuthEnv>();
-  app.get("/health", (c) => c.json({ status: "ok" }));
-  app.get("/api/seasons", (c) =>
-    c.json({
-      seasons: [
-        {
-          id: "03d98fa2-51b7-452e-a05c-ffe4b908673d",
-          slug: "season-1-3588af22",
-          name: "Season 1",
-          status: "active",
-          ratedPool: "free",
-          admissionStartsAt: null,
-          admissionClosesAt: null,
-          finalizedAt: null,
-        },
-      ],
-    }),
-  );
-  app.route(
-    "/",
-    createAuthRoutes(database.db, {
-      verifySignupHuman: async token => createHash("sha256").update(token).digest("hex"),
-      checkModerationAvailable: async () => true,
-      managedAuthMode: "full",
-      compatibilityBridgeEnabled: false,
-      isInviteRequired: async () => false,
-      clerkVerifier: {
-        provider: "clerk",
-        verify: async (token) =>
-          token === "clerk:ui-new"
-            ? {
-                status: "verified",
-                evidence: {
-                  provider: "clerk",
-                  subject: "public-creator-new",
-                  owner: {
-                    kind: "email",
-                    normalizedEmail: "ui-new+e2e@example.test",
-                  },
-                  productWalletAddress: null,
-                },
-              }
-            : { status: "invalid" },
-      },
-    }),
-  );
-  app.route("/", createProfileRoutes(database.db, { moderatePublicIdentity: async () => ({ status: "allowed" }) }));
-  app.route(
-    "/",
-    createAnonymousAgentCreationRoutes(
-      database.db,
-      async (_input, _signal, attempt) => {
-        await attempt(async () => response);
-        return {
-          reply: "Mira builds trust, but may hesitate to act. Does she feel right?",
-          profile,
-        };
-      },
-      {
-        verifyAnonymousHuman: async (token) =>
-          createHash("sha256").update(token).digest("hex"),
-        generateVisualDesign: async () => ({
-          visualDesign: "A cobalt coat and gold rings.",
-        }),
-      },
-    ),
-  );
-  app.post(
-    "/api/agent-profiles/creation-turn",
-    requireAuth(database.db),
-    async (c) =>
-      c.json(
-        await runAccountText(
-          database.db,
-          {
-            userId: c.get("user").id,
-            requestKey: c.req.header("Idempotency-Key")!,
-            kind: "creation_assistant",
-            model: response.model,
-            payload: await c.req.json(),
-          },
-          async (attempt) => {
-            await attempt(async () => response);
-            return {
-              action: "clarify",
-              reply: "Your account is ready. We can keep shaping Mira.",
-              profile: null,
-              updatedFields: [],
-            };
-          },
-        ),
-      ),
-  );
-  const readyVisualRefs = new Set<string>();
-  app.post(
-    "/api/agent-profiles/visual-reference",
-    requireAuth(database.db),
-    async (c) => {
-      const body = (await c.req.json().catch(() => ({}))) as { requestId?: string };
-      const requestId =
-        typeof body.requestId === "string" && body.requestId.trim()
-          ? body.requestId.trim()
-          : crypto.randomUUID();
-      readyVisualRefs.add(requestId);
-      return c.json({ requestId, status: "queued" }, 202);
-    },
-  );
-  app.get(
-    "/api/agent-profiles/visual-references/:requestId",
-    requireAuth(database.db),
-    async (c) => {
-      const requestId = c.req.param("requestId");
-      if (!readyVisualRefs.has(requestId)) {
-        return c.json({ error: "Not found" }, 404);
-      }
-      return c.json({
-        status: "ready",
-        stage: "complete",
-        error: null,
-        errorCode: null,
-        retryable: false,
-        createdAt: new Date().toISOString(),
-        result: {
-          requestId,
-          fullBodyReferenceUrl: "/avatars/personas/full-body-v1/diplomat.webp",
-          width: 1024,
-          height: 1536,
-          avatarUrl: "/avatars/personas/full-body-v1/diplomat.webp",
-          portraitCrop: null,
-          cropWarning: null,
-        },
-      });
-    },
-  );
-  // Real draft recovery routes; character inference above remains deterministic.
-  app.route("/", createAgentProfileRoutes(database.db));
+  const app = await createPublicCreatorApp(database.db);
   api = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch: app.fetch });
   const webPort = 20000 + Math.floor(Math.random() * 30000);
   webUrl = `http://localhost:${webPort}`;
@@ -265,10 +98,48 @@ afterAll(async () => {
   ]);
 }, 60_000);
 
+const requestErrors = new Set<string>();
+afterEach(() => {
+  const errors = [...requestErrors];
+  requestErrors.clear();
+  expect(errors).toEqual([]);
+});
+
+// Every tab mounts the human check, including the navigation-only journey.
+async function prepareCreatorPage(page: Page) {
+  await rejectOptionalAnalytics(page);
+  await page.setRequestInterception(true);
+  page.on("response", (response) => {
+    const url = new URL(response.url());
+    if (url.origin === webUrl && url.pathname.startsWith("/api/") && response.status() >= 400) {
+      requestErrors.add(`${response.status()} ${response.request().method()} ${url.pathname}`);
+    }
+  });
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.origin === "https://challenges.cloudflare.com" && url.pathname === "/turnstile/v0/api.js") {
+      void request.respond({
+        contentType: "application/javascript",
+        body: `
+          window.turnstile = { render(_target, options) {
+            queueMicrotask(() => options.callback(crypto.randomUUID()));
+            return "fixture-widget";
+          }, remove() {} };
+        `,
+      });
+    } else if ((url.protocol === "https:" || url.protocol === "http:") && url.origin !== webUrl) {
+      requestErrors.add(`Unexpected external request to ${url.origin}`);
+      void request.abort();
+    } else {
+      void request.continue();
+    }
+  });
+}
+
 test("creator sits below working desktop/mobile navigation with visible Advanced create and Close", async () => {
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
-  await rejectOptionalAnalytics(page);
+  await prepareCreatorPage(page);
   try {
     for (const viewport of [
       { width: 1440, height: 1000 },
@@ -349,7 +220,7 @@ test("creator sits below working desktop/mobile navigation with visible Advanced
       ]);
       // A new tab has no same-origin history, so Close falls back to Games.
       const direct = await context.newPage();
-      await rejectOptionalAnalytics(direct);
+      await prepareCreatorPage(direct);
       await direct.setViewport(viewport);
       await direct.goto(`${webUrl}/agents/create`, { waitUntil: "networkidle0" });
       await direct.waitForSelector(
@@ -369,23 +240,12 @@ test("creator sits below working desktop/mobile navigation with visible Advanced
 test("public hall → one tracked preview → image signup → free account messages, with draft preserved", async () => {
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
-  await rejectOptionalAnalytics(page);
+  await prepareCreatorPage(page);
   page.on("console", (message) => {
     if (message.type() === "error") console.error("[browser]", message.text());
   });
   try {
     await page.setViewport({ width: 1440, height: 1000 });
-    await page.setRequestInterception(true);
-    page.on("request", request => {
-      if (request.url().startsWith("https://challenges.cloudflare.com/turnstile/v0/api.js")) {
-        void request.respond({ contentType: "application/javascript", body: `
-          window.turnstile = { render(_target, options) {
-            queueMicrotask(() => options.callback(crypto.randomUUID()));
-            return "fixture-widget";
-          }, remove() {} };
-        ` });
-      } else { void request.continue(); }
-    });
     await page.goto(`${webUrl}/agents/create`, { waitUntil: "networkidle0" });
     await page.waitForSelector(
       'textarea[aria-label="Message the character assistant"]:not([disabled])',
@@ -587,28 +447,12 @@ test("/season-1/create → Turnstile check → Enter → /agents/create immediat
   );
   const context = await browser.createBrowserContext();
   const page = await context.newPage();
-  await rejectOptionalAnalytics(page);
+  await prepareCreatorPage(page);
   page.on("console", (message) => {
     if (message.type() === "error") console.error("[browser]", message.text());
   });
   try {
     await page.setViewport({ width: 1440, height: 1000 });
-    await page.setRequestInterception(true);
-    page.on("request", (request) => {
-      if (request.url().startsWith("https://challenges.cloudflare.com/turnstile/v0/api.js")) {
-        void request.respond({
-          contentType: "application/javascript",
-          body: `
-            window.turnstile = { render(_target, options) {
-              queueMicrotask(() => options.callback(crypto.randomUUID()));
-              return "fixture-campaign-widget";
-            }, remove() {} };
-          `,
-        });
-      } else {
-        void request.continue();
-      }
-    });
     await page.goto(`${webUrl}/season-1/create`, { waitUntil: "networkidle0" });
     // Verify JSON-LD structured data is emitted on /season-1/create.
     const jsonLdText = await page.$eval(

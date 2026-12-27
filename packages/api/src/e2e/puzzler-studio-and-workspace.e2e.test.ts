@@ -41,20 +41,7 @@ import {
 } from "./studio-interface-review.js";
 import { closeBrowser, createAuthenticatedPage, launchBrowser } from "./test-browser.js";
 import { createIsolatedTestDb, destroyIsolatedTestDb, type TestDB } from "./test-db.js";
-
-/** Valid minimal MPEG-1 Layer 3 silent frames (~104ms, 44.1kHz stereo 128kbps) so Chromium decodes audio cleanly. */
-function buildSilentMp3Bytes(frameCount = 4): Uint8Array {
-  const frameSize = 417;
-  const out = new Uint8Array(frameSize * frameCount);
-  for (let i = 0; i < frameCount; i++) {
-    const offset = i * frameSize;
-    out[offset] = 0xff;
-    out[offset + 1] = 0xfb;
-    out[offset + 2] = 0x90;
-    out[offset + 3] = 0x00;
-  }
-  return out;
-}
+import { buildSilentMp3Bytes } from "./test-audio.js";
 
 const PNG_1X1 = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYGCQAAAABQAC/0cG9QAAAABJRU5ErkJggg==",
