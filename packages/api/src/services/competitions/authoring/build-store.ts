@@ -18,7 +18,7 @@ import type { PortablePackage } from "../portable-package";
 import { installedPortablePackage } from "../portable-jobs";
 import { canonicalDraftDigest, type AuthorBrief, type SourceDraft } from "./author-contract";
 import type { CompetitionDesign, CompetitionDesignAudit } from "./types";
-import type { CodexWorkspace } from "./codex-client";
+import { isCodexConfigured, requireCodexApiKey, type CodexWorkspace } from "./codex-client";
 import {
   authorModel, BUILD_REASONING_EFFORTS, defaultBuilderModels, defaultBuilderReasoning, eligibleBuilderModels,
   normalizeBuilderReasoning, type BuildRoleModels, type BuildRoleReasoning,
@@ -412,7 +412,7 @@ export async function listBuilds(db: DrizzleDB, ownerId: string) {
   return {
     builds: recent.filter(build => build !== null),
     unreadable: recent.filter(build => !build).length,
-    available: eligible.length > 0,
+    available: eligible.length > 0 && isCodexConfigured(),
     model: defaults?.engine ?? authorModel,
     eligibleModels: eligible,
     defaultModels: defaults ?? undefined,
@@ -533,6 +533,7 @@ export async function createPresentationEditBuild(db: DrizzleDB, ownerId: string
   const identity = and(eq(builds.ownerId, ownerId), eq(builds.requestId, input.requestId));
   let [row] = await db.select().from(builds).where(identity);
   if (!row) {
+    requireCodexApiKey();
     const checkpoint = await storeJson<BuildCheckpoint>({
       sessionTitle,
       model: models.rendering,
@@ -614,6 +615,7 @@ export async function admitBuild(db: DrizzleDB, ownerId: string, input: BuildReq
   const identity = and(eq(builds.ownerId, ownerId), eq(builds.requestId, input.requestId));
   let [row] = await db.select().from(builds).where(identity);
   if (!row) {
+    requireCodexApiKey();
     const eligible = await eligibleBuilderModels(db);
     if (!eligible.length) throw new PuzzlerError("The authoring model is unavailable in this environment.", 503);
     const models = validateSelectedModels(input.models, eligible);

@@ -21,8 +21,8 @@ import { eligibleBuilderModels, inferBuildSessionTitle, pickSessionNamingModel }
 import { appendBuildActivity, readBuildRuntime, resolveEffectiveBudgetUsd, upsertBuildRuntime } from "./build-runtime";
 import { buildSession, type BuildSession, type CriticOutcome } from "./build-session";
 import { activeBuild, builds, checkpointBuild, claimable, lease, loadBuild, normalizePendingCriticRepairDigests, owned, revisionChanges, type AuthoringPhase, type BuildCheckpoint, type BuildRow, type CriticGateStatus } from "./build-store";
-import { closeWorkspace } from "./codex-client";
-import { editPresentationInSandbox, implementInSandbox, MAX_RENDER_ATTEMPTS } from "./codex-build";
+import { closeWorkspace, isCodexConfigured, MISSING_CODEX_KEY } from "./codex-client";
+import { editPresentationInSandbox, implementInSandbox, MAX_RENDER_ATTEMPTS, reconciliationMs } from "./codex-build";
 import { renderMomentSnapshotPng } from "../../puzzler/author-presentation";
 import { PresenterValidationError, registerPresentationEditRevision } from "../../puzzler/revisions";
 import { recordPhaseCost, recordProviderAttemptCost } from "./cost-ledger";
@@ -688,6 +688,22 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
   const session = buildSession(db, claimed, state, signal);
   try {
     if (claimed.stage === "interrupted") {
+      if (progress.codex && !isCodexConfigured()) {
+        // Keep the pending turn for reconciliation. The original deadline bounds retries
+        // even if every replacement worker is missing the key.
+        const runtime = await readBuildRuntime(db, claimed.id);
+        const deadline = Math.max(progress.codex.deadline, runtime?.workspaceDeadlineAt?.getTime() ?? 0);
+        if (Date.now() >= deadline + reconciliationMs) {
+          progress.diagnostic = `${MISSING_CODEX_KEY} Cancellation could not be confirmed before the workspace deadline.`;
+          await session.save("cancelled");
+          return;
+        }
+        if (progress.diagnostic !== MISSING_CODEX_KEY) {
+          progress.diagnostic = MISSING_CODEX_KEY;
+          await session.save("interrupted");
+        }
+        return "defer";
+      }
       if (input.kind === "presentation_edit") {
         await editPresentationInSandbox(db, session, state, signal);
         return;
@@ -704,6 +720,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
         signal.throwIfAborted();
         const { stage } = session.current();
         if (stage === "authoring") {
+          if (!isCodexConfigured()) return await session.stop(MISSING_CODEX_KEY);
           const resumeLater = await editPresentationInSandbox(db, session, state, signal);
           if (resumeLater) return;
         } else if (stage === "compiling" || stage === "checking") {
@@ -850,6 +867,10 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
       signal.throwIfAborted();
       const { stage } = session.current();
       const { diagnostic } = progress;
+      if ((stage === "designing" || stage === "specifying_tests" || stage === "authoring") && !isCodexConfigured()) {
+        await session.stop(MISSING_CODEX_KEY);
+        return;
+      }
       if (stage === "designing") {
         const proposal = progress.design && await readJson(progress.design);
         const task = designTask(input, base, diagnostic, proposal, reviewFindings);
@@ -1019,7 +1040,7 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
     // On timeout, pause, needs_revision, or presentation_edit review_ready, keep the container warm for iterative steering!
     const finalStage = session.current().stage;
     const keepWarmOnReviewReady = input.kind === "presentation_edit" && finalStage === "review_ready";
-    if (progress.codex && !session.current().ownerEpoch && (finalStage === "cancelled" || (finalStage === "review_ready" && !keepWarmOnReviewReady))) {
+    if (progress.codex && isCodexConfigured() && !session.current().ownerEpoch && (finalStage === "cancelled" || (finalStage === "review_ready" && !keepWarmOnReviewReady))) {
       await closeWorkspace(progress.codex.id);
       await upsertBuildRuntime(db, claimed.id, { workspaceStatus: "closed" }).catch(() => {});
     }
@@ -1043,11 +1064,13 @@ export async function runAuthorBuild(db: DrizzleDB, id?: string, signal?: AbortS
       if (!renewed) lost.abort();
     } catch (error) { lost.abort(error); }
   }, 10_000);
+  let defer = false;
   try {
-    await work(db, row, signal ? AbortSignal.any([signal, lost.signal]) : lost.signal);
+    defer = await work(db, row, signal ? AbortSignal.any([signal, lost.signal]) : lost.signal) === "defer";
   } finally {
     clearInterval(heartbeat);
-    await db.update(builds).set({ownerEpoch: null, leaseExpiresAt: null}).where(owned(row));
+    // Let the existing lease expire on deferred cleanup so other builds can run first.
+    if (!defer) await db.update(builds).set({ownerEpoch: null, leaseExpiresAt: null}).where(owned(row));
   }
   return true;
 }

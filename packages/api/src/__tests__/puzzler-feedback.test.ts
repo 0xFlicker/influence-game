@@ -1,4 +1,5 @@
 import { afterEach, expect, test } from "bun:test";
+import { eq } from "drizzle-orm";
 import sharp from "sharp";
 import { schema } from "../db";
 import { setCloudJobTransportForTests } from "../services/cloud-job-dispatcher";
@@ -13,7 +14,11 @@ import { hostedTransport } from "./puzzler-codex-fixture";
 import { grantTestAuthority } from "./rbac-fixtures";
 import { setupTestDB } from "./test-utils";
 
-const settings = { OPENAI_API_KEY: "fixture", HOUSE_GAME_LAUNCH_QUEUE_URL: "https://sqs.example.test/game-launch" };
+const settings = {
+  OPENAI_API_KEY: "fixture",
+  OPENAI_PUZZLER_API_KEY: "puzzler-codex-fixture",
+  HOUSE_GAME_LAUNCH_QUEUE_URL: "https://sqs.example.test/game-launch",
+};
 const prior = Object.fromEntries(Object.keys(settings).map(key => [key, process.env[key]]));
 const originalFetch = globalThis.fetch;
 
@@ -105,6 +110,10 @@ test("presentation edit validates recording, annotations, and attachment tokens 
   expect(() => verifyPresentationAttachmentToken("other-operator", uploaded.token)).toThrow();
   expect(() => verifyPresentationAttachmentToken(actorId, uploaded.token + "x")).toThrow();
 
+  delete process.env.OPENAI_PUZZLER_API_KEY;
+  await expect(create()).rejects.toThrow("OPENAI_PUZZLER_API_KEY");
+  expect(messages).toHaveLength(0);
+  process.env.OPENAI_PUZZLER_API_KEY = settings.OPENAI_PUZZLER_API_KEY;
   const job = await create();
   expect(job.kind).toBe("presentation_edit");
   expect(await create({ audience: "combined" })).toEqual(job);
@@ -114,6 +123,20 @@ test("presentation edit validates recording, annotations, and attachment tokens 
   await run(job.id);
   expect(hosted.workspaces).toHaveLength(0);
   expect(await db.select().from(schema.puzzlerVersionPresenters)).toHaveLength(0);
+});
+
+test("a presentation edit returning from validation checks the worker key before opening a session", async () => {
+  const { db, create, run, read, hosted } = await setup();
+  const job = await create();
+  // A validation checkpoint with no draft routes straight back to authoring.
+  const builds = schema.competitionBuilds;
+  await db.update(builds).set({ stage: "checking" }).where(eq(builds.id, job.id));
+  delete process.env.OPENAI_PUZZLER_API_KEY;
+  await run(job.id);
+  const stopped = await read(job.id);
+  expect(stopped.stage).toBe("failed");
+  expect(stopped.diagnostic).toContain("OPENAI_PUZZLER_API_KEY");
+  expect(hosted.workspaces).toHaveLength(0);
 });
 
 test("unified presentation edit sends multimodal markup images + match review, repairs invalid edits, and supports warm follow-up steering", async () => {

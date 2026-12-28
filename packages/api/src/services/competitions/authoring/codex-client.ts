@@ -1,12 +1,8 @@
 import OpenAI from "openai-agents-sdk";
 import type { AgentSessionEvent, AgentSessionItem } from "openai-agents-sdk/resources/beta/agents/agents";
 import type { Turn } from "openai-agents-sdk/resources/beta/agents/sessions/turns/turns";
-import {
-  DEFAULT_OPENAI_API_BASE_URL,
-  OPENAI_WIF_SENTINEL_API_KEY,
-  createOpenAIOidcFetch,
-  resolveOpenAIOidcConfig,
-} from "@influence/engine/aws-oidc-auth";
+import { DEFAULT_OPENAI_API_BASE_URL } from "@influence/engine/aws-oidc-auth";
+import { PuzzlerError } from "../../puzzler/journal";
 import { maxPackageBytes } from "../portable-package";
 import { decodeDraft, type SourceDraft } from "./author-contract";
 import { authorModel, type BuildReasoningEffort } from "./build-provider";
@@ -89,18 +85,26 @@ export interface CodexWorkspace {
   pending?: string;
 }
 
+export const MISSING_CODEX_KEY = "Puzzler Codex sessions require OPENAI_PUZZLER_API_KEY.";
+
+export function isCodexConfigured() {
+  return Boolean(process.env.OPENAI_PUZZLER_API_KEY?.trim());
+}
+
+export function requireCodexApiKey() {
+  const key = process.env.OPENAI_PUZZLER_API_KEY?.trim();
+  if (!key) throw new PuzzlerError(MISSING_CODEX_KEY, 503);
+  return key;
+}
+
+// Hosted sandbox setup fails with WIF. Scope the dedicated key to the Agents sessions client.
 export function codexSessions() {
-  const oidcConfig = resolveOpenAIOidcConfig();
-  if (oidcConfig) {
-    return new OpenAI({
-      apiKey: OPENAI_WIF_SENTINEL_API_KEY,
-      baseURL: DEFAULT_OPENAI_API_BASE_URL,
-      fetch: createOpenAIOidcFetch(oidcConfig, fetch),
-      maxRetries: 2,
-      timeout: 45_000,
-    }).beta.agents.sessions;
-  }
-  return new OpenAI({ apiKey: process.env.OPENAI_API_KEY, maxRetries: 2, timeout: 45_000 }).beta.agents.sessions;
+  return new OpenAI({
+    apiKey: requireCodexApiKey(),
+    baseURL: DEFAULT_OPENAI_API_BASE_URL,
+    maxRetries: 2,
+    timeout: 45_000,
+  }).beta.agents.sessions;
 }
 type Sessions = ReturnType<typeof codexSessions>;
 
@@ -696,9 +700,9 @@ export async function captureSessionTraces(
 }
 
 export async function closeWorkspace(id: string) {
-  const sessions = codexSessions();
   const signal = AbortSignal.timeout(25_000);
   try {
+    const sessions = codexSessions();
     const session = await sessions.retrieve(id, { signal });
     if (session.status === "in_progress" || session.status === "requires_action") {
       await sessions.events.create(id, { events: [{ type: "agent.session.input.cancel" }] }, { signal });
