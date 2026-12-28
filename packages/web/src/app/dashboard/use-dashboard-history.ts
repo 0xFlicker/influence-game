@@ -1,5 +1,6 @@
 "use client";
 
+import { captureSession, subscribeSessionReady } from "@/hooks/use-session-ready";
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { ParticipationFilter } from "@influence/engine/house-participation";
 import { getAuthToken, getPlayerGamesPage, type PlayerGameResult } from "@/lib/api";
@@ -30,7 +31,10 @@ export function useDashboardHistory(ownerId: string | undefined, authenticated: 
   const invalidate = useCallback(() => { ++requestId.current; inFlight.current = false; }, []);
 
   const load = useCallback((owner: string, kind: ParticipationFilter, cursors: (string | null)[], page: number, resetHistory = false) => {
+    const session = captureSession();
+    if (session.ownerId && session.ownerId !== owner) return;
     const request = ++requestId.current;
+    const isCurrent = () => request === requestId.current && session.isCurrent();
     const cursor = cursors[page];
     inFlight.current = true;
     setState(previous => ({
@@ -39,14 +43,14 @@ export function useDashboardHistory(ownerId: string | undefined, authenticated: 
       hasAnyHistory: resetHistory || previous.ownerId !== owner ? false : previous.hasAnyHistory,
     }));
     void getPlayerGamesPage(cursor ?? undefined, HISTORY_PAGE_SIZE, kind).then(result => {
-      if (request !== requestId.current) return;
+      if (!isCurrent()) return;
       if (result.nextCursor && result.nextCursor === cursor) throw new Error("History cursor did not advance");
       setState(previous => ({
         ...previous, entries: result.items, nextCursor: result.nextCursor, loading: false,
         hasAnyHistory: kind === "all" && page === 0 ? result.items.length > 0 : previous.hasAnyHistory || result.items.length > 0,
       }));
     }).catch(() => {
-      if (request === requestId.current) setState(previous => ({ ...previous, loading: false, error: "Could not load your game history." }));
+      if (isCurrent()) setState(previous => ({ ...previous, loading: false, error: "Could not load your game history." }));
     }).finally(() => { if (request === requestId.current) inFlight.current = false; });
   }, []);
 
@@ -55,10 +59,9 @@ export function useDashboardHistory(ownerId: string | undefined, authenticated: 
   }, [authenticated, load, ownerId]);
 
   useEffect(() => {
-    const timer = window.setTimeout(reload, 0);
-    window.addEventListener("auth:session-ready", reload);
-    return () => { invalidate(); window.clearTimeout(timer); window.removeEventListener("auth:session-ready", reload); };
-  }, [invalidate, reload]);
+    const unsubscribeAuth = subscribeSessionReady(reload, { ownerId, initial: true });
+    return () => { invalidate(); unsubscribeAuth(); };
+  }, [invalidate, ownerId, reload]);
 
   const visible = authenticated && ownerId && state.ownerId === ownerId ? state : emptyHistory;
   return {

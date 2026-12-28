@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeSessionReady } from "@/hooks/use-session-ready";
 import {
   useCallback,
   useEffect,
@@ -350,13 +351,13 @@ export function HouseNextActionProvider({
     };
     window.addEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
     window.addEventListener(HOUSE_PUSH_CHANGED_EVENT, onPushChanged);
-    window.addEventListener("auth:session-ready", onSessionReady);
+    const unsubscribeAuth = subscribeSessionReady(onSessionReady, { ownerId: accountId });
     window.addEventListener("house:agent-created", onAgentCreated);
     window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onProductionUpgradeChanged);
     return () => {
       window.removeEventListener(HOUSE_ENROLLED_EVENT, onEnrolled);
       window.removeEventListener(HOUSE_PUSH_CHANGED_EVENT, onPushChanged);
-      window.removeEventListener("auth:session-ready", onSessionReady);
+      unsubscribeAuth();
       window.removeEventListener("house:agent-created", onAgentCreated);
       window.removeEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onProductionUpgradeChanged);
     };

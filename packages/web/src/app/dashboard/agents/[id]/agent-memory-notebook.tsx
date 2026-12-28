@@ -1,5 +1,6 @@
 "use client";
 
+import { captureSession, useSessionReady } from "@/hooks/use-session-ready";
 import Link from "next/link";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
@@ -67,7 +68,7 @@ export function AgentBrainMemoryPanel({
     };
   }, [agentId]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (isCurrent = captureSession().isCurrent) => {
     if (!getAuthToken()) {
       setLoading(false);
       return;
@@ -75,29 +76,24 @@ export function AgentBrainMemoryPanel({
     const seq = ++requestSeqRef.current;
     try {
       const next = await getAgentMemoryNotebook(agentId);
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!isCurrent() || !mountedRef.current || seq !== requestSeqRef.current) return;
       setView(next);
       onViewLoaded?.(next);
       setError(null);
     } catch (err) {
-      if (!mountedRef.current || seq !== requestSeqRef.current) return;
+      if (!isCurrent() || !mountedRef.current || seq !== requestSeqRef.current) return;
       setError(
         err instanceof Error ? err.message : "Could not load Brain memory.",
       );
       onViewLoaded?.(null);
     } finally {
-      if (mountedRef.current && seq === requestSeqRef.current) {
+      if (isCurrent() && mountedRef.current && seq === requestSeqRef.current) {
         setLoading(false);
       }
     }
   }, [agentId, onViewLoaded]);
 
-  useEffect(() => {
-    void load();
-    const onSession = () => void load();
-    window.addEventListener("auth:session-ready", onSession);
-    return () => window.removeEventListener("auth:session-ready", onSession);
-  }, [load]);
+  useSessionReady(load);
 
   function applyNextView(next: AgentMemoryNotebookView) {
     if (!mountedRef.current || next.agentProfileId !== agentId) return;

@@ -15,7 +15,9 @@ import type {
 } from "@influence/engine/agent-memory-contract";
 import type { StoredPayload } from "../services/payload-storage.js";
 import { payloadChecks, payloadColumn } from "./payload-column.js";
-import { agentProfiles, games, users } from "./schema";
+import { users } from "./schema/accounts.js";
+import { agentProfiles } from "./schema/agents.js";
+import { games } from "./schema/games.js";
 
 export type AgentMemoryCompactionJobStatus =
   | "queued"

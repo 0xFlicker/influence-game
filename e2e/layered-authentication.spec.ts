@@ -582,13 +582,29 @@ test.describe("deterministic layered authentication", () => {
     })).toBeHidden();
 
     await page.getByRole("button", { name: "Sign out" }).click();
+    // Keep a second passive route open. It receives both the broadcast and
+    // storage changes and must follow sign-in and sign-out without a reload.
+    const observer = await page.context().newPage();
+    await observer.goto(`${harness.webUrl}/get-mcp`, { waitUntil: "networkidle" });
+    const observerNav = observer.getByRole("navigation");
+    const observerSignIn = observerNav.getByRole("button", { name: "Sign in", exact: true });
+    await expect(observerSignIn).toBeVisible();
+    await clickNavigationSignIn(observer);
+    const oldDialog = observer.getByRole("dialog", { name: "Influence authentication" });
+    await expect(oldDialog.getByLabel("Email", { exact: true })).toBeVisible();
     await clickNavigationSignIn(page);
     await page.getByLabel("Email").fill("ui-new+e2e@example.test");
     await page.getByLabel("Password").fill("test-password");
+    // Dismissing the older dialog must leave the newer tab's attempt intact.
+    await oldDialog.getByRole("button", { name: "Close authentication" }).click();
+    await expect(oldDialog).toBeHidden();
     await page.getByRole("button", { name: "Sign in with email" }).click();
     await expect(page.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await expect(observerNav.getByRole("button", { name: "Sign out" })).toBeVisible();
 
     await page.getByRole("button", { name: "Sign out" }).click();
+    await expect(observerSignIn).toBeVisible();
+    await observer.close();
     await clickNavigationSignIn(page);
     await page.getByLabel("Email").fill("ui-existing@example.test");
     await page.getByLabel("Password").fill("test-password");

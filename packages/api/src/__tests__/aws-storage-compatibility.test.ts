@@ -20,10 +20,23 @@ import { readVisualProfileImage } from "../services/visual-game-assets.js";
 import { ProductionGameMcpJsonRpcServer } from "../game-mcp/server.js";
 import { resolveMcpAppAssetOrigins } from "../game-mcp/app-resource.js";
 import { storeJson } from "../services/payload-storage.js";
+import {
+  createMemoryPublicProjectionStore,
+  flushPendingPublicProjectionRefreshes,
+  setPublicProjectionStoreForTests,
+} from "../services/public-read-projections.js";
 
-const envKeys = ["HOUSE_OBJECT_STORAGE_PROVIDER", "HOUSE_OBJECT_STORAGE_REGION", "HOUSE_PUBLIC_BUCKET", "HOUSE_DATA_BUCKET", "HOUSE_EVIDENCE_BUCKET", "HOUSE_PUBLIC_BASE_URL", "HOUSE_OBJECT_STORAGE_ACCESS_KEY", "HOUSE_OBJECT_STORAGE_SECRET_KEY", "HOUSE_OBJECT_STORAGE_SESSION_TOKEN", "HOUSE_LEGACY_PRIVATE_BUCKET", "HOUSE_LEGACY_PUBLIC_BASE_URLS", "INFLUENCE_STORAGE_BACKEND", "LINODE_OBJ_BUCKET", "LINODE_OBJ_ENDPOINT", "LINODE_PRIVATE_CONTENT_BUCKET"];
+const envKeys = [
+  "HOUSE_OBJECT_STORAGE_PROVIDER", "HOUSE_OBJECT_STORAGE_REGION", "HOUSE_LOCAL_OBJECT_STORAGE",
+  "HOUSE_PUBLIC_BUCKET", "HOUSE_DATA_BUCKET", "HOUSE_EVIDENCE_BUCKET", "HOUSE_PUBLIC_BASE_URL",
+  "HOUSE_OBJECT_STORAGE_ACCESS_KEY", "HOUSE_OBJECT_STORAGE_SECRET_KEY", "HOUSE_OBJECT_STORAGE_SESSION_TOKEN",
+  "HOUSE_LEGACY_PRIVATE_BUCKET", "HOUSE_LEGACY_PUBLIC_BASE_URLS", "INFLUENCE_STORAGE_BACKEND",
+  "LINODE_OBJ_BUCKET", "LINODE_OBJ_ENDPOINT", "LINODE_PRIVATE_CONTENT_BUCKET",
+];
 let previous: Record<string, string | undefined>;
 beforeEach(() => {
+  // Synthetic AWS credentials configure URL signing. Keep incidental profile refreshes local.
+  setPublicProjectionStoreForTests(createMemoryPublicProjectionStore());
   previous = Object.fromEntries(envKeys.map(key => [key, process.env[key]]));
   for (const key of envKeys) delete process.env[key];
   Object.assign(process.env, { HOUSE_OBJECT_STORAGE_PROVIDER: "aws", HOUSE_OBJECT_STORAGE_REGION: "us-west-1",
@@ -33,7 +46,9 @@ beforeEach(() => {
     HOUSE_LEGACY_PRIVATE_BUCKET: "influence-transcript-events-stg",
     HOUSE_LEGACY_PUBLIC_BASE_URLS: "https://influence-assets-stg.us-iad-10.linodeobjects.com,https://us-iad-10.linodeobjects.com/influence-assets-stg" });
 });
-afterEach(() => {
+afterEach(async () => {
+  await flushPendingPublicProjectionRefreshes();
+  setPublicProjectionStoreForTests(null);
   for (const key of envKeys) {
     if (previous[key] === undefined) delete process.env[key]; else process.env[key] = previous[key];
   }

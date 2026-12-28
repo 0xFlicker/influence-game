@@ -72,9 +72,9 @@ import {
   isCacheableCompletedGameResults,
   isCacheableCompletedPostgameMediaStatus,
   isCacheableIdlePublicNonCompletedGame,
+  publishGameProjection,
   purgePublicNonCompletedGameProjections,
   withGameProjectionLock,
-  writeCompletedGameIdIndexToStore,
   writePublicNonCompletedGameEntryToStore,
 } from "./public-game-projections.js";
 import type { StoredPayload } from "./payload-storage.js";
@@ -181,7 +181,11 @@ export async function warmCompletedGameProjections(
   if (store.backend === "disabled" || game.status !== "completed" || Boolean(game.hiddenAt) || !isOrdinaryGameKind(game.gameKind)) {
     return counts;
   }
-  const storeOptions = { store };
+  const storeOptions = { store, strictWrite: true };
+  const track = (metric: keyof CompletedGameWarmCounts) => ({
+    ...storeOptions,
+    onWritten: () => { counts[metric] += 1; },
+  });
   const runStep = async (label: string, fn: () => Promise<void>) => {
     if (!options.bestEffort) {
       await fn();
@@ -201,16 +205,19 @@ export async function warmCompletedGameProjections(
     const entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
       const entry = await buildPublicGameEntryMetadata(tx, game.id);
       if (!entry || !entry.isCompletedPublic) return false;
-      await Promise.all([
-        store.put(PROJECTION_KEYS.completedGameEntry(entry.snapshot.slug), JSON.stringify(entry.snapshot)),
-        writeCompletedGameIdIndexToStore(store, entry.gameRow),
-        purgePublicNonCompletedGameProjections(store, {
-          gameId: entry.gameRow.id,
-          gameSlug: entry.snapshot.slug,
-          bestEffort: true,
-        }),
-      ]);
-      return true;
+      const written = await publishGameProjection(
+        store,
+        entry.gameRow,
+        PROJECTION_KEYS.completedGameEntry(entry.snapshot.slug),
+        entry.snapshot,
+        storeOptions,
+      );
+      await purgePublicNonCompletedGameProjections(store, {
+        gameId: entry.gameRow.id,
+        gameSlug: entry.snapshot.slug,
+        bestEffort: true,
+      });
+      return written;
     });
     if (entryWritten) {
       counts.entriesWritten += 1;
@@ -225,12 +232,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "detail",
-        async (readDb) => {
-          const built = await buildInfluenceGameDetailProjection(readDb, game);
-          if (built.shouldCache) counts.detailsWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildInfluenceGameDetailProjection(readDb, game),
+        track("detailsWritten"),
       );
     });
 
@@ -239,12 +242,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "alliances-playback",
-        async (readDb) => {
-          const built = await buildCompletedGameAlliancesPlaybackProjection(readDb, game.id);
-          if (built.shouldCache) counts.alliancesWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedGameAlliancesPlaybackProjection(readDb, game.id),
+        track("alliancesWritten"),
       );
       if (builtAlliances) {
         await writeCompletedGameViewProjection(
@@ -262,12 +261,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "watch-intelligence-playback",
-        async (readDb) => {
-          const built = await buildCompletedWatchIntelligencePlaybackProjection(readDb, game.id);
-          if (built.shouldCache) counts.watchIntelligenceWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedWatchIntelligencePlaybackProjection(readDb, game.id),
+        track("watchIntelligenceWritten"),
       );
       if (builtIntel) {
         await writeCompletedGameViewProjection(
@@ -285,12 +280,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "transcript",
-        async (readDb) => {
-          const built = await buildCompletedInfluenceTranscriptProjection(readDb, game);
-          if (built.shouldCache) counts.transcriptsWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedInfluenceTranscriptProjection(readDb, game),
+        track("transcriptsWritten"),
       );
     });
 
@@ -303,10 +294,9 @@ export async function warmCompletedGameProjections(
           const built = await readGamePresentation(readDb, game.id, 0);
           const audioSettled = await isCompletedGameAudioSettled(readDb, game);
           const shouldCache = audioSettled && (built === null || built.finished);
-          if (shouldCache) counts.presentationsWritten += 1;
           return { payload: built, shouldCache };
         },
-        storeOptions,
+        track("presentationsWritten"),
       );
     });
 
@@ -318,10 +308,9 @@ export async function warmCompletedGameProjections(
         async (readDb) => {
           const built = await getPostgameHighlights(readDb, game.id);
           const shouldCache = built.ok || built.status === "unavailable";
-          if (shouldCache) counts.highlightsWritten += 1;
           return { payload: built, shouldCache };
         },
-        storeOptions,
+        track("highlightsWritten"),
       );
     });
 
@@ -330,12 +319,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "postgame-analysis",
-        async (readDb) => {
-          const built = await buildCompletedPostgameAnalysisProjection(readDb, game.id);
-          if (built.shouldCache) counts.postgameAnalysisWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedPostgameAnalysisProjection(readDb, game.id),
+        track("postgameAnalysisWritten"),
       );
     });
 
@@ -355,10 +340,9 @@ export async function warmCompletedGameProjections(
             });
             if (!built) return { payload: null, shouldCache: false };
             const shouldCache = await isCompletedGameAudioSettled(readDb, game);
-            if (shouldCache) counts.replayFramesWritten += 1;
             return { payload: built, shouldCache };
           },
-          storeOptions,
+          track("replayFramesWritten"),
         );
       });
     }
@@ -370,10 +354,9 @@ export async function warmCompletedGameProjections(
         "visual",
         async (readDb) => {
           const built = await buildCompletedInfluenceVisualProjection(readDb, game);
-          counts.visualsWritten += 1;
           return { payload: built, shouldCache: true };
         },
-        storeOptions,
+        track("visualsWritten"),
       );
       if (builtVisual) {
         for (const artifactId of collectInfluenceVisualArtifactIds(builtVisual)) {
@@ -388,12 +371,8 @@ export async function warmCompletedGameProjections(
       db,
       game,
       "season-receipts",
-      async (readDb) => {
-        const built = await buildCompletedSeasonReceiptsProjection(readDb, game);
-        if (built.shouldCache) counts.seasonReceiptsWritten += 1;
-        return built;
-      },
-      storeOptions,
+      (readDb) => buildCompletedSeasonReceiptsProjection(readDb, game),
+      track("seasonReceiptsWritten"),
     );
   });
 
@@ -407,10 +386,9 @@ export async function warmCompletedGameProjections(
         const shouldCache = isCacheableCompletedGameResults(
           built as { ok: boolean; status?: string; retrospective?: { status?: string } },
         );
-        if (shouldCache) counts.resultsWritten += 1;
         return { payload: built, shouldCache };
       },
-      storeOptions,
+      track("resultsWritten"),
     );
   });
 
@@ -421,8 +399,7 @@ export async function warmCompletedGameProjections(
         retro.pollCursor === null
         && (retro.progress.status === "completed" || retro.progress.status === "unavailable")
       ) {
-        await writeCompletedGameViewProjection(db, game, "retrospective", retro, storeOptions);
-        counts.retrospectivesWritten += 1;
+        await writeCompletedGameViewProjection(db, game, "retrospective", retro, track("retrospectivesWritten"));
       }
     } catch (error) {
       if (!(error instanceof HouseInspectionError)) throw error;
@@ -448,12 +425,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         view,
-        async (readDb) => {
-          const built = await buildCompletedGameAudioViewProjection(readDb, game, spec.audience, spec.thinking);
-          if (built.shouldCache) counts.audioViewsWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedGameAudioViewProjection(readDb, game, spec.audience, spec.thinking),
+        track("audioViewsWritten"),
       );
     });
   }
@@ -466,10 +439,9 @@ export async function warmCompletedGameProjections(
       async (readDb) => {
         const built = await getPublicPostgameMedia(readDb, game.id);
         const shouldCache = isCacheableCompletedPostgameMediaStatus(built.status);
-        if (shouldCache) counts.mediaWritten += 1;
         return { payload: built, shouldCache };
       },
-      storeOptions,
+      track("mediaWritten"),
     );
   });
 
@@ -480,10 +452,9 @@ export async function warmCompletedGameProjections(
       "assets",
       async (readDb) => {
         const built = await buildCompletedGameAssetsProjection(readDb, game.id);
-        counts.assetsWritten += 1;
         return { payload: built, shouldCache: true };
       },
-      storeOptions,
+      track("assetsWritten"),
     );
   });
 
@@ -495,10 +466,9 @@ export async function warmCompletedGameProjections(
       async (readDb) => {
         const built = await readEpisodePreview(readDb, game);
         const shouldCache = isCacheableCompletedEpisodePreview(built);
-        if (shouldCache) counts.episodesWritten += 1;
         return { payload: built, shouldCache };
       },
-      storeOptions,
+      track("episodesWritten"),
     );
   });
 
@@ -521,10 +491,9 @@ export async function warmCompletedGameProjections(
         async (readDb) => {
           const built = await readHouseCuts(readDb, game.id, spec.audience);
           const shouldCache = Boolean(built && built.status !== "pending");
-          if (shouldCache) counts.cutsWritten += 1;
           return { payload: built, shouldCache, additionalViews: spec.aliases };
         },
-        storeOptions,
+        track("cutsWritten"),
       );
     });
   }
@@ -537,10 +506,9 @@ export async function warmCompletedGameProjections(
         "werewolf-lobby",
         async (readDb) => {
           const lobby = await readWerewolfLobby(readDb, game.id);
-          counts.werewolfLobbiesWritten += 1;
           return { payload: lobby, shouldCache: true };
         },
-        storeOptions,
+        track("werewolfLobbiesWritten"),
       );
     });
 
@@ -558,13 +526,12 @@ export async function warmCompletedGameProjections(
                 return { payload: null, shouldCache: false };
               }
               const { view, voteProgress } = await readWerewolfLiveView(readDb, game.id, audience, false, game.config);
-              counts.werewolfViewsWritten += 1;
               return {
                 payload: { slug: game.slug, status: game.status, latestCursor: view.cursor, view, voteProgress },
                 shouldCache: true,
               };
             },
-            storeOptions,
+            track("werewolfViewsWritten"),
           );
         });
 
@@ -577,12 +544,8 @@ export async function warmCompletedGameProjections(
             db,
             game,
             presView,
-            async (readDb) => {
-              const built = await buildCompletedWerewolfPresentationProjection(readDb, game.id, audience);
-              if (built.shouldCache) counts.werewolfPresentationsWritten += 1;
-              return built;
-            },
-            storeOptions,
+            (readDb) => buildCompletedWerewolfPresentationProjection(readDb, game.id, audience),
+            track("werewolfPresentationsWritten"),
           );
         });
       }
@@ -594,12 +557,8 @@ export async function warmCompletedGameProjections(
           db,
           game,
           watchView,
-          async (readDb) => {
-            const built = await buildCompletedWerewolfWatchProjection(readDb, game.id, audience);
-            if (built.shouldCache) counts.werewolfWatchWritten += 1;
-            return built;
-          },
-          storeOptions,
+          (readDb) => buildCompletedWerewolfWatchProjection(readDb, game.id, audience),
+          track("werewolfWatchWritten"),
         );
       });
 
@@ -610,12 +569,8 @@ export async function warmCompletedGameProjections(
           db,
           game,
           decisionsView,
-          async (readDb) => {
-            const built = await buildCompletedWerewolfDecisionsProjection(readDb, game.id, audience);
-            if (built.shouldCache) counts.werewolfDecisionsWritten += 1;
-            return built;
-          },
-          storeOptions,
+          (readDb) => buildCompletedWerewolfDecisionsProjection(readDb, game.id, audience),
+          track("werewolfDecisionsWritten"),
         );
       });
     }
@@ -625,12 +580,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "werewolf-media",
-        async (readDb) => {
-          const built = await buildCompletedWerewolfMediaProjection(readDb, game.id);
-          if (built.shouldCache) counts.werewolfMediaWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedWerewolfMediaProjection(readDb, game.id),
+        track("werewolfMediaWritten"),
       );
     });
 
@@ -639,12 +590,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "werewolf-watch-positions",
-        async (readDb) => {
-          const built = await buildCompletedWerewolfWatchPositionsProjection(readDb, game.id);
-          if (built.shouldCache) counts.werewolfWatchPositionsWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedWerewolfWatchPositionsProjection(readDb, game.id),
+        track("werewolfWatchPositionsWritten"),
       );
     });
 
@@ -653,12 +600,8 @@ export async function warmCompletedGameProjections(
         db,
         game,
         "werewolf-thinking-omniscient",
-        async (readDb) => {
-          const built = await buildCompletedWerewolfThinkingProjection(readDb, game.id);
-          if (built.shouldCache) counts.werewolfThinkingWritten += 1;
-          return built;
-        },
-        storeOptions,
+        (readDb) => buildCompletedWerewolfThinkingProjection(readDb, game.id),
+        track("werewolfThinkingWritten"),
       );
     });
   }
@@ -798,13 +741,14 @@ export async function warmCompletedGameProjections(
           }
         }
         if (Object.keys(artifactPointers).length > 0) {
-          await mergeCompletedGameViewMapProjection<StoredPayload<Buffer>>(
+          const written = await mergeCompletedGameViewMapProjection<StoredPayload<Buffer>>(
             db,
             game,
             "visual-artifacts",
             (existing) => ({ ...existing, ...artifactPointers }),
             storeOptions,
           );
+          if (!written) return;
           counts.visualArtifactMaps += 1;
           if (coverArtifactId && artifactPointers[coverArtifactId]) {
             counts.coverArtifacts += 1;
@@ -834,8 +778,12 @@ export async function warmTargetedCompletedGameViews(
     return [];
   }
   const viewSet = new Set(views);
-  const storeOptions = { store };
   const updated: string[] = [];
+  const storeOptions = {
+    store,
+    strictWrite: true,
+    onWritten: (keys: readonly string[]) => updated.push(...keys),
+  };
 
   const runView = async (label: string, fn: () => Promise<void>) => {
     if (!options.bestEffort) {
@@ -861,7 +809,6 @@ export async function warmTargetedCompletedGameViews(
         async (readDb) => {
           const built = await getPublicPostgameMedia(readDb, game.id);
           const shouldCache = isCacheableCompletedPostgameMediaStatus(built.status);
-          if (shouldCache) updated.push(PROJECTION_KEYS.completedGameView(game.slug, "media"));
           return { payload: built, shouldCache };
         },
         storeOptions,
@@ -878,7 +825,6 @@ export async function warmTargetedCompletedGameViews(
         async (readDb) => {
           const built = await readEpisodePreview(readDb, game);
           const shouldCache = isCacheableCompletedEpisodePreview(built);
-          if (shouldCache) updated.push(PROJECTION_KEYS.completedGameView(game.slug, "episode"));
           return { payload: built, shouldCache };
         },
         storeOptions,
@@ -892,11 +838,7 @@ export async function warmTargetedCompletedGameViews(
         db,
         game,
         "detail",
-        async (readDb) => {
-          const built = await buildInfluenceGameDetailProjection(readDb, game);
-          if (built.shouldCache) updated.push(PROJECTION_KEYS.completedGameView(game.slug, "detail"));
-          return built;
-        },
+        (readDb) => buildInfluenceGameDetailProjection(readDb, game),
         storeOptions,
       );
     });
@@ -908,13 +850,7 @@ export async function warmTargetedCompletedGameViews(
         db,
         game,
         "postgame-analysis",
-        async (readDb) => {
-          const built = await buildCompletedPostgameAnalysisProjection(readDb, game.id);
-          if (built.shouldCache) {
-            updated.push(PROJECTION_KEYS.completedGameView(game.slug, "postgame-analysis"));
-          }
-          return built;
-        },
+        (readDb) => buildCompletedPostgameAnalysisProjection(readDb, game.id),
         storeOptions,
       );
     });
@@ -928,7 +864,6 @@ export async function warmTargetedCompletedGameViews(
         "werewolf-lobby",
         async (readDb) => {
           const lobby = await readWerewolfLobby(readDb, game.id);
-          updated.push(PROJECTION_KEYS.completedGameView(game.slug, "werewolf-lobby"));
           return { payload: lobby, shouldCache: true };
         },
         storeOptions,
@@ -944,7 +879,6 @@ export async function warmTargetedCompletedGameViews(
         "assets",
         async (readDb) => {
           const built = await buildCompletedGameAssetsProjection(readDb, game.id);
-          updated.push(PROJECTION_KEYS.completedGameView(game.slug, "assets"));
           return { payload: built, shouldCache: true };
         },
         storeOptions,
@@ -978,12 +912,6 @@ export async function warmTargetedCompletedGameViews(
           async (readDb) => {
             const built = await readHouseCuts(readDb, game.id, spec.audience);
             const shouldCache = Boolean(built && built.status !== "pending");
-            if (shouldCache) {
-              updated.push(PROJECTION_KEYS.completedGameView(game.slug, spec.view));
-              for (const alias of spec.aliases) {
-                updated.push(PROJECTION_KEYS.completedGameView(game.slug, alias));
-              }
-            }
             return { payload: built, shouldCache, additionalViews: spec.aliases };
           },
           storeOptions,
@@ -1003,7 +931,6 @@ export async function warmTargetedCompletedGameViews(
           const shouldCache = isCacheableCompletedGameResults(
             built as { ok: boolean; status?: string; retrospective?: { status?: string } },
           );
-          if (shouldCache) updated.push(PROJECTION_KEYS.completedGameView(game.slug, "results"));
           return { payload: built, shouldCache };
         },
         storeOptions,
@@ -1020,7 +947,6 @@ export async function warmTargetedCompletedGameViews(
           && (retro.progress.status === "completed" || retro.progress.status === "unavailable")
         ) {
           await writeCompletedGameViewProjection(db, game, "retrospective", retro, storeOptions);
-          updated.push(PROJECTION_KEYS.completedGameView(game.slug, "retrospective"));
         }
       } catch (error) {
         if (!(error instanceof HouseInspectionError)) throw error;
@@ -1073,7 +999,7 @@ export async function warmIdlePublicNonCompletedGameProjections(
       entryWritten = await withGameProjectionLock(db, game.id, async (tx) => {
         const entry = await buildPublicGameEntryMetadata(tx, game.id);
         if (!entry || !entry.isIdlePublicNonCompleted) return false;
-        return writePublicNonCompletedGameEntryToStore(store, entry.snapshot, entry.gameRow);
+        return writePublicNonCompletedGameEntryToStore(store, entry.snapshot, entry.gameRow, { strictWrite: true });
       });
     });
   }
@@ -1094,6 +1020,7 @@ export async function warmIdlePublicNonCompletedGameProjections(
           return { payload: lobby, shouldCache };
         },
         {
+          strictWrite: true,
           onWritten: () => {
             viewWritten = true;
           },
@@ -1109,6 +1036,7 @@ export async function warmIdlePublicNonCompletedGameProjections(
         "detail",
         (readDb, freshGame) => buildInfluenceGameDetailProjection(readDb, freshGame),
         {
+          strictWrite: true,
           onWritten: () => {
             viewWritten = true;
           },

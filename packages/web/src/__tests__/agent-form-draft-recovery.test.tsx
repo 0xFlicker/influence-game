@@ -4,6 +4,7 @@ import { Window as HappyDOMWindow } from "happy-dom";
 import { PLAYER_VOICES } from "@influence/engine/voice-catalog";
 import { AgentVoicePicker } from "../app/dashboard/agents/voice-audition-picker";
 import { AgentForm, mergeAgentDraft, type EditorSnapshot } from "../app/dashboard/agents/agent-form";
+import { editorTiming } from "../app/dashboard/agents/agent-editor/draft-model";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { ApiError, type SavedAgent, type AgentProfileWriteParams } from "../lib/api";
 
@@ -72,7 +73,7 @@ afterEach(async () => {
   }
 });
 
-async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfileWriteParams) => Promise<void> = async () => {}, emptyText = false, initialOverrides: Partial<SavedAgent> = {}, scope = draftScope, signedIn = false, imageRequest?: string): Promise<RenderResult> {
+function installEditorFixtures() {
   const fetcher=globalThis.fetch;
   globalThis.fetch=Object.assign(async (input:RequestInfo|URL,init?:RequestInit) => {
     const url = String(input);
@@ -101,6 +102,10 @@ async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfil
     }
     return fetcher(input,init);
   },{preconnect:originalFetch.preconnect}) as typeof fetch;
+}
+
+async function renderForm(requireChange: boolean, onSubmit: (params: AgentProfileWriteParams) => Promise<void> = async () => {}, emptyText = false, initialOverrides: Partial<SavedAgent> = {}, scope = draftScope, signedIn = false, imageRequest?: string): Promise<RenderResult> {
+  installEditorFixtures();
   let mounted!: RenderResult;
   await act(async () => {
     mounted = render(
@@ -522,6 +527,126 @@ test.each([false, true])("artwork handoff waits for recovery and only auto-resum
   expect(view.queryByRole("button",{name:"Resume"})).toBeNull();
 });
 
+test.each([false, true])("Generate waits for image activity and retries stop on unmount (unmount=%s)", async (unmount) => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "test-token");
+  const id = "22222222-2222-4222-8222-222222222222";
+  const activity = Promise.withResolvers<Response>();
+  const retry = Promise.withResolvers<Response>();
+  let retrySignal: AbortSignal | null | undefined;
+  let reads = 0;
+  let cancelled = false;
+  const posts: string[] = [];
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/agent-profiles/generations")) {
+      if (cancelled) return Response.json([]);
+      if (++reads === 1) return activity.promise;
+      retrySignal = init?.signal;
+      return retry.promise;
+    }
+    if (path.endsWith(`/generations/${id}/cancel`)) {
+      cancelled = true;
+      return Response.json({ ok: true });
+    }
+    if (init?.method === "POST") posts.push(path);
+    if (path.endsWith(`/visual-references/${id}`)) return Response.json({ status: "queued" });
+    if (path.includes("/drafts/")) return Response.json(null);
+    throw new Error(`Unexpected request to ${path}`);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, undefined, false, {}, draftScope, true, id);
+  expect(view.queryByText("Loading draft…")).toBeNull();
+  expect(view.getByLabelText("Personality").hasAttribute("disabled")).toBe(false);
+  fireEvent.click(view.getByRole("tab", { name: "Appearance" }));
+  const controls = view.getAllByRole("button", { name: "Generate" });
+  expect(controls).toHaveLength(2);
+  for (const button of controls) {
+    expect(button.hasAttribute("disabled")).toBe(true);
+    fireEvent.click(button);
+  }
+  expect(posts).toEqual([]);
+
+  await act(async () => activity.reject(new DOMException("Timed out", "TimeoutError")));
+  const issue = await view.findByRole("alert");
+  expect(issue.textContent).toContain("Couldn’t load image requests.");
+  fireEvent.click(within(issue).getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(reads).toBe(2));
+  expect(controls.every((button) => button.hasAttribute("disabled"))).toBe(true);
+  expect(retrySignal?.aborted).toBe(false);
+  if (unmount) {
+    view.unmount();
+    expect(retrySignal?.aborted).toBe(true);
+    await act(async () => retry.reject(retrySignal?.reason));
+    expect(reads).toBe(2);
+    return;
+  }
+  await act(async () => retry.resolve(Response.json([{
+    id, source: "reference", name: "Arden", agentId: "agent-1", draftScope,
+    status: "queued", stage: "waiting", createdAt: new Date().toISOString(), blocksGeneration: true,
+  }])));
+  const cancel = await view.findByRole("button", { name: "Cancel image" });
+  expect(controls.every((button) => button.hasAttribute("disabled"))).toBe(true);
+  fireEvent.click(cancel);
+  await waitFor(() => expect(controls.every((button) => !button.hasAttribute("disabled"))).toBe(true));
+  expect(posts).toEqual([]);
+});
+
+test("a retry from activity becomes cancellable and ignores late artwork without a local request", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "test-token");
+  const id = "22222222-2222-4222-8222-222222222222";
+  const row = {
+    id, source: "reference", name: "Arden", agentId: "agent-1", draftScope,
+    stage: "image", createdAt: new Date().toISOString(),
+  };
+  const status = Promise.withResolvers<Response>();
+  let observer: AbortSignal | null | undefined;
+  let retries = 0;
+  let cancellations = 0;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/agent-profiles/generations")) {
+      return Response.json(cancellations ? [] : [{
+        ...row, status: retries ? "queued" : "stopped", blocksGeneration: retries > 0,
+      }]);
+    }
+    if (path.endsWith(`/visual-references/${id}/retry`) && init?.method === "POST") {
+      retries++;
+      return Response.json({ status: "queued" });
+    }
+    if (path.endsWith(`/visual-references/${id}/events`)) {
+      observer = init?.signal;
+      return status.promise;
+    }
+    if (path.endsWith(`/generations/${id}/cancel`) && init?.method === "POST") {
+      cancellations++;
+      return Response.json({ ok: true });
+    }
+    if (path.includes("/drafts/")) return Response.json(null);
+    throw new Error(`Unexpected request to ${path}`);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, undefined, false, {}, draftScope, true);
+  const retry = await view.findByRole("button", { name: "Retry image" });
+  await waitFor(() => expect(retry.hasAttribute("disabled")).toBe(false));
+  fireEvent.click(retry);
+  const cancel = await view.findByRole("button", { name: "Cancel image" });
+  expect(retries).toBe(1);
+  expect(observer?.aborted).toBe(false);
+  fireEvent.click(cancel);
+  await waitFor(() => expect(observer?.aborted).toBe(true));
+  expect(cancellations).toBe(1);
+  await act(async () => {
+    status.resolve(Response.json({
+      status: "ready", result: { requestId: id, fullBodyReferenceUrl: "/late.webp" },
+    }));
+  });
+  expect(view.queryByRole("button", { name: "Select" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Cancel image" })).toBeNull();
+  expect(view.queryByRole("alert")).toBeNull();
+});
+
 test("a failed artwork selection never offers image generation as its retry",async()=>{
   const requestId="22222222-2222-4222-8222-222222222222";
   domWindow.sessionStorage.setItem(draftKey,JSON.stringify({version:4,savedAt:new Date().toISOString(),creationRequestId:"11111111-1111-4111-8111-111111111111",base:snapshot(proposal),current:snapshot(proposal),candidateImage:{requestId,fullBodyReferenceUrl:"/candidate.webp",width:1024,height:1536,avatarUrl:null,portraitCrop:null,cropWarning:null}}));
@@ -890,4 +1015,143 @@ test("editing a legacy agent with a distinct cropped avatarUrl does not require 
   );
 
   expect(view.queryByRole("button", { name: "Confirm headshot" })).toBeNull();
+});
+
+function sessionToken(subject: string, signature: string) {
+  const payload = Buffer.from(JSON.stringify({ sub: subject, exp: Math.floor(Date.now() / 1000) + 3600 }));
+  return `header.${payload.toString("base64url")}.${signature}`;
+}
+
+test("switching accounts while a recovery write is pending never submits or deletes the earlier owner's draft", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", sessionToken("user-1", "initial"));
+  const pending = Promise.withResolvers<Response>();
+  const methods: string[] = [];
+  const submitted: AgentProfileWriteParams[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.includes("/drafts/")) {
+        methods.push(init?.method ?? "GET");
+        if (init?.method === "PUT") return pending.promise;
+        return Response.json(null);
+      }
+
+      return Response.json([]);
+    },
+    { preconnect: originalFetch.preconnect },
+  ) as typeof fetch;
+
+  installEditorFixtures();
+  const initial = agent();
+  const editor = (owner: string | null) => (
+    <InfluenceAuthContext.Provider
+      value={
+        { ...auth, account: owner ? { id: owner } : null, authenticated: true, ready: Boolean(owner) } as InfluenceAuthState
+      }
+    >
+      <AgentForm
+        initial={initial}
+        draftScope={draftScope}
+        onSubmit={async (params) => {
+          submitted.push(params);
+        }}
+        onCancel={() => undefined}
+      />
+    </InfluenceAuthContext.Provider>
+  );
+  let view!: RenderResult;
+  await act(async () => {
+    view = render(editor("user-1"));
+  });
+  expect(view.queryByText("Loading draft…")).toBeNull();
+  const input = view.getByLabelText("Agent name");
+  input.focus();
+  fireEvent.input(input, { target: { value: "Arden Vale" } });
+  fireEvent.keyUp(input, { key: "e" });
+  fireEvent.click(view.getByRole("button", { name: "Review" }));
+  const review = await view.findByRole("dialog", { name: "Review changes" });
+  fireEvent.click(within(review).getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(methods).toContain("PUT"));
+  domWindow.localStorage.setItem("influence_session", sessionToken("user-1", "rotated"));
+  view.rerender(editor(null));
+  expect(view.getByRole("dialog", { name: "Review changes" })).toBe(review);
+  view.rerender(editor("user-1"));
+  expect(view.getByRole("dialog", { name: "Review changes" })).toBe(review);
+  view.rerender(editor("user-2"));
+  expect(view.queryByLabelText("Agent name")).toBeNull();
+  expect(view.queryByRole("dialog", { name: "Review changes" })).toBeNull();
+  expect(view.container.textContent).not.toContain("Arden Vale");
+  await act(async () => pending.resolve(Response.json({ version: "owner-one:2" })));
+  await waitFor(() => expect(view.getByText("Your account changed.")).toBeTruthy());
+  expect(submitted).toHaveLength(0);
+  expect(methods).toEqual(["GET", "PUT"]);
+  expect(JSON.parse(domWindow.sessionStorage.getItem(draftKey)!).current.name).toBe("Arden Vale");
+});
+
+test.each(["user-1", "user-2", null])("autosave checks the live credential before React sees a change (%s)", async (owner) => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", sessionToken("user-1", "initial"));
+  const writes: string[] = [];
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).includes("/drafts/")) {
+      if (init?.method === "PUT") {
+        writes.push(new Headers(init.headers).get("Authorization") ?? "");
+        return Response.json({ version: "saved:1" });
+      }
+      return Response.json(null);
+    }
+    return Response.json([]);
+  }, { preconnect: originalFetch.preconnect }) as typeof fetch;
+
+  const view = await renderForm(false, async () => {}, false, {}, draftScope, true);
+  const input = view.getByLabelText("Agent name");
+  input.focus();
+  fireEvent.input(input, { target: { value: "Private edit" } });
+  fireEvent.keyUp(input, { key: "t" });
+  const replacement = owner ? sessionToken(owner, "rotated") : null;
+  if (replacement) domWindow.localStorage.setItem("influence_session", replacement);
+  else domWindow.localStorage.removeItem("influence_session");
+  await act(async () => new Promise((resolve) => setTimeout(resolve, editorTiming.autosaveMs + 50)));
+  expect(writes).toEqual(owner === "user-1" ? [`Bearer ${replacement}`] : []);
+});
+
+test("a late autosave acknowledgement cannot mark a newer edit as saved", async () => {
+  domWindow.sessionStorage.removeItem(draftKey);
+  domWindow.localStorage.setItem("influence_session", "test-session");
+  const first = Promise.withResolvers<Response>();
+  const second = Promise.withResolvers<Response>();
+  const saved: { version: string | null; document: { current: EditorSnapshot } }[] = [];
+  globalThis.fetch = Object.assign(
+    async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = String(input);
+      if (path.endsWith("/generations")) return Response.json([]);
+      if (init?.method === "PUT") {
+        saved.push(JSON.parse(String(init.body)));
+        return saved.length === 1 ? first.promise : second.promise;
+      }
+      return Response.json(null);
+    },
+    { preconnect: originalFetch.preconnect },
+  ) as typeof fetch;
+  const view = await renderForm(false, async () => {}, false, {}, draftScope, true);
+  expect(view.queryByText("Loading draft…")).toBeNull();
+  const input = view.getByLabelText("Agent name");
+  function edit(value: string) {
+    input.focus();
+    fireEvent.input(input, { target: { value } });
+    fireEvent.keyUp(input, { key: "e" });
+  }
+  edit("First name");
+  await waitFor(() => expect(saved).toHaveLength(1), { timeout: 3000 });
+  edit("Second name");
+  await act(async () => first.resolve(Response.json({ version: "saved:1" })));
+  expect(view.queryByText("Draft saved")).toBeNull();
+  expect(view.getByText("Saving draft…")).toBeTruthy();
+  await waitFor(() => expect(saved).toHaveLength(2), { timeout: 3000 });
+  expect(saved[0].document.current.name).toBe("First name");
+  expect(saved[1].document.current.name).toBe("Second name");
+  expect(saved[1].version).toBe("saved:1");
+  await act(async () => second.resolve(Response.json({ version: "saved:2" })));
+  await waitFor(() => expect(view.getByText("Draft saved")).toBeTruthy());
 });

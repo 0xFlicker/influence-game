@@ -52,7 +52,7 @@ const copy = {
   generation_exhausted: ["Generation limit reached.", "none"],
   generation_paused: ["Generation is paused.", "none"],
   generation_pending: ["An image is already generating.", "none"],
-  generations_load_failed: ["Couldn’t load image requests.", "reload"],
+  generations_load_failed: ["Couldn’t load image requests.", "retry"],
   generation_cancel_failed: ["Couldn’t cancel image.", "none"],
   generation_busy: ["Generation is busy.", "none"],
   generation_throttled: ["Please wait before generating again.", "none"],

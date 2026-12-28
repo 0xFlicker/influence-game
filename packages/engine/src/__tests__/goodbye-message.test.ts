@@ -191,11 +191,14 @@ function makePhaseRunnerContext(agents: GoodbyeProbeAgent[]): PhaseRunnerContext
 
 describe("goodbye message handling", () => {
   test("getEliminationMessage uses a dedicated schema and public vote disclosure", async () => {
+    const { openai, calls } = makeOpenAIStub([
+      { content: JSON.stringify({ thinking: "I know who voted for me.", message: "Goodbye." }) },
+    ]);
     const agent = new InfluenceAgent(
       "atlas-id",
       "Atlas",
       "strategic",
-      {} as OpenAI,
+      openai,
     );
     agent.onGameStart("game-1", [
       { id: "atlas-id", name: "Atlas" },
@@ -203,23 +206,7 @@ describe("goodbye message handling", () => {
       { id: "vera-id", name: "Vera" },
     ]);
 
-    let capturedPrompt = "";
-    let capturedTool: {
-      name: string;
-      schema: { additionalProperties?: unknown };
-    } | undefined;
-    (agent as unknown as {
-      callDecision: (
-        prompt: string,
-        tool: typeof capturedTool,
-      ) => Promise<AgentResponse>;
-    }).callDecision = async (prompt, tool) => {
-      capturedPrompt = prompt;
-      capturedTool = tool;
-      return { thinking: "I know who voted for me.", message: "Goodbye." };
-    };
-
-    await agent.getEliminationMessage({
+    const result = await agent.getEliminationMessage({
       gameId: "game-1",
       round: 2,
       phase: Phase.COUNCIL,
@@ -244,8 +231,12 @@ describe("goodbye message handling", () => {
       },
     });
 
-    expect(capturedTool?.name).toBe("farewell_message");
-    expect(capturedTool?.schema?.additionalProperties).toBe(false);
+    expect(result.message).toBe("Goodbye.");
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.text).toMatchObject({
+      format: { name: "farewell_message", strict: true, schema: { additionalProperties: false } },
+    });
+    const capturedPrompt = getUserPrompt(calls[0]);
     expect(capturedPrompt).toContain("You have EXITED the game.");
     expect(capturedPrompt).toContain("You will not get another turn");
     expect(capturedPrompt).toContain("Do NOT discuss future strategy");
@@ -255,11 +246,14 @@ describe("goodbye message handling", () => {
   });
 
   test("getEliminationMessage reveals sealed Save-or-Eliminate math without voter identities", async () => {
+    const { openai, calls } = makeOpenAIStub([
+      { content: JSON.stringify({ thinking: "I only know the count.", message: "Goodbye." }) },
+    ]);
     const agent = new InfluenceAgent(
       "rex-id",
       "Rex",
       "strategic",
-      {} as OpenAI,
+      openai,
     );
     agent.onGameStart("game-1", [
       { id: "rex-id", name: "Rex" },
@@ -267,15 +261,7 @@ describe("goodbye message handling", () => {
       { id: "vera-id", name: "Vera" },
     ]);
 
-    let capturedPrompt = "";
-    (agent as unknown as {
-      callDecision: (prompt: string) => Promise<AgentResponse>;
-    }).callDecision = async (prompt) => {
-      capturedPrompt = prompt;
-      return { thinking: "I only know the count.", message: "Goodbye." };
-    };
-
-    await agent.getEliminationMessage({
+    const result = await agent.getEliminationMessage({
       gameId: "game-1",
       round: 1,
       phase: Phase.FORMAT_RESOLVE,
@@ -301,6 +287,9 @@ describe("goodbye message handling", () => {
       },
     });
 
+    expect(result.message).toBe("Goodbye.");
+    expect(calls).toHaveLength(1);
+    const capturedPrompt = getUserPrompt(calls[0]);
     expect(capturedPrompt).toContain("This vote was sealed.");
     expect(capturedPrompt).toContain("You received 3 votes.");
     expect(capturedPrompt).toContain(

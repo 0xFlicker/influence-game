@@ -17,6 +17,7 @@ import {
   type WatchViewInput,
 } from "@influence/engine/watch-tracking";
 import { getAuthToken, resolveApiUrl } from "./api";
+import { subscribeAuthSessionEvents } from "./auth-session-events";
 import { inspectStoredSessionToken } from "./session-token";
 
 const SESSION_KEY_PREFIX = "house:watch-session:v1:";
@@ -40,16 +41,15 @@ export function hasAuthenticatedWatchSession(token: string | null = getAuthToken
 export function subscribeWatchViewerScope(listener: () => void): () => void {
   if (typeof window === "undefined") return () => {};
   const onAuth = () => listener();
-  window.addEventListener("auth:session-ready", onAuth);
-  window.addEventListener("auth:session-refreshed", onAuth);
-  window.addEventListener("auth:session-cleared", onAuth);
-  window.addEventListener("auth:expired", onAuth);
+  const unsubscribe = subscribeAuthSessionEvents({
+    "auth:session-ready": onAuth,
+    "auth:session-refreshed": onAuth,
+    "auth:session-cleared": onAuth,
+    "auth:expired": onAuth,
+  });
   window.addEventListener("storage", onAuth);
   return () => {
-    window.removeEventListener("auth:session-ready", onAuth);
-    window.removeEventListener("auth:session-refreshed", onAuth);
-    window.removeEventListener("auth:session-cleared", onAuth);
-    window.removeEventListener("auth:expired", onAuth);
+    unsubscribe();
     window.removeEventListener("storage", onAuth);
   };
 }

@@ -9,6 +9,7 @@ import {
   type ProviderAuthenticationResult,
 } from "../lib/auth-session-coordinator";
 import { inspectStoredSessionToken } from "../lib/session-token";
+import { subscribeAuthSessionEvents } from "../lib/auth-session-events";
 import {
   apiFetch,
   AUTH_REFRESH_HINT_KEY,
@@ -19,6 +20,7 @@ import {
   refreshInfluenceSession,
   setApiBase,
   setAuthRefreshHint,
+  singleFlightRefreshSession,
   storeAuthToken,
 } from "../lib/api";
 
@@ -48,6 +50,7 @@ function createSharedHarness(initial?: { token?: string | null; refreshHint?: bo
     token: initial?.token ?? null,
     refreshHint: initial?.refreshHint ?? false,
     generation: "initial",
+    attempt: null as string | null,
     listeners: new Set<(message: AuthSessionRemoteMessage) => void>(),
   };
   const persistence: AuthSessionPersistence = {
@@ -56,6 +59,8 @@ function createSharedHarness(initial?: { token?: string | null; refreshHint?: bo
     clearToken: () => { state.token = null; },
     getGeneration: () => state.generation,
     setGeneration: (generation) => { state.generation = generation; },
+    getProviderAttempt: () => state.attempt,
+    setProviderAttempt: (attempt) => { state.attempt = attempt; },
     hasRefreshHint: () => state.refreshHint,
     setRefreshHint: () => { state.refreshHint = true; },
     clearRefreshHint: () => { state.refreshHint = false; },
@@ -155,6 +160,40 @@ describe("inspectStoredSessionToken", () => {
 describe("optimistic-valid session coordinator and refresh lifecycle", () => {
   const nowMs = Date.UTC(2026, 11, 7, 12, 0, 0);
   const nowSec = Math.floor(nowMs / 1000);
+
+  test("a passive tab replaces prior roles on remote sign-in without waking the API", async () => {
+    const harness = createSharedHarness({
+      token: makeJwt({ sub: "old", exp: nowSec + 7 * 86400, roles: ["admin"], perms: ["view_admin"] }),
+    });
+    let requests = 0;
+    const coordinator = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: harness.persistence,
+      transport: harness.transport,
+      hydrate: async () => {
+        requests++;
+        throw new Error("Passive sessions must not hydrate");
+      },
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => "passive",
+      now: () => nowMs,
+      deferHydrate: () => true,
+    });
+    const observed: string[] = [];
+    coordinator.subscribe(() => {
+      const claims = coordinator.getTokenClaims();
+      if (claims) observed.push([claims.userId, ...claims.roles, ...claims.permissions].join("/"));
+    });
+    coordinator.start();
+    await coordinator.bootstrap();
+    harness.state.generation = "new-session";
+    harness.state.token = makeJwt({ sub: "new", exp: nowSec + 7 * 86400, roles: [], perms: [] });
+    harness.transport.publish({ transition: "signed-in", sourceId: "other", generation: "new-session" });
+    await Promise.resolve();
+    expect(observed).toEqual(["old/admin/view_admin", "new"]);
+    expect(requests).toBe(0);
+    coordinator.destroy();
+  });
 
   test("exposes optimistic authenticated=true immediately for an unexpired JWT while keeping ready=false until hydration finishes", async () => {
     const validJwt = makeJwt({ sub: "user-1", exp: nowSec + 5 * 24 * 60 * 60 });
@@ -417,6 +456,34 @@ describe("optimistic-valid session coordinator and refresh lifecycle", () => {
     });
   });
 
+  test("a late /me response cannot put the previous account under the new provider login", async () => {
+    const harness = createSharedHarness({
+      token: makeJwt({ sub: "old", exp: nowSec + 7 * 86400 }),
+      refreshHint: true,
+    });
+    const pending = deferred<TestAccount>();
+    const coordinator = new InfluenceSessionCoordinator<TestAccount>({
+      persistence: harness.persistence,
+      transport: harness.transport,
+      hydrate: () => pending.promise,
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => "login",
+      now: () => nowMs,
+    });
+    const attempt = coordinator.beginProviderAttempt();
+    const boot = coordinator.bootstrap();
+    const token = makeJwt({ sub: "winner", exp: nowSec + 7 * 86400 });
+    await coordinator.completeProviderAttempt(attempt, async () => ({
+      token, account: { id: "winner", email: null },
+    }));
+    pending.resolve({ id: "old", email: null });
+    await boot;
+    expect(harness.state.token).toBe(token);
+    expect(coordinator.getSnapshot().account?.id).toBe("winner");
+    expect(coordinator.getTokenClaims()?.userId).toBe("winner");
+  });
+
   test("upgrades an active pre-refresh JWT silently in the background after hydration and revokes on explicit logout", async () => {
     const preRefreshJwt = makeJwt({ sub: "user-1", exp: nowSec + 5 * 24 * 60 * 60 });
     const upgradedJwt = makeJwt({ sub: "user-1", exp: nowSec + 7 * 24 * 60 * 60 });
@@ -522,6 +589,7 @@ describe("optimistic-valid session coordinator and refresh lifecycle", () => {
 describe("apiFetch transparent single-flight refresh and cold-start wake retries", () => {
   function installBrowserStorage() {
     const store = new Map<string, string>();
+    const browser = new EventTarget();
     const events: Array<{ type: string; detail?: unknown }> = [];
     const storage = {
       getItem: (key: string) => store.get(key) ?? null,
@@ -538,14 +606,173 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
       value: {
         location: { hostname: "thehouse.game", origin: "https://thehouse.game" },
         localStorage: storage,
+        addEventListener: browser.addEventListener.bind(browser),
+        removeEventListener: browser.removeEventListener.bind(browser),
         dispatchEvent: (event: Event) => {
           events.push({ type: event.type, detail: (event as CustomEvent).detail });
-          return true;
+          return browser.dispatchEvent(event);
         },
       },
     });
     return { store, events };
   }
+
+  test("bootstrap applies and publishes each browser refresh once, including a later same-bearer refresh", async () => {
+    const { events } = installBrowserStorage();
+    const jwt = makeJwt({ sub: "user", exp: Math.floor(Date.now() / 1000) + 3600 });
+    storeAuthToken(jwt);
+    setAuthRefreshHint();
+    let calls = 0;
+    globalThis.fetch = Object.assign(async () => {
+      calls += 1;
+      return Response.json({ token: jwt, user: { id: "user", handle: `profile-${calls}` } });
+    }, { preconnect: originalFetch.preconnect });
+
+    const harness = createSharedHarness();
+    const publications: string[] = [];
+    harness.transport.subscribe(({ transition }) => publications.push(transition));
+    const coordinator = new InfluenceSessionCoordinator<{ handle: string | null }>({
+      persistence: {
+        ...harness.persistence,
+        getToken: getAuthToken,
+        setToken: storeAuthToken,
+        hasRefreshHint: hasAuthRefreshHint,
+        setRefreshHint: setAuthRefreshHint,
+      },
+      transport: harness.transport,
+      hydrate: async () => { throw new Error("Unexpected /me call"); },
+      refresh: async options => {
+        const result = await singleFlightRefreshSession(options);
+        return result && { token: result.token, account: { handle: result.user.handle } };
+      },
+      providerLogouts: [],
+      emit: () => {},
+      createGeneration: () => crypto.randomUUID(),
+    });
+    const settled: Array<string | null> = [];
+    coordinator.subscribe(() => {
+      const { ready, account } = coordinator.getSnapshot();
+      if (ready && account) settled.push(account.handle);
+    });
+    const unsubscribe = subscribeAuthSessionEvents({
+      "auth:session-refreshed": ({ detail }) => coordinator.applyRefreshedSession({
+        token: detail.token,
+        account: { handle: detail.user.handle },
+      }),
+    });
+    try {
+      await Promise.all([coordinator.bootstrap(), coordinator.bootstrap()]);
+      expect(calls).toBe(1);
+      expect(publications).toEqual(["refreshed"]);
+      expect(settled).toEqual(["profile-1"]);
+      await coordinator.bootstrap();
+      expect(events.map(event => event.type)).toEqual(["auth:session-refreshed", "auth:session-refreshed"]);
+      expect(publications).toEqual(["refreshed", "refreshed"]);
+      expect(settled).toEqual(["profile-1", "profile-2"]);
+    } finally {
+      unsubscribe();
+      coordinator.destroy();
+    }
+  });
+
+  for (const mode of ["proactive", "401 recovery"] as const) {
+    test(`a late ${mode} refresh cannot expire a login started before it`, async () => {
+      const { store } = installBrowserStorage();
+      const now = Math.floor(Date.now() / 1000);
+      const original = makeJwt({ sub: "old", exp: now + (mode === "proactive" ? 3600 : 7 * 86400) });
+      const winner = makeJwt({ sub: "winner", exp: now + 7 * 86400 });
+      storeAuthToken(original);
+      setAuthRefreshHint();
+      const started = deferred<void>();
+      const pending = deferred<Response>();
+      const calls: unknown[] = [];
+      const events: string[] = [];
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        expect(String(url)).toBe("/api/auth/refresh");
+        calls.push(JSON.parse(String(init?.body)));
+        if (calls.length === 1) {
+          started.resolve();
+          return pending.promise;
+        }
+        return Response.json({ token: winner, user: { id: "winner" } });
+      }) as typeof fetch;
+      const coordinator = new InfluenceSessionCoordinator<TestAccount>({
+        persistence: {
+          getToken: getAuthToken, setToken: storeAuthToken, clearToken: clearAuthToken,
+          setRefreshHint: setAuthRefreshHint, hasRefreshHint: hasAuthRefreshHint,
+          getGeneration: () => store.get("influence_auth_generation") ?? "initial",
+          setGeneration: value => { store.set("influence_auth_generation", value); },
+          getProviderAttempt: () => store.get("providerAttempt") ?? null,
+          setProviderAttempt: value => {
+            if (value) store.set("providerAttempt", value);
+            else store.delete("providerAttempt");
+          },
+        },
+        transport: createSharedHarness().transport,
+        hydrate: async () => { throw Object.assign(new Error("Expired"), { status: 401 }); },
+        refresh: async options => {
+          const result = await singleFlightRefreshSession(options);
+          return result && { token: result.token, account: { id: result.user.id, email: null } };
+        },
+        providerLogouts: [],
+        emit: event => events.push(event),
+        createGeneration: () => crypto.randomUUID(),
+      });
+      // Bootstrap can begin before sign-in finishes. Only the successful exchange changes the session.
+      const attempt = coordinator.beginProviderAttempt();
+      const boot = coordinator.bootstrap();
+      await started.promise;
+      await coordinator.completeProviderAttempt(attempt, async () => ({
+        token: winner, account: { id: "winner", email: null },
+      }));
+      pending.resolve(Response.json({ token: original, user: { id: "old" } }));
+      await boot;
+      expect(calls).toEqual([{ expectedUserId: "old" }, { expectedUserId: "winner", rebind: true }]);
+      expect(events).toEqual(["auth:session-ready"]);
+      expect(getAuthToken()).toBe(winner);
+      expect(hasAuthRefreshHint()).toBe(true);
+      expect(coordinator.getSnapshot().account?.id).toBe("winner");
+    });
+  }
+
+  test("a wake retry cannot send the previous account's refresh against a new cookie", async () => {
+    const { store } = installBrowserStorage();
+    const exp = Math.floor(Date.now() / 1000) + 7 * 86400;
+    const original = makeJwt({ sub: "old", exp });
+    const winner = makeJwt({ sub: "winner", exp });
+    for (const change of ["subject", "generation"]) {
+      storeAuthToken(original);
+      store.set("influence_auth_generation", "initial");
+      let calls = 0;
+      globalThis.fetch = (async (url: RequestInfo | URL, init?: RequestInit) => {
+        expect(String(url)).toBe("/api/auth/refresh");
+        expect(init?.body).toBe(JSON.stringify({ expectedUserId: "old" }));
+        calls++;
+        if (change === "subject") storeAuthToken(winner);
+        else store.set("influence_auth_generation", "next");
+        return Response.json({ code: "database_waking" }, { status: 503, headers: { "Retry-After": "0" } });
+      }) as typeof fetch;
+      await expect(refreshInfluenceSession({ expectedUserId: "old" })).rejects.toMatchObject({ name: "AbortError" });
+      expect(calls).toBe(1);
+    }
+  });
+
+  test("a queued cookie rebind cannot replace the new account with the previous bearer", async () => {
+    installBrowserStorage();
+    const exp = Math.floor(Date.now() / 1000) + 7 * 86400;
+    const original = makeJwt({ sub: "old", exp });
+    const winner = makeJwt({ sub: "winner", exp });
+    storeAuthToken(winner);
+    let calls = 0;
+    globalThis.fetch = Object.assign(async () => {
+      calls++;
+      return Response.json({ token: original, user: { id: "old" } });
+    }, { preconnect: originalFetch.preconnect });
+    expect(await singleFlightRefreshSession({ bearerToken: original, rebind: true })).toBeNull();
+    expect(await singleFlightRefreshSession({ expectedUserId: "old" })).toBeNull();
+    expect(calls).toBe(0);
+    expect(getAuthToken()).toBe(winner);
+  });
 
   test("coalesces concurrent expired-token requests onto one POST /api/auth/refresh and succeeds without auth:expired", async () => {
     const { store, events } = installBrowserStorage();
@@ -566,8 +793,7 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
         expect(init?.credentials).toBe("include");
         return pendingRefresh.promise;
       }
-      const headers = init?.headers as Record<string, string>;
-      seenAuthHeaders.push(headers.Authorization ?? "");
+      seenAuthHeaders.push(new Headers(init?.headers).get("Authorization") ?? "");
       return new Response(JSON.stringify({ ok: true, url }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
@@ -613,8 +839,7 @@ describe("apiFetch transparent single-flight refresh and cold-start wake retries
         }), { status: 200, headers: { "Content-Type": "application/json" } });
       }
       protectedAttempts += 1;
-      const headers = init?.headers as Record<string, string>;
-      if (headers.Authorization === `Bearer ${initialJwt}`) {
+      if (new Headers(init?.headers).get("Authorization") === `Bearer ${initialJwt}`) {
         return new Response(JSON.stringify({ error: "Expired" }), { status: 401 });
       }
       return new Response(JSON.stringify({ recovered: true }), { status: 200 });

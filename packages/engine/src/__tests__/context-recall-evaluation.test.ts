@@ -115,7 +115,6 @@ async function measureCandidateUserContext(
     makeTextOpenAIStub(requests),
     "gpt-5-nano",
     undefined,
-    undefined,
     {
       privateTraceSink: (trace) => {
         traces.push(trace);

@@ -5,6 +5,7 @@ import { ApiError, apiFetch } from "@/lib/api";
 import { useAuth } from "@/hooks/use-auth";
 import { SupportLink } from "@/components/generation-contact-modal";
 import { AgentIssueNotice, useAgentIssue } from "./agent-issue";
+import { editorTiming } from "./agent-editor/draft-model";
 import styles from "./agent-workspace.module.css";
 export interface AgentGeneration {
   id: string;
@@ -76,7 +77,13 @@ export function useAgentGenerations(options?: { expectActive?: boolean }) {
       try {
         const rows = await apiFetch<AgentGeneration[]>(
           "/api/agent-profiles/generations",
-          { signal: controller.signal },
+          {
+            signal: AbortSignal.any([
+              controller.signal,
+              // Allow the same database wake retries as the parallel draft read.
+              AbortSignal.timeout(editorTiming.readDraftMs),
+            ]),
+          },
         );
         if (!Array.isArray(rows)) throw new Error("Invalid image activity");
         if (expectedEpoch === epoch.current && !controller.signal.aborted) {

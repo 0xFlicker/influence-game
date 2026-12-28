@@ -162,7 +162,8 @@ describe("CreatorBarTransitionProvider", () => {
     // After glide settles (~460ms), overlay unmounts and real target composer becomes visible
     await waitFor(
       () => {
-        expect(view.container.querySelector("[data-creator-bar-overlay]")).toBeNull();
+        // Keep retries cheap. Formatting the live React node can block the settle timer.
+        expect(view.container.querySelectorAll("[data-creator-bar-overlay]").length).toBe(0);
         expect(document.documentElement.dataset.creatorTransition).toBeUndefined();
         expect(view.container.querySelector('[data-target-hidden="false"]')).toBeTruthy();
       },

@@ -1,4 +1,7 @@
 import { describe, expect, it } from "bun:test";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import {
   PROTOCOL_SCHEMA_HASH,
   PROTOCOL_VERSION,
@@ -18,6 +21,7 @@ import {
   runPromptThreadWorker,
 } from "../prompt-thread-worker";
 import type { PromptThreadMingleIntentProbeResult } from "../prompt-thread-lab";
+import { listInfluenceAgentSources } from "../scripts/engine-sources";
 
 const caseValue = {
   protocolVersion: PROTOCOL_VERSION,
@@ -226,6 +230,29 @@ describe("prompt-thread worker", () => {
       })).rejects.toMatchObject({
         code: "worker_failure",
       });
+    }
+  });
+
+  it("tracks extracted agent sources for the worker handshake and provider evaluation", async () => {
+    const root = await mkdtemp(join(tmpdir(), "influence-agent-sources-"));
+    try {
+      const src = join(root, "packages/engine/src");
+      const schemas = join(src, "agent/schemas");
+      await mkdir(schemas, { recursive: true });
+      await writeFile(join(src, "agent.ts"), "export class InfluenceAgent {}");
+      await writeFile(join(schemas, "vote.ts"), "export const vote = 1");
+      const before = await computePromptThreadWorkerActionSchemaHash(root);
+      await writeFile(join(schemas, "vote.test.ts"), "test()");
+      await writeFile(join(src, "agent/README.md"), "Documentation");
+      expect(await computePromptThreadWorkerActionSchemaHash(root)).toBe(before);
+      await writeFile(join(schemas, "vote.ts"), "export const vote = 2");
+      expect(await computePromptThreadWorkerActionSchemaHash(root)).not.toBe(before);
+      expect(await listInfluenceAgentSources(root)).toEqual([
+        "packages/engine/src/agent.ts",
+        "packages/engine/src/agent/schemas/vote.ts",
+      ]);
+    } finally {
+      await rm(root, { recursive: true, force: true });
     }
   });
 

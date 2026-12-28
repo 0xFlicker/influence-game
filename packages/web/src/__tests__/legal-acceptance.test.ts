@@ -19,10 +19,6 @@ const providersSource = readFileSync(
   join(import.meta.dir, "../app/providers.tsx"),
   "utf8",
 );
-const apiSource = readFileSync(
-  join(import.meta.dir, "../lib/api.ts"),
-  "utf8",
-);
 const webDockerfile = readFileSync(
   join(import.meta.dir, "../../../../Dockerfile.web"),
   "utf8",
@@ -72,15 +68,14 @@ describe("current legal acceptance", () => {
     expect(promptSource).toContain("Sign out");
   });
 
-  it("posts explicit acceptance instead of trusting presentation state", () => {
-    expect(apiSource).toContain('"/api/auth/legal-acceptance"');
-    expect(apiSource).toContain("setAuthToken(session.token)");
-    expect(apiSource).toContain('termsVersion: "2026-11-12"');
-    expect(apiSource).toContain('privacyVersion: "2026-12-11"');
-    expect(apiSource).toContain("process.env.NEXT_PUBLIC_GIT_SHA");
+  it("binds the presented terms and privacy versions to the deployed build", () => {
+    expect(PRESENTED_LEGAL_ACCEPTANCE).toEqual({
+      acceptTerms: true,
+      termsVersion: "2026-11-12",
+      privacyVersion: "2026-12-11",
+      deploymentSha: process.env.NEXT_PUBLIC_GIT_SHA ?? "unknown",
+    });
     expect(webDockerfile).toContain("ENV NEXT_PUBLIC_GIT_SHA=${GIT_SHA}");
-    expect(apiSource).toContain("JSON.stringify(PRESENTED_LEGAL_ACCEPTANCE)");
-    expect(apiSource).toContain("setAuthToken(session.token)");
   });
 
   it("keeps browser-presented legal versions aligned with API enforcement", () => {

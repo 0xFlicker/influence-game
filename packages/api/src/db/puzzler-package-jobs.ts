@@ -1,6 +1,6 @@
 import { sql } from "drizzle-orm";
 import { check, index, pgTable, text, timestamp, uniqueIndex } from "drizzle-orm/pg-core";
-import { users } from "./schema";
+import { users } from "./schema/accounts.js";
 import { competitionVersions, puzzlerMatches } from "./puzzler-schema";
 import { payloadChecks, payloadColumn } from "./payload-column";
 

@@ -24,7 +24,6 @@ import {
   logoutInfluenceSession,
   setAuthRefreshHint,
   singleFlightRefreshSession,
-  type InfluenceSessionResult,
   type PrivyAuthenticationRequest,
   storeAuthToken,
   type AuthMe,
@@ -38,14 +37,16 @@ import {
   type AuthSessionTransport,
   type ProviderAuthenticationAttempt,
 } from "@/lib/auth-session-coordinator";
+import { AUTH_GENERATION_KEY } from "@/lib/api/session";
+import { emitAuthSessionEvent, subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import { isLayeredAuthE2EAdapterEnabled } from "@/lib/e2e-layered-auth";
 import { observeAuthSession } from "@/lib/auth-switch-coordination";
 import { unsubscribeCurrentBrowserPush } from "@/lib/browser-notifications";
 import { currentPrivyProof } from "@/lib/privy-proof";
 import type { DecodedSessionTokenClaims } from "@/lib/session-token";
 
-const AUTH_GENERATION_KEY = "influence_auth_generation";
 const AUTH_BROADCAST_KEY = "influence_auth_broadcast";
+const PROVIDER_ATTEMPT_KEY = "influence_auth_provider_attempt";
 const AUTH_CHANNEL = "influence_auth";
 
 /**
@@ -179,6 +180,14 @@ function createBrowserPersistence(): AuthSessionPersistence {
       if (typeof window === "undefined") return;
       localStorage.setItem(AUTH_GENERATION_KEY, generation);
     },
+    getProviderAttempt: () => typeof window === "undefined"
+      ? null
+      : localStorage.getItem(PROVIDER_ATTEMPT_KEY),
+    setProviderAttempt: (attempt) => {
+      if (typeof window === "undefined") return;
+      if (attempt === null) localStorage.removeItem(PROVIDER_ATTEMPT_KEY);
+      else localStorage.setItem(PROVIDER_ATTEMPT_KEY, attempt);
+    },
     hasRefreshHint: hasAuthRefreshHint,
     setRefreshHint: setAuthRefreshHint,
     clearRefreshHint: clearAuthRefreshHint,
@@ -192,7 +201,7 @@ function parseRemoteMessage(value: unknown): AuthSessionRemoteMessage | null {
     typeof message.generation !== "string"
     || typeof message.sourceId !== "string"
     || (
-      message.transition !== "attempt"
+      message.transition !== "signed-in"
       && message.transition !== "logout"
       && message.transition !== "expired"
       && message.transition !== "refreshed"
@@ -251,12 +260,8 @@ function createBrowserTransport(): AuthSessionTransport {
 }
 
 function emitAuthEvent(event: AuthSessionEvent): void {
-  if (typeof window === "undefined") return;
-  window.dispatchEvent(
-    new CustomEvent(event, {
-      detail: event === "auth:expired" ? { coordinated: true } : undefined,
-    }),
-  );
+  if (event === "auth:expired") emitAuthSessionEvent(event, { coordinated: true });
+  else emitAuthSessionEvent(event);
 }
 
 export function InfluenceAuthProvider({
@@ -516,36 +521,26 @@ export function InfluenceAuthProvider({
       setSnapshot(nextSnapshot);
       setTokenClaims(coordinator.getTokenClaims());
     });
+    const unsubscribeEvents = subscribeAuthSessionEvents({
+      "auth:expired": ({ detail }) => {
+        if (!detail?.coordinated) void coordinator.expire();
+      },
+      "auth:session-ready": () => {
+        if (!coordinator.getSnapshot().authenticated && getAuthToken()) {
+          void coordinator.bootstrap();
+        }
+      },
+      "auth:session-refreshed": ({ detail }) => {
+        if (!detail?.token || !detail.user) return;
+        coordinator.applyRefreshedSession({
+          token: detail.token,
+          account: normalizeSessionAccount(detail.user),
+        });
+      },
+    });
     void coordinator.bootstrap();
-
-    const handleExpired = (event: Event) => {
-      const detail = (event as CustomEvent<{ coordinated?: boolean }>).detail;
-      if (detail?.coordinated) return;
-      void coordinator.expire();
-    };
-    const handleSessionReady = () => {
-      if (
-        !coordinator.getSnapshot().authenticated
-        && getAuthToken()
-      ) {
-        void coordinator.bootstrap();
-      }
-    };
-    const handleSessionRefreshed = (event: Event) => {
-      const detail = (event as CustomEvent<InfluenceSessionResult>).detail;
-      if (!detail?.token || !detail.user) return;
-      coordinator.applyRefreshedSession({
-        token: detail.token,
-        account: normalizeSessionAccount(detail.user),
-      });
-    };
-    window.addEventListener("auth:expired", handleExpired);
-    window.addEventListener("auth:session-ready", handleSessionReady);
-    window.addEventListener("auth:session-refreshed", handleSessionRefreshed);
     return () => {
-      window.removeEventListener("auth:expired", handleExpired);
-      window.removeEventListener("auth:session-ready", handleSessionReady);
-      window.removeEventListener("auth:session-refreshed", handleSessionRefreshed);
+      unsubscribeEvents();
       unsubscribe();
       coordinator.destroy();
     };
@@ -786,20 +781,16 @@ export function InfluenceAuthProvider({
       openPrivySignIn();
       return;
     }
-    window.dispatchEvent(new CustomEvent("auth:open-sign-in"));
+    emitAuthSessionEvent("auth:open-sign-in");
   }, [managedAuthEnabled, openPrivySignIn]);
 
   const openCreateAccount = useCallback(() => {
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("auth:open-create-account"));
-    }
+    emitAuthSessionEvent("auth:open-create-account");
   }, []);
 
   const logout = useCallback(async () => {
     setLoggingOutCount((count) => count + 1);
-    if (typeof window !== "undefined") {
-      window.dispatchEvent(new CustomEvent("auth:logout-started"));
-    }
+    emitAuthSessionEvent("auth:logout-started");
     try {
       pendingPrivyProofResolution.current?.(null);
       pendingPrivyProofResolution.current = null;
@@ -999,3 +990,4 @@ export function useAuth(): InfluenceAuthState {
 }
 
 export { AUTH_GENERATION_KEY };
+export { useSessionReady } from "./use-session-ready";

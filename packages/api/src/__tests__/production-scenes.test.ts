@@ -4,13 +4,13 @@ import { eq } from "drizzle-orm";
 import {drizzle} from "drizzle-orm/postgres-js";
 import { werewolfResultsFixture } from "@influence/engine/fixtures/werewolf-results";
 import { planVisualScene } from "@influence/engine/visual-scene-plan";
-import { schema, type DrizzleDB } from "../db/index.js";
+import { schema, type DrizzleConnection } from "../db/index.js";
 import { setupTestDB } from "./test-utils.js";
 import { readProductionScene, readProductionScenes } from "../services/production-scenes.js";
 import {readProductionRecovery} from "../services/production-recovery.js";
 import { sha256StableJson } from "../services/stable-hash.js";
 
-let db: DrizzleDB;
+let db: DrizzleConnection;
 beforeEach(async () => { db = await setupTestDB(); });
 
 test("game recovery receipts are bounded and omit scene evidence, image bytes and request prompts",async () => {

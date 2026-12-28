@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, waitFor } from "@testing-library/react
 import { useState } from "react";
 import { Window } from "happy-dom";
 import { AgentForm } from "../app/dashboard/agents/agent-form";
-import { readPendingPostAuthAction } from "../app/dashboard/agents/agent-editor-storage";
+import { agentEditorDraftKey, readPendingPostAuthAction } from "../app/dashboard/agents/agent-editor-storage";
 import { writeCampaignIdea } from "../components/campaigns/season-one-entry";
 import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
 import { RuntimeConfigProvider } from "../lib/runtime-config";
@@ -15,7 +15,7 @@ let dom: Window;
 let signupCalls: number;
 let paths: string[];
 let postBodies: Record<string, unknown>[];
-let signIn: () => void;
+let signIn: (accountId?: string | null) => void;
 const draftKey = "influence:agent-editor:4:anonymous:create:manage:none";
 const character = { name: "Mira Vale", personaKey: "diplomat", gender: "female", personality: "A warm diplomat who keeps receipts.",
   backstory: "An exiled ambassador.", strategyStyle: "Build trust.", performanceInstructions: "Quiet gestures.", visualDesign: "Blue coat.", werewolfStrategyStyle: "Test claims as village; bluff consistently as wolf.", introQuips: ["One", "Two", "Three"] };
@@ -54,14 +54,24 @@ afterEach(async () => {
   dom.close(); globalThis.fetch = originalFetch;
   for (const key of globalKeys) { const descriptor = saved.get(key); if (descriptor) Object.defineProperty(globalThis, key, descriptor); else Reflect.deleteProperty(globalThis, key); }
 });
-function mount(ideaRequest?: string, options?: { turnstileSiteKey?: string; initialAuthenticated?: boolean }) {
+function mount(ideaRequest?: string, options?: {
+  turnstileSiteKey?: string;
+  initialAuthenticated?: boolean;
+  initialAccountId?: string | null;
+}) {
   function Harness() {
     const [authenticated, setAuthenticated] = useState(options?.initialAuthenticated ?? false);
-    signIn = () => { dom.localStorage.setItem("influence_session", "test-session"); setAuthenticated(true); };
+    const [accountId, setAccountId] = useState(options?.initialAccountId === undefined ? "new-account" : options.initialAccountId);
+    signIn = (nextAccount = "new-account") => {
+      if (nextAccount) dom.localStorage.setItem("influence_session", "test-session");
+      else dom.localStorage.removeItem("influence_session");
+      setAccountId(nextAccount);
+      setAuthenticated(Boolean(nextAccount));
+    };
     const auth = {
       ready: true,
       authenticated,
-      account: authenticated ? { id: "new-account" } : null,
+      account: authenticated && accountId ? { id: accountId } : null,
       openCreateAccount: () => { signupCalls++; },
       beginAuthenticationAttempt: () => ({ generation: "test-attempt" }),
       cancelAuthenticationAttempt: () => {},
@@ -93,7 +103,7 @@ function mount(ideaRequest?: string, options?: { turnstileSiteKey?: string; init
   return render(<Harness />);
 }
 
-test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel visual brief + warm signup, and sign-in preserves new creation over stale account draft", async () => {
+test.each([false, true])("public creation and visual signup preserve the new character over a stale account draft (retry image activity=%s)", async (retryActivity) => {
   const staleRemoteDraft = {
     version: "22222222-2222-4222-8222-222222222222:1",
     document: {
@@ -104,9 +114,15 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
       current: { name: "Old Stale Draft", backstory: "Old.", personality: "Stale.", strategyStyle: "", werewolfStrategyStyle: "", performanceInstructions: "", gender: "male", fullBodyReferenceUrl: null },
     },
   };
+  const activity = Promise.withResolvers<Response>();
+  let firstCheck = retryActivity;
   const baseFetch = globalThis.fetch;
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
+    if (firstCheck && path.endsWith("/agent-profiles/generations")) {
+      firstCheck = false;
+      return activity.promise;
+    }
     if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
       return Response.json(staleRemoteDraft);
     }
@@ -134,12 +150,109 @@ test("arrival stays public; Act I builds soul, Act II pre-pass fires parallel vi
   // Existing-account sign-in preserves Mira Vale (never restores "Old Stale Draft") and transitions directly onto the stage reveal!
   await act(async () => signIn());
   await waitFor(() => expect(view.queryByText("Bring Mira Vale into The House")).toBeNull());
+  if (retryActivity) {
+    expect(readPendingPostAuthAction("create:manage:none")?.kind).toBe("visual_reveal");
+    expect(paths.some((path) => path.startsWith("POST") && path.includes("visual-reference"))).toBe(false);
+    await act(async () => activity.reject(new TypeError("Disconnected")));
+    expect(view.getByText("Couldn’t load image requests.")).toBeTruthy();
+    await act(async () => fireEvent.click(view.getByRole("button", { name: "Retry" })));
+  }
   const stage = view.getByRole("region", { name: "Revealing Mira Vale" });
   expect(stage.getAttribute("data-contestant-reveal-stage")).toBe("true");
   expect(stage.getAttribute("data-reveal-phase")).toBe("approach");
   expect(view.getByText(/Entering The House with Mira Vale/)).toBeTruthy();
   expect(view.queryByText("Old Stale Draft")).toBeNull();
   expect(view.queryByText("A local draft is available.")).toBeNull();
+  const accountKey = agentEditorDraftKey("new-account", "create:manage:none");
+  await waitFor(() => expect(dom.sessionStorage.getItem(`${accountKey}:visual-reference`)).toBeTruthy());
+  expect(dom.sessionStorage.getItem(`${draftKey}:visual-reference`)).toBeNull();
+});
+
+test.each(["other-account", null])("sign-in moves the live preview into the first account and hides it on an account change (%s)", async (nextOwner) => {
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/creation-turn")) {
+      return Response.json({
+        action: "update_character",
+        reply: "Updated the name.",
+        updatedFields: ["name"],
+        profile: { ...character, name: "Private Name" },
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  const view = mount();
+  const send = async (message: string) => {
+    const input = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.input(input, { target: { value: message } });
+    await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  };
+  await send("A public diplomat");
+  await waitFor(() => expect(dom.sessionStorage.getItem(draftKey)).toBeTruthy(), { timeout: 3000 });
+  const original = JSON.parse(dom.sessionStorage.getItem(draftKey)!);
+  await act(async () => signIn());
+  await send("Change her name privately");
+  const key = agentEditorDraftKey("new-account", "create:manage:none");
+  await waitFor(() => expect(dom.sessionStorage.getItem(key)).toContain("Private Name"), { timeout: 3000 });
+  expect(JSON.parse(dom.sessionStorage.getItem(key)!).creationRequestId).toBe(original.creationRequestId);
+  expect(dom.sessionStorage.getItem(draftKey)).toBeNull();
+  await act(async () => signIn(nextOwner));
+  expect(view.getByText("Your account changed.")).toBeTruthy();
+  expect(view.queryByLabelText("Message the character assistant")).toBeNull();
+  expect(view.container.textContent).not.toContain("Private Name");
+  expect(dom.sessionStorage.getItem(key)).toContain("Private Name");
+  expect(dom.sessionStorage.getItem(draftKey)).toBeNull();
+  view.unmount();
+
+  const next = mount(undefined, { initialAuthenticated: true, initialAccountId: "other-account" });
+  await waitFor(() => expect(next.getByLabelText("Message the character assistant").hasAttribute("disabled")).toBe(false));
+  expect(next.container.textContent).not.toContain("Private Name");
+  expect(next.container.textContent).toContain("Your character starts here.");
+});
+
+test("an optimistic signed-in session waits for its account before reading a draft", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  mount(undefined, { initialAuthenticated: true, initialAccountId: null });
+  await act(async () => {});
+  expect(paths.filter((path) => path.includes("/drafts/"))).toHaveLength(0);
+  await act(async () => signIn());
+  await waitFor(() => expect(paths.filter((path) => path.includes("/drafts/"))).toHaveLength(1));
+});
+
+test("a late visual brief cannot rewrite the public draft or retire a newer preview", async () => {
+  const brief = Promise.withResolvers<Response>();
+  const accountRead = Promise.withResolvers<Response>();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/anonymous/visual-design")) return brief.promise;
+    if (String(input).includes("/drafts/") && (init?.method ?? "GET") === "GET") {
+      return accountRead.promise;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  const view = mount();
+  const input = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  await waitFor(() => expect(input.disabled).toBe(false));
+  fireEvent.input(input, { target: { value: "A public diplomat" } });
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Send" })));
+  await act(async () => fireEvent.click(view.getByRole("button", { name: "Bring Mira Vale to life" })));
+  const original = dom.sessionStorage.getItem(draftKey)!;
+  const scope = "create:manage:none";
+  await act(async () => signIn());
+  await act(async () => brief.resolve(Response.json({ visualDesign: "Late brief.", db: "warm" })));
+  await waitFor(() => {
+    const continuation = readPendingPostAuthAction(scope);
+    expect(continuation?.kind === "visual_reveal" && continuation.visualDesign).toBe("Late brief.");
+  });
+  expect(dom.sessionStorage.getItem(draftKey)).toBe(original);
+
+  const replacement = JSON.stringify({ ...JSON.parse(original), creationRequestId: crypto.randomUUID() });
+  dom.sessionStorage.setItem(draftKey, replacement);
+  await act(async () => accountRead.resolve(Response.json(null)));
+  const accountKey = agentEditorDraftKey("new-account", scope);
+  await waitFor(() => expect(dom.sessionStorage.getItem(accountKey)).toContain("Late brief."), { timeout: 3000 });
+  expect(dom.sessionStorage.getItem(draftKey)).toBe(replacement);
 });
 
 test("Advanced is visible before a preview and requests an account without spending it", async () => {
@@ -396,15 +509,75 @@ test("delayed handoff closes open Character ideas popover so interactive Turnsti
   await waitFor(() => expect(typeof resolveUsage).toBe("function"));
   fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
   expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+  expect(beforeInteractiveCallback).toBeNull();
 
   await act(async () => {
     resolveUsage(Response.json({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false }));
   });
-  await waitFor(() => expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull());
+  await waitFor(() => expect(typeof beforeInteractiveCallback).toBe("function"));
+  expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
   await act(async () => {
     beforeInteractiveCallback?.();
   });
   expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+});
+
+test("a failed allowance lookup still verifies and sends the queued campaign idea exactly once", async () => {
+  const usage = Promise.withResolvers<Response>();
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/anonymous") && (init?.method ?? "GET") === "GET") {
+      return usage.promise;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  let checks = 0;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(_element: HTMLElement, options: { callback: (token: string) => void }) {
+      checks++;
+      options.callback("raw-token");
+      return "campaign-widget";
+    },
+    remove() {},
+  };
+  writeCampaignIdea("usage-failure", { text: "An observant diplomat", autoStart: true });
+  const view = mount("usage-failure", { turnstileSiteKey: "fixture" });
+  await act(async () => {});
+  expect(checks).toBe(0);
+  await act(async () => usage.resolve(Response.json({ error: "Unavailable" }, { status: 503 })));
+  await waitFor(() => expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Mira Vale"));
+  expect(checks).toBe(1);
+  expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/anonymous/warm",
+    "POST /api/agent-profiles/anonymous",
+  ]);
+  expect(postBodies[1]).toMatchObject({ message: "An observant diplomat", turnstileToken: "hhs1.inline-proof" });
+});
+
+test("signing in cancels a stale visitor lookup and preserves the queued message", async () => {
+  const usage = Promise.withResolvers<Response>();
+  let signal: AbortSignal | null | undefined;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: RequestInfo | URL, init?: RequestInit) => {
+    if (String(input).endsWith("/anonymous") && (init?.method ?? "GET") === "GET") {
+      signal = init?.signal;
+      return usage.promise;
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+  const view = mount(undefined, { turnstileSiteKey: "fixture" });
+  await waitFor(() => expect(signal?.aborted).toBe(false));
+  const message = "A diplomat with a secret";
+  fireEvent.input(view.getByLabelText("Message the character assistant"), { target: { value: message } });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
+  await act(async () => signIn());
+  expect(signal?.aborted).toBe(true);
+  await act(async () => usage.resolve(Response.json({ used: true, remaining: 0 })));
+  await waitFor(() => expect(paths.filter(path => path.startsWith("POST"))).toEqual([
+    "POST /api/agent-profiles/creation-turn",
+  ]));
+  expect(postBodies[0]?.message).toBe(message);
+  expect(signupCalls).toBe(0);
 });
 
 test("repeated Turnstile load failures on explicit Send still unlock the composer without deadlocking (F-004)", async () => {
@@ -536,8 +709,7 @@ test("generateAnonymousCharacter preserves Idempotency-Key across response-loss 
   let attempt = 0;
   globalThis.fetch = Object.assign(
     async (_input: string | URL | Request, init?: RequestInit) => {
-      const headers = init?.headers as Record<string, string> | undefined;
-      seenKeys.push(headers?.["Idempotency-Key"] ?? "");
+      seenKeys.push(new Headers(init?.headers).get("Idempotency-Key") ?? "");
       attempt += 1;
       if (attempt === 1) {
         throw new TypeError("Network connection lost after dispatch");

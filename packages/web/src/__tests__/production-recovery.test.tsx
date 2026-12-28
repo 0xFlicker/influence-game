@@ -71,7 +71,10 @@ test("unknown reconciliation retains its draft across navigation and reads the r
   const view=render(ui);fireEvent.input(view.getByLabelText("Reconciliation evidence"),{target:{value:"Provider confirmed no charge"}});fireEvent.input(view.getByLabelText("Confirmed cost in dollars"),{target:{value:"0"}});fireEvent.submit(view.getByText("Record reconciliation").closest("form")!);
   await waitFor(()=>expect(view.getByText("Check reconciliation receipt")).not.toBeNull());view.rerender(<p>Another page</p>);view.rerender(ui);
   expect((view.getByLabelText("Reconciliation evidence") as HTMLInputElement).value).toBe("Provider confirmed no charge");expect((view.getByText("Record reconciliation") as HTMLButtonElement).disabled).toBe(true);
-  status="reconciled";fireEvent.click(view.getByText("Check reconciliation receipt"));await waitFor(()=>expect(view.queryByText("Check reconciliation receipt")).toBeNull());expect(posts).toBe(1);
+  status="reconciled";
+  fireEvent.click(view.getByText("Check reconciliation receipt"));
+  await waitFor(() => expect(view.queryAllByText("Check reconciliation receipt").length).toBe(0));
+  expect(posts).toBe(1);
 });
 
 test("a lost Influence resume response is confirmed when the worker already completed the game",async()=>{
@@ -99,7 +102,7 @@ test("a lost Influence resume response is confirmed when the worker already comp
   await waitFor(()=>expect(view.getByText("Resume game")).toBeTruthy());fireEvent.click(view.getByText("Resume game"));
   await waitFor(()=>expect(view.getByText("Check saved recovery request")).toBeTruthy());
   fireEvent.click(view.getByText("Check saved recovery request"));
-  await waitFor(()=>expect(view.queryByText("Check saved recovery request")).toBeNull());
+  await waitFor(() => expect(view.queryAllByText("Check saved recovery request").length).toBe(0));
   expect(view.queryByText("No saved change is recorded. Review the current recovery state before trying again.")).toBeNull();
   expect(view.getByText("Game: completed · Assets: ready")).toBeTruthy();expect(posts).toBe(1);
 },15_000);

@@ -256,6 +256,7 @@ describe("House access landing, onboarding gates, and account switching", () => 
     });
     let storedToken: string | null = "initial-token";
     let storedGeneration = "gen-1";
+    let providerAttempt: string | null = null;
     let generationCounter = 1;
     let remoteListener: ((message: AuthSessionRemoteMessage) => void) | null = null;
     const openSignInEvents: string[] = [];
@@ -267,6 +268,8 @@ describe("House access landing, onboarding gates, and account switching", () => 
         clearToken: () => { storedToken = null; },
         getGeneration: () => storedGeneration,
         setGeneration: (generation) => { storedGeneration = generation; },
+        getProviderAttempt: () => providerAttempt,
+        setProviderAttempt: (value) => { providerAttempt = value; },
       },
       transport: {
         publish: () => undefined,

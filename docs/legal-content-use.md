@@ -4,7 +4,7 @@ The House publishes its current Terms of Use at `/terms` and Privacy Policy at
 `/privacy`. The current accepted versions are owned by
 `packages/api/src/services/legal-acceptance.ts`; changing either legal document
 materially requires matching version changes there and in
-`packages/web/src/lib/api.ts` so every account is prompted again and the client
+`packages/web/src/lib/api/auth.ts` so every account is prompted again and the client
 can prove which text it presented.
 
 Influence is a game by and is operated by False Floor LLC. The legal documents
@@ -86,6 +86,6 @@ The current Terms and Privacy acceptance versions are `2026-11-12`.
 1. Update `/terms` and `/privacy` together when content use changes.
 2. Change the relevant current version constant in
    `packages/api/src/services/legal-acceptance.ts` and the matching presented
-   version in `packages/web/src/lib/api.ts`.
+   version in `packages/web/src/lib/api/auth.ts`.
 3. Update the acceptance prompt when the presentation copy changes.
 4. Add or update route, projection, and UI-gate tests.

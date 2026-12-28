@@ -1,5 +1,6 @@
 "use client";
 
+import { captureSession, subscribeSessionReady } from "@/hooks/use-session-ready";
 import { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter, useSearchParams } from "next/navigation";
@@ -112,19 +113,25 @@ export function DashboardContent() {
 
   const fetchData = useCallback(() => {
     if (!authenticated || !accountId || !getAuthToken()) return;
+    const session = captureSession();
+    if (session.ownerId && session.ownerId !== accountId) return;
     const request = ++dataRequest.current;
+    const isCurrent = () => request === dataRequest.current && session.isCurrent();
     setAgentsError(null);
-    listAgents().then(value => { if (request === dataRequest.current) setAgents(value); }).catch(() => { if (request === dataRequest.current) setAgentsError("Could not load your agents."); }).finally(() => { if (request === dataRequest.current) setAgentsLoading(false); });
+    listAgents()
+      .then(value => { if (isCurrent()) setAgents(value); })
+      .catch(() => { if (isCurrent()) setAgentsError("Could not load your agents."); })
+      .finally(() => { if (isCurrent()) setAgentsLoading(false); });
     getAgentMemoryBadges()
       .then((badges) => {
-        if (request === dataRequest.current) setMemoryBadges(badges);
+        if (isCurrent()) setMemoryBadges(badges);
       })
       .catch(() => {
-        if (request === dataRequest.current) setMemoryBadges({});
+        if (isCurrent()) setMemoryBadges({});
       });
     getUserBillingWallet()
       .then((summary) => {
-        if (request === dataRequest.current) {
+        if (isCurrent()) {
           setWalletSummary({
             ownerId: accountId,
             displayTotalCredits: resolveWalletDisplayBalances(summary.wallet).totalCredits,
@@ -134,7 +141,7 @@ export function DashboardContent() {
         }
       })
       .catch(() => {
-        if (request === dataRequest.current) setWalletSummary(null);
+        if (isCurrent()) setWalletSummary(null);
       });
   }, [accountId, authenticated]);
   const reloadHistoryRef = useRef(history.reload);
@@ -142,17 +149,27 @@ export function DashboardContent() {
     reloadHistoryRef.current = history.reload;
   }, [history.reload]);
   useEffect(() => {
-    const initial = window.setTimeout(() => { setAgents([]); setWalletSummary(null); setUpgradeTargetState(null); setAgentsLoading(true); setDataOwner(accountId ?? null); fetchData(); }, 0);
+    let firstRead = true;
+    const unsubscribeAuth = subscribeSessionReady(() => {
+      if (firstRead) {
+        firstRead = false;
+        setAgents([]);
+        setMemoryBadges({});
+        setWalletSummary(null);
+        setUpgradeTargetState(null);
+        setAgentsLoading(true);
+        setDataOwner(accountId ?? null);
+      }
+      fetchData();
+    }, { ownerId: accountId, initial: true });
     const onUpgradeChanged = () => {
       fetchData();
       reloadHistoryRef.current();
     };
-    window.addEventListener("auth:session-ready", fetchData);
     window.addEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onUpgradeChanged);
     return () => {
       invalidateDataRequest();
-      window.clearTimeout(initial);
-      window.removeEventListener("auth:session-ready", fetchData);
+      unsubscribeAuth();
       window.removeEventListener(HOUSE_PRODUCTION_UPGRADE_CHANGED_EVENT, onUpgradeChanged);
     };
   }, [accountId, fetchData, invalidateDataRequest]);

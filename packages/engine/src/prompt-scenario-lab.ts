@@ -468,7 +468,6 @@ export async function runPromptScenario(scenario: PromptScenario): Promise<Promp
     makeReplayOpenAIStub(requests, scenario.action),
     scenario.model,
     undefined,
-    undefined,
     { privateTraceSink: (trace) => { traces.push(trace); } },
   );
   agent.onGameStart(scenario.phaseContext.gameId, scenario.fullRoster.map((player) => ({ ...player })));
@@ -575,7 +574,6 @@ export async function runPromptScenarioChain(
     scenario.actor.personality,
     makeChainReplayOpenAIStub(providerRequests, providerSteps),
     scenario.model,
-    undefined,
     undefined,
     { privateTraceSink: (trace) => { decisionTraces.push(trace); } },
   );

@@ -168,15 +168,15 @@ For `--flex` simulations, the batch summary also aggregates the effective OpenAI
 
 ## Architecture / Data Flow
 
-`callTool<T>(...)` (in `agent.ts`) is the single source of truth:
+[InfluenceAgent](../packages/engine/src/agent.ts) creates a fresh
+[DecisionTurn](../packages/engine/src/agent/turn.ts) per action. The turn builds
+seat-scoped messages and binds the candidate to its context. The
+[provider coordinator](../packages/engine/src/agent/provider.ts) runs the exact
+response schema and semantic decoder inside the provider attempt. For a live
+response, it records usage and attaches available reasoning before emitting the
+[private trace](../packages/engine/src/agent/private-trace.ts). Journal recovery
+uses the accepted value and attempt identity without dispatching again.
 
-- It always augments the returned object with `reasoningContext` via clean intersection:
-  ```ts
-  const args = JSON.parse(...) as T & { reasoningContext?: string };
-  args.reasoningContext = reasoningContext;
-  // (same pattern for parsedContent, jsonFallback, and mismatch paths)
-  ```
-- Never use `as any`.
 - Hosted OpenAI calls with `openAIReasoningSummary` enabled use the Responses API with JSON Schema output. The returned simulation/debug object gets a labeled `OpenAI reasoning summary (...)` display string when the provider supplies one; private traces keep the structured `providerReasoningSummary` payload separate from raw `reasoningContext`.
 - Every player and House provider request starts with the same concise game-context contract: Influence is a fictional, text-only social-strategy competition among AI characters, and targeting, elimination, survival, and format names refer only to voting and removal from the competition. Persona copy should express game risk and social consequences directly instead of using physical-harm metaphors. This context is truthful request framing, not a retry or bypass mechanism; a provider `invalid_prompt` rejection remains a failed request.
 
@@ -634,13 +634,10 @@ Hosted OpenAI reasoning summaries are an official Responses API summary path, no
 
 ## Recommended Patterns
 
-**Legacy/classic threading from callTool through a decision method (`getCouncilVote` example):**
-
-```ts
-const result = await this.callTool<{ thinking?: string; eliminate: string; reasoningContext?: string }>(...);
-...
-return { target, thinking: result.thinking, reasoningContext: result.reasoningContext };
-```
+The [classic Council vote](../packages/engine/src/agent/decisions/power.ts)
+uses `turn.decide` with the eligible candidates and the `eliminate` field decoder.
+It returns the decoded target alongside thinking, reasoning context and
+`turn.metadata(result)`. Only the accepted action changes game state.
 
 **Logging a legacy/classic observable action (Power phase):**
 
@@ -763,9 +760,9 @@ Update simulation batch notes (the dated `.md` next to `results.json` etc.) with
 - `packages/engine/src/simulate.ts` — chatty entry point, `formatEntry`, and JSONL artifact writers.
 - `packages/engine/src/canonical-events.ts`, `canonical-event-log.ts`, `game-projection.ts` — accepted-domain-event envelope, append log, and replay reducer.
 - `packages/engine/src/game-mcp/` — local read-only MCP/query server over simulation event logs.
-- `packages/engine/src/agent.ts` — `callTool` and the decision methods.
+- [Influence agent guide](../packages/engine/src/agent/README.md) — phase decisions, schemas, provider calls and trace ownership.
 - `packages/engine/src/transcript-logger.ts` and `game-runner.types.ts` — the transcript and agent-turn data models.
-- `CONCEPTS.md` — project vocabulary for `TranscriptEntry`, `Recall Plan`, `reasoningContext`, `chatty` mode, House-authored narrative beats, the private narrative notebook, long-form summaries, and the `callTool` reasoning augmentation.
+- `CONCEPTS.md` — project vocabulary for `TranscriptEntry`, `Recall Plan`, `reasoningContext`, `chatty` mode, House-authored narrative beats, the private narrative notebook, long-form summaries, and decision reasoning evidence.
 - `packages/engine/src/context-recall-plan.ts`, `prompt-reuse.ts` (`RecallPlanReceiptAggregate`) — pure compiler, structural receipts, and safe simulation aggregate.
 - `feat/inf-228-mingle-hardening` branch context: this observability work was driven by the need to debug and enjoy the new Mingle room system + the full decision loop down to 4 players.
 
@@ -943,9 +940,12 @@ House MC prompts include every player’s frozen game gender on every beat, incl
 
 New API gameplay provider attempts store image bytes once in private binary payload storage.
 Prepared requests, captured HTTP evidence and frozen Visual Mode contexts retain
-`influence-image:<sha256>:<byteLength>:<mediaType>` references. The provider receives a
-fresh signed HTTPS GET URL for each attempt; URLs last 15 minutes and are replaced by
-stable references in evidence. S3 signing credentials are redacted even when echoed.
+`influence-image:<sha256>:<byteLength>:<mediaType>` references. When AWS S3 accepts a
+new checksummed image PUT, the uploading attempt can sign that exact image without
+reading it back. Saved references and conditional-write collisions still require
+metadata checks. The provider receives a fresh signed HTTPS GET URL for each attempt.
+URLs last 15 minutes and are replaced by stable references in evidence. S3 signing
+credentials are redacted even when echoed.
 Native reasoning (including opaque encrypted reasoning) is retained unchanged.
 
 Generation defaults to 300 seconds through `INFLUENCE_LLM_REQUEST_TIMEOUT_MS` (maximum

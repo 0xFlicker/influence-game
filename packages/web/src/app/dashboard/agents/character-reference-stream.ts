@@ -1,10 +1,5 @@
-import {
-  ApiError,
-  apiFetch,
-  getAuthToken,
-  refreshInfluenceSession,
-  resolveApiUrl,
-} from "@/lib/api";
+import { ApiError, apiFetch, getAuthToken } from "@/lib/api";
+import { getAuthGeneration, sameSessionSubject } from "@/lib/api/session";
 
 export interface CharacterReferenceJobSnapshot<TResult> {
   status: string;
@@ -24,18 +19,18 @@ export function isTerminalReferenceStatus(status: string): boolean {
   return TERMINAL_STATUSES.has(status);
 }
 
-function isAbortError(error: unknown): boolean {
-  return (
-    (error instanceof DOMException && error.name === "AbortError") ||
-    (error instanceof Error && error.name === "AbortError")
-  );
-}
-
 function isConnectionLostError(error: unknown): boolean {
   if (error instanceof ApiError) {
     return error.status === 0 || error.status === 502 || error.status === 503 || error.status === 504;
   }
   return error instanceof TypeError || (error instanceof Error && error.name === "TimeoutError");
+}
+
+function closeStream(source: Pick<ReadableStream, "cancel">, signal: AbortSignal): void {
+  // Disconnecting is best effort. A close failure must not replay an accepted terminal frame.
+  void source.cancel().catch(() => {
+    if (!signal.aborted) console.warn("[CharacterReference] Could not close the status stream");
+  });
 }
 
 function parseSseBlock(block: string): { event: string; data: string } | null {
@@ -94,49 +89,49 @@ export async function observeCharacterReferenceJob<TResult>(options: {
     pollIntervalMs = FALLBACK_POLL_MS,
   } = options;
 
+  const path = `/api/agent-profiles/visual-references/${encodeURIComponent(requestId)}`;
+  const generation = getAuthGeneration();
+  const owner = getAuthToken();
+  // Reconnects and polling span multiple requests. Keep them on the original editor's account.
+  const active = () => !signal?.aborted && isCurrent()
+    && generation === getAuthGeneration() && sameSessionSubject(owner, getAuthToken());
   let useSse = typeof ReadableStream !== "undefined" && typeof TextDecoder !== "undefined";
   let sseFailures = 0;
   let pollFailures = 0;
-  let refreshedAuth = false;
 
   while (Date.now() < deadlineMs) {
-    if (signal?.aborted || !isCurrent()) return null;
+    if (!active()) return null;
 
     if (useSse) {
       const remaining = Math.max(1_000, deadlineMs - Date.now());
       const streamSignal = signal
         ? AbortSignal.any([signal, AbortSignal.timeout(Math.min(SSE_STREAM_TIMEOUT_MS, remaining))])
         : AbortSignal.timeout(Math.min(SSE_STREAM_TIMEOUT_MS, remaining));
-      const token = getAuthToken();
-      const headers: Record<string, string> = { Accept: "text/event-stream" };
-      if (token) headers.Authorization = `Bearer ${token}`;
-
       try {
-        const response = await fetch(
-          resolveApiUrl(
-            `/api/agent-profiles/visual-references/${encodeURIComponent(requestId)}/events`,
-          ),
+        // The browser transport handles auth, refresh and database wakes.
+        // Return the response intact so the SSE reader owns its body.
+        const response = await apiFetch(
+          `${path}/events`,
           {
             method: "GET",
-            headers,
+            headers: { Accept: "text/event-stream" },
             credentials: "include",
             signal: streamSignal,
           },
+          async response => response,
         );
-        if (signal?.aborted || !isCurrent()) return null;
-
-        if (response.status === 401 && !refreshedAuth) {
-          refreshedAuth = true;
-          const refreshed = await refreshInfluenceSession({ signal });
-          if (refreshed?.token) continue;
+        if (!active()) {
+          if (response.body) closeStream(response.body, streamSignal);
+          return null;
         }
 
         const contentType = response.headers.get("content-type")?.toLowerCase() ?? "";
-        if (!response.ok || !contentType.includes("text/event-stream") || !response.body) {
+        if (!contentType.includes("text/event-stream") || !response.body) {
           // Proxy or test harness does not serve SSE; fall back cleanly to GET polling.
           useSse = false;
-          if (response.ok && contentType.includes("application/json")) {
+          if (contentType.includes("application/json")) {
             const snapshot = (await response.json()) as CharacterReferenceJobSnapshot<TResult>;
+            if (!active()) return null;
             if (snapshot && typeof snapshot.status === "string") {
               onSnapshot(snapshot);
               if (isTerminalReferenceStatus(snapshot.status)) {
@@ -144,6 +139,8 @@ export async function observeCharacterReferenceJob<TResult>(options: {
               }
               await sleepWithSignal(pollIntervalMs, signal);
             }
+          } else if (response.body) {
+            closeStream(response.body, streamSignal);
           }
           continue;
         }
@@ -157,12 +154,13 @@ export async function observeCharacterReferenceJob<TResult>(options: {
         try {
           for (;;) {
             const { done, value } = await reader.read();
-            if (signal?.aborted || !isCurrent()) return null;
+            if (!active()) return null;
             if (done) break;
             buffer += decoder.decode(value, { stream: true });
             const blocks = buffer.split(/\r?\n\r?\n/);
             buffer = blocks.pop() ?? "";
             for (const block of blocks) {
+              if (!active()) return null;
               const parsed = parseSseBlock(block);
               if (!parsed) continue;
               if (parsed.event === "reconnect") {
@@ -203,7 +201,7 @@ export async function observeCharacterReferenceJob<TResult>(options: {
             }
           }
         } finally {
-          void reader.cancel().catch(() => {});
+          closeStream(reader, streamSignal);
         }
 
         if (shouldReconnect) continue;
@@ -215,8 +213,12 @@ export async function observeCharacterReferenceJob<TResult>(options: {
         await sleepWithSignal(250, signal);
         continue;
       } catch (error) {
-        if (signal?.aborted || !isCurrent()) return null;
-        if (isAbortError(error) && signal?.aborted) return null;
+        if (!active()) return null;
+        if (error instanceof ApiError) {
+          if (error.status === 401 || error.status === 403) throw error;
+          useSse = false;
+          continue;
+        }
         if (++sseFailures >= 2) {
           useSse = false;
         } else {
@@ -230,14 +232,14 @@ export async function observeCharacterReferenceJob<TResult>(options: {
     // Fallback: fast 500ms GET polling
     try {
       const job = await apiFetch<CharacterReferenceJobSnapshot<TResult>>(
-        `/api/agent-profiles/visual-references/${encodeURIComponent(requestId)}`,
+        path,
         {
           signal: signal
             ? AbortSignal.any([signal, AbortSignal.timeout(5_000)])
             : AbortSignal.timeout(5_000),
         },
       );
-      if (signal?.aborted || !isCurrent()) return null;
+      if (!active()) return null;
       pollFailures = 0;
       onConnectionChecking?.(false);
       onSnapshot(job);
@@ -246,7 +248,7 @@ export async function observeCharacterReferenceJob<TResult>(options: {
       }
       await sleepWithSignal(pollIntervalMs, signal);
     } catch (error) {
-      if (signal?.aborted || !isCurrent()) return null;
+      if (!active()) return null;
       if (!isConnectionLostError(error)) throw error;
       onConnectionChecking?.(true);
       if (++pollFailures >= 4) {
@@ -256,6 +258,6 @@ export async function observeCharacterReferenceJob<TResult>(options: {
     }
   }
 
-  if (signal?.aborted || !isCurrent()) return null;
+  if (!active()) return null;
   throw new ApiError(503, "Image status unavailable", "artwork_status_unknown");
 }

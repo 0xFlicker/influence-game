@@ -67,7 +67,12 @@ test("Source thinking preserves an MCP review's cut, workspace and source reques
     expect(view.getByText("This review’s pinned source does not include thinking.")).toBeTruthy();
     expect(view.getByRole("button",{name:/My Cut/}).getAttribute("title")).toContain("No speech");
   } finally {
-    cleanup();client.clear();dom.close();globalThis.fetch = originalFetch;
+    cleanup();
+    client.clear();
+    // React's scheduled passive-effect callback still reads window.event after unmount.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    dom.close();
+    globalThis.fetch = originalFetch;
     for (const key of keys) {const descriptor = saved.get(key);if (descriptor) Object.defineProperty(globalThis,key,descriptor);else Reflect.deleteProperty(globalThis,key);}
   }
 });

@@ -57,7 +57,7 @@ for (const value of [
     throw new Error("Accepted replay must not dispatch");
   } });
   const makeAgent = (version: 1 | 2 | 3) => {
-    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", provider, "gpt-5-nano", undefined, undefined,
+    const agent = new InfluenceAgent("atlas-id", "Atlas", "strategic", provider, "gpt-5-nano", undefined,
       { decisionContractVersion: version, providerExecutionHooks: createApiProviderExecutionHooks(db, { gameId, ownerEpoch }) });
     agent.onGameStart(gameId, context.alivePlayers);
     agent.setDurableProviderTurnBinding({ turnId, subcallSlot: 1, semanticCoordinate: semantic });

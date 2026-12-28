@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import Link from "next/link";
 import { useCallback, useContext, useEffect, useId, useRef, useState } from "react";
 import { InfluenceAuthContext } from "@/hooks/use-auth";
@@ -148,10 +149,12 @@ export function ProductionUpgradeModal({
       }
     };
     window.addEventListener("storage", onStorageOrAuthChange);
-    window.addEventListener("auth:session-ready", onStorageOrAuthChange);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:session-ready": onStorageOrAuthChange,
+    });
     return () => {
       window.removeEventListener("storage", onStorageOrAuthChange);
-      window.removeEventListener("auth:session-ready", onStorageOrAuthChange);
+      unsubscribeAuth();
     };
   }, [currentOwnerId, hasOwnerDrift]);
 

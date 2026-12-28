@@ -1944,6 +1944,63 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
     expect(Object.keys(parsed.payload).sort()).toEqual(["art-1", "art-2"]);
   });
 
+  for (const status of ["completed", "waiting"] as const) {
+    test(`a failed ${status} portrait merge read preserves sibling slots and serves live artwork`, async () => {
+      await seedPublicHouseData();
+      const gameId = status === "completed" ? GAME_UUID : WAITING_UUID;
+      const [game] = await db.select().from(schema.games).where(eq(schema.games.id, gameId));
+      const agentId = crypto.randomUUID();
+      await db.insert(schema.agentProfiles).values({
+        id: agentId, userId: "admin-1", name: "Portrait Envoy", personality: "honest",
+        personaKey: "honest", avatarUrl: "/avatars/personas/honest.png",
+      });
+      await db.insert(schema.gamePlayers).values({
+        id: "portrait-player", gameId, agentProfileId: agentId, userId: "admin-1",
+        persona: JSON.stringify({ name: "Portrait Envoy", personality: "honest", personaKey: "honest" }),
+        agentConfig: "{}",
+      });
+      const key = status === "completed"
+        ? PROJECTION_KEYS.completedGameView(game!.slug, "card-portraits")
+        : PROJECTION_KEYS.publicNonCompletedGameCardPortraits(game!.slug);
+      const merge = (target: PublicProjectionStore, slot: string, strictWrite: boolean) => {
+        const add = (existing: Record<string, null>) => ({ ...existing, [slot]: null });
+        const options = { store: target, strictWrite };
+        return status === "completed"
+          ? mergeCompletedGameViewMapProjection(db, game!, "card-portraits", add, options)
+          : mergePublicNonCompletedCardPortraitsProjection(db, game!, add, options);
+      };
+      expect(await merge(store, "cutout:sibling", false)).toBe(true);
+      const before = await store.get(key);
+      let reads = 0;
+      const writes: string[] = [];
+      const failing: PublicProjectionStore = {
+        ...store,
+        async get(target) {
+          // Let the route miss normally, then lose the read under the game lock.
+          if (target === key && ++reads > 1) throw new Error("Portrait map unavailable");
+          return store.get(target);
+        },
+        async put(target, body) {
+          writes.push(target);
+          return store.put(target, body);
+        },
+      };
+      const app = createGameEntryRoutes(db, { store: failing });
+      const response = await app.request(`/api/game-entries/${game!.slug}/card/portrait/portrait-player`);
+      expect(response.status).toBe(200);
+      expect(response.headers.get(PROJECTION_HEADER)).toBe("miss");
+      expect(response.headers.get("Content-Type")).toBe("image/png");
+      expect(reads).toBeGreaterThanOrEqual(2);
+      expect(writes).toEqual([]);
+      expect(await merge(failing, "cutout:new", false)).toBe(false);
+      await expect(merge(failing, "cutout:new", true)).rejects.toThrow("Portrait map unavailable");
+      expect(writes).toEqual([]);
+      expect(await store.get(key)).toEqual(before);
+      expect(await merge(store, "cutout:new", true)).toBe(true);
+      expect(JSON.parse((await store.get(key))!.body).payload).toEqual({ "cutout:sibling": null, "cutout:new": null });
+    });
+  }
+
   test("caches negative card-portrait cutouts (404) with zero DB hits on repeat and purges on agent_profile_updated", async () => {
     await seedPublicHouseData();
     const agentId = "55555555-5555-4555-8555-555555555555";
@@ -6644,7 +6701,7 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       .set({ deletedAt: "2026-12-08T00:00:00.000Z" })
       .where(eq(schema.users.id, visibleOwnerId));
     let persistentSeasonQueryFailures = 0;
-    const alwaysFailSeasonsQueryDb = new Proxy(db, {
+    const rejectSeasonQueries = <T extends Pick<DrizzleDB, "select">>(connection: T) => new Proxy(connection, {
       get(target, prop, receiver) {
         if (prop === "select") {
           return (...args: Parameters<DrizzleDB["select"]>) => {
@@ -6664,6 +6721,17 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
               },
             });
           };
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    // Refresh enumerates inside an advisory-locked transaction. Failure cleanup
+    // can also enumerate on the original connection. Exercise both.
+    const alwaysFailSeasonsQueryDb = new Proxy(rejectSeasonQueries(db), {
+      get(target, prop, receiver) {
+        if (prop === "transaction") {
+          return (run: Parameters<DrizzleDB["transaction"]>[0]) =>
+            target.transaction((tx) => run(rejectSeasonQueries(tx)));
         }
         return Reflect.get(target, prop, receiver);
       },
@@ -7513,20 +7581,18 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       .set({ published: false })
       .where(eq(schema.championshipEvents.id, champId));
 
-    // Refresh fails BEFORE acquiring the "season-bundle" lock (simulating transient listPublicSeasons error),
-    // triggering invalidateStaleKeysAfterFailure which must wait on the "season-bundle" lock.
-    let failFirstSelect = true;
+    // Simulate a connection failure before the first lock. Invalidation must still
+    // wait on the "season-bundle" lock held by the older writer.
+    let failFirstTransaction = true;
     let invalidationEnteredLock = false;
     const failBeforeLockDb = new Proxy(db, {
       get(target, prop, receiver) {
-        if (prop === "select" && failFirstSelect) {
-          failFirstSelect = false;
-          return () => {
-            throw new Error("Simulated pre-lock listPublicSeasons failure");
-          };
-        }
         if (prop === "transaction") {
           return (...args: Parameters<DrizzleDB["transaction"]>) => {
+            if (failFirstTransaction) {
+              failFirstTransaction = false;
+              return Promise.reject(new Error("Simulated pre-lock transaction failure"));
+            }
             invalidationEnteredLock = true;
             return target.transaction(...args);
           };
@@ -7975,24 +8041,22 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
         "portrait:player-1",
       ]);
 
-      // F-007: Transient S3 card-portraits PUT failure during strict worker merge propagates for SQS
-      // retry and NEVER starts the sibling ID-index PUT so no delayed write can outlive the game lock
-      // and resurrect a deleted ID-index after a competing visibility purge.
+      // F-007: the index PUT must finish under the lock before portraits start.
+      // No delayed index write can undo a hide after the worker reports failure.
       const completedIdIndexKey = PROJECTION_KEYS.completedGameIdIndex(gildedGameId);
       await store.delete(completedIdIndexKey);
-      let completedIndexPutCalls = 0;
+      const completedWriteOrder: string[] = [];
       const failingViewPutStore: PublicProjectionStore = {
         backend: "memory",
         get: (key) => store.get(key),
         put: async (key, body) => {
           if (key === PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")) {
+            completedWriteOrder.push("portraits started");
             throw new Error("Simulated transient S3 card-portraits PUT outage");
           }
-          if (key === completedIdIndexKey) {
-            completedIndexPutCalls += 1;
-            await new Promise((r) => setTimeout(r, 40));
-          }
-          return store.put(key, body);
+          const result = await store.put(key, body);
+          if (key === completedIdIndexKey) completedWriteOrder.push("index verified");
+          return result;
         },
         delete: (key) => store.delete(key),
       };
@@ -8004,9 +8068,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       } finally {
         setPublicProjectionStoreForTests(store);
       }
-      await new Promise((r) => setTimeout(r, 60));
-      expect(completedIndexPutCalls).toBe(0);
-      expect(await store.get(completedIdIndexKey)).toBeNull();
+      expect(completedWriteOrder).toEqual(["index verified", "portraits started"]);
+      expect(await store.get(completedIdIndexKey)).not.toBeNull();
       // Preserved slots were not purged on failure.
       expect(
         await store.get(PROJECTION_KEYS.completedGameView("gilded-alibi", "card-portraits")),
@@ -8347,22 +8410,20 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
           joinedAt: "2026-12-08T00:00:02.000Z",
         },
       ]);
-      // F-007 (non-completed merge path): strict portraits PUT failure never starts the waiting
-      // ID-index PUT so no delayed write can outlive the game advisory lock.
+      // F-007 also holds for the waiting-game worker.
       const waitingIdIndexKey = PROJECTION_KEYS.publicNonCompletedGameIdIndex(waitingGameId);
-      let waitingIndexPutCalls = 0;
+      const waitingWriteOrder: string[] = [];
       const failingWaitingPortraitsStore: PublicProjectionStore = {
         backend: "memory",
         get: (key) => store.get(key),
         put: async (key, body) => {
           if (key === PROJECTION_KEYS.publicNonCompletedGameCardPortraits(waitingSlug)) {
+            waitingWriteOrder.push("portraits started");
             throw new Error("Simulated transient S3 waiting portraits PUT outage");
           }
-          if (key === waitingIdIndexKey) {
-            waitingIndexPutCalls += 1;
-            await new Promise((r) => setTimeout(r, 40));
-          }
-          return store.put(key, body);
+          const result = await store.put(key, body);
+          if (key === waitingIdIndexKey) waitingWriteOrder.push("index verified");
+          return result;
         },
         delete: (key) => store.delete(key),
       };
@@ -8383,9 +8444,8 @@ describe("zero-DB S3 public projections across discovery, media, shares, and com
       } finally {
         setPublicProjectionStoreForTests(store);
       }
-      await new Promise((r) => setTimeout(r, 60));
-      expect(waitingIndexPutCalls).toBe(0);
-      expect(await store.get(waitingIdIndexKey)).toBeNull();
+      expect(waitingWriteOrder).toEqual(["index verified", "portraits started"]);
+      expect(await store.get(waitingIdIndexKey)).not.toBeNull();
 
       const waitingOutcome = await executeAsyncJob(db, {
         schema: "house.async-job.v1",

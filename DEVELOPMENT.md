@@ -98,8 +98,8 @@ Two agents work on this codebase with distinct, non-overlapping domains:
 - Fundamental rule enforcement (vote tallying, shield mechanics, elimination logic)
 
 ### Lead Game Designer owns:
-- Personality prompt text inside `agent.ts` (the `getSystemPrompt()` / personality description strings)
-- The default persona cast (`createAgentCast()` configuration)
+- Personality prompt text in [the personality module](packages/engine/src/agent/prompts/personalities.ts)
+- The default [House cast](packages/engine/src/house-personas.ts) used by `createAgentCast()`
 - Simulation analysis and balance reports (stored in `docs/simulations/`)
 - Proposals for new game mechanics and persona archetypes
 - Design documents and player agent flow specs
@@ -112,10 +112,11 @@ Two agents work on this codebase with distinct, non-overlapping domains:
 
 ## Conflict Avoidance
 
-The most common merge conflict source is `agent.ts`. Avoid it:
+Use the [module guide](docs/solutions/architecture-patterns/influence-module-guide.md)
+to find the owner of a change before editing a shared entry point.
 
-1. **Personality prompts** (LGD) live in the `getSystemPrompt()` method and the `personalities` map. Changes there are LGD territory.
-2. **Agent behavior methods** (`getVotes`, `getPowerAction`, LLM call structure) are FE territory.
+1. LGD owns the personality descriptions and hints in [prompts](packages/engine/src/agent/prompts/personalities.ts).
+2. FE owns the [phase decisions](packages/engine/src/agent/decisions/), [provider calls](packages/engine/src/agent/provider.ts) and runner contract.
 3. When in doubt, coordinate in GitHub or in the relevant planning/design doc before editing.
 
 If `types.ts` needs new fields, the FE makes those changes. LGD should never edit `types.ts` directly — instead open an issue describing what new data you need in `PhaseContext` or elsewhere.
@@ -127,7 +128,7 @@ If `types.ts` needs new fields, the FE makes those changes. LGD should never edi
 2. Document the finding in `docs/simulations/YYYY-MM-DD-analysis.md`.
 3. Open a GitHub issue or planning doc describing the proposed change, attach the analysis.
 4. **Changes to the core game loop require board approval** before shipping. The FE will not implement core-loop changes without an approved issue.
-5. Personality prompt changes (in `agent.ts`) and simulation parameter tuning do not require board approval — the LGD can PR those directly.
+5. Personality prompt changes and simulation parameter tuning do not require board approval. The LGD can PR those directly.
 
 ### For FE making engine changes:
 1. Check `docs/simulations/` for any recent LGD analyses that might be affected.
@@ -272,20 +273,16 @@ Rules:
 The LGD owns persona design. The process:
 
 1. LGD writes the personality description, name, and strategic prompt.
-2. LGD tests the persona by temporarily editing `createAgentCast()` in a branch.
+2. LGD tests the persona with a cast fixture in a branch.
 3. LGD posts a simulation result showing the persona's behavior.
-4. FE reviews the `agent.ts` diff and merges if it passes tests.
+4. FE reviews the personality and cast changes and merges if they pass tests.
 
-Persona format in `agent.ts`:
-
-```typescript
-personalities[PersonalityType.NEW_TYPE] = {
-  description: "One sentence summary of this personality.",
-  strategy: "How this agent approaches alliances, votes, and power actions.",
-};
-```
-
-Add the new type to the `AgentPersonality` or equivalent union in `types.ts` — coordinate with FE for that step.
+Coordinate with FE to extend the `Personality` union and its typed prompt maps
+in [personalities.ts](packages/engine/src/agent/prompts/personalities.ts).
+Supply an opening prompt, endgame hints, jury criteria and diary guidance.
+Check [identity assembly](packages/engine/src/agent/prompts/identity.ts) and
+the [House cast](packages/engine/src/house-personas.ts) before running the tests
+in the [agent guide](packages/engine/src/agent/README.md).
 
 ## Simulation Storage
 

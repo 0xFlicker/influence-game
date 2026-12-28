@@ -2,6 +2,8 @@
 
 Use [The House to-do list](../TODO.md) for current work across the product. This file tracks concrete seams, promotion triggers, and validation paths for open refactors and watchlist items.
 
+For the implemented session adapter (W4), Influence decisions (W17), agent editor, database catalog and public read projections, start with the [module guide](solutions/architecture-patterns/influence-module-guide.md).
+
 > **History note (2026-12-27):** Closed historical entries—including `R1`–`R38`, `W2`, `W5`, `W11`, `W13` (retired single-job ECS renderer stacks deleted 2026-12-21; `HouseImageRetention` pruned and deployed via `falsefloor/infra#74` on 2026-12-27), `W18`, the October PostgreSQL-to-S3 storage migration, context-overflow adaptation, shared presentation-time scrubber, account RBAC `address_roles` removal, and PR 163 follow-ups—were pruned from this active queue on December 27, 2026. Their complete closure receipts remain preserved in Git history.
 
 Status legend:
@@ -24,14 +26,6 @@ Status legend:
   1. Confirm the next Friday 17:00 / 18:00 `America/Denver` draw/start executes cleanly in `/house/compute/prod/job-worker` CloudWatch Logs.
   2. Flip the `FreeGameScheduleState` CDK parameter default in `falsefloor/infra` to `ENABLED`.
   3. Execute separately authorized operator Terraform retirement of `terraform-house-crons` (including `/house/crons/PROD_GAME_TOKEN` and `/house/crons/PROD_API_URL`) and revoke the legacy `schedule_free_game` service principal JWT.
-
-### W4. Shared auth-session event adapter
-
-- Status: `ready` (promoted 2026-12-27).
-- Sources: [auth-session-coordinator.ts](../packages/web/src/lib/auth-session-coordinator.ts), [use-auth.ts](../packages/web/src/hooks/use-auth.ts), [api.ts](../packages/web/src/lib/api.ts).
-- Signal: W4 hit its promotion trigger during the December feature wave. Nineteen production web files now manually attach `window.addEventListener("auth:session-ready" | "auth:expired")`—including recent monetization, upgrade, watch-progress, CTA-rail, and Agent Brain surfaces (`production-upgrade-modal.tsx`, `use-can-upgrade-media.ts`, `house-next-action-provider.tsx`, `watch-progress.ts`, `watch-progress-context.tsx`, `agent-memory-notebook.tsx`, `house-access-landing.tsx`)—while `packages/web/src/lib/api.ts` (5,276 lines) still dispatches raw `CustomEvent`s independently of `auth-session-coordinator.ts`. Recent regression fixes (`zero-wake-shell-web.test.tsx` F-017 burst guard, `monetization-review-fixes.test.tsx` owner-drift/stale-balance checks) confirm this duplication causes real stale-state and redundant Aurora-wake bugs.
-- Concrete seam: route `api.ts` token/expiry transitions through `auth-session-coordinator.ts`, expose a single typed subscription/generation hook from `use-auth.ts` (with built-in owner-drift and burst-safe handling), migrate the 19 ad-hoc listeners, and split core auth/wake HTTP transport out of `packages/web/src/lib/api.ts` from domain REST clients.
-- Validation path: existing auth/session, zero-wake shell, watch-tracking, and monetization UI suites pass with zero direct `window.addEventListener("auth:...")` callers left outside the coordinator/adapter boundary.
 
 ### Puzzler legacy renderer and exporter retirement
 
@@ -139,12 +133,6 @@ Status legend:
 - Status: `future`
 - Signal: cue metadata and VTT captions exist while the public player uses native playback and captions only.
 - Promotion trigger: viewers need chapter navigation or a visible transcript for longer trailers.
-
-### W17. Extract format decision surfaces from InfluenceAgent
-
-- Status: `future` (updated 2026-12-27).
-- Signal: Vote Bomb, Majority Elimination, Even Votes, and Restricted History share a sealed-ballot runner, and Two Names shares target-decision helpers, while Format selection, Save or Eliminate, and Safety Bounce still keep distinct code in [agent.ts](../packages/engine/src/agent.ts). More broadly, `agent.ts` has grown to 6,656 lines (`InfluenceAgent` alone is ~4,912 lines), alongside large single files in [agent-form.tsx](../packages/web/src/app/dashboard/agents/agent-form.tsx) (5,320 lines) and [public-read-projections.ts](../packages/api/src/services/public-read-projections.ts) (4,040 lines).
-- Promotion trigger: adding a new Influence format, modifying Agent Brain/continuity hooks in `agent.ts`, or doing feature work inside `agent-form.tsx` / public projections—extract cohesive domain modules opportunistically rather than via a big-bang rewrite.
 
 ### W19. Werewolf open vs. closed / semi-closed role setup visibility
 

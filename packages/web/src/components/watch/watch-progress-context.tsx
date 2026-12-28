@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import {
   createContext,
   useCallback,
@@ -284,17 +285,16 @@ export function WatchProgressProvider({ children }: { children: ReactNode }) {
         }
       }
     };
-    window.addEventListener("auth:session-ready", onAuthChange);
-    window.addEventListener("auth:session-refreshed", onAuthChange);
-    window.addEventListener("auth:session-cleared", onAuthChange);
-    window.addEventListener("auth:expired", onAuthChange);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:session-ready": onAuthChange,
+      "auth:session-refreshed": onAuthChange,
+      "auth:session-cleared": onAuthChange,
+      "auth:expired": onAuthChange,
+    });
 
     return () => {
       unsubStorage();
-      window.removeEventListener("auth:session-ready", onAuthChange);
-      window.removeEventListener("auth:session-refreshed", onAuthChange);
-      window.removeEventListener("auth:session-cleared", onAuthChange);
-      window.removeEventListener("auth:expired", onAuthChange);
+      unsubscribeAuth();
       clearRetryTimers();
       if (batchTimerRef.current !== null) {
         window.clearTimeout(batchTimerRef.current);

@@ -84,8 +84,9 @@ test("early browser listeners and real apiFetch report only while permitted", ()
     const funnel = transmitted.filter(event => event.event === "agent_generation_requested").map(event => event.properties);
     assert.equal(failures[0].attempt_id, funnel[0].attempt_id);
     assert.deepEqual(funnel.map(event => event.api_endpoint), ["/api/agent-profiles/anonymous", "/api/agent-profiles/generate"]);
-    assert.ok(requests[0].init.headers["Idempotency-Key"]);
-    assert.ok(!requests[0].init.headers["X-House-Request-Id"]);
+    const requestHeaders = new Headers(requests[0].init.headers);
+    assert.ok(requestHeaders.get("Idempotency-Key"));
+    assert.ok(!requestHeaders.has("X-House-Request-Id"));
     assert.ok(!JSON.stringify(transmitted.filter(event => event.event === "$exception" || event.event === "api_request_failed")).includes("PRIVATE"));
     const before = transmitted.length;
     consent.saveAnalyticsChoice({ analytics: false, advertising: true });

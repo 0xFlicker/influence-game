@@ -121,9 +121,9 @@ export async function recordDecisionRepair(
 ): Promise<void> {
   if (!ctx.onDecisionRepair) return;
   const round = input.round ?? ctx.gameState.round;
-  const agent = ctx.agents.get(input.actorId) as (IAgent & { model?: string }) | undefined;
+  const agent = ctx.agents.get(input.actorId);
   const actorName = agent?.name ?? ctx.gameState.getPlayerName(input.actorId);
-  const model = input.model ?? (typeof agent?.model === "string" ? agent.model : undefined);
+  const model = input.model ?? agent?.model;
   const seed = input.seed ?? fallbackSeed(
     { gameId: ctx.gameState.gameId, round, phase: input.phase },
     input.actorId,

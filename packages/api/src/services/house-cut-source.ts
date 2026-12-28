@@ -42,6 +42,6 @@ export async function loadHouseCutSourceInTx(
 }
 
 /** Operator CLI source boundary. No provider execution or writes; no hidden/private evidence. */
-export async function loadHouseCutSource(db: DrizzleDB, idOrSlug: string, audience: CutSource["audience"]): Promise<CutSource> {
+export async function loadHouseCutSource(db: Pick<DrizzleDB, "transaction">, idOrSlug: string, audience: CutSource["audience"]): Promise<CutSource> {
   return db.transaction(tx => loadHouseCutSourceInTx(tx, idOrSlug, audience), { isolationLevel: "repeatable read", accessMode: "read only" });
 }

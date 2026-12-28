@@ -47,7 +47,7 @@ function phase(): PhaseContext {
 
 test("Influence vote compacts rendered recall without changing current legal action or strategy state", async () => {
   const p = provider({ message: "Mira.", empower: "Mira", posture: null, tacticalNote: null, beliefUpdates: [] });
-  const agent = new InfluenceAgent("atlas", "Atlas", "strategic", p.adapter, p.runtime.modelId, "Former teacher", undefined, { providerManifest: [p.runtime], personalityPrompt: "Patient and observant", strategyInstructions: "Protect Mira" });
+  const agent = new InfluenceAgent("atlas", "Atlas", "strategic", p.adapter, p.runtime.modelId, "Former teacher", { providerManifest: [p.runtime], personalityPrompt: "Patient and observant", strategyInstructions: "Protect Mira" });
   const context = phase(); agent.onGameStart(context.gameId!, context.alivePlayers);
   const before = agent.getBeliefLedger();
   const result = await agent.getVotes(context);

@@ -1046,6 +1046,8 @@ export interface StrategicReflectionOptions {
 export interface IAgent {
   readonly id: UUID;
   readonly name: string;
+  /** Primary model for decision repair records when the caller has no attempt-specific model. */
+  readonly model?: string;
   readonly gender?: import("./types").AgentGender | null;
   /**
    * Most recent private-decision id minted for this agent in the live run, when

@@ -41,7 +41,7 @@ export async function rejectOptionalAnalytics(page: Page): Promise<void> {
  * when the app boots on the first navigation (no reload needed).
  */
 export async function createAuthenticatedPage(
-  browser: Browser,
+  browser: Pick<Browser, "newPage">,
   jwt: string,
   webUrl: string,
   opts?: { privateKey?: `0x${string}` },

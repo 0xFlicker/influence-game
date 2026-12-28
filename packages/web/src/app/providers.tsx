@@ -1,5 +1,6 @@
 "use client";
 
+import { subscribeAuthSessionEvents } from "@/lib/auth-session-events";
 import { SignupAdmission } from "@/components/signup-admission";
 import { ProductAnalytics } from "@/components/product-analytics";
 import {
@@ -181,10 +182,6 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
   }, [account, authenticated, syncIdentity]);
 
   useEffect(() => {
-    function handleIdentityUpdated(event: Event) {
-      const identity = (event as CustomEvent<AuthenticatedPublicIdentity>).detail;
-      if (identity?.publicId) syncIdentity(identity, true);
-    }
     function handleAgentCreated() {
       if (
         identityRef.current?.publicIdentityOnboarding.state === "deferrable"
@@ -193,10 +190,14 @@ function AuthExperience({ children }: { children: React.ReactNode }) {
         setExplicitDeferrableIdentityOpen(true);
       }
     }
-    window.addEventListener("auth:identity-updated", handleIdentityUpdated);
+    const unsubscribeAuth = subscribeAuthSessionEvents({
+      "auth:identity-updated": ({ detail }) => {
+        if (detail?.publicId) syncIdentity(detail, true);
+      },
+    });
     window.addEventListener("house:agent-created", handleAgentCreated);
     return () => {
-      window.removeEventListener("auth:identity-updated", handleIdentityUpdated);
+      unsubscribeAuth();
       window.removeEventListener("house:agent-created", handleAgentCreated);
     };
   }, [syncIdentity]);

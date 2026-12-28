@@ -56,7 +56,7 @@ describe("owner learning web API", () => {
       "https://api.example.test/api/agent-learning/reviews/review%2Fone/status?agentProfileId=agent%2Fone",
       "https://api.example.test/api/agent-learning/reviews/review%2Fone/apply",
       "https://api.example.test/api/agent-learning/reviews/review%2Fone/resolve",
-      "https://api.example.test/api/agent-profiles/agent/one",
+      "https://api.example.test/api/agent-profiles/agent%2Fone",
     ]);
     expect(JSON.parse(String(requests[4]!.init?.body))).toEqual({
       proposalFingerprint: "sha256:proposal",

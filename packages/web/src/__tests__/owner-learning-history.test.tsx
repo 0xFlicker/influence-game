@@ -57,6 +57,33 @@ afterEach(async () => {
 });
 
 describe("OwnerLearningHistory", () => {
+  test("replaces history on account change and ignores a late result for the first owner", async () => {
+    function token(sub: string, revision: number) {
+      const claims = { sub, revision, exp: Math.floor(Date.now() / 1000) + 3600 };
+      return `header.${Buffer.from(JSON.stringify(claims)).toString("base64url")}.signature`;
+    }
+    const first = Promise.withResolvers<Response>();
+    let calls = 0;
+    globalThis.fetch = Object.assign(async () => {
+      calls++;
+      if (calls === 1) return first.promise;
+      return Response.json({ reviews: [] });
+    }, { preconnect: originalFetch.preconnect });
+    setAuthToken(token("alice", 1));
+    const view = render(<OwnerLearningHistory agentId="agent-1" />);
+    await waitFor(() => expect(calls).toBe(1));
+    await act(async () => { setAuthToken(token("bob", 1)); });
+    await waitFor(() => view.getByTestId("owner-learning-history-empty"));
+    await act(async () => {
+      setAuthToken(token("bob", 2));
+      first.resolve(Response.json({ error: "First owner's error" }, { status: 500 }));
+      await first.promise;
+    });
+    expect(calls).toBe(2);
+    expect(view.getByTestId("owner-learning-history-empty")).toBeTruthy();
+    expect(view.queryByTestId("owner-learning-history-error")).toBeNull();
+  });
+
   test("shows a recoverable error state instead of empty history on failure and reloads on retry", async () => {
     let calls = 0;
     globalThis.fetch = (async () => {

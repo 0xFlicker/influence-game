@@ -55,7 +55,7 @@ export function buildRedactedKernelHealth(
 }
 
 export async function getRedactedKernelHealth(
-  db: DrizzleDB,
+  db: Pick<DrizzleDB, "select">,
   gameId: string,
 ): Promise<RedactedKernelHealth> {
   return (await getRedactedKernelHealthByGameId(db, [gameId])).get(gameId)!;

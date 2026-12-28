@@ -15,8 +15,9 @@ import {
   type ProtocolHandshake,
 } from "@influence/prompt-lab-protocol";
 import { createHash, randomUUID } from "node:crypto";
-import { chmod, readFile, readdir, rename, writeFile } from "node:fs/promises";
-import { dirname, join, relative, resolve } from "node:path";
+import { chmod, readFile, rename, writeFile } from "node:fs/promises";
+import { dirname, join, resolve } from "node:path";
+import { listEngineSources, listInfluenceAgentSources } from "./scripts/engine-sources";
 import {
   runPromptThreadMingleIntentProbe,
   runPromptThreadGeneratedCell,
@@ -256,14 +257,8 @@ const PROMPT_THREAD_WORKER_EXTERNAL_HARNESS_FILES = [
 export async function listPromptThreadWorkerHarnessFiles(
   checkoutRoot = resolve(import.meta.dir, "../../.."),
 ): Promise<string[]> {
-  const engineRoot = join(checkoutRoot, "packages/engine/src");
-  const engineFiles = (await listTypeScriptFiles(engineRoot))
-    .map((path) => relative(checkoutRoot, path))
-    .filter((path) => (
-      !path.includes("/__tests__/")
-      && !path.endsWith(".test.ts")
-      && path !== "packages/engine/src/context-recall-plan.ts"
-    ));
+  const engineFiles = (await listEngineSources(checkoutRoot))
+    .filter((path) => path !== "packages/engine/src/context-recall-plan.ts");
   return [...new Set([
     ...PROMPT_THREAD_WORKER_EXTERNAL_HARNESS_FILES,
     ...engineFiles,
@@ -273,24 +268,18 @@ export async function listPromptThreadWorkerHarnessFiles(
 export async function computePromptThreadWorkerHarnessDigest(
   checkoutRoot = resolve(import.meta.dir, "../../.."),
 ): Promise<string> {
+  return hashWorkerFiles(checkoutRoot, await listPromptThreadWorkerHarnessFiles(checkoutRoot), `bun:${Bun.version}\n`);
+}
+
+async function hashWorkerFiles(checkoutRoot: string, files: string[], prefix = ""): Promise<string> {
   const digest = createHash("sha256");
-  digest.update(`bun:${Bun.version}\n`);
-  for (const relativePath of await listPromptThreadWorkerHarnessFiles(checkoutRoot)) {
+  digest.update(prefix);
+  for (const relativePath of files) {
     digest.update(`${relativePath}\0`);
     digest.update(await readFile(join(checkoutRoot, relativePath)));
     digest.update("\0");
   }
   return `sha256:${digest.digest("hex")}`;
-}
-
-async function listTypeScriptFiles(directory: string): Promise<string[]> {
-  const entries = await readdir(directory, { withFileTypes: true });
-  const files = await Promise.all(entries.map((entry) => {
-    const path = join(directory, entry.name);
-    if (entry.isDirectory()) return listTypeScriptFiles(path);
-    return entry.isFile() && entry.name.endsWith(".ts") ? [path] : [];
-  }));
-  return files.flat();
 }
 
 export async function computePromptThreadWorkerPolicyDigest(
@@ -305,7 +294,7 @@ export async function computePromptThreadWorkerPolicyDigest(
 export async function computePromptThreadWorkerActionSchemaHash(
   checkoutRoot = resolve(import.meta.dir, "../../.."),
 ): Promise<string> {
-  return fileDigest(join(checkoutRoot, "packages/engine/src/agent.ts"));
+  return hashWorkerFiles(checkoutRoot, await listInfluenceAgentSources(checkoutRoot));
 }
 
 function validateWorkerInput(input: PromptThreadWorkerInput): void {

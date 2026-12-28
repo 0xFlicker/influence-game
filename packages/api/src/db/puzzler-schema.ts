@@ -1,6 +1,8 @@
 import { sql } from "drizzle-orm";
 import { bigint, check, foreignKey, index, integer, pgTable, primaryKey, text, timestamp, unique } from "drizzle-orm/pg-core";
-import { games, users, agentProfiles } from "./schema";
+import { users } from "./schema/accounts.js";
+import { agentProfiles } from "./schema/agents.js";
+import { games } from "./schema/games.js";
 import { payloadColumn, payloadChecks } from "./payload-column";
 
 /** Metadata is relational; every package, checkpoint and evidence body is an immutable object. */

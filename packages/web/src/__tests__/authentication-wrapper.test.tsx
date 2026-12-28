@@ -40,10 +40,6 @@ const legalConsentSource = readFileSync(
   join(import.meta.dir, "../components/account-legal-consent.tsx"),
   "utf8",
 );
-const apiSource = readFileSync(
-  join(import.meta.dir, "../lib/api.ts"),
-  "utf8",
-);
 const authHookSource = readFileSync(
   join(import.meta.dir, "../hooks/use-auth.ts"),
   "utf8",
@@ -695,13 +691,10 @@ describe("unified authentication wrapper", () => {
     expect(passwordFlowSource).toContain("linkPrivyAuthentication(");
   });
 
-  it("uses one privacy-safe request reference and preserves Influence session semantics on link 401", () => {
-    expect(apiSource).toContain('"x-correlation-id"');
+  it("shows the privacy-safe request reference for authentication failures", () => {
     expect(passwordFlowSource).toContain("Reference:");
     expect(passwordFlowSource).toContain('href="/privacy#contact"');
     expect(passwordFlowSource).toContain("Back to sign in");
-    expect(apiSource).toContain('providerAuthFetch("/api/auth/managed/link"');
-    expect(apiSource).not.toContain('apiFetch("/api/auth/managed/link"');
   });
 
   it("keeps Privy available outside Clerk form failures", () => {
@@ -771,7 +764,8 @@ describe("unified authentication wrapper", () => {
       });
       Object.defineProperty(globalThis, "fetch", {
         configurable: true,
-        value: async (_input: RequestInfo | URL, init?: RequestInit) => {
+        value: async (input: RequestInfo | URL, init?: RequestInit) => {
+          expect(String(input)).toEndWith("/api/auth/managed/link");
           requestHeaders = init?.headers;
           return new Response(JSON.stringify({
             error: "Wallet reauthentication is required",
@@ -784,10 +778,9 @@ describe("unified authentication wrapper", () => {
         linkManagedAuthentication("clerk-token", undefined, "AUTH-TEST"),
       ).rejects.toBeInstanceOf(ApiError);
       expect(authExpiredEvents).toBe(0);
-      expect(requestHeaders).toMatchObject({
-        Authorization: "Bearer valid-influence-jwt",
-        "x-correlation-id": "AUTH-TEST",
-      });
+      const headers = new Headers(requestHeaders);
+      expect(headers.get("Authorization")).toBe("Bearer valid-influence-jwt");
+      expect(headers.get("x-correlation-id")).toBe("AUTH-TEST");
     } finally {
       Object.defineProperty(globalThis, "fetch", {
         configurable: true,
@@ -876,10 +869,9 @@ describe("unified authentication wrapper", () => {
         "AUTH-REVERSE",
       );
 
-      expect(requestHeaders).toMatchObject({
-        Authorization: "Bearer intermediate-influence-jwt",
-        "x-correlation-id": "AUTH-REVERSE",
-      });
+      const headers = new Headers(requestHeaders);
+      expect(headers.get("Authorization")).toBe("Bearer intermediate-influence-jwt");
+      expect(headers.get("x-correlation-id")).toBe("AUTH-REVERSE");
       expect(JSON.parse(requestBody)).toEqual({
         token: "private-privy-token",
         confirm: true,

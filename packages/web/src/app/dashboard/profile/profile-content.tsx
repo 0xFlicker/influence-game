@@ -1,6 +1,8 @@
 "use client";
 
-import { useState, useEffect, useRef } from "react";
+import { useCallback, useRef, useState } from "react";
+import { captureSession, useSessionReady } from "@/hooks/use-session-ready";
+import { emitAuthSessionEvent } from "@/lib/auth-session-events";
 import Link from "next/link";
 import { AwardIcons } from "@/components/award-icons";
 import {
@@ -202,44 +204,50 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
   const [copiedCode, setCopiedCode] = useState<string | null>(null);
   const [inviteError, setInviteError] = useState<string | null>(null);
 
-  useEffect(() => {
-    function fetchProfile() {
-      if (!getAuthToken()) return;
-      setLoading(true);
-      getProfile()
-        .then((p) => {
-          setProfile(p);
-          const form = createIdentityFormState(p);
-          setNameInput(form.displayName);
-          nameInputRef.current = form.displayName;
-          setHandleInput(form.handle);
-          setHandleDirty(form.handleDirty);
-          handleDirtyRef.current = form.handleDirty;
-        })
-        .catch((err) => {
-          console.warn("[ProfileContent] Failed to load profile:", err);
-          setError("Failed to load profile.");
-        })
-        .finally(() => setLoading(false));
+  const fetchProfile = useCallback((isCurrent: () => boolean) => {
+    if (!getAuthToken()) return;
+    setLoading(true);
+    setError(null);
+    setInviteCodes(null);
+    getProfile()
+      .then((p) => {
+        if (!isCurrent()) return;
+        setProfile(p);
+        const form = createIdentityFormState(p);
+        setNameInput(form.displayName);
+        nameInputRef.current = form.displayName;
+        setHandleInput(form.handle);
+        setHandleDirty(form.handleDirty);
+        handleDirtyRef.current = form.handleDirty;
+      })
+      .catch((err) => {
+        if (!isCurrent()) return;
+        console.warn("[ProfileContent] Failed to load profile:", err);
+        setError("Failed to load profile.");
+      })
+      .finally(() => { if (isCurrent()) setLoading(false); });
 
-      getMyInviteCodes()
-        .then((codes) => { setInviteCodes(codes); setInviteError(null); })
-        .catch(() => setInviteError("Could not load invite codes."));
-    }
-
-    fetchProfile();
-    window.addEventListener("auth:session-ready", fetchProfile);
-    return () => window.removeEventListener("auth:session-ready", fetchProfile);
+    getMyInviteCodes()
+      .then((codes) => {
+        if (!isCurrent()) return;
+        setInviteCodes(codes);
+        setInviteError(null);
+      })
+      .catch(() => { if (isCurrent()) setInviteError("Could not load invite codes."); });
   }, []);
+  useSessionReady(fetchProfile, account?.id);
 
   async function handleSave() {
     if (savingRef.current) return;
+    const session = captureSession();
+    if (account?.id && session.ownerId && account.id !== session.ownerId) return;
     savingRef.current = true;
     suggestionEpochRef.current += 1;
     setSaving(true);
     setSaveError(null);
     try {
       const updated = await updateProfile(nameInput, handleInput);
+      if (!session.isCurrent()) return;
       setProfile(updated);
       setNameInput(updated.displayName);
       nameInputRef.current = updated.displayName;
@@ -247,8 +255,9 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
       setHandleDirty(updated.handle !== null);
       handleDirtyRef.current = updated.handle !== null;
       setEditing(false);
-      window.dispatchEvent(new CustomEvent("auth:identity-updated", { detail: updated }));
+      emitAuthSessionEvent("auth:identity-updated", updated);
     } catch (err) {
+      if (!session.isCurrent()) return;
       if (err instanceof ApiError && err.code === "HANDLE_TAKEN") {
         const suggestion = typeof err.payload?.suggestion === "string"
           ? err.payload.suggestion
@@ -469,11 +478,11 @@ export function ProfileContent({ onAuthAction }: { onAuthAction?: () => void } =
         }}
         onAddPassword={() => {
           onAuthAction?.();
-          window.dispatchEvent(new CustomEvent("auth:open-link-password"));
+          emitAuthSessionEvent("auth:open-link-password");
         }}
         onResetPassword={() => {
           onAuthAction?.();
-          window.dispatchEvent(new CustomEvent("auth:open-reset-password"));
+          emitAuthSessionEvent("auth:open-reset-password");
         }}
         canAddPassword={runtimeConfig.MANAGED_AUTH_MODE === "full"}
       />

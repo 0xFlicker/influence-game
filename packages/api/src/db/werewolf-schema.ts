@@ -2,7 +2,8 @@ import { sql } from "drizzle-orm";
 import { check, integer, jsonb, pgTable, primaryKey, text, unique } from "drizzle-orm/pg-core";
 import type { WerewolfEvent, WerewolfRequest, WerewolfPlayer } from "@influence/engine/werewolf";
 import type { RetrospectiveRequestV1 } from "@influence/engine";
-import { games, agentProfiles } from "./schema.js";
+import { agentProfiles } from "./schema/agents.js";
+import { games } from "./schema/games.js";
 
 /** Private canonical log. Public endpoints return only audience projections. */
 export const werewolfEvents = pgTable("werewolf_events", {

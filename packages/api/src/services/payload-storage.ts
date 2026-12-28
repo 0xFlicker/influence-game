@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { GetObjectCommand, HeadObjectCommand, PutObjectCommand } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
-import { objectStorageBucket, objectStorageClient } from "../lib/object-storage-config.js";
+import { objectStorageBucket, objectStorageClient, objectStorageProvider } from "../lib/object-storage-config.js";
 import { imageContentType, isImageContentType, type ImageContentType } from "../lib/image-content-type.js";
 import type { SQLWrapper } from "drizzle-orm";
 
@@ -221,10 +221,10 @@ export function assertStoredPayload(value: unknown): asserts value is StoredPayl
 
 /** An acknowledged upload is durable; read only an existing object whose encoding is unknown. */
 export async function storePayload<T>(bytes: Uint8Array, codec: StoredPayload["codec"]): Promise<StoredPayload<T>> {
-  return writePayload(bytes, codec, "application/octet-stream");
+  return (await writePayload<T>(bytes, codec, "application/octet-stream")).ref;
 }
 
-async function writePayload<T>(bytes: Uint8Array, codec: StoredPayload["codec"], contentType: string): Promise<StoredPayload<T>> {
+async function writePayload<T>(bytes: Uint8Array, codec: StoredPayload["codec"], contentType: string) {
   const compressed = codec === "binary" ? bytes : gzipSync(bytes);
   const sha256 = payloadHash(bytes);
   const ref: StoredPayload<T> = { storage: "private-payload-v1", key: `payloads/v1/${codec}/${sha256}`,
@@ -246,7 +246,7 @@ async function writePayload<T>(bytes: Uint8Array, codec: StoredPayload["codec"],
     }
   }
   decodedReferences.add(ref);
-  return ref;
+  return { ref, created: created === true };
 }
 
 export async function readPayload(
@@ -349,9 +349,16 @@ export async function readText(
 export async function storeBinary(value: Uint8Array): Promise<StoredPayload<Buffer>> { return storePayload(value, "binary"); }
 
 export async function storeImage(value: Uint8Array, expectedType?: string): Promise<StoredPayload<Buffer>> {
+  return (await storeImageWithReceipt(value, expectedType)).ref;
+}
+
+/** Only a new checksummed AWS PUT confirms the MIME sent by this writer. Keep that fact out of persisted references. */
+export async function storeImageWithReceipt(value: Uint8Array, expectedType?: string) {
   const type = imageContentType(value);
   if (!type || (expectedType !== undefined && type !== expectedType)) throw new Error("Unsupported or mismatched encoded image format");
-  return writePayload(value, "binary", type);
+  const aws = store instanceof S3PayloadObjectStore && objectStorageProvider() === "aws_s3";
+  const { ref, created } = await writePayload<Buffer>(value, "binary", type);
+  return { ref, uploadedToAws: aws && created };
 }
 
 export type Hydrated<T> = T extends StoredPayload<infer V> ? V

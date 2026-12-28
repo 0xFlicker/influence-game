@@ -1,7 +1,7 @@
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import { GameRunner, InfluenceAgent, InMemoryMemoryStore, resolveProviderManifestFromGameConfig, createLlmProviderRuntimesFromEnv,
+import { GameRunner, InfluenceAgent, resolveProviderManifestFromGameConfig, createLlmProviderRuntimesFromEnv,
   contextSourceHash, ContextSourceConflictError, durableProviderLogicalCallId, type DurableGameTurnStore, type ModelInvocation,
   type ProviderExecutionHooks, type Personality, type DurableGameTurnSnapshotV1, type GameTurnIntentV1, type ProviderAttemptRecord } from "../../../packages/engine/src/index.ts";
 import { hashCanonicalJson } from "../../../packages/prompt-lab-protocol/src/index.ts";
@@ -92,7 +92,7 @@ const agents = saved.players.map((player: { id: string; persona: string; agentCo
   const key = persona.personaKey ?? persona.personality;
   const personality: Personality = isUserSelectableAgentArchetype(key) ? key as Personality : "strategic";
   return new InfluenceAgent(player.id, persona.name, personality, primary.adapter, cfg.model ?? selection[0]!.modelId,
-    persona.backstory, new InMemoryMemoryStore(), {
+    persona.backstory, {
       providerProfileId: selection[0]!.providerProfile.id, catalogId: selection[0]!.catalogId,
       modelCapabilities: selection[0]!.model.capabilities, reasoningPolicy: selection[0]!.reasoningPolicy,
       ...(primary.openAIReasoningSummary && { openAIReasoningSummary: primary.openAIReasoningSummary }),

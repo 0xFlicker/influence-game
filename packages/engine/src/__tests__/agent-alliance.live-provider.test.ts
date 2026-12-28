@@ -48,7 +48,6 @@ function makeLiveAgent(records: ProviderAttemptRecord[]): InfluenceAgent {
     config.client,
     model.modelId,
     undefined,
-    undefined,
     {
       providerProfileId: "openai",
       catalogId: model.id,
@@ -56,7 +55,6 @@ function makeLiveAgent(records: ProviderAttemptRecord[]): InfluenceAgent {
       reasoningPolicy: "low",
 
       structuredCallMaxAttempts: 1,
-      evaluationFailFast: true,
       ...(config.openAIReasoningSummary && {
         openAIReasoningSummary: config.openAIReasoningSummary,
       }),

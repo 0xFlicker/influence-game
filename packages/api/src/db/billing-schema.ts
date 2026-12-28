@@ -13,7 +13,7 @@ import {
   unique,
   uniqueIndex,
 } from "drizzle-orm/pg-core";
-import { users } from "./schema";
+import { users } from "./schema/accounts.js";
 
 export type StripeMode = "test" | "live";
 export type BillingCatalogKind = "subscription" | "credit_pack";
