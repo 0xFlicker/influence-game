@@ -31,7 +31,7 @@ import {
   puzzlerSeatName,
   puzzlerSeatSymbol,
 } from "./puzzler-svg-board";
-import { sceneConversationCaption } from "./scene-timing";
+import { sceneConversationCaption, sceneTextPages } from "./scene-timing";
 
 export type PuzzlerPicture = Extract<ExportPicture, { kind: "puzzler" }>;
 
@@ -61,6 +61,7 @@ export function isPuzzlerNarrowViewport(width: number, height: number): boolean 
 }
 
 export function hasPuzzlerBoardContent(moment: SceneMoment): boolean {
+  if (moment.movement) return false;
   const scene = moment.scene;
   switch (scene.kind) {
     case "play":
@@ -1243,6 +1244,41 @@ function PuzzlerMomentView({
   }
 
   if (scene.kind !== "play") return null;
+
+  if (moment.movement) {
+    const { players, members } = moment.movement;
+    const cast = members.map(id => seats.find(seat => seat.id === id)!);
+    const font = Math.max(14, Math.min(26, Math.round(viewport.height / 26), Math.round(viewport.width / 32)));
+    const width = Math.min(viewport.width - 28, 840);
+    const names = cast.map(seat => seat.name).join("  ·  ");
+    const pages = sceneTextPages(`${scene.text}\n${names}`, width - 42, Math.max(48, viewport.height * 0.24), font);
+    const page = Math.floor(progress * pages.length);
+    return (
+      <div data-mingle-movement className="relative h-full w-full overflow-hidden">
+        <ComposedRoomCanvas
+          backgroundUrl={backgroundUrl}
+          seats={cast}
+          allSeats={seats}
+          activeActorId={players[0]!}
+          previousActorId={null}
+          elapsedMs={elapsedMs}
+          cueElapsedMs={cueElapsedMs}
+          reducedMotion={reducedMotion}
+          outgoingDissolve={outgoingDissolve}
+          viewport={viewport}
+        />
+        <div
+          className="absolute left-1/2 top-[5%] -translate-x-1/2 rounded-xl border border-[#efdaa7]/60 bg-[#0c0b13]/95 px-4 py-2 text-center text-white shadow-lg"
+          style={{ width, fontSize: font, lineHeight: 1.3 }}
+        >
+          <div className="mb-1 font-semibold tracking-wide text-[#efdaa7]" style={{ fontSize: Math.max(12, font * 0.75) }}>
+            {scene.title} · {scene.action}{pages.length > 1 && ` · ${page + 1}/${pages.length}`}
+          </div>
+          <div className="whitespace-pre-wrap [overflow-wrap:anywhere]">{pages[page]}</div>
+        </div>
+      </div>
+    );
+  }
 
   // scene.kind === "play"
   const actorId = scene.actorId ?? null;

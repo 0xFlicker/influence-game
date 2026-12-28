@@ -792,3 +792,21 @@ To adopt the unified IR metadata, `TwoNamesResultStage` compact `sharedBackdrop`
 sizing, or Puzzler narrator audio attachment in previously encoded videos, rebuild the
 prepared bundle from the existing selection/source and re-encode a fresh MP4; accepted
 game history and pinned media remain unchanged.
+
+## Puzzler Mingle
+
+Use each accepted movement's destination cast for its own narrator cue and each
+line's frozen audience for its conversation. Reconstruct both on a direct seek.
+Only group movements visible to the entire roster and group lines heard by the
+entire roster can appear in public Mingle cuts. A two-seat whisper stays private.
+The same shared moment ID binds audio in public and combined views, even after a
+private line with identical text. Seat views use local positions. Fixed-only
+recordings retain their original event IDs.
+
+Run `bun run src/scripts/verify-puzzler-presentation.ts` in `packages/web`.
+Inspect the full sequence, isolated movement, first line after admission and
+long-name shared group in the viewer, Studio Source, Selected cut and exported
+frames. The harness checks the actual cast, reverse seeks and scrolling, then
+compares freshly encoded movement and speech clips with their sampled frames.
+Prepare and encode a new export to pick up scene changes. Leave accepted history,
+pinned cuts and existing videos intact.

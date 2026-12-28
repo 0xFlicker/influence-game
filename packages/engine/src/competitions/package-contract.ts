@@ -1,5 +1,4 @@
-import type { CommunicationPhase } from "./communication";
-import { communicationPhaseSchema } from "./communication";
+import { communicationPhaseSchema, minglePhaseSchema, type CommunicationPhase, type MinglePhase } from "./communication";
 import type { CompetitionContext } from "./context";
 import { competitionContextSchema } from "./context";
 import type { RuntimeModule, RuntimeOperation } from "./protocol";
@@ -13,7 +12,7 @@ export interface PackageTool { id: string; label: string; inputSchema: object }
 export interface PackageDecision {
   kind: "decision"; actorId: string; opportunityId: string; actionSchema: object; instructions: string; tools?: PackageTool[];
 }
-export type PackageNext<Automatic = unknown> = PackageDecision | CommunicationPhase
+export type PackageNext<Automatic = unknown> = PackageDecision | CommunicationPhase | MinglePhase
   | { kind: "automatic"; trigger: Automatic } | { kind: "terminal" };
 export type PackageCommand<Action = unknown, Automatic = unknown> =
   | { kind: "action"; actorId: string; opportunityId: string; action: Action }
@@ -91,7 +90,7 @@ export function packageOperations<Config, State, Event, Action, Automatic, Obser
   return {
     rules: { role: "rules", operations: {
       initialize: operation(objectSchema({ seed: idSchema, roster: ids, commission: houseCommissionSchema, config: configSchema }), transition, implement.initialize),
-      next: operation(state, { oneOf: [objectSchema(decisionProperties, ["tools"]), communicationPhaseSchema,
+      next: operation(state, { oneOf: [objectSchema(decisionProperties, ["tools"]), communicationPhaseSchema, minglePhaseSchema,
         objectSchema({ kind: literal("automatic"), trigger: automaticSchema }), objectSchema({ kind: literal("terminal") })] }, (input: { state: State }) => {
         const next = implement.next(input);
         if (next.kind !== "decision") return next;

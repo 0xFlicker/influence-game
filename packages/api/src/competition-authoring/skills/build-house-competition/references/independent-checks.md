@@ -51,7 +51,9 @@ field from inputJson. A nested target needs a literal parent object. Use
    injects the config, commission and string roster p1 through pN for
    the exact seatCount. Never predict an opaque random draw or internal digest.
 2. `next` on a known state. On the wire decision actionSchema and tool inputSchema
-   are JSON strings. A channel kind is at windows[0].window.channels[0].kind.
+   are JSON strings. A fixed channel kind is at windows[0].window.channels[0].kind.
+   For Mingle, check `kind:"mingle"`, policyId, phaseId and eligible roster
+   IDs. The House tests groups, ballots and whispers in a shared suite.
 3. `propose` with a successful, consequential action and a separate rejected
    command with `{"kind":"error","code":"invalid_action"}`. Both commands must
    satisfy the operation schema. A wrong actor for an otherwise valid move is

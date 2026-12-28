@@ -133,8 +133,32 @@ export interface SceneMoment {
   ordinal: number;
   scene: SceneRecipe;
   speech?: SceneSpeech;
+  movement?: { players: string[]; members: string[] };
   thinking?: SceneThinking;
   result?: SceneResult;
+}
+
+/** House-owned, independently selectable room change. Only open groups appear.
+ * No vote, invitation, or private thread is needed to render this moment. */
+export function mingleMovementScene(
+  groups: readonly { id: string; members: string[] }[],
+  movement: { groupId: string; players: string[] },
+  seats: readonly { id: string; name: string }[],
+  backgroundAssetId: string,
+): Pick<SceneMoment, "scene" | "movement"> {
+  const destination = groups.find(group => group.id === movement.groupId);
+  if (!destination || !movement.players.every(id => destination.members.includes(id))) {
+    throw new Error("Movement does not match the accepted Mingle directory");
+  }
+  const names = movement.players.map(id => seats.find(seat => seat.id === id)!.name);
+  const group = `Group ${destination.id.slice(1)}`;
+  const forming = destination.members.length === names.length;
+  const text = names.length === 2 ? `${names.join(" and ")} form ${group}.`
+    : forming ? `${names[0]} leaves to start ${group}.` : `${names[0]} joins ${group}.`;
+  return {
+    scene: { kind: "play", title: "Mingle", action: forming ? "New group" : "Group change", text, backgroundAssetId },
+    movement: { players: movement.players, members: destination.members },
+  };
 }
 
 const text = { type: "string" };
@@ -279,9 +303,10 @@ export const sceneMomentSchema = objectSchema({
   scene: sceneRecipeSchema,
   speech: objectSchema({ speakerId: idSchema, previousSpeakerId: nullable(idSchema), channelKind: { enum: ["lobby", "group", "whisper"] },
     participants: ids, text: idSchema, addressedPlayerId: nullable(idSchema), replyToPlayerId: nullable(idSchema) }),
+  movement: objectSchema({ players: { ...ids, maxItems: 2 }, members: ids }),
   thinking: objectSchema({ actorId: idSchema, text: idSchema }),
   result: objectSchema({ orderedPlayerIds: ids, outcome: competitionResultSchema }),
-}, ["speech", "thinking", "result"]);
+}, ["speech", "thinking", "result", "movement"]);
 
 const SVG_HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
 const SVG_RGB_COLOR = /^rgba?\(\s*\d{1,3}%?\s*(?:,\s*\d{1,3}%?\s*,\s*\d{1,3}%?(?:\s*,\s*(?:0|1|0?\.\d+|\d{1,3}%))?|\s+\d{1,3}%?\s+\d{1,3}%?(?:\s*\/\s*(?:0|1|0?\.\d+|\d{1,3}%))?)\s*\)$/;
@@ -433,6 +458,13 @@ export function validateSceneMoment(value: unknown, roster: readonly string[], a
   validateSceneRecipe(moment.scene, roster, assetIds);
   if ((moment.scene.kind === "conversation") !== Boolean(moment.speech) || (moment.scene.kind === "results") !== Boolean(moment.result)) {
     throw new Error("Scene speech and results require the matching accepted source");
+  }
+  if (moment.movement) {
+    const { players, members } = moment.movement;
+    if (moment.scene.kind !== "play" || !moment.scene.text || moment.scene.actorId || moment.thinking
+      || players.some(id => !members.includes(id)) || members.some(id => !roster.includes(id))) {
+      throw new Error("Mingle movement requires a visible destination and its accepted players");
+    }
   }
   if (moment.speech) {
     const { speakerId, previousSpeakerId, addressedPlayerId, replyToPlayerId, participants } = moment.speech;

@@ -342,7 +342,9 @@ export function buildPuzzlerProductionCatalog(
   puzzlerSource: PuzzlerSceneSource,
 ): ProductionCatalog {
   const sources: ProductionSource[] = puzzlerSource.moments.map((moment) => {
-    const eventSequence = puzzlerEventSequence(moment.id);
+    // Mingle scene keys are shared across audiences for audio binding. Each
+    // audience orders those scenes by its own contiguous presentation ordinal.
+    const eventSequence = moment.id.startsWith("event-") ? puzzlerEventSequence(moment.id) : moment.ordinal;
     const actorId =
       moment.scene.kind === "conversation"
         ? moment.speech?.speakerId

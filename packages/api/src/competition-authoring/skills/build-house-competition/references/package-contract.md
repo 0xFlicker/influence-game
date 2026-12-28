@@ -77,6 +77,9 @@ const choices = { oneOf: [buy, pass] };
     Lobby includes everyone, whisper exactly two, group a named subset. Use
     single, short, medium or long for one through four turns each. The host runs
     each thread to completion in order and enforces turns and content.
+  - `{kind:"mingle",phaseId,policyId,eligible}`. Open one player-led discussion
+    under a frozen Mingle policy. Supply a fresh deterministic phase ID and a
+    list of at least two distinct eligible roster IDs. See Mingle below.
   - `{kind:"automatic",trigger}` with trigger matching automaticSchema.
   - `{kind:"terminal"}` once scoring is final.
 - `propose({state,command})` returns `{state,events}`. Check the pending step,
@@ -130,6 +133,60 @@ function context({observation, actorId, opportunity, dialogue}) {
   Always include equivalent text. Images go to compatible models.
 - `present({observation,kind,events})` returns an array of matching scene
   recipes using visible events only. See the presentation components.
+
+## Mingle
+
+Use Mingle for negotiation when players decide which groups to join and
+whom to approach privately. Declare the policy in the design's
+`communication` array. For example, a six-player discussion might use
+
+```json
+{
+  "kind": "mingle", "id": "negotiate", "maxOccurrences": 3,
+  "start": "shared", "maxActions": 24, "messageBytes": 320,
+  "totalBytes": 3840, "tools": []
+}
+```
+
+When the rules call for it, return the following from `next`.
+
+```ts
+return {
+  kind: "mingle", phaseId: "discuss" + state.round,
+  policyId: "negotiate", eligible: state.roster
+};
+```
+
+Use `shared` for one initial group or `solo` for one joinable group per
+eligible player. The House schedules replies and gives every player an
+opening. There is no fixed order or individual quota. Allow at least one
+action and one full message per eligible player. To estimate `maxActions`,
+multiply the maximum number of eligible seats by 3–12.
+`totalBytes` counts the UTF-8 bytes of group speech and whispers together.
+Every move, invitation, pass and message costs one action. Votes and invitation
+replies resolve immediately for free, even on the final action.
+
+Players can request entry or propose inviting a new member. All current
+members vote privately and more than half must agree. An invitee can decline.
+Players can also leave alone or invite a partner to break away together.
+Players keep one open group and can hold a separate whisper with each
+consenting player. Only members present when a line is sent hear it.
+
+The House supplies the directory, legal choices and attended messages.
+Keep the game rules and goals stable in `context`. Do not recreate rooms,
+ballots, whispers or clocks in game state. Handle the matching
+`communication_completed` command exactly once and continue the game.
+
+List any permitted game checks in the policy's `tools` as
+`{id,label,inputSchema}`. Supply the closed object schema as JSON **text**
+and require every property, including those of nested objects. For example,
+a query with no arguments has the input schema
+`"{\"type\":\"object\",\"properties\":{},\"required\":[],\"additionalProperties\":false}"`.
+Implement each check in `lookup` using only the supplied seat observation.
+Use unique IDs and reserve `search_memory` and `lookup` for the House.
+Game checks are optional and limited to two per decision, including votes
+and invitation replies. An empty list leaves House memory available on
+supported routes. Tools from ordinary game actions stay separate.
 
 ## Optional helpers
 

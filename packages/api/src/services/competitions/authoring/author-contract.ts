@@ -8,7 +8,7 @@ import { validateCompetitionCandidateSources } from "../package-build";
 import { packSourceFiles, validatePortablePath, type PortablePackage } from "../portable-package";
 import { decodeCompetitionDesign, validateAuthoredConformance } from "./conformance";
 import { auditPrompt, designPrompt } from "./prompts";
-import { competitionDesignAuditSchema, competitionDesignSchema, type CompetitionDesign, type CompetitionDesignAudit } from "./types";
+import { competitionDesignAuditSchema, modelCompetitionDesignSchema, type CompetitionDesign, type CompetitionDesignAudit } from "./types";
 
 export interface AuthorBrief {
   brief: string;
@@ -52,7 +52,7 @@ function settings({ brief, seatCount, outcome, backgroundId }: AuthorBrief) {
 export function designTask(brief: AuthorBrief, prior?: PortablePackage, diagnostic?: string,
   proposal?: CompetitionDesign, reviewFindings?: string[]): AuthorTask {
   return {
-    phase: "design", schema: nativeCompetitionSchema(competitionDesignSchema), system: designPrompt,
+    phase: "design", schema: nativeCompetitionSchema(modelCompetitionDesignSchema), system: designPrompt,
     user: JSON.stringify({ ...settings(brief), previous: prior && { brief: prior.brief, design: prior.design },
       proposal, reviewFindings, diagnostic }),
   };

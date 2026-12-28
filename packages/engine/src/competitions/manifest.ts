@@ -1,6 +1,6 @@
 import type { Digest } from "./schemas";
 import type { BundleRole, OperationContracts } from "./protocol";
-import type { CommunicationPhasePolicy } from "./communication";
+import type { CommunicationPolicy } from "./communication";
 export const competitionSeatCount = { type: "integer", minimum: 2, maximum: 12 } as const;
 export const competitionRosterBounds = { minItems: competitionSeatCount.minimum, maxItems: competitionSeatCount.maximum };
 /** One match-local identity per entrant, in the operator's chosen seating order. */
@@ -35,7 +35,7 @@ export interface CompetitionGameConfiguration {
   criteriaId: string;
   tiePolicyId: string;
   config: unknown;
-  communication: CommunicationPhasePolicy[];
+  communication: CommunicationPolicy[];
 }
 export interface CompetitionManifest {
   protocolVersion: 1;

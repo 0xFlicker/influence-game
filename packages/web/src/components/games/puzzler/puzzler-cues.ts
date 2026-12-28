@@ -277,7 +277,10 @@ function buildMomentCue(
       moment.id,
     );
     const readableCopy = [moment.scene.action, summaryText].filter(Boolean).join(". ");
-    const readingMs = Math.max(PUZZLER_MIN_PLAY_MS, visualSpeechReadingMs(readableCopy));
+    const roomNames = moment.movement?.members.map(id => seatNames.get(id) ?? id).join(" ");
+    const minimumDurationMs = roomNames ? Math.max(PUZZLER_MIN_PLAY_MS,
+      visualSpeechReadingMs(`${readableCopy} ${roomNames}`)) : PUZZLER_MIN_PLAY_MS;
+    const readingMs = Math.max(minimumDurationMs, visualSpeechReadingMs(readableCopy));
     const hasNarratorAudio = Boolean(narratorClip);
     const speechBounds = hasNarratorAudio
       ? { showAtMs: 0, readAtMs: 0, hideAtMs: readingMs, hiddenAtMs: readingMs }
@@ -288,7 +291,7 @@ function buildMomentCue(
       timing: {
         key: timingKey,
         baseDurationMs: readingMs,
-        minimumDurationMs: PUZZLER_MIN_PLAY_MS,
+        minimumDurationMs,
         kind: "scene",
         speech: speechBounds,
         thinking: thoughtText,

@@ -1,11 +1,17 @@
 import { and, asc, eq } from "drizzle-orm";
 import { schema, type DrizzleDB } from "../../db";
 import { readJson, type StoredPayload } from "../payload-storage";
-import { assertConcreteSchema, canonicalDigest, objectSchema, validateValue } from "@influence/engine/competitions/schemas";
+import { canonicalDigest, objectSchema, parsePackageSchema, validateValue } from "@influence/engine/competitions/schemas";
 import { packageDigest } from "@influence/engine/competitions/package-integrity";
 import type { BuiltCompetitionPackage, CompetitionManifest, ScenePresentationManifest, CompetitionGameConfiguration } from "@influence/engine/competitions/manifest";
 import type { PackageAudience, PackageCommand, PackageContextInput, PackageInput, PackageLookupResult, PackageNext, PackageObservation, PackageTool, PackageTransition } from "@influence/engine/competitions/package-contract";
-import { acceptContribution, assertCommunicationPhaseMatchesPolicy, assertDirectorState, CommunicationError, communicationOpportunityContract, createDirector, nextOpportunity, observeCommunication, pendingCommunicationWindow, type CommunicationDecision, type CommunicationDirectorState, type CommunicationPhase, type ContributionSubmission } from "@influence/engine/competitions/communication";
+import {
+  acceptContribution, acceptMingle, assertCommunicationPhaseMatchesPolicy, assertDirectorState, CommunicationError,
+  communicationOpportunityContract, createDirector, mingleInstructions, mingleNotices, nextMingleOpportunity,
+  nextOpportunity, observeCommunication, openMingle, pendingCommunicationWindow,
+  type CommunicationDecision, type CommunicationDirectorState, type CommunicationPhase, type ContributionSubmission,
+  type MingleDecision, type MinglePhase, type MingleSubmission,
+} from "@influence/engine/competitions/communication";
 import type { CompetitionContext } from "@influence/engine/competitions/context";
 import { CompetitionRuntimeError, type Operation } from "@influence/engine/competitions/protocol";
 import { resultFromRanking, validateCommission, type CompetitionResult, type HouseCommission } from "@influence/engine/competitions/result";
@@ -40,13 +46,14 @@ export interface PackageRun {
 export interface PackageCheckpoint {
   rule: { packageState: unknown; commission: HouseCommission; roster: string[]; revision: number };
   director: CommunicationDirectorState;
-  phase: CommunicationPhase | null;
+  phase: CommunicationPhase | MinglePhase | null;
   startedPhases: { phaseId: string; policyId: string }[];
 }
 export interface PackageResult { orderedPlayerIds: string[]; outcome: CompetitionResult }
 export type PackageRootEvent =
   | { kind: "initialized" | "domain"; events: unknown[]; completedPhaseId?: string }
-  | { kind: "communication"; operation: "phase"; phase: CommunicationPhase }
+  | { kind: "communication"; operation: "phase"; phase: CommunicationPhase | MinglePhase }
+  | { kind: "communication"; operation: "mingle"; input: MingleSubmission; movement?: { groupId: string; players: string[] } }
   | { kind: "communication"; operation: "open"; policy: CommunicationPhase["windows"][number]["window"]; allocation: CommunicationPhase["windows"][number]["allocation"] }
   | { kind: "communication"; operation: "contribute"; input: ContributionSubmission }
   | { kind: "result"; result: PackageResult; commission: HouseCommission };
@@ -56,10 +63,11 @@ export interface PackageDecisionPlan {
   schema: object; actionSchema: object; tools: PackageTool[]; queryCount: number; context: CompetitionContext;
   input: PackageContextInput; boardImage?: StoredPayload<Buffer>;
   character?: PuzzlerCharacter;
+  mingle?: { phaseId: string; notices: ReturnType<typeof mingleNotices> };
 }
 interface LookupDecision { kind: "lookup"; toolId: string; input: unknown }
 export interface PackageReadReceipt { inputHash: string; candidate: LookupDecision; result: unknown; previewImage?: StoredPayload<Buffer> }
-const maxReads = 2;
+export const MAX_PLUGIN_READS = 2;
 
 export function sceneManifest(manifest: CompetitionManifest): SceneManifest {
   if (manifest.sdkVersion !== "3") throw new PuzzlerError("Puzzler version retired", 404);
@@ -86,6 +94,7 @@ export async function callPackage<T>(artifact: BuiltCompetitionPackage, operatio
         : operation === "result" ? ["orderedPlayerIds"] : operation === "compose_context" ? ["kind", "value"]
           : fields.kind === "decision" ? ["kind", "actorId", "opportunityId", "actionSchema", "instructions", "tools"]
             : fields.kind === "communication" ? ["kind", "phaseId", "policyId", "windows"]
+              : fields.kind === "mingle" ? ["kind", "phaseId", "policyId", "eligible"]
               : fields.kind === "automatic" ? ["kind", "trigger"] : ["kind"];
     if (Object.keys(fields).some(key => !allowed.includes(key))) throw new Error(`Unexpected field in ${operation} package response`);
     if ((operation === "initialize" || operation === "propose") && (!Object.hasOwn(fields, "state") || !Array.isArray(fields.events) || fields.events.length === 0)) throw new Error("Package transitions must supply state and accepted events");
@@ -166,18 +175,28 @@ export async function initializePackageMatch(run: PackageRun) {
 }
 
 type WireNext = Exclude<PackageNext, { kind: "decision" }> | { kind: "decision"; actorId: string; opportunityId: string; actionSchema: string; instructions: string; tools?: { id: string; label: string; inputSchema: string }[] };
-function parseSchema(text: string): object {
-  const value = JSON.parse(text) as object;
-  assertConcreteSchema(value);
-  if (hasSchemaReference(value)) throw new Error("Dynamic decision and tool schemas must use inline definitions");
-  return value;
-}
-function hasSchemaReference(value: unknown): boolean {
-  if (!value || typeof value !== "object") return false;
-  return Object.hasOwn(value, "$ref") || Object.values(value).some(hasSchemaReference);
+/** Admission and replay bind the same package request to the installed policy and game seed. */
+function startPhase(
+  game: CompetitionGameConfiguration, seed: string, phase: CommunicationPhase | MinglePhase,
+  director: CommunicationDirectorState, started: PackageCheckpoint["startedPhases"],
+) {
+  const policy = game.communication.find(item => item.id === phase.policyId);
+  if (!policy || started.some(prior => prior.phaseId === phase.phaseId)
+    || started.filter(prior => prior.policyId === phase.policyId).length >= policy.maxOccurrences) {
+    throw new Error("Undeclared or repeated communication phase");
+  }
+  if (phase.kind === "mingle") {
+    if ("windows" in policy) throw new Error("Mingle requires a Mingle policy");
+    return openMingle(director, phase, policy, seed);
+  }
+  assertCommunicationPhaseMatchesPolicy(phase, policy, director.roster);
+  if (phase.windows.some(planned => director.windows.some(saved => saved.policy.id === planned.window.id))) {
+    throw new Error("Repeated communication window");
+  }
+  return director;
 }
 function lookupSchema(action: object, tools: PackageTool[], queryCount: number): object {
-  return !tools.length || queryCount >= maxReads ? action : { anyOf: [action, ...tools.map(tool => objectSchema({
+  return !tools.length || queryCount >= MAX_PLUGIN_READS ? action : { anyOf: [action, ...tools.map(tool => objectSchema({
     kind: { const: "lookup" }, toolId: { const: tool.id }, input: tool.inputSchema,
   }))] };
 }
@@ -208,7 +227,15 @@ export async function preparePackageStep(run: PackageRun): Promise<PreparedPacka
     };
     let actorId: string, opportunityId: string, role: "speech" | "action", instructions: string, actionSchema: object;
     const tools: PackageTool[] = [];
-    if (checkpoint.phase) {
+    if (checkpoint.phase?.kind === "mingle") {
+      const { phase, director } = checkpoint;
+      if (!director.mingle) throw new Error("Mingle checkpoint is missing the room state");
+      const opportunity = nextMingleOpportunity(director);
+      if (!opportunity) { await apply({ kind: "communication_completed", phaseId: phase.phaseId }, phase.phaseId); continue; }
+      ({ actorId, id: opportunityId, instructions, schema: actionSchema } = opportunity);
+      role = "speech";
+      for (const tool of director.mingle.policy.tools ?? []) tools.push({ ...tool, inputSchema: parsePackageSchema(tool.inputSchema) });
+    } else if (checkpoint.phase) {
       const phase = checkpoint.phase;
       const pending = pendingCommunicationWindow(checkpoint.director, phase);
       if (!pending) { await apply({ kind: "communication_completed", phaseId: phase.phaseId }, phase.phaseId); continue; }
@@ -235,24 +262,19 @@ export async function preparePackageStep(run: PackageRun): Promise<PreparedPacka
         return null;
       }
       if (next.kind === "automatic") { await apply(next); continue; }
-      if (next.kind === "communication") {
-        const policy = manifest.game.communication.find(item => item.id === next.policyId);
-        if (!policy || checkpoint.startedPhases.some(item => item.phaseId === next.phaseId)
-          || checkpoint.startedPhases.filter(item => item.policyId === policy.id).length >= policy.maxOccurrences
-          || next.windows.some(planned => checkpoint.director.windows.some(saved => saved.policy.id === planned.window.id))) throw new Error("Undeclared or repeated communication phase");
-        assertCommunicationPhaseMatchesPolicy(next, policy, input.initialize.roster);
-        const phase: CommunicationPhase = next;
-        await commit(db, gameId, epoch, row.head, { ...checkpoint, phase, startedPhases: [...checkpoint.startedPhases, { phaseId: next.phaseId, policyId: next.policyId }] },
-          { kind: "communication", operation: "phase", phase });
+      if (next.kind === "communication" || next.kind === "mingle") {
+        const director = startPhase(manifest.game, input.initialize.seed, next, checkpoint.director, checkpoint.startedPhases);
+        await commit(db, gameId, epoch, row.head, { ...checkpoint, director, phase: next, startedPhases: [...checkpoint.startedPhases, { phaseId: next.phaseId, policyId: next.policyId }] },
+          { kind: "communication", operation: "phase", phase: next });
         continue;
       }
       ({ actorId, opportunityId, instructions } = next);
       if (!input.initialize.roster.includes(actorId)) throw new Error("Package selected an unknown actor");
       role = "action";
-      actionSchema = parseSchema(next.actionSchema);
-      for (const tool of next.tools ?? []) tools.push({ ...tool, inputSchema: parseSchema(tool.inputSchema) });
+      actionSchema = parsePackageSchema(next.actionSchema);
+      for (const tool of next.tools ?? []) tools.push({ ...tool, inputSchema: parsePackageSchema(tool.inputSchema) });
       if (new Set(tools.map(tool => tool.id)).size !== tools.length) throw new Error("Duplicate package tool ID");
-      if (tools.length) instructions += ` You may make up to ${maxReads} read-only checks before committing an action. Available tools: ${tools.map(tool => `${tool.label} (${tool.id})`).join(", ")}.`;
+      if (tools.length) instructions += ` You may make up to ${MAX_PLUGIN_READS} read-only checks before committing an action. Available tools: ${tools.map(tool => `${tool.label} (${tool.id})`).join(", ")}.`;
     }
     const slot = `${row.head}:${opportunityId}`;
     const [saved] = await db.select().from(schema.puzzlerTurns).where(and(eq(schema.puzzlerTurns.gameId, gameId), eq(schema.puzzlerTurns.slot, slot)));
@@ -263,13 +285,36 @@ export async function preparePackageStep(run: PackageRun): Promise<PreparedPacka
     }
     const audience = { kind: "seat" as const, playerId: actorId };
     const observed = await callPackage<PackageObservation>(artifact, "observe", { state, audience, events: [] });
+    const mingle = checkpoint.phase?.kind === "mingle"
+      ? { phaseId: checkpoint.phase.phaseId, notices: mingleNotices(checkpoint.director, actorId) } : undefined;
     const contextInput: PackageContextInput = { actorId, observation: observed.observation, opportunity: { id: "turn", kind: role, instructions },
-      dialogue: observeCommunication(checkpoint.director, audience).map(item => ({ id: item.id, actorId: item.speakerId, text: item.text })) };
-    const authored = await callPackage<{ kind: "context"; value: CompetitionContext }>(artifact, "compose_context", { kind: "context", ...contextInput });
+      dialogue: observeCommunication(checkpoint.director, audience).map(({ id, speakerId, text, channel, audience, addressedPlayerId, replyTo }) => {
+        const attribution = { channel: channel?.kind ?? null, audience, addressedPlayerId, replyTo };
+        if (mingle) return { id, actorId: speakerId, ...attribution, text };
+        // Subsequent package decisions receive the SDK's exact dialogue shape.
+        return { id, actorId: speakerId, text: checkpoint.director.mingle ? JSON.stringify({ ...attribution, text }) : text };
+      }) };
+    // Keep the package's game briefing stable. The House appends witnessed events and the
+    // current question once, even if the author normally repeats the entire transcript.
+    const briefing = mingle ? { ...contextInput, dialogue: [],
+      opportunity: { ...contextInput.opportunity, instructions: "Negotiate during Mingle. The House supplies the current choices." } } : contextInput;
+    const authored = await callPackage<{ kind: "context"; value: CompetitionContext }>(artifact, "compose_context", { kind: "context", ...briefing });
     if (authored.kind !== "context") throw new Error("Package context operation returned a different variant");
+    if (mingle) {
+      const checks = tools.length ? ` Up to ${MAX_PLUGIN_READS} read-only game checks: ${tools.map(tool => `${tool.label} (${tool.id})`).join(", ")}.` : "";
+      authored.value.system += `\n\n${mingleInstructions}${checks}`;
+    } else if (checkpoint.director.mingle) {
+      // A final-action ballot can resolve after the requester's last opportunity.
+      const notices = mingleNotices(checkpoint.director, actorId);
+      if (notices.length) {
+        const history = JSON.stringify(notices);
+        authored.value.user += "\nYour Mingle history (past events only)\n" + history;
+        authored.value.compactableHistory.push(history);
+      }
+    }
     const boardImage = role === "action" && observed.board && await freezePackageBoardImage(observed.board, input.initialize.roster);
     const { context, character } = puzzlerCharacterContext(authored.value, actorId, input.seats, input.initialize.commission);
-    const plan: PackageDecisionPlan = { sdk: 3, slot, actorId, opportunityId, kind: role, input: contextInput, context,
+    const plan: PackageDecisionPlan = { sdk: 3, slot, actorId, opportunityId, kind: role, input: contextInput, context, ...(mingle && { mingle }),
       tools, actionSchema, schema: lookupSchema(actionSchema, tools, 0), queryCount: 0, ...(boardImage && { boardImage }), ...(character && { character }) };
     const inputHash = canonicalDigest(plan);
     const stored = await verifiedJson(plan);
@@ -294,11 +339,22 @@ export function isPackageLookup(value: unknown): value is LookupDecision {
   return !!value && typeof value === "object" && "kind" in value && value.kind === "lookup";
 }
 
+/** Commit the movement with the decision that actually changed membership. Neither
+ * the request nor an interim vote qualifies. Replay derives the same receipt. */
+function resolveMingle(before: CommunicationDirectorState, input: MingleSubmission) {
+  const director = acceptMingle(before, input);
+  const notices = director.mingle!.notices;
+  const last = notices.at(-1);
+  const movement = notices.length > before.mingle!.notices.length && last?.kind === "movement"
+    ? { groupId: last.groupId, players: last.players } : undefined;
+  return { kind: "communication" as const, operation: "mingle" as const, input, director, ...(movement && { movement }) };
+}
+
 async function evaluatePackageDecision(artifact: BuiltCompetitionPackage, checkpoint: PackageCheckpoint, plan: PackageDecisionPlan, candidate: unknown) {
   validateValue(plan.schema, candidate, "Puzzler decision");
   if (isPackageLookup(candidate)) {
     const tool = plan.tools.find(item => item.id === candidate.toolId);
-    if (!tool || plan.queryCount >= maxReads) throw new CompetitionRuntimeError("invalid_query", "Choose an available tool");
+    if (!tool || plan.queryCount >= MAX_PLUGIN_READS) throw new CompetitionRuntimeError("invalid_query", "Choose an available tool");
     const answer = await callPackage<{ kind: "lookup"; value: PackageLookupResult }>(artifact, "compose_context", {
       kind: "lookup", observation: plan.input.observation, actorId: plan.actorId, toolId: tool.id, input: candidate.input,
     });
@@ -306,9 +362,16 @@ async function evaluatePackageDecision(artifact: BuiltCompetitionPackage, checkp
     return { kind: "lookup" as const, answer: answer.value };
   }
   if (plan.kind === "speech") {
-    const submission: ContributionSubmission = { actorId: plan.actorId, opportunityId: plan.opportunityId, submissionId: plan.slot,
-      decision: candidate as CommunicationDecision };
-    try { return { kind: "speech" as const, submission, director: acceptContribution(checkpoint.director, submission) }; }
+    const identity = { actorId: plan.actorId, opportunityId: plan.opportunityId, submissionId: plan.slot };
+    try {
+      if (plan.mingle) {
+        if (checkpoint.phase?.kind !== "mingle" || checkpoint.phase.phaseId !== plan.mingle.phaseId) throw new PuzzlerError("Mingle phase changed");
+        const input: MingleSubmission = { ...identity, decision: candidate as MingleDecision };
+        return resolveMingle(checkpoint.director, input);
+      }
+      const input: ContributionSubmission = { ...identity, decision: candidate as CommunicationDecision };
+      return { kind: "communication" as const, operation: "contribute" as const, input, director: acceptContribution(checkpoint.director, input) };
+    }
     catch (error) {
       if (error instanceof CommunicationError && error.code === "invalid_action") throw new CompetitionRuntimeError("invalid_action", error.message);
       throw error;
@@ -370,8 +433,9 @@ export async function submitPackageDecision(run: PackageRun, original: PackageDe
     inputHash,
     ...(trimmedThinking && { thinking: trimmedThinking }),
   }))) return;
-  if (accepted.kind === "speech") {
-    await commit(db, gameId, epoch, row.head, { ...checkpoint, director: accepted.director }, { kind: "communication", operation: "contribute", input: accepted.submission }, identity);
+  if (accepted.kind === "communication") {
+    const { director, ...event } = accepted;
+    await commit(db, gameId, epoch, row.head, { ...checkpoint, director }, event, identity);
   } else {
     await commit(db, gameId, epoch, row.head, { ...checkpoint, rule: { ...checkpoint.rule, packageState: accepted.proposal.state, revision: checkpoint.rule.revision + 1 } },
       { kind: "domain", events: accepted.proposal.events }, identity);
@@ -383,7 +447,7 @@ export async function verifyPackageHistory(run: PackageRun) {
   const { row, input, checkpoint } = await loadPackageMatch(db, gameId, run.input);
   const records = await db.select().from(schema.puzzlerEvents).where(eq(schema.puzzlerEvents.gameId, gameId)).orderBy(asc(schema.puzzlerEvents.sequence));
   const domain: unknown[] = [], startedPhases: PackageCheckpoint["startedPhases"] = [];
-  let sequence = 0, hash: string = puzzlerGenesis, director = createDirector(input.initialize.roster), phase: CommunicationPhase | null = null;
+  let sequence = 0, hash: string = puzzlerGenesis, director = createDirector(input.initialize.roster), phase: PackageCheckpoint["phase"] = null;
   for (const record of records) {
     run.signal.throwIfAborted();
     const { body, checkpoint: saved } = await readPackageEvent(record);
@@ -393,21 +457,32 @@ export async function verifyPackageHistory(run: PackageRun) {
     if (body.kind === "initialized" || body.kind === "domain") {
       domain.push(...body.events);
       if (body.completedPhaseId) {
-        if (!phase || body.completedPhaseId !== phase.phaseId || pendingCommunicationWindow(director, phase)) throw new Error("Communication completion does not match the accepted phase");
+        if (!phase || body.completedPhaseId !== phase.phaseId ||
+          (phase.kind === "mingle" ? nextMingleOpportunity(director) : pendingCommunicationWindow(director, phase))) {
+          throw new Error("Communication completion does not match the accepted phase");
+        }
         phase = null;
-      }
+      } else if (phase) throw new Error("Package state changed during communication");
     }
     if (body.kind === "communication") {
       if (body.operation === "phase") {
-        if (phase || startedPhases.some(prior => prior.phaseId === body.phase.phaseId)) throw new Error("Communication phase was repeated");
+        if (phase) throw new Error("Communication phases overlap");
         phase = body.phase;
+        director = startPhase(sceneManifest(artifact.manifest).game, input.initialize.seed, phase, director, startedPhases);
         startedPhases.push({ phaseId: phase.phaseId, policyId: phase.policyId });
+      } else if (body.operation === "mingle") {
+        if (phase?.kind !== "mingle") throw new Error("Mingle decision outside its phase");
+        const resolved = resolveMingle(director, body.input);
+        if (canonicalDigest(body.movement ?? null) !== canonicalDigest(resolved.movement ?? null)) throw new Error("Mingle movement replay diverged");
+        director = resolved.director;
+      } else if (phase?.kind !== "communication") {
+        throw new Error("Window outside a fixed communication phase");
       } else if (body.operation === "open") {
-        const pending = phase && pendingCommunicationWindow(director, phase);
+        const pending = pendingCommunicationWindow(director, phase);
         if (!pending || canonicalDigest(pending.window) !== canonicalDigest(body.policy) || canonicalDigest(pending.allocation) !== canonicalDigest(body.allocation)) throw new Error("Communication opening differs from its phase plan");
         director = openDirectorWindow(director, body.policy, body.allocation);
       } else director = acceptContribution(director, body.input);
-    }
+    } else if (body.kind === "result" && phase) throw new Error("Result before communication completed");
     if (canonicalDigest({ director, phase, startedPhases }) !== canonicalDigest({ director: saved.director, phase: saved.phase, startedPhases: saved.startedPhases })) throw new Error("Communication replay diverged");
   }
   if (sequence !== row.head || hash !== row.headHash) throw new Error("Package history does not reach the accepted head");

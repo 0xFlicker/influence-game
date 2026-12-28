@@ -63,7 +63,7 @@ export function openWindow(state: CommunicationDirectorState, policy: Communicat
     return state;
   }
   allocationFor(state, policy.allocationId);
-  if (state.windows.some((window) => !window.closed)) throw new CommunicationError("conflict", "Another communication window remains open");
+  if (state.mingle?.endReason === null || state.windows.some((window) => !window.closed)) throw new CommunicationError("conflict", "Another communication window remains open");
   const next = structuredClone(state);
   const window: CommunicationWindow = {
     policy: structuredClone(policy), policyDigest: hashCanonicalJson(policy), cursor: 0, turns: 0, bytes: 0,
@@ -117,7 +117,7 @@ export function acceptContribution(state: CommunicationDirectorState, input: unk
     if (decision.replyTo !== null) {
       const visible = visibleContributions(state, { kind: "seat", playerId: input.actorId });
       const reply = visible.find((_, index) => `m${index + 1}` === decision.replyTo);
-      if (!reply || reply.windowId !== pending.windowId || reply.channelId !== pending.channelId) {
+      if (!reply || reply.mingleKind || reply.windowId !== pending.windowId || reply.channelId !== pending.channelId) {
         throw new CommunicationError("invalid_action", "Reply reference is outside this conversation");
       }
       replyToContributionId = reply.id;
@@ -228,13 +228,13 @@ function allocationFor(state: CommunicationDirectorState, id: string): Communica
   if (!allocation) throw new CommunicationError("invalid_policy", "Missing frozen communication allocation");
   return allocation;
 }
-function validateText(text: string, maxBytes: number): number {
+export function validateText(text: string, maxBytes: number): number {
   const bytes = encoder.encode(text).length;
   if (text.trim().length === 0) throw new CommunicationError("invalid_action", "Speech must be nonblank; choose pass for silence");
   if (bytes > maxBytes) throw new CommunicationError("invalid_action", `Speech must fit ${maxBytes} UTF-8 bytes; draft uses ${bytes} (${bytes - maxBytes} over). Regenerate shorter speech`);
   return bytes;
 }
-function wasAccepted(state: CommunicationDirectorState, submissionId: string, input: unknown): boolean {
+export function wasAccepted(state: CommunicationDirectorState, submissionId: string, input: unknown): boolean {
   const receipt = state.receipts.find((r) => r.submissionId === submissionId);
   if (!receipt) return false;
   if (receipt.fingerprint !== hashCanonicalJson(input)) throw new CommunicationError("conflict", "Submission identity was reused with different content");
