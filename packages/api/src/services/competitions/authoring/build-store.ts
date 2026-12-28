@@ -158,6 +158,7 @@ export function revisionChanges(base: PortablePackage, design: CompetitionDesign
 }
 
 export interface BuildCheckpoint {
+  checkRestarts?: number;
   changes?: ReturnType<typeof revisionChanges>;
   sessionTitle?: string;
   model: string;
@@ -686,6 +687,7 @@ export function owned(row: BuildRow) {
 /** Keep each revision of the checkpoint reachable, including failed source and provider receipts. */
 export async function checkpointBuild(tx: BuildTx, row: BuildRow, stage: BuildStage, progress: BuildCheckpoint,
   evidence?: StoredPayload, versionDigest?: string) {
+  if (stage !== "checking" && stage !== "compiling") delete progress.checkRestarts;
   const checkpoint = await storeJson(progress);
   const ref = await storeJson({ checkpoint, evidence });
   const sequence = row.head + 1;
