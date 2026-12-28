@@ -2141,3 +2141,18 @@ test("synthesizeFromSchema preserves required values beyond depth 8 and terminat
     }
   }
 });
+
+test("build checks survive two restarts then pause before another launch", async () => {
+  const { resumeBuildCheck } = await import("./build-worker");
+  let checkpoint: { checkRestarts?: number } = {};
+  const events: string[] = [];
+  for (const stage of ["authoring", "compiling", "checking", "checking"] as const) {
+    const progress = { ...checkpoint };
+    const proceed = await resumeBuildCheck(stage, progress, {
+      async save(next) { checkpoint = { ...progress }; events.push(next); },
+      async stop(message, next) { expect(message).toContain("interrupted"); events.push(String(next)); },
+    });
+    expect(proceed).toBe(events.length < 3);
+  }
+  expect(events).toEqual(["compiling", "checking", "needs_revision"]);
+});

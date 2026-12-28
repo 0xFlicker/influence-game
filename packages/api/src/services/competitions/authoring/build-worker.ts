@@ -672,6 +672,23 @@ async function runGate2Rendering(
   }
 }
 
+// A fresh claim inside a gate means the previous worker never finished it.
+// Save before expensive work so even SIGKILL consumes a recovery attempt.
+export async function resumeBuildCheck(
+  stage: BuildRow["stage"],
+  progress: Pick<BuildCheckpoint, "checkRestarts">,
+  session: Pick<BuildSession, "save" | "stop">,
+) {
+  if (stage !== "compiling" && stage !== "checking") return true;
+  if ((progress.checkRestarts ?? 0) >= 2) {
+    await session.stop("Build checks were interrupted three times. Inspect worker memory and logs before continuing.", "needs_revision");
+    return false;
+  }
+  progress.checkRestarts = (progress.checkRestarts ?? 0) + 1;
+  await session.save(stage);
+  return true;
+}
+
 async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
   let state: Awaited<ReturnType<typeof loadBuild>>;
   try {
@@ -713,6 +730,8 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
       return;
     }
     await assertCompetitionOperator(db, claimed.ownerId);
+    await session.recover();
+    if (!await resumeBuildCheck(claimed.stage, progress, session)) return;
     if (input.kind === "presentation_edit") {
       const editSpec = input.presentationEdit;
       if (!editSpec) throw new Error("Missing presentation edit inputs");
@@ -819,7 +838,6 @@ async function work(db: DrizzleDB, claimed: BuildRow, signal: AbortSignal) {
         }
       }
     }
-    await session.recover();
     const base = input.baseVersionDigest ? await installedPortablePackage(db, input.baseVersionDigest) : undefined;
     let reviewFindings = progress.rejectedAudit && (await readJson(progress.rejectedAudit)).findings;
     const ensureSessionTitle = async () => {
