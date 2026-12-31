@@ -126,8 +126,19 @@ export function useEditorDraft(workspace: EditorWorkspace) {
   }
 
   async function handleStartFreshWithIdea(idea: ResolvedCampaignIdea) {
+    const previousGuided = session.deferredDraftGuidedRef.current ?? mode.guided;
+    session.deferredDraftGuidedRef.current = null;
+    mode.setGuided(true);
     const cleared = await clearStoredDraft();
-    if (!cleared) return false;
+    if (!cleared) {
+      session.setAbandonedIdeaId(idea.id);
+      mode.setGuided(previousGuided);
+      if (previousGuided) props.onAssistant?.();
+      else props.onAdvanced?.();
+      return false;
+    }
+    mode.setGuided(true);
+    props.onAssistant?.();
     profile.restore(profile.initialSnapshot);
     jobs.setCandidateImage(null);
     session.setCreationTraitIds([]);

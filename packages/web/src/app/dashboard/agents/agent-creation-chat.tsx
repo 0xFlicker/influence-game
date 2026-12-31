@@ -145,6 +145,7 @@ export function AgentCreationChat({
   onPrepareVisualReveal,
   visualPrepassBusy = false,
   artworkStarted = false,
+  pendingHandoffPrompt = null,
   autoSendRequest,
   onAutoSendConsumed,
 }: {
@@ -196,6 +197,7 @@ export function AgentCreationChat({
   }) => Promise<boolean | void> | boolean | void;
   visualPrepassBusy?: boolean;
   artworkStarted?: boolean;
+  pendingHandoffPrompt?: string | null;
   autoSendRequest?: {
     id: string;
     text: string;
@@ -309,10 +311,19 @@ export function AgentCreationChat({
         humanSessionValid ||
         Boolean(autoSendRequest.turnstileToken)),
   );
-  const composerBusy = working || autoSendStarting || verifyingHuman;
+  const handoffWaiting = Boolean(
+    pendingHandoffPrompt?.trim() &&
+      !working &&
+      !verifyingHuman &&
+      !(anonymous && anonymousUsed),
+  );
+  const showEnded = ended && !handoffWaiting;
+  const composerBusy =
+    working || autoSendStarting || verifyingHuman || handoffWaiting;
 
   const canDirectBringToLife =
     hasCharacter &&
+    !handoffWaiting &&
     !hasImage &&
     !editing &&
     !ended &&
@@ -334,6 +345,22 @@ export function AgentCreationChat({
     !humanSessionValid &&
     (!autoSendRequest?.turnstileToken || forceInlineHumanCheck);
 
+  const pendingPromptText = (
+    pendingDirectSend ??
+    (autoSendStarting ? autoSendRequest?.text : null) ??
+    (handoffWaiting ? pendingHandoffPrompt : null) ??
+    ""
+  ).trim();
+  const activePendingMessage: CharacterConversationMessage | null =
+    submitted ??
+    (pendingPromptText ? { role: "user", text: pendingPromptText } : null);
+  const showAssistantThinking =
+    working ||
+    handoffWaiting ||
+    autoSendStarting ||
+    (verifyingHuman && !showInlineHumanCheck);
+  const showExistingCharacter = hasCharacter && !handoffWaiting;
+
   const openingMessage: CharacterConversationMessage = {
     role: "assistant",
     text: editing
@@ -349,7 +376,7 @@ export function AgentCreationChat({
     if (chatLog.current) {
       chatLog.current.scrollTop = chatLog.current.scrollHeight;
     }
-  }, [messages, submitted, working]);
+  }, [messages, submitted, pendingPromptText, showAssistantThinking]);
 
   // Release an invalidated in-flight send immediately (e.g. after a failed Discard)
   // and restore the pending user prompt without letting the stale request disturb later turns.
@@ -820,21 +847,23 @@ export function AgentCreationChat({
     }
   }, [scope, hasImage]);
 
+  const controlsLocked = locked || verifyingHuman || handoffWaiting || autoSendStarting;
+
   const sendButtonDisabled =
-    locked ||
-    verifyingHuman ||
+    controlsLocked ||
     (!readyForDirectReveal && !input.trim() && !hasIngredients);
 
-  const sendButtonLabel = working
-    ? "Assistant working"
-    : verifyingHuman
-      ? "Verifying…"
-      : readyForDirectReveal
-        ? `Bring ${characterName} to life`
-        : "Send";
+  const sendButtonLabel =
+    working || handoffWaiting || autoSendStarting
+      ? "Assistant working"
+      : verifyingHuman
+        ? "Verifying…"
+        : readyForDirectReveal
+          ? `Bring ${characterName} to life`
+          : "Send";
 
   const microHint = (() => {
-    if (ended) return "";
+    if (showEnded || handoffWaiting) return "";
     if (anonymous) {
       if (anonymousUsed) {
         return hasCharacter
@@ -857,19 +886,21 @@ export function AgentCreationChat({
   })();
 
   const selectedChips =
-    submitted !== null ? [] : selectedTagLabelsFor(creationTraitIds);
+    submitted !== null || handoffWaiting
+      ? []
+      : selectedTagLabelsFor(creationTraitIds);
 
   return (
     <>
       <div className="agent-creation-stage relative mx-auto flex min-h-0 w-full max-w-6xl flex-1 flex-col px-4 sm:px-8">
         <section
           aria-label="Character fixtures"
-          className={`agent-creation-visual relative z-10 mx-auto w-full ${hasCharacter ? "agent-creation-visual-filled" : "agent-creation-visual-empty"}`}
+          className={`agent-creation-visual relative z-10 mx-auto w-full ${showExistingCharacter ? "agent-creation-visual-filled" : "agent-creation-visual-empty"}`}
         >
-          {!hasCharacter ? (
+          {!showExistingCharacter ? (
             <div className="agent-creation-empty mx-auto flex h-full w-full max-w-3xl flex-col items-center justify-center py-4 text-center">
               <div
-                data-updating={working || verifyingHuman || undefined}
+                data-updating={composerBusy || undefined}
                 className="agent-creation-empty-mark flex size-36 items-center justify-center rounded-full border border-amber-200/30 bg-[#100d18]/60 shadow-[0_0_90px_rgba(211,164,80,0.16)] sm:size-48"
               >
                 {/* eslint-disable-next-line @next/next/no-img-element -- the existing House brand asset */}
@@ -896,7 +927,7 @@ export function AgentCreationChat({
                       key={section}
                       value={profile.gender}
                       onChange={onGenderChange}
-                      disabled={locked || verifyingHuman}
+                      disabled={controlsLocked}
                       updating={updatingFields.includes(section)}
                     />
                   ) : (
@@ -905,8 +936,8 @@ export function AgentCreationChat({
                       section={section}
                       label={labels[section]}
                       value={profile[section]}
-                      disabled={locked || verifyingHuman}
-                      aiDisabled={locked || verifyingHuman || ended}
+                      disabled={controlsLocked}
+                      aiDisabled={controlsLocked || ended}
                       selected={sections.includes(section)}
                       updating={updatingFields.includes(section)}
                       onRefine={() => selectSection(section)}
@@ -931,25 +962,28 @@ export function AgentCreationChat({
           aria-live="polite"
           aria-relevant="additions text"
           className="agent-creation-chat-log mx-auto w-full max-w-3xl"
-          hidden={!messages.length && !working && !editing}
+          hidden={!messages.length && !activePendingMessage && !showAssistantThinking && !editing}
         >
           <div
             className="agent-creation-message-stack ph-no-capture space-y-2.5 px-1 pb-4 pt-3"
             data-analytics-mask
           >
-            {visibleMessages.map((message, index) =>
-              !editing &&
-              index === 0 &&
-              message.text === openingReplies.character &&
-              (submitted !== null || messages.length > 0) ? null : (
-                <CreationMessageBubble
-                  key={`${index}-${message.text}-${message.tags?.join(",") ?? ""}`}
-                  message={message}
-                />
-              ),
+            {!handoffWaiting &&
+              visibleMessages.map((message, index) =>
+                !editing &&
+                index === 0 &&
+                message.text === openingReplies.character &&
+                (activePendingMessage !== null || messages.length > 0) ? null : (
+                  <CreationMessageBubble
+                    key={`${index}-${message.text}-${message.tags?.join(",") ?? ""}`}
+                    message={message}
+                  />
+                ),
+              )}
+            {activePendingMessage !== null && (
+              <CreationMessageBubble message={activePendingMessage} />
             )}
-            {submitted !== null && <CreationMessageBubble message={submitted} />}
-            {working && (
+            {showAssistantThinking && (
               <div
                 role="status"
                 aria-label="Assistant typing"
@@ -1022,7 +1056,7 @@ export function AgentCreationChat({
                   setFailedDirectSend(null);
                   onCreationTraitIdsChange(next);
                 }}
-                disabled={locked || verifyingHuman}
+                disabled={controlsLocked}
                 showSelected={false}
                 onClose={() => setIngredientsOpen(false)}
               />
@@ -1065,7 +1099,7 @@ export function AgentCreationChat({
             </div>
           )}
 
-          {!working && !!sections.length && (
+          {!working && !handoffWaiting && !!sections.length && (
             <div
               className={styles.refineContext}
               aria-label="Selected sections"
@@ -1102,7 +1136,7 @@ export function AgentCreationChat({
                   <button
                     key={`${section}-${selectionVersion}`}
                     type="button"
-                    disabled={locked || verifyingHuman}
+                    disabled={controlsLocked}
                     onClick={() =>
                       setSections((current) =>
                         current.filter((value) => value !== section),
@@ -1128,7 +1162,7 @@ export function AgentCreationChat({
             </button>
           )}
 
-          {!ended && (
+          {!showEnded && (
             <div
               ref={composerShell}
               className="agent-creation-composer-shell"
@@ -1150,7 +1184,7 @@ export function AgentCreationChat({
                       <button
                         key={id}
                         type="button"
-                        disabled={locked || verifyingHuman}
+                        disabled={controlsLocked}
                         onClick={() =>
                           onCreationTraitIdsChange(
                             creationTraitIds.filter((value) => value !== id),
@@ -1171,7 +1205,7 @@ export function AgentCreationChat({
                 {onCreationTraitIdsChange && (
                   <button
                     type="button"
-                    disabled={locked || verifyingHuman}
+                    disabled={controlsLocked}
                     aria-expanded={ingredientsOpen}
                     aria-haspopup="dialog"
                     aria-label={
@@ -1279,7 +1313,7 @@ export function AgentCreationChat({
             </div>
           )}
 
-          {!ended && (
+          {!showEnded && (
             <p
               aria-live="polite"
               className="min-h-[18px] px-1 text-[11px] leading-[18px] text-white/50"
@@ -1288,7 +1322,7 @@ export function AgentCreationChat({
             </p>
           )}
 
-          {hasImage && headRequired && (
+          {!handoffWaiting && hasImage && headRequired && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"

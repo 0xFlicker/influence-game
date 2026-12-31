@@ -1,10 +1,10 @@
-import { useCallback, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { AgentCreationTraitId } from "@influence/engine/agent-creation-traits";
 import { useAuth } from "@/hooks/use-auth";
 import { captureSession } from "@/hooks/use-session-ready";
 import { expectedUserIdForToken, getAuthToken } from "@/lib/api/session";
 import { ApiError } from "@/lib/api";
-import { clearCampaignIdea } from "@/components/campaigns/season-one-entry";
+import { clearCampaignIdea, readCampaignIdea } from "@/components/campaigns/season-one-entry";
 import type { VisualPrepassStatus } from "@/components/onboarding-signup-gate";
 import type { CharacterConversation } from "../agent-creation-chat";
 import {
@@ -20,9 +20,13 @@ import type { AgentFormProps } from "./profile-model";
 export type EditorSession = ReturnType<typeof useEditorSession>;
 export type EditorAccount = ReturnType<typeof useEditorAccount>;
 
+const subscribeHydration = () => () => {};
+const isClientHydrated = () => true;
+const isServerHydrated = () => false;
+
 /** A public creation may acquire its first account. It must never move to a second account. */
 export function useEditorAccount({ publicPreview = false }: AgentFormProps) {
-  const { account, tokenClaims, ready: authReady, authenticated, openCreateAccount } = useAuth();
+  const { account, tokenClaims, ready: authReady, authenticated, hydrationError, openCreateAccount } = useAuth();
   const anonymous = publicPreview && !authenticated;
   const [firstAccount, setFirstAccount] = useState(account?.id ?? null);
   if (!firstAccount && account?.id) setFirstAccount(account.id);
@@ -60,6 +64,7 @@ export function useEditorAccount({ publicPreview = false }: AgentFormProps) {
     accountId: account?.id,
     authReady,
     authenticated,
+    hydrationError,
     anonymous,
     openCreateAccount,
     switchedAccount,
@@ -71,7 +76,7 @@ export function useEditorAccount({ publicPreview = false }: AgentFormProps) {
 }
 
 export function useEditorSession(
-  { publicPreview = false, initial, draftScope }: AgentFormProps,
+  { publicPreview = false, initial, draftScope, ideaRequest }: AgentFormProps,
   account: EditorAccount,
 ) {
   const { draftOwner, authenticated } = account;
@@ -123,6 +128,30 @@ export function useEditorSession(
     text: string;
     turnstileToken?: string;
   } | null>(null);
+  const [consumedAutoSendId, setConsumedAutoSendId] = useState<string | null>(null);
+  const [abandonedIdeaId, setAbandonedIdeaId] = useState<string | null>(null);
+  const deferredDraftGuidedRef = useRef<boolean | null>(null);
+  const hydrated = useSyncExternalStore(
+    subscribeHydration,
+    isClientHydrated,
+    isServerHydrated,
+  );
+  const incomingIdeaPrompt = useMemo(() => {
+    if (
+      !hydrated ||
+      !ideaRequest ||
+      consumedAutoSendId === ideaRequest ||
+      abandonedIdeaId === ideaRequest
+    ) {
+      return null;
+    }
+    try {
+      const payload = readCampaignIdea(ideaRequest);
+      return payload?.autoStart && payload.text.trim() ? payload.text.trim() : null;
+    } catch {
+      return null;
+    }
+  }, [hydrated, ideaRequest, consumedAutoSendId, abandonedIdeaId]);
   const [creationTraitIds, setCreationTraitIds] = useState<AgentCreationTraitId[]>([]);
 
   function rememberVisualReveal(
@@ -173,6 +202,8 @@ export function useEditorSession(
   }
 
   const handleAutoSendConsumed = useCallback((id: string) => {
+    deferredDraftGuidedRef.current = null;
+    setConsumedAutoSendId(id);
     try {
       clearCampaignIdea(id);
     } catch (cause) {
@@ -226,6 +257,11 @@ export function useEditorSession(
     setCreationTraitIds,
     pendingAutoSend,
     setPendingAutoSend,
+    consumedAutoSendId,
+    abandonedIdeaId,
+    setAbandonedIdeaId,
+    deferredDraftGuidedRef,
+    incomingIdeaPrompt,
     handleAutoSendConsumed,
   };
 }

@@ -19,6 +19,7 @@ export function GuidedEditor({
   jobs,
   status,
   ideaRequest,
+  pendingHandoffPrompt: basePendingHandoffPrompt = null,
   publicPreview = false,
   onAppearance,
   onPrepareVisualReveal,
@@ -32,6 +33,7 @@ export function GuidedEditor({
   jobs: GenerationJobs;
   status: EditorStatus;
   ideaRequest?: string;
+  pendingHandoffPrompt?: string | null;
   publicPreview?: boolean;
   streamlinedGuidedCreate: boolean;
   onAppearance: ComponentProps<typeof AgentCreationChat>["onAppearance"];
@@ -58,6 +60,7 @@ export function GuidedEditor({
     conversation,
     anonymous,
     setPendingAutoSend,
+    setAbandonedIdeaId,
     setConversation,
     setConversationKey,
     conversationKey,
@@ -96,6 +99,8 @@ export function GuidedEditor({
     jobs,
     draft,
   );
+  const pendingHandoffPrompt =
+    anonymous && anonymousUsageReady && anonymousUsed ? null : basePendingHandoffPrompt;
   return (
     <div hidden={!guided} className={guided ? styles.guidedContent : "hidden"}>
       <CampaignIdeaHandoff
@@ -134,12 +139,19 @@ export function GuidedEditor({
           setConversationKey((value) => value + 1);
         }}
         onStartFresh={handleStartFreshWithIdea}
-        onRequireAccount={requestAccount}
+        onRequireAccount={() => {
+          if (ideaRequest) setAbandonedIdeaId(ideaRequest);
+          requestAccount();
+        }}
       />
       <AgentCreationChat
         cancelNonce={chatCancelNonce}
         inlineIssueNotice={
-          streamlinedGuidedCreate && activeIssue && !reviewOpen && !activityOpen
+          !pendingHandoffPrompt &&
+          streamlinedGuidedCreate &&
+          activeIssue &&
+          !reviewOpen &&
+          !activityOpen
             ? issueNotice
             : null
         }
@@ -147,13 +159,14 @@ export function GuidedEditor({
           guided && !focusedEntry ? (
             <>
               {draftSyncNotice}
-              {inlineImage}
+              {!pendingHandoffPrompt && inlineImage}
             </>
           ) : null
         }
         key={conversationKey}
         conversation={conversation}
         onConversationChange={setConversation}
+        pendingHandoffPrompt={pendingHandoffPrompt}
         autoSendRequest={pendingAutoSend}
         onAutoSendConsumed={handleAutoSendConsumed}
         scope={guidedScope}
