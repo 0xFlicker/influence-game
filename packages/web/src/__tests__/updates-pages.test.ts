@@ -125,6 +125,20 @@ describe("updates pages", () => {
     ).toThrow("paired start/end block");
   });
 
+  for (const [slug, count] of [
+    ["2026-12-03-gemini-models-and-nano-banana", 1],
+    ["2026-12-06-scale-to-zero-serverless-architecture", 5],
+  ] as const) {
+    it(`keeps diagram dialogs outside paragraphs in ${slug}`, () => {
+      const html = renderToStaticMarkup(
+        createElement(UpdateMarkdown, { body: getPostBySlug(slug)!.body }),
+      );
+      expect(html.match(/<dialog\b/g)).toHaveLength(count);
+      expect(html).not.toMatch(/<p\b(?:(?!<\/p>)[\s\S])*?<dialog\b/);
+      expect(html).toContain("<p>");
+    });
+  }
+
   it("renders a fit-width diagram preview with a full-size lightbox", () => {
     const html = renderToStaticMarkup(
       createElement(
