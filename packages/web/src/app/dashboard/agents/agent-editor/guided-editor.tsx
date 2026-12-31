@@ -147,7 +147,11 @@ export function GuidedEditor({
       <AgentCreationChat
         cancelNonce={chatCancelNonce}
         inlineIssueNotice={
-          streamlinedGuidedCreate && activeIssue && !reviewOpen && !activityOpen
+          !pendingHandoffPrompt &&
+          streamlinedGuidedCreate &&
+          activeIssue &&
+          !reviewOpen &&
+          !activityOpen
             ? issueNotice
             : null
         }
@@ -155,7 +159,7 @@ export function GuidedEditor({
           guided && !focusedEntry ? (
             <>
               {draftSyncNotice}
-              {inlineImage}
+              {!pendingHandoffPrompt && inlineImage}
             </>
           ) : null
         }

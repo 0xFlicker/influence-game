@@ -115,7 +115,7 @@ export function EditorHeader({
       <header className={styles.heading} hidden={focusedEntry}>
         <h1>{headingTitle}</h1>
         <div className={styles.headerActions}>
-          {streamlinedGuidedCreate && activityCount > 0 && (
+          {!suppressReplacedDraft && streamlinedGuidedCreate && activityCount > 0 && (
             <button
               type="button"
               className={styles.activityTrigger}

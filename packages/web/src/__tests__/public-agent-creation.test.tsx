@@ -718,6 +718,7 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
       savedAt: "2026-12-10T00:00:00.000Z",
       creationRequestId: "22222222-2222-4222-8222-222222222222",
       guided: false,
+      generationDeadline: Date.now() - 60_000,
       base: {
         voiceId: null,
         modelPreference: "default",
@@ -801,19 +802,23 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
   expect(chatLog.textContent).toContain("A fresh schemer with an alibi");
   expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
 
-  // Remote draft (saved in Advanced mode with selected sections) arrives and starts clearing via DELETE —
-  // editor must stay in Guided mode and suppress ALL stale name, profile, section, and hint copy (F-001, F-003)
+  // Remote draft (saved in Advanced mode with selected sections and a stale timeout deadline)
+  // arrives and starts clearing via DELETE — editor must stay in Guided mode and suppress ALL
+  // stale name, profile, section, timeout notice, and hint copy (F-001, F-003, F-004)
   await act(async () => {
     resolveDraft(Response.json(staleRemoteDraft));
   });
   await waitFor(() => expect(typeof resolveDelete).toBe("function"));
   expect(form.getAttribute("data-mode")).toBe("guided");
   expect(view.getByRole("button", { name: "Guided" }).getAttribute("aria-pressed")).toBe("true");
-  expect(chatLog.closest("[hidden]")).toBeNull();
-  expect(chatLog.textContent).toContain("A fresh schemer with an alibi");
-  expect(chatLog.textContent).not.toContain("Old stale prompt");
+  const deleteLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(deleteLog.closest("[hidden]")).toBeNull();
+  expect(deleteLog.textContent).toContain("A fresh schemer with an alibi");
+  expect(deleteLog.textContent).not.toContain("Old stale prompt");
   expect(view.queryByRole("button", { name: "Revise Name" })).toBeNull();
   expect(view.queryByLabelText("Selected sections")).toBeNull();
+  expect(view.queryByText("Character update timed out.")).toBeNull();
+  expect(view.queryByRole("button", { name: "Activity" })).toBeNull();
   expect(view.getByRole("heading", { level: 1 }).textContent).toBe("Create your agent");
   expect(view.queryAllByText(/Old Stale Draft/).every((el) => Boolean(el.closest("[hidden]")))).toBe(true);
   expect(view.queryAllByText(/Stale secret personality/).every((el) => Boolean(el.closest("[hidden]")))).toBe(true);
@@ -925,6 +930,7 @@ test("failed draft discard during cold handoff abandons pending indicator perman
       version: 4,
       savedAt: "2026-12-10T00:00:00.000Z",
       creationRequestId: "33333333-3333-4333-8333-333333333333",
+      generationDeadline: Date.now() - 60_000,
       base: {
         voiceId: null,
         modelPreference: "default",
@@ -993,11 +999,13 @@ test("failed draft discard during cold handoff abandons pending indicator perman
   expect(view.getByRole("heading", { level: 1 }).textContent).toBe("Existing Draft");
 
   // Wait past autosaveMs (500ms) to ensure autosave clearing draftStorageError cannot resurrect the abandoned handoff
+  // and reveals the restored draft's timeout notice once discard_failed clears
   await act(async () => {
     await new Promise((resolve) => setTimeout(resolve, 600));
   });
   expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
   expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Existing Draft");
+  expect(view.getByText("Character update timed out.")).toBeTruthy();
 });
 
 test("failed discard on a saved Advanced (guided:false) draft restores Advanced mode cleanly (F-001)", async () => {
