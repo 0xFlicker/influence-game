@@ -1,13 +1,16 @@
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
-import { UpdateMarkdownAnchor } from "./update-markdown-anchor";
+import { UpdateMarkdownAnchor, UpdateMarkdownParagraph } from "./update-markdown-anchor";
 
 // Exact standalone markers let editors fold one section without enabling raw HTML.
 const SPOILER_MARKER = /^<!-- spoilers:(start|end) -->\r?$/m;
 
 function Markdown({ source }: { source: string }) {
   return (
-    <ReactMarkdown remarkPlugins={[remarkGfm]} components={{ a: UpdateMarkdownAnchor }}>
+    <ReactMarkdown
+      remarkPlugins={[remarkGfm]}
+      components={{ a: UpdateMarkdownAnchor, p: UpdateMarkdownParagraph }}
+    >
       {source}
     </ReactMarkdown>
   );
