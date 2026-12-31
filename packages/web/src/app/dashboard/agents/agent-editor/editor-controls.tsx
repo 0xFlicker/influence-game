@@ -62,7 +62,12 @@ export function EditorHeader({
   status,
   session,
   streamlinedGuidedCreate,
-}: Controls & Pick<AgentFormProps, "entryArtwork" | "publicPreview"> & { session: EditorSession }) {
+  suppressReplacedDraft = false,
+}: Controls &
+  Pick<AgentFormProps, "entryArtwork" | "publicPreview"> & {
+    session: EditorSession;
+    suppressReplacedDraft?: boolean;
+  }) {
   const { authReady, anonymous, conversation } = session;
   const {
     currentSnapshot: { name },
@@ -79,18 +84,25 @@ export function EditorHeader({
   } = draft;
   const { candidateImage, generationBusy, uploading, unfinishedReplacement } = jobs;
   const { activityCount } = status;
-  const hasDiscardableDraft = Boolean(
-    pendingRestore ||
-    restoreAlternatives ||
-    unreadableDraft ||
-    dirty ||
-    candidateImage ||
-    conversation?.messages.length ||
-    conversation?.input?.trim() ||
-    generationBusy ||
-    uploading ||
-    unfinishedReplacement,
-  );
+  const hasDiscardableDraft =
+    !suppressReplacedDraft &&
+    Boolean(
+      pendingRestore ||
+        restoreAlternatives ||
+        unreadableDraft ||
+        dirty ||
+        candidateImage ||
+        conversation?.messages.length ||
+        conversation?.input?.trim() ||
+        generationBusy ||
+        uploading ||
+        unfinishedReplacement,
+    );
+  const headingTitle = suppressReplacedDraft
+    ? isEditing
+      ? "Edit agent"
+      : "Create your agent"
+    : name || (isEditing ? "Edit agent" : "Create your agent");
   return (
     <>
       {focusedEntry && entryArtwork && (
@@ -101,7 +113,7 @@ export function EditorHeader({
         </nav>
       )}
       <header className={styles.heading} hidden={focusedEntry}>
-        <h1>{name || (isEditing ? "Edit agent" : "Create your agent")}</h1>
+        <h1>{headingTitle}</h1>
         <div className={styles.headerActions}>
           {streamlinedGuidedCreate && activityCount > 0 && (
             <button

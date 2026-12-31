@@ -313,16 +313,17 @@ export function AgentCreationChat({
   );
   const handoffWaiting = Boolean(
     pendingHandoffPrompt?.trim() &&
-      !ended &&
       !working &&
       !verifyingHuman &&
       !(anonymous && anonymousUsed),
   );
+  const showEnded = ended && !handoffWaiting;
   const composerBusy =
     working || autoSendStarting || verifyingHuman || handoffWaiting;
 
   const canDirectBringToLife =
     hasCharacter &&
+    !handoffWaiting &&
     !hasImage &&
     !editing &&
     !ended &&
@@ -862,7 +863,7 @@ export function AgentCreationChat({
           : "Send";
 
   const microHint = (() => {
-    if (ended) return "";
+    if (showEnded || handoffWaiting) return "";
     if (anonymous) {
       if (anonymousUsed) {
         return hasCharacter
@@ -885,7 +886,9 @@ export function AgentCreationChat({
   })();
 
   const selectedChips =
-    submitted !== null ? [] : selectedTagLabelsFor(creationTraitIds);
+    submitted !== null || handoffWaiting
+      ? []
+      : selectedTagLabelsFor(creationTraitIds);
 
   return (
     <>
@@ -1096,7 +1099,7 @@ export function AgentCreationChat({
             </div>
           )}
 
-          {!working && !!sections.length && (
+          {!working && !handoffWaiting && !!sections.length && (
             <div
               className={styles.refineContext}
               aria-label="Selected sections"
@@ -1159,7 +1162,7 @@ export function AgentCreationChat({
             </button>
           )}
 
-          {!ended && (
+          {!showEnded && (
             <div
               ref={composerShell}
               className="agent-creation-composer-shell"
@@ -1310,7 +1313,7 @@ export function AgentCreationChat({
             </div>
           )}
 
-          {!ended && (
+          {!showEnded && (
             <p
               aria-live="polite"
               className="min-h-[18px] px-1 text-[11px] leading-[18px] text-white/50"
@@ -1319,7 +1322,7 @@ export function AgentCreationChat({
             </p>
           )}
 
-          {hasImage && headRequired && (
+          {!handoffWaiting && hasImage && headRequired && (
             <div className="flex flex-wrap items-center gap-2">
               <button
                 type="button"

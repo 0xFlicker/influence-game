@@ -1,6 +1,5 @@
-import { useMemo, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import { CampaignIdeaHandoff } from "@/components/campaigns/campaign-idea-handoff";
-import { readCampaignIdea } from "@/components/campaigns/season-one-entry";
 import { PERSONAS } from "@/lib/personas";
 import { AgentCreationChat } from "../agent-creation-chat";
 import type { EditorProfile } from "./use-editor-profile";
@@ -12,10 +11,6 @@ import type { EditorStatus } from "./use-editor-status";
 import { useGuidedTurns } from "./use-guided-turns";
 import styles from "../agent-workspace.module.css";
 
-const subscribeHydration = () => () => {};
-const isClientHydrated = () => true;
-const isServerHydrated = () => false;
-
 export function GuidedEditor({
   profile,
   session,
@@ -24,6 +19,7 @@ export function GuidedEditor({
   jobs,
   status,
   ideaRequest,
+  pendingHandoffPrompt: basePendingHandoffPrompt = null,
   publicPreview = false,
   onAppearance,
   onPrepareVisualReveal,
@@ -37,6 +33,7 @@ export function GuidedEditor({
   jobs: GenerationJobs;
   status: EditorStatus;
   ideaRequest?: string;
+  pendingHandoffPrompt?: string | null;
   publicPreview?: boolean;
   streamlinedGuidedCreate: boolean;
   onAppearance: ComponentProps<typeof AgentCreationChat>["onAppearance"];
@@ -60,15 +57,14 @@ export function GuidedEditor({
   const { edit, headConfirmationRequired } = profile;
   const {
     authReady,
-    hydrationError,
     conversation,
     anonymous,
     setPendingAutoSend,
+    setAbandonedIdeaId,
     setConversation,
     setConversationKey,
     conversationKey,
     pendingAutoSend,
-    consumedAutoSendId,
     handleAutoSendConsumed,
     visualPrepassStatus,
     onboardingSignupOpen,
@@ -81,10 +77,7 @@ export function GuidedEditor({
     draftReady,
     remoteReady,
     pendingRestore,
-    restoreConflict,
-    restoreAlternatives,
     unreadableDraft,
-    draftStorageError,
     handleStartFreshWithIdea,
     requestAccount,
     draftRecovering,
@@ -106,38 +99,8 @@ export function GuidedEditor({
     jobs,
     draft,
   );
-  const hydrated = useSyncExternalStore(
-    subscribeHydration,
-    isClientHydrated,
-    isServerHydrated,
-  );
-  const [abandonedIdeaId, setAbandonedIdeaId] = useState<string | null>(null);
-  const incomingIdeaPrompt = useMemo(() => {
-    if (
-      !hydrated ||
-      !ideaRequest ||
-      consumedAutoSendId === ideaRequest ||
-      abandonedIdeaId === ideaRequest
-    ) {
-      return null;
-    }
-    try {
-      const payload = readCampaignIdea(ideaRequest);
-      return payload?.autoStart && payload.text.trim() ? payload.text.trim() : null;
-    } catch {
-      return null;
-    }
-  }, [hydrated, ideaRequest, consumedAutoSendId, abandonedIdeaId]);
-  const handoffBlocked = Boolean(
-    hydrationError ||
-      draftStorageError ||
-      unreadableDraft ||
-      restoreAlternatives ||
-      (pendingRestore && restoreConflict) ||
-      (anonymous && anonymousUsageReady && anonymousUsed) ||
-      conversation?.ended,
-  );
-  const pendingHandoffPrompt = !handoffBlocked ? incomingIdeaPrompt : null;
+  const pendingHandoffPrompt =
+    anonymous && anonymousUsageReady && anonymousUsed ? null : basePendingHandoffPrompt;
   return (
     <div hidden={!guided} className={guided ? styles.guidedContent : "hidden"}>
       <CampaignIdeaHandoff
@@ -175,11 +138,7 @@ export function GuidedEditor({
           }));
           setConversationKey((value) => value + 1);
         }}
-        onStartFresh={async (resolved) => {
-          const started = await handleStartFreshWithIdea(resolved);
-          if (!started) setAbandonedIdeaId(resolved.id);
-          return started;
-        }}
+        onStartFresh={handleStartFreshWithIdea}
         onRequireAccount={() => {
           if (ideaRequest) setAbandonedIdeaId(ideaRequest);
           requestAccount();

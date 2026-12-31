@@ -30,6 +30,8 @@ export function useDraftRecovery({
     draftStorageKey,
     anonymousDraftKey,
     preservePendingCreationRef,
+    incomingIdeaPrompt,
+    deferredDraftGuidedRef,
     setConversation,
     setConversationKey,
     conversation,
@@ -232,7 +234,14 @@ export function useDraftRecovery({
 
   function applyDraft() {
     if (!pendingRestore || !remoteReady || restoreAlternatives) return;
-    setGuided(pendingRestore.guided ?? initialGuided);
+    const restoredGuided = pendingRestore.guided ?? initialGuided;
+    if (incomingIdeaPrompt) {
+      deferredDraftGuidedRef.current = restoredGuided;
+      setGuided(true);
+    } else {
+      deferredDraftGuidedRef.current = null;
+      setGuided(restoredGuided);
+    }
     const restoredConversation = pendingRestore.conversation;
     setConversation(
       conversation?.input

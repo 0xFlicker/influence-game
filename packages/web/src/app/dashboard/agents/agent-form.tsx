@@ -65,8 +65,24 @@ function AgentEditor({ props, account }: { props: AgentFormProps; account: Edito
     (pendingRevealAfterAuth || onboardingSignupOpen);
   const effectiveRevealStageOpen = revealStageOpen || awaitingPostAuthReveal;
   const workspaceHidden = (onboardingSignupOpen && anonymous) || effectiveRevealStageOpen;
+  const basePendingHandoffPrompt =
+    session.incomingIdeaPrompt &&
+    !session.hydrationError &&
+    !draft.draftStorageError &&
+    !draft.unreadableDraft &&
+    !draft.restoreAlternatives &&
+    !(draft.pendingRestore && draft.restoreConflict)
+      ? session.incomingIdeaPrompt
+      : null;
+  const suppressingReplacedDraft = Boolean(basePendingHandoffPrompt);
+  const effectiveHasArt =
+    !suppressingReplacedDraft &&
+    Boolean(fullBodyReferenceUrl || avatarUrl || candidateImage || referenceBusy);
   const streamlinedGuidedCreate =
-    guided && !isEditing && !fullBodyReferenceUrl && !candidateImage && !focusedEntry;
+    guided &&
+    !isEditing &&
+    !focusedEntry &&
+    (suppressingReplacedDraft || (!fullBodyReferenceUrl && !candidateImage));
   const controls = { profile, mode, draft, jobs, status, streamlinedGuidedCreate };
   const preferences = !anonymous ? (
     <EditorPreferences profile={profile} disabled={submitting || draft.draftRecovering} />
@@ -98,7 +114,7 @@ function AgentEditor({ props, account }: { props: AgentFormProps; account: Edito
         }
         data-mode={guided ? "guided" : "advanced"}
         data-streamlined-create={streamlinedGuidedCreate || undefined}
-        data-has-art={Boolean(fullBodyReferenceUrl || avatarUrl || candidateImage || referenceBusy)}
+        data-has-art={effectiveHasArt}
       >
         <fieldset disabled={submitting || discarding} className="contents">
           <legend className="sr-only">Agent draft</legend>
@@ -107,27 +123,31 @@ function AgentEditor({ props, account }: { props: AgentFormProps; account: Edito
             entryArtwork={entryArtwork}
             publicPreview={publicPreview}
             session={session}
+            suppressReplacedDraft={suppressingReplacedDraft}
           />
           {(!guided || focusedEntry) && draftSyncNotice}
           <DraftRecoveryPanel profile={profile} draft={draft} />
           {focusedEntry && inlineImage}
           <div className={styles.layout}>
-            <EditorArtStage
-              initial={initial}
-              entryArtwork={entryArtwork}
-              submitLabel={submitLabel}
-              profile={profile}
-              mode={mode}
-              jobs={jobs}
-              draft={draft}
-              artwork={artwork}
-              submission={submission}
-              status={status}
-            />
+            {!suppressingReplacedDraft && (
+              <EditorArtStage
+                initial={initial}
+                entryArtwork={entryArtwork}
+                submitLabel={submitLabel}
+                profile={profile}
+                mode={mode}
+                jobs={jobs}
+                draft={draft}
+                artwork={artwork}
+                submission={submission}
+                status={status}
+              />
+            )}
             <div className={styles.content} hidden={focusedEntry}>
               <GuidedEditor
                 {...controls}
                 ideaRequest={props.ideaRequest}
+                pendingHandoffPrompt={basePendingHandoffPrompt}
                 publicPreview={publicPreview}
                 session={session}
                 onAppearance={authoring.onAppearance}

@@ -717,6 +717,7 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
       version: 4,
       savedAt: "2026-12-10T00:00:00.000Z",
       creationRequestId: "22222222-2222-4222-8222-222222222222",
+      guided: false,
       base: {
         voiceId: null,
         modelPreference: "default",
@@ -743,7 +744,7 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
         headSuggestion: null,
         name: "Old Stale Draft",
         backstory: "Old.",
-        personality: "Stale.",
+        personality: "Stale secret personality.",
         strategyStyle: "",
         werewolfStrategyStyle: "",
         performanceInstructions: "",
@@ -755,13 +756,14 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
         stage: "review",
         messages: [{ role: "user", text: "Old stale prompt" }, { role: "assistant", text: "Old stale reply" }],
         input: "",
-        sections: [],
+        sections: ["personality"],
         ended: false,
       },
     },
   };
   let resolveDraft!: (value: Response) => void;
   let resolveDelete!: (value: Response) => void;
+  let resolveTurn!: (value: Response) => void;
   const baseFetch = globalThis.fetch;
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
@@ -775,6 +777,14 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
         resolveDelete = resolve;
       });
     }
+    if (path.endsWith("/creation-turn") && init?.method === "POST") {
+      if (typeof init.body === "string") {
+        postBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return new Promise<Response>((resolve) => {
+        resolveTurn = resolve;
+      });
+    }
     return baseFetch(input, init);
   }, { preconnect: originalFetch.preconnect });
 
@@ -785,25 +795,55 @@ test("cold signed-in handoff suppresses flashing an old remote draft while disca
 
   const view = mount("cold-replace-draft", { initialAuthenticated: true });
   await waitFor(() => expect(typeof resolveDraft).toBe("function"));
+  const form = view.container.querySelector("[data-agent-workspace]")!;
   const chatLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(form.getAttribute("data-mode")).toBe("guided");
   expect(chatLog.textContent).toContain("A fresh schemer with an alibi");
   expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
 
-  // Remote draft arrives and starts clearing via DELETE — old draft must NOT flash over the new prompt
+  // Remote draft (saved in Advanced mode with selected sections) arrives and starts clearing via DELETE —
+  // editor must stay in Guided mode and suppress ALL stale name, profile, section, and hint copy (F-001, F-003)
   await act(async () => {
     resolveDraft(Response.json(staleRemoteDraft));
   });
   await waitFor(() => expect(typeof resolveDelete).toBe("function"));
+  expect(form.getAttribute("data-mode")).toBe("guided");
+  expect(view.getByRole("button", { name: "Guided" }).getAttribute("aria-pressed")).toBe("true");
+  expect(chatLog.closest("[hidden]")).toBeNull();
   expect(chatLog.textContent).toContain("A fresh schemer with an alibi");
   expect(chatLog.textContent).not.toContain("Old stale prompt");
   expect(view.queryByRole("button", { name: "Revise Name" })).toBeNull();
+  expect(view.queryByLabelText("Selected sections")).toBeNull();
+  expect(view.getByRole("heading", { level: 1 }).textContent).toBe("Create your agent");
+  expect(view.queryAllByText(/Old Stale Draft/).every((el) => Boolean(el.closest("[hidden]")))).toBe(true);
+  expect(view.queryAllByText(/Stale secret personality/).every((el) => Boolean(el.closest("[hidden]")))).toBe(true);
   expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(textarea.disabled).toBe(true);
+  expect(textarea.placeholder).toBe("Generating…");
 
+  // DELETE finishes and POST starts — stays in Guided mode with prompt & thinking indicator visible
   await act(async () => {
     resolveDelete(Response.json({ ok: true }));
   });
-  await waitFor(() => expect(view.getByText("Your character is ready for another choice.")).toBeTruthy());
+  await waitFor(() => expect(typeof resolveTurn).toBe("function"));
+  expect(form.getAttribute("data-mode")).toBe("guided");
+  const activeLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(activeLog.closest("[hidden]")).toBeNull();
+  expect(activeLog.textContent).toContain("A fresh schemer with an alibi");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
   expect(postBodies[0]?.message).toBe("A fresh schemer with an alibi");
+
+  await act(async () => {
+    resolveTurn(Response.json({
+      action: "clarify",
+      reply: "Your character is ready for another choice.",
+      profile: null,
+      updatedFields: [],
+    }));
+  });
+  await waitFor(() => expect(view.getByText("Your character is ready for another choice.")).toBeTruthy());
+  expect(form.getAttribute("data-mode")).toBe("guided");
 });
 
 test("cold handoff clears thinking indicator on draft load failure and resumes automatically on Retry sync", async () => {
@@ -923,7 +963,7 @@ test("failed draft discard during cold handoff abandons pending indicator perman
         stage: "review",
         messages: [{ role: "user", text: "Old prompt" }, { role: "assistant", text: "Old reply" }],
         input: "",
-        sections: [],
+        sections: ["personality"],
         ended: false,
       },
     },
@@ -949,6 +989,8 @@ test("failed draft discard during cold handoff abandons pending indicator perman
   await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Couldn’t discard draft."));
   expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
   expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Existing Draft");
+  expect(view.getByLabelText("Selected sections").textContent).toContain("Saved.");
+  expect(view.getByRole("heading", { level: 1 }).textContent).toBe("Existing Draft");
 
   // Wait past autosaveMs (500ms) to ensure autosave clearing draftStorageError cannot resurrect the abandoned handoff
   await act(async () => {
@@ -956,6 +998,203 @@ test("failed draft discard during cold handoff abandons pending indicator perman
   });
   expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
   expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Existing Draft");
+});
+
+test("failed discard on a saved Advanced (guided:false) draft restores Advanced mode cleanly (F-001)", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  const advancedDraft = {
+    version: "44444444-4444-4444-8444-444444444444:1",
+    document: {
+      version: 4,
+      guided: false,
+      savedAt: "2026-12-10T00:00:00.000Z",
+      creationRequestId: "44444444-4444-4444-8444-444444444444",
+      base: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "",
+        backstory: "",
+        personality: "",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "",
+        fullBodyReferenceUrl: null,
+      },
+      current: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "Advanced Draft",
+        backstory: "Old.",
+        personality: "Saved in Advanced.",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "male",
+        fullBodyReferenceUrl: null,
+      },
+      conversation: {
+        stage: "review",
+        messages: [{ role: "user", text: "Old prompt" }],
+        input: "",
+        sections: [],
+        ended: false,
+      },
+    },
+  };
+  let resolveDelete!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      return Response.json(advancedDraft);
+    }
+    if (path.includes("/drafts/") && init?.method === "DELETE") {
+      return new Promise<Response>((resolve) => {
+        resolveDelete = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  writeCampaignIdea("cold-failed-advanced", {
+    text: "A fresh guided prompt",
+    autoStart: true,
+  });
+
+  const view = mount("cold-failed-advanced", { initialAuthenticated: true });
+  await waitFor(() => expect(typeof resolveDelete).toBe("function"));
+  const form = view.container.querySelector("[data-agent-workspace]")!;
+  expect(form.getAttribute("data-mode")).toBe("guided");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+
+  await act(async () => {
+    resolveDelete(Response.json({ error: "Cannot delete" }, { status: 500 }));
+  });
+  await waitFor(() => expect(form.getAttribute("data-mode")).toBe("advanced"));
+  expect(view.getByRole("button", { name: "Advanced" }).getAttribute("aria-pressed")).toBe("true");
+  expect(view.getByText("Couldn’t discard draft.")).toBeTruthy();
+  expect(view.getByRole("heading", { level: 1 }).textContent).toBe("Advanced Draft");
+});
+
+test.each([true, false])("cold handoff replacing an ended previous conversation keeps new prompt and locked composer visible during deferred DELETE (deleteSucceeds=%s) (F-002)", async (deleteSucceeds) => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  const endedDraft = {
+    version: "55555555-5555-4555-8555-555555555555:1",
+    document: {
+      version: 4,
+      guided: true,
+      savedAt: "2026-12-10T00:00:00.000Z",
+      creationRequestId: "55555555-5555-4555-8555-555555555555",
+      base: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "",
+        backstory: "",
+        personality: "",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "",
+        fullBodyReferenceUrl: null,
+      },
+      current: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "Ended Draft",
+        backstory: "Old.",
+        personality: "Ended draft persona.",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "female",
+        fullBodyReferenceUrl: null,
+      },
+      conversation: {
+        stage: "review",
+        messages: [
+          { role: "user", text: "Old ended prompt" },
+          { role: "assistant", text: "Conversation ended previously." },
+        ],
+        input: "",
+        sections: ["personality"],
+        ended: true,
+      },
+    },
+  };
+  let resolveDelete!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      return Response.json(endedDraft);
+    }
+    if (path.includes("/drafts/") && init?.method === "DELETE") {
+      return new Promise<Response>((resolve) => {
+        resolveDelete = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  const ideaId = `cold-ended-${deleteSucceeds ? "ok" : "fail"}`;
+  writeCampaignIdea(ideaId, {
+    text: "A bold newcomer with a secret plan",
+    autoStart: true,
+  });
+
+  const view = mount(ideaId, { initialAuthenticated: true });
+  await waitFor(() => expect(typeof resolveDelete).toBe("function"));
+
+  // During deferred DELETE: new prompt, thinking indicator, and locked composer stay visible; old ended transcript stays hidden
+  const chatLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(chatLog.textContent).toContain("A bold newcomer with a secret plan");
+  expect(chatLog.textContent).not.toContain("Old ended prompt");
+  expect(chatLog.textContent).not.toContain("Conversation ended previously.");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(textarea.disabled).toBe(true);
+  expect(textarea.placeholder).toBe("Generating…");
+  expect(view.queryByLabelText("Selected sections")).toBeNull();
+  expect(view.queryByText(/Ended Draft/)).toBeNull();
+
+  if (deleteSucceeds) {
+    await act(async () => {
+      resolveDelete(Response.json({ ok: true }));
+    });
+    await waitFor(() => expect(view.getByText("Your character is ready for another choice.")).toBeTruthy());
+    expect(postBodies[0]?.message).toBe("A bold newcomer with a secret plan");
+    expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).disabled).toBe(false);
+  } else {
+    await act(async () => {
+      resolveDelete(Response.json({ error: "Cannot delete" }, { status: 500 }));
+    });
+    await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Couldn’t discard draft."));
+    expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+    expect(view.getByText("Conversation ended previously.")).toBeTruthy();
+    expect(view.getByRole("heading", { level: 1 }).textContent).toBe("Ended Draft");
+    expect(view.queryByLabelText("Message the character assistant")).toBeNull();
+  }
 });
 
 test("a failed allowance lookup still verifies and sends the queued campaign idea exactly once", async () => {
