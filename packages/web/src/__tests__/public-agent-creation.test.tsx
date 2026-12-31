@@ -58,19 +58,24 @@ function mount(ideaRequest?: string, options?: {
   turnstileSiteKey?: string;
   initialAuthenticated?: boolean;
   initialAccountId?: string | null;
+  initialReady?: boolean;
+  initialHydrationError?: boolean;
 }) {
   function Harness() {
     const [authenticated, setAuthenticated] = useState(options?.initialAuthenticated ?? false);
     const [accountId, setAccountId] = useState(options?.initialAccountId === undefined ? "new-account" : options.initialAccountId);
+    const [ready, setReady] = useState(options?.initialReady ?? true);
     signIn = (nextAccount = "new-account") => {
       if (nextAccount) dom.localStorage.setItem("influence_session", "test-session");
       else dom.localStorage.removeItem("influence_session");
       setAccountId(nextAccount);
       setAuthenticated(Boolean(nextAccount));
+      setReady(true);
     };
     const auth = {
-      ready: true,
+      ready,
       authenticated,
+      hydrationError: options?.initialHydrationError ?? false,
       account: authenticated && accountId ? { id: accountId } : null,
       openCreateAccount: () => { signupCalls++; },
       beginAuthenticationAttempt: () => ({ generation: "test-attempt" }),
@@ -110,8 +115,40 @@ test.each([false, true])("public creation and visual signup preserve the new cha
       version: 4,
       savedAt: "2026-12-10T00:00:00.000Z",
       creationRequestId: "22222222-2222-4222-8222-222222222222",
-      base: { name: "", backstory: "", personality: "", strategyStyle: "", werewolfStrategyStyle: "", performanceInstructions: "", gender: "", fullBodyReferenceUrl: null },
-      current: { name: "Old Stale Draft", backstory: "Old.", personality: "Stale.", strategyStyle: "", werewolfStrategyStyle: "", performanceInstructions: "", gender: "male", fullBodyReferenceUrl: null },
+      base: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "",
+        backstory: "",
+        personality: "",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "",
+        fullBodyReferenceUrl: null,
+      },
+      current: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "Old Stale Draft",
+        backstory: "Old.",
+        personality: "Stale.",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "male",
+        fullBodyReferenceUrl: null,
+      },
     },
   };
   const activity = Promise.withResolvers<Response>();
@@ -474,8 +511,9 @@ test("handoff from homepage without turnstileToken starts Turnstile immediately 
   });
 });
 
-test("delayed handoff closes open Character ideas popover so interactive Turnstile challenge stays visible (F-002)", async () => {
+test("cold anonymous handoff immediately shows prompt, thinking indicator, and locked Ideas trigger before usage resolves, then transitions cleanly into Turnstile (F-002)", async () => {
   let resolveUsage!: (value: Response) => void;
+  let resolveTurn!: (value: Response) => void;
   const baseFetch = globalThis.fetch;
   globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
     const path = String(input);
@@ -484,17 +522,25 @@ test("delayed handoff closes open Character ideas popover so interactive Turnsti
         resolveUsage = resolve;
       });
     }
+    if (path.endsWith("/anonymous") && init?.method === "POST") {
+      return new Promise<Response>((resolve) => {
+        resolveTurn = resolve;
+      });
+    }
     return baseFetch(input, init);
   }, { preconnect: originalFetch.preconnect });
 
+  let turnstileCallback: ((token: string) => void) | null = null;
   let beforeInteractiveCallback: (() => void) | null = null;
   (dom as unknown as { turnstile?: unknown }).turnstile = {
     render(
       _el: HTMLElement,
       opts: {
+        callback: (token: string) => void;
         "before-interactive-callback"?: () => void;
       },
     ) {
+      turnstileCallback = opts.callback;
       beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
       return "delayed-handoff-widget";
     },
@@ -507,19 +553,409 @@ test("delayed handoff closes open Character ideas popover so interactive Turnsti
   });
   const view = mount("delayed-ideas-handoff", { turnstileSiteKey: "site-key-1" });
   await waitFor(() => expect(typeof resolveUsage).toBe("function"));
-  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
-  expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+
+  // Immediately visible while server is still waking up / GET /anonymous is in flight:
+  const chatLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(chatLog.hasAttribute("hidden")).toBe(false);
+  expect(chatLog.textContent).toContain("A patient saboteur");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(textarea.disabled).toBe(true);
+  expect(textarea.placeholder).toBe("Generating…");
+  expect((view.getByRole("button", { name: "Character ideas" }) as HTMLButtonElement).disabled).toBe(true);
   expect(beforeInteractiveCallback).toBeNull();
 
+  // Usage resolves -> switches cleanly to silent Turnstile verification while keeping prompt visible (no duplicate dots)
   await act(async () => {
     resolveUsage(Response.json({ used: false, count: 0, limit: 3, remaining: 3, humanSessionValid: false }));
   });
   await waitFor(() => expect(typeof beforeInteractiveCallback).toBe("function"));
+  expect(chatLog.hasAttribute("hidden")).toBe(false);
+  expect(chatLog.textContent).toContain("A patient saboteur");
+  expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+  expect(await view.findByRole("status", { name: "Verifying…" })).toBeTruthy();
+  expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
+
+  // Interactive Turnstile check replaces Verifying… while prompt remains visible
+  await act(async () => {
+    beforeInteractiveCallback?.();
+  });
+  expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+  expect(chatLog.textContent).toContain("A patient saboteur");
+
+  // Once verified, POST /anonymous runs with Assistant typing dots and prompt still visible
+  await act(async () => {
+    turnstileCallback?.("raw-saboteur-token");
+  });
+  await waitFor(() => expect(typeof resolveTurn).toBe("function"));
+  expect(chatLog.textContent).toContain("A patient saboteur");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+
+  await act(async () => {
+    resolveTurn(Response.json({
+      reply: "A patient saboteur enters the hall.",
+      profile: character,
+      usage: { used: false, count: 1, limit: 3, remaining: 2 },
+    }));
+  });
+  await waitFor(() => expect(view.getByText("A patient saboteur enters the hall.")).toBeTruthy());
+});
+
+test("submitting with Character ideas popover open closes it so interactive Turnstile challenge stays visible (F-002)", async () => {
+  let beforeInteractiveCallback: (() => void) | null = null;
+  (dom as unknown as { turnstile?: unknown }).turnstile = {
+    render(
+      _el: HTMLElement,
+      opts: {
+        "before-interactive-callback"?: () => void;
+      },
+    ) {
+      beforeInteractiveCallback = opts["before-interactive-callback"] ?? null;
+      return "ideas-open-widget";
+    },
+    remove() {},
+  };
+
+  const view = mount(undefined, { turnstileSiteKey: "site-key-1" });
+  await waitFor(() => expect(typeof beforeInteractiveCallback).toBe("function"));
+  fireEvent.click(view.getByRole("button", { name: "Character ideas" }));
+  expect(view.getByRole("dialog", { name: "Character ideas" })).toBeTruthy();
+  fireEvent.input(view.getByLabelText("Message the character assistant"), {
+    target: { value: "A patient saboteur" },
+  });
+  fireEvent.click(view.getByRole("button", { name: "Send" }));
   expect(view.queryByRole("dialog", { name: "Character ideas" })).toBeNull();
   await act(async () => {
     beforeInteractiveCallback?.();
   });
   expect(await view.findByText(/Complete the quick human check/i)).toBeTruthy();
+});
+
+test("cold signed-in homepage handoff immediately displays prompt and thinking indicator across deferred account hydration and sleeping draft fetch", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  let resolveDraft!: (value: Response) => void;
+  let resolveTurn!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      paths.push(`GET ${path}`);
+      return new Promise<Response>((resolve) => {
+        resolveDraft = resolve;
+      });
+    }
+    if (path.endsWith("/creation-turn") && init?.method === "POST") {
+      paths.push(`POST ${path}`);
+      if (typeof init.body === "string") {
+        postBodies.push(JSON.parse(init.body) as Record<string, unknown>);
+      }
+      return new Promise<Response>((resolve) => {
+        resolveTurn = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  writeCampaignIdea("cold-signed-in-idea", {
+    text: "A velvet-tongued diplomat who keeps receipts",
+    autoStart: true,
+  });
+
+  // Simulate arriving from passive homepage `/` before /api/auth/me hydrates account
+  const view = mount("cold-signed-in-idea", {
+    initialAuthenticated: true,
+    initialAccountId: null,
+    initialReady: false,
+  });
+
+  // Frame 0: prompt and thinking indicator are immediately visible even while auth is waking
+  const chatLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(chatLog.hasAttribute("hidden")).toBe(false);
+  expect(chatLog.textContent).toContain("A velvet-tongued diplomat who keeps receipts");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  const textarea = view.getByLabelText("Message the character assistant") as HTMLTextAreaElement;
+  expect(textarea.disabled).toBe(true);
+  expect(textarea.placeholder).toBe("Generating…");
+  expect(view.getByRole("button", { name: "Assistant working" })).toBeTruthy();
+  expect(paths.some((path) => path.includes("/creation-turn"))).toBe(false);
+
+  // Account hydrates, then GET /drafts/... waits for Aurora cold wake
+  await act(async () => signIn("new-account"));
+  await waitFor(() => expect(typeof resolveDraft).toBe("function"));
+  expect(chatLog.hasAttribute("hidden")).toBe(false);
+  expect(chatLog.textContent).toContain("A velvet-tongued diplomat who keeps receipts");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  expect(textarea.disabled).toBe(true);
+  expect(textarea.placeholder).toBe("Generating…");
+
+  // Aurora wakes up and draft read returns null -> creation turn fires seamlessly
+  await act(async () => {
+    resolveDraft(Response.json(null));
+  });
+  await waitFor(() => expect(typeof resolveTurn).toBe("function"));
+  expect(chatLog.textContent).toContain("A velvet-tongued diplomat who keeps receipts");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  expect(postBodies[0]?.message).toBe("A velvet-tongued diplomat who keeps receipts");
+
+  await act(async () => {
+    resolveTurn(Response.json({
+      action: "update_character",
+      reply: "Mira steps into the chamber.",
+      profile: character,
+      updatedFields: ["name", "personality"],
+    }));
+  });
+  await waitFor(() => expect(view.getByText("Mira steps into the chamber.")).toBeTruthy());
+  expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+});
+
+test("cold signed-in handoff suppresses flashing an old remote draft while discarding it and keeps the new prompt and thinking indicator visible", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  const staleRemoteDraft = {
+    version: "22222222-2222-4222-8222-222222222222:1",
+    document: {
+      version: 4,
+      savedAt: "2026-12-10T00:00:00.000Z",
+      creationRequestId: "22222222-2222-4222-8222-222222222222",
+      base: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "",
+        backstory: "",
+        personality: "",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "",
+        fullBodyReferenceUrl: null,
+      },
+      current: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "Old Stale Draft",
+        backstory: "Old.",
+        personality: "Stale.",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "male",
+        fullBodyReferenceUrl: null,
+      },
+      conversation: {
+        stage: "review",
+        messages: [{ role: "user", text: "Old stale prompt" }, { role: "assistant", text: "Old stale reply" }],
+        input: "",
+        sections: [],
+        ended: false,
+      },
+    },
+  };
+  let resolveDraft!: (value: Response) => void;
+  let resolveDelete!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      return new Promise<Response>((resolve) => {
+        resolveDraft = resolve;
+      });
+    }
+    if (path.includes("/drafts/") && init?.method === "DELETE") {
+      return new Promise<Response>((resolve) => {
+        resolveDelete = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  writeCampaignIdea("cold-replace-draft", {
+    text: "A fresh schemer with an alibi",
+    autoStart: true,
+  });
+
+  const view = mount("cold-replace-draft", { initialAuthenticated: true });
+  await waitFor(() => expect(typeof resolveDraft).toBe("function"));
+  const chatLog = view.getByRole("log", { name: "Character creation conversation" });
+  expect(chatLog.textContent).toContain("A fresh schemer with an alibi");
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+
+  // Remote draft arrives and starts clearing via DELETE — old draft must NOT flash over the new prompt
+  await act(async () => {
+    resolveDraft(Response.json(staleRemoteDraft));
+  });
+  await waitFor(() => expect(typeof resolveDelete).toBe("function"));
+  expect(chatLog.textContent).toContain("A fresh schemer with an alibi");
+  expect(chatLog.textContent).not.toContain("Old stale prompt");
+  expect(view.queryByRole("button", { name: "Revise Name" })).toBeNull();
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+
+  await act(async () => {
+    resolveDelete(Response.json({ ok: true }));
+  });
+  await waitFor(() => expect(view.getByText("Your character is ready for another choice.")).toBeTruthy());
+  expect(postBodies[0]?.message).toBe("A fresh schemer with an alibi");
+});
+
+test("cold handoff clears thinking indicator on draft load failure and resumes automatically on Retry sync", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  let draftAttempts = 0;
+  let resolveRetryDraft!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      draftAttempts += 1;
+      if (draftAttempts === 1) {
+        return Response.json({ error: "Unavailable" }, { status: 500 });
+      }
+      return new Promise<Response>((resolve) => {
+        resolveRetryDraft = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  writeCampaignIdea("cold-retry-draft", {
+    text: "A stubborn clockmaker",
+    autoStart: true,
+  });
+
+  const view = mount("cold-retry-draft", { initialAuthenticated: true });
+  await waitFor(() => expect(view.getByRole("button", { name: "Retry sync" })).toBeTruthy());
+  expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+
+  // Retrying resumes the pending handoff thinking indicator and completes once draft read succeeds
+  fireEvent.click(view.getByRole("button", { name: "Retry sync" }));
+  await waitFor(() => expect(typeof resolveRetryDraft).toBe("function"));
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  expect(view.getByRole("log", { name: "Character creation conversation" }).textContent).toContain("A stubborn clockmaker");
+
+  await act(async () => {
+    resolveRetryDraft(Response.json(null));
+  });
+  await waitFor(() => expect(view.getByText("Your character is ready for another choice.")).toBeTruthy());
+  expect(postBodies[0]?.message).toBe("A stubborn clockmaker");
+});
+
+test("cold anonymous handoff stops thinking indicator and opens signup if usage resolves as exhausted", async () => {
+  let resolveUsage!: (value: Response) => void;
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.endsWith("/anonymous") && (!init?.method || init.method === "GET")) {
+      return new Promise<Response>((resolve) => {
+        resolveUsage = resolve;
+      });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  writeCampaignIdea("cold-exhausted-idea", {
+    text: "A daring jewel thief",
+    autoStart: true,
+  });
+  const view = mount("cold-exhausted-idea");
+  await waitFor(() => expect(typeof resolveUsage).toBe("function"));
+  expect(view.getByRole("status", { name: "Assistant typing" })).toBeTruthy();
+  expect(view.getByRole("log", { name: "Character creation conversation" }).textContent).toContain("A daring jewel thief");
+
+  await act(async () => {
+    resolveUsage(Response.json({ used: true, count: 3, limit: 3, remaining: 0, humanSessionValid: false }));
+  });
+  await waitFor(() => expect(signupCalls).toBe(1));
+  expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+  expect((view.getByLabelText("Message the character assistant") as HTMLTextAreaElement).value).toBe("A daring jewel thief");
+});
+
+test("failed draft discard during cold handoff abandons pending indicator permanently and reveals existing draft", async () => {
+  dom.localStorage.setItem("influence_session", "test-session");
+  const staleRemoteDraft = {
+    version: "33333333-3333-4333-8333-333333333333:1",
+    document: {
+      version: 4,
+      savedAt: "2026-12-10T00:00:00.000Z",
+      creationRequestId: "33333333-3333-4333-8333-333333333333",
+      base: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "",
+        backstory: "",
+        personality: "",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "",
+        fullBodyReferenceUrl: null,
+      },
+      current: {
+        voiceId: null,
+        modelPreference: "default",
+        visualDesign: null,
+        portraitCrop: null,
+        headPosition: null,
+        headSuggestion: null,
+        name: "Existing Draft",
+        backstory: "Old.",
+        personality: "Saved.",
+        strategyStyle: "",
+        werewolfStrategyStyle: "",
+        performanceInstructions: "",
+        personaKey: "strategic",
+        gender: "female",
+        fullBodyReferenceUrl: null,
+      },
+      conversation: {
+        stage: "review",
+        messages: [{ role: "user", text: "Old prompt" }, { role: "assistant", text: "Old reply" }],
+        input: "",
+        sections: [],
+        ended: false,
+      },
+    },
+  };
+  const baseFetch = globalThis.fetch;
+  globalThis.fetch = Object.assign(async (input: string | URL | Request, init?: RequestInit) => {
+    const path = String(input);
+    if (path.includes("/drafts/") && (!init?.method || init.method === "GET")) {
+      return Response.json(staleRemoteDraft);
+    }
+    if (path.includes("/drafts/") && init?.method === "DELETE") {
+      return Response.json({ error: "Cannot delete" }, { status: 500 });
+    }
+    return baseFetch(input, init);
+  }, { preconnect: originalFetch.preconnect });
+
+  writeCampaignIdea("cold-failed-discard", {
+    text: "A brand new idea",
+    autoStart: true,
+  });
+
+  const view = mount("cold-failed-discard", { initialAuthenticated: true });
+  await waitFor(() => expect(view.getByRole("alert").textContent).toContain("Couldn’t discard draft."));
+  expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+  expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Existing Draft");
+
+  // Wait past autosaveMs (500ms) to ensure autosave clearing draftStorageError cannot resurrect the abandoned handoff
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, 600));
+  });
+  expect(view.queryByRole("status", { name: "Assistant typing" })).toBeNull();
+  expect(view.getByRole("button", { name: "Revise Name" }).textContent).toContain("Existing Draft");
 });
 
 test("a failed allowance lookup still verifies and sends the queued campaign idea exactly once", async () => {

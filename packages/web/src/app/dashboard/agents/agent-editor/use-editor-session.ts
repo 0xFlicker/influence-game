@@ -22,7 +22,7 @@ export type EditorAccount = ReturnType<typeof useEditorAccount>;
 
 /** A public creation may acquire its first account. It must never move to a second account. */
 export function useEditorAccount({ publicPreview = false }: AgentFormProps) {
-  const { account, tokenClaims, ready: authReady, authenticated, openCreateAccount } = useAuth();
+  const { account, tokenClaims, ready: authReady, authenticated, hydrationError, openCreateAccount } = useAuth();
   const anonymous = publicPreview && !authenticated;
   const [firstAccount, setFirstAccount] = useState(account?.id ?? null);
   if (!firstAccount && account?.id) setFirstAccount(account.id);
@@ -60,6 +60,7 @@ export function useEditorAccount({ publicPreview = false }: AgentFormProps) {
     accountId: account?.id,
     authReady,
     authenticated,
+    hydrationError,
     anonymous,
     openCreateAccount,
     switchedAccount,
@@ -123,6 +124,7 @@ export function useEditorSession(
     text: string;
     turnstileToken?: string;
   } | null>(null);
+  const [consumedAutoSendId, setConsumedAutoSendId] = useState<string | null>(null);
   const [creationTraitIds, setCreationTraitIds] = useState<AgentCreationTraitId[]>([]);
 
   function rememberVisualReveal(
@@ -173,6 +175,7 @@ export function useEditorSession(
   }
 
   const handleAutoSendConsumed = useCallback((id: string) => {
+    setConsumedAutoSendId(id);
     try {
       clearCampaignIdea(id);
     } catch (cause) {
@@ -226,6 +229,7 @@ export function useEditorSession(
     setCreationTraitIds,
     pendingAutoSend,
     setPendingAutoSend,
+    consumedAutoSendId,
     handleAutoSendConsumed,
   };
 }
