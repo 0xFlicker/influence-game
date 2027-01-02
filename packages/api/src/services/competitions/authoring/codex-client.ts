@@ -137,7 +137,7 @@ export async function openWorkspace(
     },
     environment: {
       type: "openai_hosted", container_size: "small", network: { access: "disabled" },
-      packages: { npm: ["bun@1.3.14"], system: ["chromium-headless-shell", "fonts-dejavu-core"] },
+      packages: { npm: ["bun@1.5.0"], system: ["chromium-headless-shell", "fonts-dejavu-core"] },
       files,
       setup_commands: [{
         cwd: "/workspace",

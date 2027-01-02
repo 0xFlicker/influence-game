@@ -17,7 +17,11 @@ test("bundled qualification uses the same checker bytes as local play and loads 
     // Match Dockerfile.api and isolate the bundler from earlier browser builds in this test process.
     const entry = join(import.meta.dir, "harness-sources.ts");
     await Bun.$`${process.execPath} build ${entry} --target=bun --outdir ${outdir}`.quiet();
-    const load = (instance: string) => import(`${join(outdir, "harness-sources.js")}?${instance}`) as Promise<typeof import("./harness-sources")>;
+    const load = async (instance: string) => {
+      const target = join(outdir, `harness-sources-${instance}.js`);
+      await copyFile(join(outdir, "harness-sources.js"), target);
+      return import(target) as Promise<typeof import("./harness-sources")>;
+    };
     const checker = await load("gateway");
     expect(() => checker.fixtureHarnessDigest()).toThrow("fixtures.ts");
     for (const file of ["fixtures.ts", "fixture-runner.ts"]) {

@@ -1,3 +1,4 @@
+import { readFileSync } from "node:fs";
 import { AwardIcons } from "../components/award-icons";
 import { describe, expect, it } from "bun:test";
 import { renderToString } from "react-dom/server";
@@ -13,6 +14,7 @@ import { PublicPlayerProfileView } from "../app/profile/[id]/public-player-profi
 import {
   PublicProfileShareButton,
 } from "../app/profile/[id]/public-profile-share-button";
+import profileStyles from "../components/public-profile.module.css";
 import type {
   PublicPlayerProfile,
   PublicPlayerProfileEnvelope,
@@ -359,7 +361,12 @@ describe("public player profile sharing", () => {
 
     expect(html).toContain('aria-label="Share Flick profile"');
     expect(html).toContain('aria-live="polite"');
-    expect(html).toContain("min-h-11");
+    expect(html).toContain(profileStyles.action);
+    const profileCss = readFileSync(
+      new URL("../components/public-profile.module.css", import.meta.url),
+      "utf8",
+    );
+    expect(profileCss).toMatch(/\.action\s*\{[^}]*min-height:\s*2\.75rem\b/);
   });
 });
 

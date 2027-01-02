@@ -19,7 +19,7 @@ docker volume create "$volume" >/dev/null
 cp scripts/discord-agent/arm-fixture.ts packages/api/src/discord/conversation/{policy,sandbox}.ts "$fixture_dir/"
 docker run -d --name "$probe" --platform linux/arm64 --network none \
   --mount "source=$volume,target=/bridge" --mount "type=bind,src=$fixture_dir,dst=/fixture,readonly" \
-  oven/bun:1.3.14 bun /fixture/arm-fixture.ts >/dev/null
+  oven/bun:1.5.0 bun /fixture/arm-fixture.ts >/dev/null
 for _ in {1..30}; do
   if docker logs "$probe" 2>&1 | grep -Fxq READY; then break; fi
   sleep 1
