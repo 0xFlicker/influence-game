@@ -1,4 +1,4 @@
-FROM oven/bun:1 AS base
+FROM oven/bun:1.5.0 AS base
 WORKDIR /app
 
 # Install dependencies
@@ -72,7 +72,7 @@ RUN bun build src/index.ts --target=bun --external sharp --outdir=dist --sourcem
   && bun build src/scripts/retire-legacy-puzzler.ts --target=bun --outdir=dist --entry-naming=retire-legacy-puzzler.js --sourcemap=external
 
 # Slim runtime base — shared by ECS Fargate, Docker Compose, and AWS Lambda
-FROM oven/bun:1-slim AS runtime-base
+FROM oven/bun:1.5.0-slim AS runtime-base
 WORKDIR /app
 
 # The game-worker uses this image; accepted audio requires ffprobe from FFmpeg.

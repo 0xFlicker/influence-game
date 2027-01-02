@@ -7,7 +7,7 @@ COPY conversation/relay-lib.rs ./src/lib.rs
 COPY conversation/house-discord-relay.rs ./src/bin/
 RUN cargo build --locked --release --bin house-discord-relay
 
-FROM oven/bun:1.3.14
+FROM oven/bun:1.5.0
 COPY --from=relay /build/target/release/house-discord-relay /usr/local/bin/
 WORKDIR /opt/house
 COPY conversation/gateway.ts conversation/policy.ts conversation/sandbox.ts ./

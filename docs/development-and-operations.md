@@ -4,7 +4,7 @@ Local setup and operator workflows for The House, including Influence and Werewo
 
 ## Prerequisites
 
-- **[Bun](https://bun.sh)** (use the version pinned in the root `package.json`, currently 1.3.14) -- runtime and package manager. Never use npm or pnpm.
+- **[Bun](https://bun.sh)** (use the version pinned in the root `package.json`, currently 1.5.0) -- runtime and package manager. Never use npm or pnpm.
 - **[Doppler](https://docs.doppler.com/docs/install-cli)** -- injects hosted OpenAI and app secrets from the `social-strategy-agent` project.
 - **Optional: [LM Studio](https://lmstudio.ai/)** -- runs local OpenAI-compatible models for simulator experiments.
 - **[Docker](https://docs.docker.com/get-docker/)** -- runs the PostgreSQL 16 database container on port 54320.

@@ -18,7 +18,7 @@ import {
   seasonOneCreationHref,
   writeCampaignIdea,
 } from "../components/campaigns/season-one-entry";
-import { InfluenceAuthContext, type InfluenceAuthState } from "../hooks/use-auth";
+import type { InfluenceAuthState } from "../hooks/use-auth";
 import { RuntimeConfigProvider } from "../lib/runtime-config";
 import type { SeasonIdentity } from "../lib/api";
 
@@ -28,7 +28,9 @@ mock.module("next/navigation", () => ({
     push: (href: string) => pushedRoutes.push(href),
     replace: (href: string) => pushedRoutes.push(href),
   }),
+  usePathname: () => "/",
 }));
+const { InfluenceAuthContext } = await import("../hooks/use-auth");
 
 const season: SeasonIdentity = {
   id: "s1",
