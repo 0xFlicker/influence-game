@@ -125,7 +125,7 @@ export function SiteFooter() {
         </div>
 
         <div className="flex flex-col gap-2 border-t border-border-active/60 pt-5 text-xs text-[#9995a3] sm:flex-row sm:items-center sm:justify-between">
-          <span>© {new Date().getFullYear()} {HOUSE_VENUE.name}</span>
+          <span>© {HOUSE_VENUE.name}</span>
           <span>{HOUSE_VENUE.domain}</span>
         </div>
       </div>
